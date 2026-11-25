@@ -2,7 +2,7 @@ use crate::{api, catalogs, config};
 use api::{stmt, tx::save::Live, work};
 use std::{mem, result};
 use stmt::{
-    access::{Access, Authority, Retry},
+    access::{Access, Authority},
     target,
 };
 use work::guard::{self, call};
@@ -48,11 +48,11 @@ impl<'live, I: catalogs::Catalog> target::Target<I> for Release<'live> {
         let release = unsafe { work::raw::Release::new(&self.source.depth) };
         let done = release.depth() == self.depth;
         let (control, release) = if done && self.rollback {
-            (stmt::Control::RollbackTo, None)
+            (stmt::Slot::RollbackTo, None)
         } else {
-            (stmt::Control::Release, Some(release))
+            (stmt::Slot::Release, Some(release))
         };
-        let bound = engine.controls().bind(control, params, config)?;
+        let bound = control.bind(engine.controls(), params, config)?;
         Ok((bound, Completion { release, done }))
     }
 }
@@ -61,10 +61,6 @@ impl Access for Completion<'_> {
     type Output<T> = bool;
 
     const AUTHORIZATION: Authority = Authority::Control;
-
-    fn retry(&self) -> Retry {
-        Retry::Denied
-    }
 
     fn complete<T>(self, _: &guard::Guard<'_, call::Call>, _: T) -> bool {
         if let Some(release) = self.release {

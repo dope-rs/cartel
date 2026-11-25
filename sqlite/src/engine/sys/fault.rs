@@ -5,50 +5,109 @@ use cartel_core::deadline;
 pub(crate) struct Fault {
     action: sys::Action,
     code: sys::Code,
-    aborted: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Kind {
+    Sqlite,
+    Busy,
+    Locked,
+    Interrupt,
+    Limited,
+    Transaction,
+    Aborted,
+}
+
+pub(crate) enum Failure {
+    Native(Fault),
+    Final(crate::Error),
+}
+
+impl From<crate::Error> for Failure {
+    fn from(error: crate::Error) -> Self {
+        Self::Final(error)
+    }
+}
+
+impl From<Fault> for Failure {
+    fn from(fault: Fault) -> Self {
+        Self::Native(fault)
+    }
+}
+
+impl Failure {
+    pub(crate) fn charged(self, work: &crate::api::work::Work) -> Self {
+        match self {
+            Self::Native(fault) => Self::Native(fault.charged(work)),
+            error => error,
+        }
+    }
+
+    pub(crate) fn finish(self) -> crate::Error {
+        match self {
+            Self::Native(fault) => fault.error(),
+            Self::Final(error) => error,
+        }
+    }
 }
 
 impl Fault {
     pub(crate) const fn new(action: sys::Action, code: sys::Code) -> Self {
-        Self {
-            action,
-            code,
-            aborted: false,
-        }
+        let kind = match code.primary() {
+            libsqlite3_sys::SQLITE_BUSY => Kind::Busy,
+            libsqlite3_sys::SQLITE_LOCKED => Kind::Locked,
+            libsqlite3_sys::SQLITE_INTERRUPT => Kind::Interrupt,
+            _ => Kind::Sqlite,
+        };
+        Self { action, code, kind }
     }
 
     pub(crate) const fn abort(mut self) -> Self {
-        self.aborted = true;
+        self.kind = Kind::Aborted;
+        self
+    }
+
+    pub(crate) const fn transaction(mut self) -> Self {
+        self.kind = Kind::Transaction;
         self
     }
 
     pub(crate) const fn is_aborted(self) -> bool {
-        self.aborted
+        matches!(self.kind, Kind::Aborted)
+    }
+
+    pub(crate) const fn is_busy(self) -> bool {
+        matches!(self.kind, Kind::Busy)
+    }
+
+    pub(crate) fn charged(mut self, work: &crate::api::work::Work) -> Self {
+        if matches!(self.kind, Kind::Interrupt) && !work.available() {
+            self.kind = Kind::Limited;
+        }
+        self
     }
 
     /// Finalization reports the last step error again after destroying its statement.
-    pub(super) fn is_repeated<T>(&self, result: &Result<T, crate::Error>) -> bool {
-        match result {
-            Err(
-                crate::Error::Sqlite { action, code }
-                | crate::Error::Busy { action, code }
-                | crate::Error::Locked { action, code },
-            ) => *action == sys::Action::Step && *code == self.code,
+    pub(super) fn is_repeated(&self, error: &Failure) -> bool {
+        match error {
+            Failure::Native(fault) => {
+                fault.action == sys::Action::Step && fault.code == self.code
+            }
             _ => false,
         }
     }
 
-    pub(crate) fn error(self) -> crate::Error {
-        match self.code.primary() {
-            libsqlite3_sys::SQLITE_BUSY => self.busy(),
-            libsqlite3_sys::SQLITE_LOCKED => crate::Error::Locked {
-                action: self.action,
-                code: self.code,
-            },
-            _ => crate::Error::Sqlite {
-                action: self.action,
-                code: self.code,
-            },
+    pub(crate) const fn error(self) -> crate::Error {
+        let Self { action, code, kind } = self;
+        match kind {
+            Kind::Sqlite | Kind::Interrupt => crate::Error::Sqlite { action, code },
+            Kind::Busy => self.busy(),
+            Kind::Locked => crate::Error::Locked { action, code },
+            Kind::Limited => crate::Error::WorkLimit { action, code },
+            Kind::Transaction => crate::Error::TransactionBusy { action, code },
+            Kind::Aborted => crate::Error::TransactionAborted { action, code },
         }
     }
 
@@ -56,20 +115,6 @@ impl Fault {
         crate::Error::Busy {
             action: self.action,
             code: self.code,
-        }
-    }
-
-    pub(crate) const fn transaction(self) -> crate::Error {
-        if self.aborted {
-            crate::Error::TransactionAborted {
-                action: self.action,
-                code: self.code,
-            }
-        } else {
-            crate::Error::TransactionBusy {
-                action: self.action,
-                code: self.code,
-            }
         }
     }
 

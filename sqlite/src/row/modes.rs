@@ -98,10 +98,10 @@ impl Kind for Arena {
     }
 }
 
-impl Contains<Plain> for Plain {
+impl<K: Kind> Contains<K> for K {
     fn get<'borrow, 'arena, T: Copy + 'arena>(
         state: &'borrow mut Self::State<'arena, T>,
-    ) -> &'borrow mut <Plain as Kind>::State<'arena, T> {
+    ) -> &'borrow mut K::State<'arena, T> {
         state
     }
 }
@@ -111,14 +111,6 @@ impl Contains<Plain> for Arena {
         state: &'borrow mut Self::State<'arena, T>,
     ) -> &'borrow mut <Plain as Kind>::State<'arena, T> {
         &mut state.plain
-    }
-}
-
-impl Contains<Arena> for Arena {
-    fn get<'borrow, 'arena, T: Copy + 'arena>(
-        state: &'borrow mut Self::State<'arena, T>,
-    ) -> &'borrow mut <Arena as Kind>::State<'arena, T> {
-        state
     }
 }
 

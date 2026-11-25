@@ -1,60 +1,33 @@
 use crate::api::{bind::atoms, stmt};
-use std::{marker, mem, result};
-
-pub struct Limit;
-pub struct Offset;
+use std::{mem, result};
 
 #[repr(transparent)]
-pub struct Bound<K> {
-    value: i64,
-    kind: marker::PhantomData<K>,
-}
+pub struct Bound<const OFFSET: bool>(i64);
 
-impl Bound<Limit> {
+impl<const OFFSET: bool> Bound<OFFSET> {
     pub const fn new(value: i64) -> Self {
-        Self {
-            value,
-            kind: marker::PhantomData,
-        }
+        Self(value)
     }
 }
 
-impl Bound<Offset> {
-    pub const fn new(value: i64) -> Self {
-        Self {
-            value,
-            kind: marker::PhantomData,
-        }
-    }
-}
-
-impl atoms::Value for Bound<Limit> {
+impl<const OFFSET: bool> atoms::Value for Bound<OFFSET> {
     fn bind<'value>(
         &'value self,
         binder: &mut stmt::Binder<'_, 'value>,
         index: i32,
     ) -> result::Result<(), crate::Error> {
-        if self.value < 0 {
-            return Err(crate::Error::NegativeLimit { value: self.value });
+        if self.0 < 0 {
+            return Err(if OFFSET {
+                crate::Error::NegativeOffset { value: self.0 }
+            } else {
+                crate::Error::NegativeLimit { value: self.0 }
+            });
         }
-        binder.bind_integer(index, self.value)
-    }
-}
-
-impl atoms::Value for Bound<Offset> {
-    fn bind<'value>(
-        &'value self,
-        binder: &mut stmt::Binder<'_, 'value>,
-        index: i32,
-    ) -> result::Result<(), crate::Error> {
-        if self.value < 0 {
-            return Err(crate::Error::NegativeOffset { value: self.value });
-        }
-        binder.bind_integer(index, self.value)
+        binder.bind_integer(index, self.0)
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Bound<Limit>>() == mem::size_of::<i64>());
-    assert!(mem::size_of::<Bound<Offset>>() == mem::size_of::<i64>());
+    assert!(mem::size_of::<Bound<false>>() == mem::size_of::<i64>());
+    assert!(mem::size_of::<Bound<true>>() == mem::size_of::<i64>());
 };

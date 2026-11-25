@@ -2,7 +2,6 @@ use cartel_pg::api::traits::Connection as _;
 use cartel_pg::api::traits::{
     Begin as _, Client as _, Notify as _, Query as _, Status as _, Stream as _, Transaction as _,
 };
-use dope::core::driver::life::recovery;
 use std::{num::NonZero, pin::pin, time::Duration};
 
 use cartel_pg::{
@@ -23,7 +22,8 @@ use common::{
 use dope::{
     core::driver::route::Id,
     manifold::{app::env::Bundle, timing::Throughput},
-    net::{tcp::Tcp, wire::Identity},
+    net::tcp::Tcp,
+    manifold::network::wire::Identity,
     runtime::executor::session::Completion,
 };
 use dope_fiber::{BlockOn as _, abi::Task};
@@ -80,9 +80,10 @@ fn rows_outlive_group() {
             io::socket,
         },
         manifold::{app::receive, network::listener, service},
-        net::wire::domain,
-        runtime::topology::lending::Stage,
+        manifold::network::wire::domain,
     };
+    use dope::core::driver::{life::{creation::Attempt, domain as generation}, settings::claim};
+    use dope::runtime::executor::{self, Build as _};
     use dope_fiber::{abi::Join, net::server};
 
     let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
@@ -91,7 +92,7 @@ fn rows_outlive_group() {
         service::Revision::new(1),
         service::Endpoint::new(addr, addr),
     );
-    let (_, node) = port::Port::<Database>::plan(
+    let node = port::Port::<Database>::plan(
         Queries::try_config().expect("credentials"),
         Queries::try_groups(
             NonZero::new(3).expect("records"),
@@ -104,110 +105,107 @@ fn rows_outlive_group() {
         Duration::from_millis(1),
         Duration::from_secs(1),
     )
-    .expect("group plan")
-    .into_parts();
+    .expect("group plan");
     let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<1>(), Identity);
     let layout =
         listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<1>());
-    let prepared = dope::runtime::topology::Plan::new((), (node, layout))
-        .for_install::<Throughput>()
-        .expect("group topology");
-    let mut reports = Reports::new(prepared.layout(), [Id::fixed::<0>(), Id::fixed::<1>()]);
+    let layout = claim::Needs::from_tree(&(&node, &layout))
+        .and_then(|needs| needs.resolve::<Throughput>()).expect("topology");
+    let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut report = Completion::new();
-    prepared
-        .with_local(
-            |worker| {
-                worker.lend(|(node, _), stage| {
-                    node.install(stage, |host, stage| {
-                        let hash = stage.hash_state(listener::Domain::DEFAULT);
-                        let port = peer
-                            .try_build(stage.driver().storage)
-                            .expect("peer storage");
-                        server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
-                            &port,
-                            server::Config {
-                                direct_flights: 0.into(),
-                                bind: addr,
-                                backlog: socket::Backlog::fixed::<1>(),
-                                stream: Default::default(),
-                                transport: Default::default(),
-                                egress: Default::default(),
-                                bound,
-                                wire: domain::Local::new(Identity),
-                            },
-                            |cause| cause.eliminate(),
-                            hash,
-                            stage,
-                            Stage::driver,
-                            |listener, stage| {
-                                let peer = listener.handle();
-                                stage.with_quiesce(
-                                    &mut report,
-                                    topology::App::new(host, listener),
-                                    GUARD,
-                                    |mut runtime| {
-                                        let client = runtime.client(topology::App::connector);
-                                        let mut io = fibers::TEST
-                                            .try_run(&mut runtime, dope_fiber::fiber!('_ => async move {
-                                                let mut io = peer.accept().await.ok().expect("peer connection");
-                                                startup::request(&mut io, true).await;
-                                                assert!(io.write_all(startup::AUTHENTICATED).await.is_ok());
-                                                startup::request(&mut io, false).await;
-                                                assert!(io.write_all(group::CATALOG_READY).await.is_ok());
-                                                client.status().wait_ready().await.ok().expect("ready PostgreSQL");
-                                                io
-                                            }))
-                                            .expect("startup driver");
-                                        let mut stream = client.run_stream::<TextQuery>(());
-                                        let mut group = pin!(Task::new(
-                                            client.run_group::<TextQuery, 2>([(); 2])
-                                        ));
-                                        let (rows, mut io) = fibers::TEST
-                                            .try_run(&mut runtime, dope_fiber::fiber!('_ => async move {
-                                                assert!(fibers::TEST.poll_once(stream.next_row()).await.is_none());
-                                                assert!(fibers::TEST.poll_once(group.as_mut()).await.is_none());
-                                                startup::request(&mut io, false).await;
-                                                assert!(io.write_all(common::transaction::DETACHED_RESPONSES[0]).await.is_ok());
-                                                drop(stream);
-                                                assert!(fibers::TEST.poll_once(group.as_mut()).await.is_none());
-                                                startup::request(&mut io, false).await;
-                                                assert!(io.write_all(group::ROWS_COMPLETED).await.is_ok());
-                                                let marker = client.next().await.ok().expect("completion marker");
-                                                assert_eq!(marker.channel(), "group");
-                                                assert!(fibers::TEST.poll_once(group.as_mut()).await.is_none());
-                                                assert!(io.write_all(startup::IDLE).await.is_ok());
-                                                let rows = group.as_mut().await.ok().expect("completed group");
-                                                (rows, io)
-                                            }))
-                                            .expect("group driver");
-                                        let peer = &mut io;
-                                        let exchange = dope_fiber::fiber!('_ => async move {
-                                            startup::request(peer, false).await;
-                                            assert!(peer.write_all(group::NEXT_ROW).await.is_ok());
-                                        });
-                                        let (next, ()) = fibers::TEST
-                                            .try_run(&mut runtime, Join::new(
-                                                client.run_group::<TextQuery, 1>([()]),
-                                                exchange,
-                                            ))
-                                            .expect("next group driver");
-                                        let next = next.ok().expect("active group owner released");
-                                        assert_eq!(rows[0].decode().expect("retained first").name, "first");
-                                        assert_eq!(rows[1].decode().expect("retained second").lease, 7);
-                                        assert_eq!(next[0].decode().expect("next row").lease, 11);
-                                    },
-                                )
-                            },
-                        )
-                        .expect("install peer")
-                    })
-                })
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
-            |outcome| outcome.map_err(common::entry_error).expect("application entry"),
-        )
-        .expect("group installation")
-        .expect("group session");
+    let mut attempt = Attempt::new();
+    let source = ().try_build(&mut attempt, layout).expect("driver");
+    let mut teardown = generation::Teardown::default();
+    executor::enter(
+        source, &mut teardown, (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let port::Node { settings, set, plan } = node;
+            let (root, protocol, ingress) = settings.prepare(&mut session.driver())
+                .expect("PostgreSQL port");
+            let root = std::pin::pin!(root);
+            let root = root.as_ref().get_ref();
+            let pg_bound = dope::manifold::service::bindings::Bound::bind(root, protocol);
+            let pg_setup = dope::manifold::client::session::Setup::new(pg_bound, ingress);
+            let mode = dope::manifold::client::side::Enabled::new(root.cancellations());
+            let wire = dope::manifold::network::wire::domain::Local::new(Identity);
+            let hash = dope::runtime::random::HashState::new(
+                &mut session.driver(), dope::manifold::service::health::Domain::for_id(0),
+            );
+            let pool = plan.bind(wire, hash)
+                .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
+                    pg_setup, mode, set, &mut session.driver(),
+                ).expect("PostgreSQL connector");
+            let host = dope::manifold::app::Host::new(pool);
+            let hash = dope::runtime::random::HashState::new(&mut session.driver(), listener::Domain::DEFAULT);
+            let port = peer.try_build(session.driver().storage).expect("peer storage");
+            let watch = listener::Watch::new();
+            let listener = server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
+                &port,
+                server::Config {
+                    direct_flights: 0.into(), bind: addr,
+                    backlog: socket::Backlog::fixed::<1>(),
+                    stream: Default::default(), transport: Default::default(), egress: Default::default(),
+                    bound, wire: domain::Local::new(Identity),
+                },
+                |cause| cause.eliminate(), hash, &watch, &mut session.driver(),
+            ).expect("install peer");
+            let peer = listener.handle();
+            session.with_quiesce(
+                &mut report, topology::App::new(host, listener), GUARD, |mut runtime| {
+                    let client = runtime.client(topology::App::connector);
+                    let mut io = fibers::TEST
+                        .try_run(&mut runtime, dope_fiber::fiber!('_ => async move {
+                            let mut io = peer.accept().await.ok().expect("peer connection");
+                            startup::request(&mut io, true).await;
+                            assert!(io.write_all(startup::AUTHENTICATED).await.is_ok());
+                            startup::request(&mut io, false).await;
+                            assert!(io.write_all(group::CATALOG_READY).await.is_ok());
+                            client.status().wait_ready().await.ok().expect("ready PostgreSQL");
+                            io
+                        }))
+                        .expect("startup driver");
+                    let mut stream = client.run_stream::<TextQuery>(());
+                    let mut group = pin!(Task::new(
+                        client.run_group::<TextQuery, 2>([(); 2])
+                    ));
+                    let (rows, mut io) = fibers::TEST
+                        .try_run(&mut runtime, dope_fiber::fiber!('_ => async move {
+                            assert!(fibers::TEST.poll_once(stream.next()).await.is_none());
+                            assert!(fibers::TEST.poll_once(group.as_mut()).await.is_none());
+                            startup::request(&mut io, false).await;
+                            assert!(io.write_all(common::transaction::DETACHED_RESPONSES[0]).await.is_ok());
+                            drop(stream);
+                            assert!(fibers::TEST.poll_once(group.as_mut()).await.is_none());
+                            startup::request(&mut io, false).await;
+                            assert!(io.write_all(group::ROWS_COMPLETED).await.is_ok());
+                            let marker = client.next().await.ok().expect("completion marker");
+                            assert_eq!(marker.channel(), "group");
+                            assert!(fibers::TEST.poll_once(group.as_mut()).await.is_none());
+                            assert!(io.write_all(startup::IDLE).await.is_ok());
+                            let rows = group.as_mut().await.ok().expect("completed group");
+                            (rows, io)
+                        }))
+                        .expect("group driver");
+                    let peer = &mut io;
+                    let exchange = dope_fiber::fiber!('_ => async move {
+                        startup::request(peer, false).await;
+                        assert!(peer.write_all(group::NEXT_ROW).await.is_ok());
+                    });
+                    let (next, ()) = fibers::TEST
+                        .try_run(&mut runtime, Join::new(
+                            client.run_group::<TextQuery, 1>([()]),
+                            exchange,
+                        ))
+                        .expect("next group driver");
+                    let next = next.ok().expect("active group owner released");
+                    assert_eq!(rows[0].decode().expect("retained first").name, "first");
+                    assert_eq!(rows[1].decode().expect("retained second").lease, 7);
+                    assert_eq!(next[0].decode().expect("next row").lease, 11);
+                },
+            ).expect("application session");
+        }),
+        |event| reports.push(event),
+    ).as_ref().map_err(|error| error.cause()).expect("executor completion");
     assert!(reports.events().expect("native reclamation").is_empty());
 }
 

@@ -1,3 +1,4 @@
+use cartel_pg::api::traits::Connection as _;
 use crate::common::external::runtime::fixtures;
 use crate::{
     common::external::own, common::external::own::Convert as _,
@@ -192,13 +193,13 @@ fn row_lock_clauses() {
                 .map_err(own::Error::Query)?;
             let rows = rt
                 .runtime
-                .block_on(Order::locked(&tx))
+                .block_on(Order::locked(tx.query()))
                 .expect("runtime drive")
                 .try_own()?;
             ::core::assert_eq!(rows, ::std::vec![1, 2]);
             let rows = rt
                 .runtime
-                .block_on(Order::share_lock(&tx))
+                .block_on(Order::share_lock(tx.query()))
                 .expect("runtime drive")
                 .try_own()?;
             ::core::assert_eq!(rows, ::std::vec![1, 2]);
@@ -262,44 +263,44 @@ fn bulk_update_filter_each() {
                 .map_err(own::Error::Query)?;
             let ids = [1i32, 3, 5];
             let numbers = [111i32, 333, 555];
-            Score::bulk_update(&tx, &ids, &numbers)
+            Score::bulk_update(tx.query(), &ids, &numbers)
                 .await
                 .try_own()?;
-            let score = Score::by_id(&tx, 1)
+            let score = Score::by_id(tx.query(), 1)
                 .await
                 .map_err(own::Error::Query)?;
             let score = score.decode().map_err(own::Error::Decode)?;
             ::core::assert_eq!((score.id, score.randomnumber), (1, 111));
             ::core::assert_eq!(
-                Score::by_id(&tx, 1)
+                Score::by_id(tx.query(), 1)
                     .await
                     .try_own()?
                     .randomnumber,
                 111
             );
             ::core::assert_eq!(
-                Score::by_id(&tx, 2)
+                Score::by_id(tx.query(), 2)
                     .await
                     .try_own()?
                     .randomnumber,
                 200
             );
             ::core::assert_eq!(
-                Score::by_id(&tx, 3)
+                Score::by_id(tx.query(), 3)
                     .await
                     .try_own()?
                     .randomnumber,
                 333
             );
             ::core::assert_eq!(
-                Score::by_id(&tx, 4)
+                Score::by_id(tx.query(), 4)
                     .await
                     .try_own()?
                     .randomnumber,
                 400
             );
             ::core::assert_eq!(
-                Score::by_id(&tx, 5)
+                Score::by_id(tx.query(), 5)
                     .await
                     .try_own()?
                     .randomnumber,

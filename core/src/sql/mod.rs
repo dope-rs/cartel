@@ -4,6 +4,21 @@ use sealed::Sealed;
 pub mod raw;
 mod sealed;
 
+#[doc(hidden)]
+pub const fn eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left.as_bytes()[index] != right.as_bytes()[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 /// The exact field type carried only by generated, uninhabited query checks.
 pub struct Target<T>(convert::Infallible, marker::PhantomData<fn(T) -> T>);
 
@@ -33,12 +48,10 @@ pub struct Text<const N: usize> {
 }
 
 impl<const N: usize> Text<N> {
-    const fn new(bytes: [u8; N]) -> Self {
-        Self { bytes }
-    }
+    
 
     pub const fn as_str(&self) -> &str {
-        // SAFETY: `Parts::concat` copies complete `str` fragments, and the
+        // SAFETY: `raw::concat` copies complete `str` fragments, and the
         // private constructor is its only source.
         unsafe { str::from_utf8_unchecked(&self.bytes) }
     }

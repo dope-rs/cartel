@@ -142,7 +142,6 @@ pub enum Error {
         expected: i64,
         actual: i64,
     },
-    LocalAllocatorOccupied,
     LocalConnectionBorrowed,
     LocalConnectionClosed,
     TimerCapacity(timer::Exhausted),

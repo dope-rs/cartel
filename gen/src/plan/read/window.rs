@@ -129,7 +129,7 @@ fn head(
         }
     };
     let expr = &call.args[0];
-    let sql = state.parse(scope, expr, || {
+    let sql = state.parse(scope, expr)?.ok_or_else(|| {
         let arg = if matches!(function, Function::Offset(_)) {
             "first arg"
         } else {
@@ -141,7 +141,7 @@ fn head(
         )
     })?;
     output.push(open);
-    state.render_into(sql.sql, output);
+    output.extend(sql.sql.tokens(state));
     let mut args = vec![sql.rust];
     if matches!(function, Function::Offset(_)) {
         let arg = &call.args[1];
@@ -262,7 +262,7 @@ fn specification(
             }
         };
         let expr = &call.args[0];
-        let sql = state.parse(scope, expr, || {
+        let sql = state.parse(scope, expr)?.ok_or_else(|| {
             syn::Error::new(
                 expr.span(),
                 format!(
@@ -273,7 +273,7 @@ fn specification(
         })?;
         let value = sql.rust;
         keys.extend(quote::quote! { let _ = (#value,); });
-        state.render_into(sql.sql, dst);
+        dst.extend(sql.sql.tokens(state));
         if matches!(kind, Clause::Descending) {
             dst.push(fragment(DESC));
         }

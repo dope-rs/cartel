@@ -10,8 +10,7 @@ use dope::manifold::app::env;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::service::health;
 use dope::net;
-use dope::net::wire::Identity;
-use dope::runtime::topology;
+use dope::manifold::network::wire::Identity;
 
 #[derive(Debug)]
 pub enum Error {
@@ -61,13 +60,12 @@ impl<const ID: u8> Plan<ID> {
         base: time::Duration,
         max: time::Duration,
         init: init::Plan<I, EXPECTED, COUNT>,
-    ) -> Result<topology::Plan<(), client::Node<ID, E, I, EXPECTED, COUNT>>, Error>
+    ) -> Result<client::Node<ID, E, init::Plan<I, EXPECTED, COUNT>>, Error>
     where
         E: env::Spec<Wire = Identity>,
         E::Transport: net::Transport,
     {
         let plan = self.plan(base, max)?;
-        let node = client::Node::new(self.config, set, plan, init);
-        Ok(topology::Plan::new((), node))
+        Ok(client::Node::new(self.config, set, plan, init))
     }
 }

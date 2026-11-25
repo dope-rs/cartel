@@ -1,11 +1,5 @@
+use crate::port::Disposition;
 use crate::protocol::{Offset, Reason, Text};
-
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum Class {
-    Permanent,
-    Transient,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Code<'a>(&'a str);
@@ -38,13 +32,10 @@ impl<'a> Code<'a> {
         self.0
     }
 
-    pub(crate) fn class(self) -> Class {
+    pub(crate) fn disposition(self) -> Disposition {
         match self.0.as_bytes() {
-            [b'0', b'8', ..] | [b'5', b'3' | b'7' | b'8', ..] => Class::Transient,
-            _ => Class::Permanent,
+            [b'0', b'8', ..] | [b'5', b'3' | b'7' | b'8', ..] => Disposition::Reconnect,
+            _ => Disposition::Permanent,
         }
     }
 }
-
-const _: () = assert!(std::mem::size_of::<Class>() == std::mem::size_of::<bool>());
-const _: () = assert!(std::mem::align_of::<Class>() == std::mem::align_of::<bool>());

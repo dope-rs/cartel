@@ -1,20 +1,19 @@
-use std::{mem, ptr::NonNull};
+use std::{mem, num::NonZero, ptr::NonNull};
 
-use cartel_core::reply::layout::{Domain, Position};
-use dope::core::driver::route::KeyTag;
-use o3::alloc::{self, array};
+use cartel_core::reply::LaneIndex;
+use o3::{alloc::{self, array}, depot::{capacity::Physical, raw::Proof}};
 
 use crate::client;
 
 /// Owns a fixed lane allocation and the lowest occupied payload within it.
 /// No operation lends its backing or replaces it while the cache is retained.
 /// Payload pointer order is the physical order in this nonzero-sized lane array.
-pub(super) struct Failures<'b, 'd, const ID: u8> {
-    lanes: array::Block<Option<client::Failure<'d>>, Domain<'b>>,
+pub(super) struct Failures<'d, const ID: u8> {
+    lanes: array::Block<Option<client::Failure<'d>>, NonZero<u32>>,
     first: Option<NonNull<client::Failure<'d>>>,
 }
 
-impl<'b, 'd, const ID: u8> Failures<'b, 'd, ID> {
+impl<'d, const ID: u8> Failures<'d, ID> {
     fn allocation(&mut self) -> NonNull<client::Failure<'d>> {
         // SAFETY: Block retains its original nonnull allocation pointer. The
         // pointer is used only to retain that allocation's provenance while
@@ -22,9 +21,9 @@ impl<'b, 'd, const ID: u8> Failures<'b, 'd, ID> {
         unsafe { NonNull::new_unchecked(self.lanes.as_mut_ptr().cast()) }
     }
 
-    pub(super) fn try_new(domain: Domain<'b>) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(capacity: NonZero<u32>) -> Result<Self, alloc::Error> {
         Ok(Self {
-            lanes: array::Block::try_new(domain, ())?.repeat_with(|| None),
+            lanes: array::Block::try_new(capacity, ())?.repeat_with(|| None),
             first: None,
         })
     }
@@ -39,22 +38,23 @@ impl<'b, 'd, const ID: u8> Failures<'b, 'd, ID> {
     }
 
     pub(super) fn clear(
-        &mut self,
-        position: Position<'b, 'd, KeyTag<ID>>,
+        physical: Proof<(&mut Self, LaneIndex), Physical>,
     ) -> Option<client::Failure<'d>> {
-        let base = self.allocation();
-        let slot = position.entry_mut(&mut self.lanes);
-        let first = self.first.is_some() && self.first == slot.as_mut().map(NonNull::from);
+        let (owner, index) = physical.into_inner();
+        let base = owner.allocation();
+        // SAFETY: the same Port supplies this initialized array and its admitted index.
+        let slot = unsafe { owner.lanes.get_unchecked_mut(index.get()) };
+        let first = owner.first.is_some() && owner.first == slot.as_mut().map(NonNull::from);
         if first {
-            self.first = None;
+            owner.first = None;
         }
         let previous = slot.take();
         if first {
             // The cached minimum proves every earlier slot is empty.
-            self.first = self
+            owner.first = owner
                 .lanes
                 .iter_mut()
-                .skip(position.connection().index().into_usize() + 1)
+                .skip(index.get() + 1)
                 .find_map(|slot| {
                     slot.as_mut()
                         .map(|value| base.with_addr(NonNull::from(value).addr()))
@@ -64,15 +64,16 @@ impl<'b, 'd, const ID: u8> Failures<'b, 'd, ID> {
     }
 
     pub(super) fn record(
-        &mut self,
-        position: Position<'b, 'd, KeyTag<ID>>,
+        physical: Proof<(&mut Self, LaneIndex), Physical>,
         failure: client::Failure<'d>,
     ) -> Option<client::Failure<'d>> {
-        let base = self.allocation();
-        let slot = position.entry_mut(&mut self.lanes);
+        let (owner, index) = physical.into_inner();
+        let base = owner.allocation();
+        // SAFETY: the same Port supplies this initialized array and its admitted index.
+        let slot = unsafe { owner.lanes.get_unchecked_mut(index.get()) };
         let previous = slot.take();
         let occupied = base.with_addr(NonNull::from(slot.insert(failure)).addr());
-        self.first = Some(self.first.map_or(occupied, |first| {
+        owner.first = Some(owner.first.map_or(occupied, |first| {
             if first.as_ptr() < occupied.as_ptr() {
                 first
             } else {
@@ -84,5 +85,5 @@ impl<'b, 'd, const ID: u8> Failures<'b, 'd, ID> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Failures<'static, 'static, 0>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Failures<'static, 0>>() == 3 * mem::size_of::<usize>());
 };

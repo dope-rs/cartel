@@ -46,24 +46,20 @@ impl Sql {
         self.0.extend(tokens.into_iter().map(Part::Token));
     }
 
-    pub(crate) fn render_into(
+    pub(crate) fn tokens(
         self,
-        captures: &mut Vec<backend::Capture>,
-        params: &[backend::Param],
-        dialect: &backend::Dialect,
-        tokens: &mut Vec<proc_macro2::TokenStream>,
-    ) {
-        tokens.extend(self.0.into_iter().map(|part| match part {
+        state: &mut crate::plan::State<'_, '_>,
+    ) -> impl ExactSizeIterator<Item = proc_macro2::TokenStream> {
+        self.0.into_iter().map(move |part| match part {
             Part::Token(token) => token,
             Part::Capture(capture) => {
-                let index = intern(captures, capture);
-                dialect.placeholder(index, &params[capture.0].1)
+                let index = intern(&mut state.captures, capture);
+                state.dialect.placeholder(index, &state.params[capture.0].1)
             }
-        }));
+        })
     }
 
-    pub(crate) fn join_tokens(self) -> syn::Result<Vec<proc_macro2::TokenStream>> {
-        let mut tokens = Vec::with_capacity(self.0.len());
+    pub(crate) fn join_into(self, tokens: &mut Vec<proc_macro2::TokenStream>) -> syn::Result<()> {
         for part in self.0 {
             match part {
                 Part::Token(token) => tokens.push(token),
@@ -75,6 +71,6 @@ impl Sql {
                 }
             }
         }
-        Ok(tokens)
+        Ok(())
     }
 }

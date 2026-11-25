@@ -1,7 +1,6 @@
 use cartel_sqlite::{Action, Error, open, runtime};
-use common::catalog::{Stable, open as file, try_limits, try_memory};
+use common::catalog::{LIMITS, MEMORY, Stable, open as file};
 use common::plan::{self, SchemaAttempt as Attempt, SchemaError};
-use dope_core::driver::life::recovery::Policy;
 use dope_manifold::timing::Throughput;
 use dope_runtime::{executor::session, topology::InstallError};
 use dope_test::{fibers, harness::support::file::Directory};
@@ -29,21 +28,23 @@ fn catalog_and_schema_commit_together() -> Result<(), plan::Error> {
         Attempt::Success,
     ] {
         let plan = file(runtime, &path)?
-            .plan::<Stable>(try_limits()?, try_memory()?)
+            .plan::<Stable>(LIMITS, MEMORY)
             .map_err(plan::Error::Plan)?
             .for_profile::<Throughput>()
             .map_err(plan::Error::Claim)?;
         plan.try_scoped(
             |worker| {
                 let mut report = open::Completion::new();
-                match worker.install_with(|plan, stage| {
-                    plan.install_immediate(stage, &mut report, |schema| attempt.initialize(schema))
+                match worker.install_with(|(), stage| {
+                    stage
+                        .pinned()
+                        .install_immediate(&mut report, |schema| attempt.initialize(schema))
                 }) {
                     Ok(live) => {
                         assert!(matches!(attempt, Attempt::Success));
                         live.with_app(&mut session::Completion::new(), |mut app| {
                             let mut conn = app.root_client().expect("committed connection");
-                            let query = conn.query().run_one::<i64, _, _>(Stable::COUNT, ());
+                            let query = Stable::COUNT.fetch_one::<i64>(&mut conn, ());
                             let count = fibers::TEST
                                 .try_run(&mut app, query)
                                 .expect("drive count")
@@ -75,7 +76,7 @@ fn catalog_and_schema_commit_together() -> Result<(), plan::Error> {
                 }
                 report.take().expect("native cleanup");
             },
-            Policy::new(common::assert_reclaimed, common::assert_retirement),
+            common::assert_reclaimed,
             |outcome| {
                 outcome
                     .as_ref()
@@ -84,12 +85,9 @@ fn catalog_and_schema_commit_together() -> Result<(), plan::Error> {
             },
         );
     }
-    let count = plan::Plan::<Stable>::try_new(file(runtime, &path)?, try_limits()?, try_memory()?)?
-        .try_count(
-            Stable::COUNT,
-            Policy::new(common::assert_reclaimed, common::assert_retirement),
-            |outcome| outcome.expect("driver scope").expect("reopen"),
-        )?;
+    let count = plan::Plan::<Stable>::try_new(file(runtime, &path)?, LIMITS, MEMORY)?
+        .try_count(Stable::COUNT)
+        .expect("reopen")?;
     assert_eq!(count, 1);
     Ok(())
 }

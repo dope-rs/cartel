@@ -1,8 +1,6 @@
-use crate::common::plan;
-use cartel_sqlite::{
-    Action, Budget, Busy, Cache, Catalog, Code, Connection, Error, Limits, Lookaside, Memory,
-    Parameters, Program, Progress, Results, Scan, Work,
-};
+use crate::common;
+pub use crate::common::MEMORY;
+use cartel_sqlite::{Action, Budget, Busy, Catalog, Code, Connection, Error, Limits, Work};
 use o3::base::marker::ThreadBound;
 use std::{ffi, marker, num::NonZero, path::Path, ptr, time::Duration};
 
@@ -17,43 +15,17 @@ statements! {
     COUNT_ITEMS(0, 1) = "SELECT count(*) FROM items",
 }
 
-pub fn try_settings() -> Result<(Limits, Memory), plan::Error> {
-    Ok((
-        Limits {
-            parameters: Parameters {
-                items: 1,
-                bytes: 64,
-            },
-            scan: Scan {
-                rows: 8,
-                row_bytes: 4 << 10,
-            },
-            savepoints: 16,
-            program: Program::new(NonZero::new(100_000).ok_or(plan::Error::Program)?),
-            work: Work::uniform(Budget {
-                progress: Progress::new(NonZero::new(100).ok_or(plan::Error::Progress)?),
-                busy: Busy {
-                    window: Duration::from_secs(2),
-                    interval: Duration::from_millis(1),
-                    retries: NonZero::<u32>::MIN.saturating_add(4_095),
-                },
-            }),
+pub const LIMITS: Limits = Limits {
+    work: Work::uniform(Budget {
+        busy: Busy {
+            window: Duration::from_secs(2),
+            retries: NonZero::<u32>::MIN.saturating_add(4_095),
+            ..common::LIMITS.work.call.busy
         },
-        Memory {
-            sqlite_bytes: 4 << 20,
-            results: Results {
-                rows: 8,
-                bytes: 4 << 10,
-            },
-            statement_bytes: 128 << 10,
-            cache: Cache {
-                main_bytes: 1 << 20,
-                temporary_bytes: 1 << 20,
-            },
-            lookaside: Lookaside::try_new(128, 64).ok_or(plan::Error::Lookaside)?,
-        },
-    ))
-}
+        ..common::LIMITS.work.call
+    }),
+    ..common::LIMITS
+};
 
 }
 

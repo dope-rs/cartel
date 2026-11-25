@@ -10,7 +10,7 @@ use syn::spanned::Spanned as _;
 mod names;
 pub(super) use names::Names;
 mod tables;
-use tables::TableParse as _;
+pub(super) use tables::TableBackend;
 
 pub(super) fn scope() -> syn::Ident {
     syn::Ident::new("scope", proc_macro2::Span::mixed_site())
@@ -18,17 +18,6 @@ pub(super) fn scope() -> syn::Ident {
 
 pub(super) trait Backend {
     fn dialect() -> Dialect;
-}
-
-pub(super) trait TableBackend: Backend {
-    fn emit_table(spec: TableSpec<'_>, dialect: &Dialect) -> syn::Result<proc_macro2::TokenStream>;
-
-    fn derive_table(input: &syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
-        let dialect = Self::dialect();
-        input
-            .parse_table()
-            .and_then(|spec| Self::emit_table(spec, &dialect))
-    }
 }
 
 pub(super) type Param = (syn::Ident, syn::Type);
@@ -137,14 +126,13 @@ impl<'a> Compiled<'a> {
                 let name_str = name.quoted();
                 prefix.push(quote::quote! { #name_str });
                 prefix.push(fragment(" AS ("));
-                let (path, sql) = plan::cte::build(&mut state, cte.inner_chain)?;
+                let path = plan::cte::build(&mut state, cte.inner_chain, &mut prefix)?;
                 if state.cte_map.insert(name, path).is_some() {
                     return Err(syn::Error::new(
                         cte.name.span(),
                         format!("duplicate CTE name `{}`", cte.name),
                     ));
                 }
-                prefix.extend(sql);
                 prefix.push(fragment(PAREN_CLOSE));
             }
             prefix.push(fragment(SPACE));
@@ -153,8 +141,9 @@ impl<'a> Compiled<'a> {
         let shape = shape::QueryShape::parse(body, &state.cte_map)?;
         let mut plan = plan::query::build(&mut state, &shape)?;
         if !prefix.is_empty() {
-            prefix.append(&mut plan.sql_parts);
-            plan.sql_parts = prefix;
+            let mut sql = emit::section(&prefix);
+            sql.extend(plan.sql_parts);
+            plan.sql_parts = sql;
         }
         let rt = &dialect.rt_crate;
         let scope = scope();
@@ -211,48 +200,45 @@ impl<'a> Compiled<'a> {
     }
 }
 
-pub(super) struct TableField<'a> {
-    pub(super) name: &'a syn::Ident,
-    pub(super) ty: &'a syn::Type,
-    pub(super) vis: &'a syn::Visibility,
-}
-
 pub(super) struct TableSpec<'a> {
     pub(super) input: &'a syn::DeriveInput,
     pub(super) table_name: String,
-    pub(super) fields: Vec<TableField<'a>>,
+    fields: &'a syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
 }
 
 impl TableSpec<'_> {
-    pub(super) fn columns(&self) -> proc_macro2::TokenStream {
-        let mut parts = Vec::new();
+    pub(super) fn fields(&self) -> impl ExactSizeIterator<Item = &syn::Field> + Clone {
+        self.fields.pairs().map(|pair| pair.into_value())
+    }
+
+    pub(super) fn columns(&self) -> syn::Result<proc_macro2::TokenStream> {
         let mut select = String::new();
-        for (index, field) in self.fields.iter().enumerate() {
-            if index > 0 {
-                parts.push(quote::quote! { "," });
-                select.push(',');
-            }
-            let column = crate::ext::unraw(&field.name.to_string()).quoted();
+        let mut qualified = proc_macro2::TokenStream::new();
+        let count = self.fields.len();
+        for (index, field) in self.fields().enumerate() {
+            let Some(name) = &field.ident else {
+                return Err(syn::Error::new(field.span(), "expected a named field"));
+            };
+            let column = crate::ext::unraw(&name.to_string()).quoted();
+            let comma = if index + 1 < count { "," } else { "" };
             select.push_str(&column);
-            parts.extend([
-                quote::quote! { prefix },
-                quote::quote! { "." },
-                quote::quote! { #column },
-            ]);
+            select.push_str(comma);
+            let suffix = format!(".{column}{comma}");
+            qualified.extend(quote::quote! { prefix, #suffix, });
         }
-        let count = parts.len();
-        let columns = self.fields.len() as u16;
-        quote::quote! {
+        let columns = count as u16;
+        let parts = 2 * count;
+        Ok(quote::quote! {
             #[doc(hidden)]
             pub const __CARTEL_SELECT_COLS: &'static str = #select;
             #[doc(hidden)]
             pub const __CARTEL_N_COLS: u16 = #columns;
 
             #[doc(hidden)]
-            pub const fn __cartel_select_cols(prefix: &str) -> [&str; #count] {
-                [#(#parts),*]
+            pub const fn __cartel_select_cols(prefix: &str) -> [&str; #parts] {
+                [#qualified]
             }
-        }
+        })
     }
 }
 
@@ -262,63 +248,28 @@ pub(super) enum Kind {
     Sqlite,
 }
 
-impl Kind {
-    fn is_rejected(self, name: &str) -> bool {
-        match self {
-            Self::Pg => name == "glob",
-            Self::Sqlite => matches!(
-                name,
-                "ilike"
-                    | "not_ilike"
-                    | "pg_contains"
-                    | "pg_overlaps"
-                    | "regex_match"
-                    | "regex_imatch"
-                    | "not_regex_match"
-                    | "not_regex_imatch"
-                    | "descendant_of"
-                    | "ancestor_of"
-                    | "fts_match"
-                    | "in_"
-                    | "not_in"
-            ),
-        }
-    }
-}
-
 pub(super) struct Dialect {
     pub(super) rt_crate: syn::Path,
     pub(super) kind: Kind,
 }
 
 impl Dialect {
-    pub(super) fn text(&self, parts: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    pub(super) fn text(&self, parts: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
         let rt = &self.rt_crate;
         // SAFETY: LEN is the checked const sum of the same complete UTF-8 fragments.
         quote::quote! {{
-            const PARTS: &[&str] = #parts;
-            const LEN: usize = {
-                let mut length = 0usize;
-                let mut index = 0usize;
-                while index < PARTS.len() {
-                    length += PARTS[index].len();
-                    index += 1;
+            const PARTS: &[&[&str]] = &[#parts];
+            const LEN: usize = const {
+                match #rt::sql::raw::try_len(PARTS) {
+                    ::core::result::Result::Ok(len) => len,
+                    ::core::result::Result::Err(_) => ::core::panic!("sql length"),
                 }
-                length
             };
             const TEXT: #rt::sql::Text<LEN> = unsafe {
-                #rt::sql::raw::Parts::new(PARTS).concat::<LEN>()
+                #rt::sql::raw::concat(PARTS)
             };
             TEXT.as_str()
         }}
-    }
-
-    pub(super) fn columns(
-        &self,
-        ty: &syn::Type,
-        prefix: proc_macro2::TokenStream,
-    ) -> proc_macro2::TokenStream {
-        self.text(quote::quote! { &<#ty>::__cartel_select_cols(#prefix) })
     }
 
     pub(super) fn boolean(&self, value: bool) -> proc_macro2::TokenStream {
@@ -363,15 +314,5 @@ impl Dialect {
                 .segments
                 .last()
                 .is_some_and(|segment| segment.ident == "Ltree" && segment.arguments.is_empty())
-    }
-
-    pub(super) fn reject_op(&self, name: &str, span: proc_macro2::Span) -> syn::Result<()> {
-        if self.kind.is_rejected(name) {
-            return Err(syn::Error::new(
-                span,
-                format!("this backend does not support the `{name}` operator"),
-            ));
-        }
-        Ok(())
     }
 }

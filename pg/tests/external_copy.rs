@@ -1,5 +1,5 @@
 use crate::common::external::runtime::limits::Limits;
-use cartel_pg::api::traits::{Client as _, Notify as _, Query as _, Status as _};
+use cartel_pg::api::traits::{Client as _, Notify as _, Query as _, Sink as _, Status as _, Stream as _};
 use common::env;
 use dope_fiber::{BlockOn as _, abi::poll_fn, context::raw::Live};
 use dope_test::harness::peer;
@@ -8,10 +8,7 @@ use std::{num::NonZero, pin::pin, task::Poll, thread, time::Duration};
 
 use crate::common::external::runtime::{Session, fixtures};
 use crate::common::{port::Queries, postgres::accept::Listener as _};
-use cartel_pg::{
-    api::traits::copy::{Sink as _, Stream as _},
-    reply,
-};
+use cartel_pg::reply;
 use o3::base::time::Positive;
 
 use crate::common::external::{own, own::Convert as _, row::Copy, user::Lookup};
@@ -34,7 +31,7 @@ fn copy_out_done_ends_data() {
                 .try_run(|rt| {
                     let client = rt.client();
                     let mut copy = client.copy_out("COPY items TO STDOUT");
-                    let next = rt.runtime.block_on(copy.next_chunk())?;
+                    let next = rt.runtime.block_on(copy.next())?;
                     match extra {
                         None => assert!(matches!(next, Ok(None))),
                         Some(tag) => assert!(matches!(
@@ -251,10 +248,10 @@ fn copy_out_deadline() {
         |rt| {
             let client = rt.client();
             let mut stream = client.copy_out("COPY cartel_pg_users TO STDOUT BINARY");
-            let first = rt.runtime.block_on(stream.next_chunk())?;
+            let first = rt.runtime.block_on(stream.next())?;
             ::core::assert!(matches!(first, Ok(Some(_))), "first chunk must arrive");
             thread::sleep(Duration::from_millis(150));
-            let failure = rt.runtime.block_on(stream.next_chunk())?;
+            let failure = rt.runtime.block_on(stream.next())?;
             ::core::assert!(
                 failure.as_ref().is_err_and(|error| ::core::matches!(
                     error,

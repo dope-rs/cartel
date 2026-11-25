@@ -1,13 +1,8 @@
-use crate::{
-    protocol::frame::Payload,
-    reply::{self, server},
-};
+use crate::{port::Disposition, protocol::frame::Payload, reply::server};
 use o3::buffer::{self, hold};
 
 pub(crate) struct Plan<'input, 'd, R: buffer::Cursor> {
     payload: Payload<'input, 'd, R>,
-    class: reply::Class,
-    scope: Scope,
 }
 
 #[derive(Clone, Copy)]
@@ -22,25 +17,15 @@ impl<'input, 'd, R: buffer::Cursor> Plan<'input, 'd, R> {
         self.payload.as_slice()
     }
 
-    pub(crate) const fn scope(&self) -> Scope {
-        self.scope
-    }
-
-    pub(crate) const fn class(&self) -> reply::Class {
-        self.class
-    }
-
-    pub(crate) fn parse(payload: Payload<'input, 'd, R>) -> Result<Self, crate::Error>
+    pub(crate) fn parse(
+        payload: Payload<'input, 'd, R>,
+    ) -> Result<(Self, Scope, Disposition), crate::Error>
     where
         R: hold::raw::Retain<'d>,
     {
-        let (scope, class) =
+        let (scope, disposition) =
             server::Fields::try_classify(payload.wire()).map_err(crate::Error::Protocol)?;
-        Ok(Self {
-            payload,
-            class,
-            scope,
-        })
+        Ok((Self { payload }, scope, disposition))
     }
 
     pub(crate) fn try_build(self) -> Result<server::Diagnostic<'d>, crate::Error>

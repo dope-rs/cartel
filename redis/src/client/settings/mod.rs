@@ -50,8 +50,6 @@ pub struct MemoryBound {
     /// Physical ceiling for policy-compliant admitted responses.
     pub response_resident_bytes: Bound,
     pub ingress: Ingress,
-    /// One materialized, not-yet-admitted frame per connection.
-    pub pending_bytes: usize,
     /// Physical allocation budget for responses, partial ingress, and pending frames.
     pub resident_bytes: Bound,
     pub parse_tape_bytes: usize,
@@ -182,7 +180,7 @@ impl Config {
         self.queue
     }
 
-    pub(crate) const fn parser(self) -> capacity::Capacity {
+    pub const fn parser(self) -> capacity::Capacity {
         self.caps.parser
     }
 

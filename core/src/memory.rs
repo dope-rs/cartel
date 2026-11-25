@@ -65,10 +65,6 @@ impl Layout {
         self.admitted_bytes
     }
 
-    pub const fn pending(self) -> usize {
-        self.ingress_bytes
-    }
-
     pub const fn ingress(self, owners: capacity::Count) -> Ingress {
         Ingress {
             active: self.ingress_bytes,

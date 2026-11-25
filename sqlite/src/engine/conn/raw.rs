@@ -11,6 +11,15 @@ use dope_core::driver::{schedule, settings};
 use dope_runtime::{executor, topology::lending};
 use std::{alloc::Layout, marker, pin, ptr};
 
+/// Selects this connection's budget for raw SQLite calls in the supplied scope.
+pub fn with_allocator<'app, 'local, 'd, I: catalogs::Catalog, T>(
+    db: &mut super::Connection<'app, 'local, 'd, I>,
+    call: impl FnOnce(&mut super::Connection<'app, 'local, 'd, I>) -> T,
+) -> T {
+    let _scope = db.state().work().heap.enter();
+    call(db)
+}
+
 pub(crate) struct Vacant<'local, 'd: 'local, I: catalogs::Catalog> {
     phase: ptr::NonNull<Phase<'local, 'd, I>>,
     backing: marker::PhantomData<&'local mut Phase<'local, 'd, I>>,

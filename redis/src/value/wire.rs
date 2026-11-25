@@ -5,25 +5,25 @@ use crate::protocol::{parser, parser::frame, parser::storage};
 use crate::value::{self, reply, scalar};
 use reply::Fault;
 
-pub(super) struct Wire<'id, 's, 'arena, 'credits, 'region> {
+pub(super) struct Wire<'id, 's, 'arena, 'region> {
     pub(super) frame: frame::Owner<'id, 'region>,
     pub(super) nodes: frame::Nodes<'id, 's, storage::Tape<'s>>,
-    pub(super) keep: retain::Held<'arena, 'credits, 'region>,
+    pub(super) keep: retain::Held<'arena, 'region>,
 }
 
-impl<'s, 'arena, 'credits, 'region> Wire<'_, 's, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> Wire<'_, 's, 'arena, 'region> {
     pub(super) fn with<T>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
-        run: impl for<'id> FnOnce(Wire<'id, 's, 'arena, 'credits, 'region>) -> T,
+        reply: value::Reply<'s, 'arena, 'region>,
+        run: impl for<'id> FnOnce(Wire<'id, 's, 'arena, 'region>) -> T,
     ) -> T {
         let (stored, keep) = reply.into_parts();
         stored.with(|frame, nodes| run(Wire { frame, nodes, keep }))
     }
 
     pub(super) fn decode<T, const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
-        decode: impl for<'id> FnOnce(&Wire<'id, 's, 'arena, 'credits, 'region>) -> Result<T, Fault<'id>>,
-    ) -> Result<T, reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>>
+        reply: value::Reply<'s, 'arena, 'region>,
+        decode: impl for<'id> FnOnce(&Wire<'id, 's, 'arena, 'region>) -> Result<T, Fault<'id>>,
+    ) -> Result<T, reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>>
     {
         Self::with(reply, |wire| match decode(&wire) {
             Ok(value) => Ok(value),
@@ -33,8 +33,8 @@ impl<'s, 'arena, 'credits, 'region> Wire<'_, 's, 'arena, 'credits, 'region> {
 
     /// Completion already proves that this tape contains exactly one RESP root.
     pub(super) fn discard(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
-    ) -> Result<(), value::Bytes<'arena, 'credits, 'region>> {
+        reply: value::Reply<'s, 'arena, 'region>,
+    ) -> Result<(), value::Bytes<'arena, 'region>> {
         Self::with(reply, |wire| {
             let mut cursor = wire.nodes.cursor();
             while let Some(batch) = cursor.batch::<1>() {
@@ -48,18 +48,18 @@ impl<'s, 'arena, 'credits, 'region> Wire<'_, 's, 'arena, 'credits, 'region> {
     }
 }
 
-impl<'id, 's, 'arena, 'credits, 'region> Wire<'id, 's, 'arena, 'credits, 'region> {
+impl<'id, 's, 'arena, 'region> Wire<'id, 's, 'arena, 'region> {
     pub(super) fn failure<const ID: u8>(
         self,
         error: Fault<'id>,
-    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>> {
+    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         error.into_reply(self.frame, self.keep)
     }
 
     pub(super) fn project(
         self,
         span: frame::Selection<'id>,
-    ) -> value::Bytes<'arena, 'credits, 'region> {
+    ) -> value::Bytes<'arena, 'region> {
         let (bytes, _) = self.keep.into_parts();
         value::Bytes::new(self.frame.project(span), bytes)
     }

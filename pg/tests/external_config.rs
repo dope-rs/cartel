@@ -21,16 +21,12 @@ fn views_keep_owner_layout() {
         use std::alloc::Layout;
 
         let client = Layout::new::<
-            Context<'static, 'static, 'static, 'static, 'static, 'static, 'static, B, Queries, ID>,
+            Context<'static, 'static, 'static, B, Queries, ID>,
         >();
         assert_eq!(client, Layout::new::<&'static ()>());
         assert_eq!(
             Layout::new::<
                 ops::Status<
-                    'static,
-                    'static,
-                    'static,
-                    'static,
                     'static,
                     'static,
                     'static,
@@ -44,10 +40,6 @@ fn views_keep_owner_layout() {
         let query = Layout::new::<
             ops::Query<
                 Context<
-                    'static,
-                    'static,
-                    'static,
-                    'static,
                     'static,
                     'static,
                     'static,

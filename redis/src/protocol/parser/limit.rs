@@ -82,17 +82,13 @@ impl<K> Bound<K> {
     }
 
     /// Admits a count together with the caller's nonzero framing overhead.
-    fn count<T>(self, len: u64, added: u64, map: impl FnOnce(u32) -> T) -> Result<T, Exceeded<K>> {
-        let capacity = self.value.get() as u64;
-        if len > capacity {
-            let (low, overflow) = len.overflowing_add(added - 1);
+    fn count(self, len: u64, added: num::NonZero<u64>) -> Result<u32, Exceeded<K>> {
+        let preceding = added.get() - 1;
+        if len >= (self.value.get() as u64).saturating_sub(preceding) {
+            let (low, overflow) = len.overflowing_add(preceding);
             return Err(self.exceeded(low, overflow));
         }
-        let low = len + (added - 1);
-        if low >= capacity {
-            return Err(self.exceeded(low, false));
-        }
-        Ok(map(len as u32))
+        Ok(len as u32)
     }
 }
 
@@ -130,9 +126,9 @@ impl Bound<Frame> {
 
     #[inline]
     pub(super) fn body(self, start: End, length: u64) -> Result<Body, Exceeded<Frame>> {
-        self.count(length, start.get() as u64 + 2, move |length| {
-            Body::new(start, start.count().get() + length)
-        })
+        let added = num::NonZero::<u64>::from(start.count()).saturating_add(2);
+        let length = self.count(length, added)?;
+        Ok(Body::new(start, start.count().get() + length))
     }
 }
 
@@ -147,10 +143,9 @@ impl Bound<Value> {
     }
 
     #[inline]
-    pub(super) fn array(self, used: u32, declared: u64) -> Result<Count, Exceeded<Value>> {
-        self.count(declared, u64::from(used) + 1, |declared| {
-            Count(num::NonZero::<u32>::new(declared))
-        })
+    pub(super) fn array(self, slot: &Slot, declared: u64) -> Result<Count, Exceeded<Value>> {
+        let declared = self.count(declared, slot.0.into())?;
+        Ok(Count(num::NonZero::new(declared)))
     }
 }
 

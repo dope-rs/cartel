@@ -1,7 +1,6 @@
 use crate::reply::{self, server};
 use dope::core::driver::route;
-use dope::manifold::client::attempt;
-use dope::net::link::pool::change::opening;
+use dope::manifold::client::{attempt, open};
 use dope_fiber::wait;
 use std::cell;
 
@@ -68,7 +67,7 @@ impl<'d, const ID: u8> Signals<'d, ID> {
     pub(crate) fn exhaust(
         &self,
         key: attempt::Id<'d, route::KeyTag<ID>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
     ) {
         self.record_cause(Failure::Open(reply::Open::Exhaustion { key, cause }));
     }

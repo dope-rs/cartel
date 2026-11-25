@@ -9,18 +9,18 @@ use cartel_core::reply::retain;
 pub use crate::protocol::parser::storage::CoordinateIter as Iter;
 
 /// Optional coordinates retaining a validated parser tape and its value credits.
-pub struct Coordinates<'s, 'arena, 'credits, 'region> {
+pub struct Coordinates<'s, 'arena, 'region> {
     coordinates: storage::Region<'s, storage::Coordinate>,
-    _values: Option<retain::Values<'arena, 'credits, 'region>>,
+    _values: Option<retain::Values<'arena, 'region>>,
 }
 
-impl source::Sealed for Coordinates<'_, '_, '_, '_> {}
+impl source::Sealed for Coordinates<'_, '_, '_> {}
 
-impl<'s, 'arena, 'credits, 'region> source::Coordinates
-    for Coordinates<'s, 'arena, 'credits, 'region>
+impl<'s, 'arena, 'region> source::Coordinates
+    for Coordinates<'s, 'arena, 'region>
 {
     type Iter<'a>
-        = Iter<'a, 's, 'arena, 'credits, 'region>
+        = Iter<'a, 's, 'arena, 'region>
     where
         Self: 'a;
 
@@ -37,12 +37,12 @@ impl<'s, 'arena, 'credits, 'region> source::Coordinates
     }
 }
 
-impl<'s, 'arena, 'credits, 'region> Coordinates<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
     pub(crate) fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         let (stored, keep) = reply.into_parts();
         stored.with(|frame, nodes| {
@@ -74,11 +74,11 @@ impl<'s, 'arena, 'credits, 'region> Coordinates<'s, 'arena, 'credits, 'region> {
     }
 }
 
-impl<'a, 's, 'arena, 'credits, 'region> IntoIterator
-    for &'a Coordinates<'s, 'arena, 'credits, 'region>
+impl<'a, 's, 'arena, 'region> IntoIterator
+    for &'a Coordinates<'s, 'arena, 'region>
 {
     type Item = Option<GeoCoord>;
-    type IntoIter = Iter<'a, 's, 'arena, 'credits, 'region>;
+    type IntoIter = Iter<'a, 's, 'arena, 'region>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()

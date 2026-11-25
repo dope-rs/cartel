@@ -111,31 +111,21 @@ impl Group {
 
         let queries = Self::queries(block.items, &group, &owner)?;
 
-        let metas: proc_macro2::TokenStream = queries
+        let items = queries
             .iter()
-            .map(|entry| {
+            .rev()
+            .fold(quote::quote! { () }, |tail, entry| {
                 let query = &entry.0;
                 quote::quote! {
-                    ::cartel_pg::schema::QueryMeta::fixed::<#query>(),
+                    (#query, #tail)
                 }
-            })
-            .collect();
-        let items = queries.iter().rev().fold(
-            quote::quote! { ::cartel_pg::schema::groups::Empty },
-            |tail, entry| {
-                let query = &entry.0;
-                quote::quote! {
-                    ::cartel_pg::schema::groups::Item<#query, #tail>
-                }
-            },
-        );
+            });
         let mut out: proc_macro2::TokenStream = queries.into_iter().map(|entry| entry.1).collect();
 
         out.extend(quote::quote! {
             impl ::cartel_pg::schema::QueryGroup for #group {
                 type Items = #items;
 
-                const QUERIES: &[::cartel_pg::schema::QueryMeta<'_>] = &[ #metas ];
             }
         });
 
@@ -182,8 +172,8 @@ impl InstanceDecl {
             }
         });
         let list = groups.iter().rev().fold(
-            quote::quote! { ::cartel_pg::schema::groups::End },
-            |tail, group| quote::quote! { ::cartel_pg::schema::groups::Cons<#group, #tail> },
+            quote::quote! { () },
+            |tail, group| quote::quote! { (#group, #tail) },
         );
         quote::quote! {
             #vis struct #marker;
@@ -193,17 +183,11 @@ impl InstanceDecl {
             impl ::cartel_pg::schema::QuerySet for #marker {
                 type Groups = #list;
 
-                const QUERIES: &[&[::cartel_pg::schema::QueryMeta<'_>]] = &[
-                    #( <#groups as ::cartel_pg::schema::QueryGroup>::QUERIES, )*
-                ];
-
-                const PREPARE: ::cartel_pg::schema::Prepare<'_> = {
-                    const __WIRE_LEN: usize = ::cartel_pg::schema::Prepare::fixed_len::<#marker>();
-                    const __WIRE: ::cartel_pg::schema::Wire<'_, __WIRE_LEN> =
-                        ::cartel_pg::schema::Prepare::fixed::<#marker, __WIRE_LEN>();
-                    __WIRE.prepare()
-                };
-
+                const PREPARE: ::cartel_pg::schema::Prepare<Self> =
+                    ::cartel_pg::schema::Prepare::<Self>::fixed::<
+                        { ::cartel_pg::schema::Prepare::<Self>::size() },
+                        { ::cartel_pg::schema::Prepare::<Self>::QUERIES },
+                    >();
             }
         }
     }

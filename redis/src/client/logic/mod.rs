@@ -1,25 +1,21 @@
-use codec::storage;
-use core::convert::Infallible;
-
 use cartel_core::{frame::Buffer, reply::order::Cutoff};
 use codec::mode;
 use codec::staging::Limit;
 use dope::{
     core::{Errno, driver, driver::route, io::socket},
-    manifold::client::{
-        app::{self, admit::Registered, connect::Full, failure, request},
-        attempt::{self, ConnectFault},
-        close, conn,
-        session::{self, app::drain::Application, codec, policy, protocol, response, turns},
-    },
-    net::{
-        link::{egress, pool::change::opening},
-        wire,
+    manifold::{
+        client::{
+            app::{self, admit::Registered, connect::Full, failure, request},
+            attempt::{self, ConnectFault},
+            close, conn, open as opening,
+            session::{self, codec, policy, protocol, response, turns},
+        },
+        network::{connection::egress, wire},
     },
 };
-use driver::schedule::{Progress, app::Work, clock};
+use driver::schedule::{self, app::Work, clock};
 use o3::{
-    base::{Call, cell::region, time::Positive},
+    base::{cell::region, time::Positive},
     buffer::{self, hold, resident},
 };
 use policy::admit;
@@ -35,7 +31,7 @@ use crate::{
     protocol::Phase,
 };
 mod pending;
-pub(super) use pending::Pending;
+pub(crate) use pending::Pending;
 pub(in crate::client) mod init;
 pub(in crate::client) mod reply;
 
@@ -55,7 +51,7 @@ pub trait Root<'d, const ID: u8> {
     fn retired(&self, reason: close::Reason);
 }
 
-impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Root<'d, ID> for Port<'s, 'storage, 'b, 'c, 'd, ID> {
+impl<'s, 'd, const ID: u8> Root<'d, ID> for Port<'s, 'd, ID> {
     type Port = Self;
     type Failure = failure::Controlled;
 
@@ -68,43 +64,21 @@ impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Root<'d, ID> for Port<'s, 'storage,
     }
 }
 
-pub struct Logic<'s, 'd, I: Unpin = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0> {
-    pub(in crate::client) codec: crate::protocol::Codec<'s, 'd>,
-    pub(in crate::client) init: Plan<I, EXPECTED, COUNT>,
-}
-
-impl<'s, 'd, I: Unpin, const EXPECTED: i64, const COUNT: usize> Logic<'s, 'd, I, EXPECTED, COUNT> {
-    pub(crate) fn new<const ID: u8>(
-        port: &Port<'s, '_, '_, '_, 'd, ID>,
-        plan: Plan<I, EXPECTED, COUNT>,
-    ) -> Self {
-        Self {
-            codec: port.codec(),
-            init: plan,
-        }
-    }
-}
-
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > protocol::Spec<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     type Codec = crate::protocol::Codec<'s, 'd>;
     type Connect = Full;
@@ -113,14 +87,14 @@ where
     type Mode = mode::Stored;
     type Requests = request::Enabled;
     type Response = response::Resume<Pending<'s, 'd>, Pending<'s, 'd>>;
-    type Receipt = (Option<Step>, Cutoff<'b>);
+    type Receipt = (Option<Step>, Cutoff);
     type Send = Buffer;
-    fn codec<'a>(owner: &'a Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>) -> &'a Self::Codec {
-        &owner.logic().codec
+    fn codec<'a>(owner: &'a Owner<'r, 'd, P, Self, ID>) -> &'a Self::Codec {
+        &owner.root().port().codec
     }
 
     fn receipt(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         state: &Self::ConnState,
         region: &region::Token<region::Identity<'d>>,
@@ -132,32 +106,27 @@ where
         let cutoff = owner
             .root()
             .port()
-            .schedule
             .responses(conn)
             .map_or(Cutoff::EMPTY, |lane| lane.cutoff(region));
         (step, cutoff)
     }
 
-    fn received<'e>(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+    fn received(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         (step, cutoff): Self::Receipt,
         has_prefix: bool,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
     ) {
         ctx.state.received(step, has_prefix);
         owner
             .root()
             .port()
-            .schedule
             .received(ctx.conn_id, cutoff, has_prefix, ctx.region());
     }
 }
 impl<
     'r,
-    's: 'r,
-    'storage: 'r,
-    'b: 'r,
-    'c: 'r,
+    's,
     'd: 'r,
     P: 'r,
     I: Invocation + Unpin + 'r,
@@ -165,16 +134,14 @@ impl<
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Output<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     fn sent(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         _: conn::Id<'d, route::KeyTag<ID>>,
         _: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
@@ -183,44 +150,33 @@ where
     }
 
     fn flush<'w, W: wire::Spec + 'w>(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+        input: dope::manifold::client::session::Input,
         _: &W::Connection<'w, route::KeyTag<ID>>,
-    ) -> Option<
-        impl for<'a, 'x, 'y, 'z> Call<(
-            &'a mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-            &'x mut turns::Context<'y, 'z, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
-            session::Input,
-        )>,
-    > {
-        Some(
-            |(owner, ctx, input): (
-                &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-                &mut turns::Context<'_, '_, 'd, Self::ConnState, _, _>,
-                _,
-            )| {
-                let port = owner.root().port();
-                if let Phase::Advance(step) = ctx.state.phase() {
-                    owner.logic().init.advance(port, step, input, ctx);
-                    return;
-                }
-                if matches!(ctx.state.phase(), Phase::Unsolicited) {
-                    if matches!(input, session::Input::Partial)
-                        && matches!(ctx.close_status(), conn::CloseStatus::Open)
-                    {
-                        reply::fail(port, client::Failure::UnexpectedResponse, ctx);
-                    }
-                    return;
-                }
-                match port.schedule.try_input(ctx.conn_id, input) {
-                    Ok(()) => port.activity.wake_send(),
-                    Err(cause) => reply::fail(port, cause, ctx),
-                }
-            },
-        )
+    ) {
+        let port = owner.root().port();
+        if let Phase::Advance(step) = ctx.state.phase() {
+            owner.logic().advance(port, step, input, ctx);
+            return;
+        }
+        if matches!(ctx.state.phase(), Phase::Unsolicited) {
+            if matches!(input, session::Input::Partial)
+                && matches!(ctx.close_status(), conn::CloseStatus::Open)
+            {
+                port.fail_reply(client::Failure::UnexpectedResponse, ctx);
+            }
+            return;
+        }
+        match port.try_input(ctx.conn_id, input) {
+            Ok(()) => port.activity.wake_send(),
+            Err(cause) => port.fail_reply(cause, ctx),
+        }
     }
 
     fn cancel(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-        payload: Self::Send,
+        owner: &Owner<'r, 'd, P, Self, ID>,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -231,32 +187,27 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Requests<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
-    fn drain<'e>(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-        reqs: &mut request::Requests<'_, '_, 'e, 'd, Self::Send, route::KeyTag<ID>>,
+    fn drain(
+        owner: &Owner<'r, 'd, P, Self, ID>,
+        reqs: &mut request::Requests<'_, '_, 'd, Self::Send, route::KeyTag<ID>>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let port = owner.root().port();
         let token = reqs.connection();
-        let Err(cause) = port.schedule.drain(reqs) else {
+        let Err(cause) = port.drain(reqs) else {
             return;
         };
         reqs.close(close::Directive::cut_retry(cause.close_reason()));
@@ -266,30 +217,25 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > admit::Register<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     fn register(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         entry: &conn::Activation<'_, 'd, route::KeyTag<ID>>,
     ) -> app::Admission {
         let port = owner.root().port();
-        match port.schedule.activate(entry) {
+        match port.activate(entry) {
             Ok(()) => app::Admission::Attached,
             Err(reason) => {
                 port.activity
@@ -303,9 +249,6 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
     I: Invocation + Unpin,
@@ -313,51 +256,42 @@ impl<
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Connected<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     type Activation = Registered;
 
-    fn connect<'e>(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+    fn connect(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         key: attempt::Completion<'_, 'd, route::KeyTag<ID>>,
         _: socket::Addr,
-        ctx: turns::Startup<'_, 'e, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
     ) {
-        let store = owner.root().port();
-        let logic = owner.logic_mut();
-        logic.init.start(store, ctx);
+        owner.logic().start(owner.root().port(), ctx);
         owner.root().complete(&key, Ok(()));
     }
 }
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Exhausted<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     fn exhaust(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         key: attempt::Completion<'_, 'd, route::KeyTag<ID>>,
         cause: opening::Exhaustion,
         _: &mut driver::Context<'_, 'd>,
@@ -376,26 +310,21 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Failed<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>, Failure = failure::Observed>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>, Failure = failure::Observed>,
 {
     fn failed(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         key: attempt::Completion<'_, 'd, route::KeyTag<ID>>,
         cause: ConnectFault,
         _: &mut driver::Context<'_, 'd>,
@@ -406,28 +335,23 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
-    P,
-    I: Invocation + Unpin,
+    P: 'r,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Lifecycle<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
-    type Drain = Application;
+    type Drain = session::app::drain::Ready;
 
     fn transmit_failed(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         failure: conn::Transmit,
         regions: &mut (
@@ -442,10 +366,10 @@ where
         None
     }
 
-    fn io_fail<'e>(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+    fn io_fail(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         error: Errno,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
     ) {
         owner
             .root()
@@ -454,26 +378,19 @@ where
     }
 
     fn disconnect(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-        ctx: turns::Retired<
-            '_,
-            'd,
-            Self::ConnState,
-            route::KeyTag<ID>,
-            Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-        >,
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
+        ctx: turns::Retired<'_, 'd, Self::ConnState, route::KeyTag<ID>, Owner<'r, 'd, P, Self, ID>>,
     ) {
         let reason = ctx.reason();
         owner
             .root()
             .port()
-            .schedule
             .routes
             .retire(ctx.into_drained());
         owner.root().retired(reason);
     }
     fn quarantine(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         _: &mut Self::ConnState,
         reason: close::Reason,
@@ -485,34 +402,33 @@ where
         owner
             .root()
             .port()
-            .schedule
             .quarantine(conn, reason, &mut regions.0);
     }
     fn clear_send<'turn>(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         ctx: &mut turns::Retirement<'_, 'turn, 'd>,
     ) -> egress::Cleared {
         let port = owner.root().port();
-        port.schedule.clear_send(conn, ctx, &port.activity)
+        port.clear_send(conn, ctx)
     }
     fn clear_recv<'turn>(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         _: close::Reason,
         ctx: &mut turns::Retirement<'_, 'turn, 'd>,
     ) -> egress::Cleared {
-        owner.root().port().schedule.clear_recv(conn, ctx)
+        owner.root().port().clear_recv(conn, ctx)
     }
     fn fence(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         _: &Self::ConnState,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> app::Fence {
         use cartel_core::reply::order::Depth;
 
-        match owner.root().port().schedule.responses(conn) {
+        match owner.root().port().responses(conn) {
             Some(reps) if reps.depth(region) != Depth::ZERO => app::Fence::Pending,
             Some(_) | None => app::Fence::Ready,
         }
@@ -521,55 +437,21 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> policy::Quiescence<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
-where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
-{
-    fn quiesce<'a>(
-        _: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-        barrier: app::Barrier<'a, 'd, route::KeyTag<ID>>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Drain<'a, 'd, route::KeyTag<ID>> {
-        barrier.ready()
-    }
-}
-impl<
-    'r,
-    's,
-    'storage,
-    'b,
-    'c,
-    'd: 'r,
-    P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > policy::Scheduling<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     fn park<'turn>(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         work: Work<'turn, 'd>,
         region: &mut (
             region::Token<region::Identity<'d>>,
@@ -577,30 +459,31 @@ where
         ),
     ) {
         let port = owner.root().port();
-        if let Some(_released) = port.schedule.maintain(work, &mut region.0) {
+        if let Some(_released) = port.maintain(work, &mut region.0) {
             port.activity.wake_all();
         }
         port.activity.flush(work);
     }
-    fn shutdown(owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>) {
+    fn shutdown(owner: &mut Owner<'r, 'd, P, Self, ID>) {
         owner.root().port().activity.wake_all();
     }
     fn progress(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         _: &region::Token<region::Identity<'d>>,
         _clock: clock::Clock<'_, 'd>,
-    ) -> Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> std::ops::ControlFlow<()> {
         use cartel_core::reply::Work;
 
         let port = owner.root().port();
-        match port.schedule.work() {
-            Work::Pending => Progress::Runnable,
-            Work::Idle if port.activity.is_pending() => Progress::Runnable,
-            Work::Idle => Progress::Quiescent,
+        match port.work() {
+            Work::Pending => std::ops::ControlFlow::Break(()),
+            Work::Idle if port.activity.is_pending() => std::ops::ControlFlow::Break(()),
+            Work::Idle => std::ops::ControlFlow::Continue(()),
         }
     }
     fn inbound(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         state: &Self::ConnState,
         base: Positive,
@@ -610,7 +493,7 @@ where
 
         match state.phase() {
             Phase::Init(_) | Phase::Advance(_) | Phase::Unsolicited => app::Inbound::Awaiting(base),
-            Phase::Offline | Phase::Ready => match owner.root().port().schedule.responses(conn) {
+            Phase::Offline | Phase::Ready => match owner.root().port().responses(conn) {
                 Some(reps) if reps.depth(region) != Depth::ZERO => app::Inbound::Awaiting(base),
                 Some(_) | None => app::Inbound::Quiescent,
             },
@@ -621,31 +504,26 @@ where
 impl<
     'r,
     's,
-    'storage,
-    'b,
-    'c,
     'd: 'r,
     P,
-    I: Invocation + Unpin,
+    I: Unpin,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
 > protocol::Stored<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Logic<'s, 'd, I, EXPECTED, COUNT>
+    for Plan<I, EXPECTED, COUNT>
 where
-    's: 'b,
-    'b: 'storage,
-    'c: 'b,
-    'd: 'c,
-    P: Root<'d, ID, Port = Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+    's: 'r,
+    'd: 's,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
     fn blocked(
-        owner: &Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &Owner<'r, 'd, P, Self, ID>,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         state: &mut <Self::Codec as codec::Stateful>::State<'d>,
     ) -> session::Blocking {
         let port = owner.root().port();
-        if let Some(target) = port.schedule.routes.target(conn) {
+        if let Some(target) = port.routes.target(conn) {
             match state.builder.wait(conn, target) {
                 Ok(()) => session::Blocking::Registered,
                 Err(cause) => {
@@ -659,57 +537,54 @@ where
     }
 
     fn decode<S>(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
         _: conn::Id<'d, route::KeyTag<ID>>,
         storage: &mut <Self::Codec as codec::Stateful>::Storage<S>,
         state: &mut <Self::Codec as codec::Stateful>::State<'d>,
         budget: &resident::Budget<'d>,
         limit: Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
     ) -> codec::Step<<Self::Response as response::Plan>::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let codec = owner.logic().codec;
-        codec.decode(storage, state, budget, limit, |decoded| {
-            reply::deliver::<I, ID, EXPECTED, COUNT>(owner.root().port(), decoded, ctx)
-        })
+        let port = owner.root().port();
+        port.codec.receive(
+            storage,
+            state,
+            budget,
+            limit,
+            (port, ctx),
+            reply::frame::<ID, EXPECTED, COUNT>,
+            reply::refuse::<ID>,
+        )
     }
 
-    fn finish<'slot, 'id, S>(
-        owner: &mut Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>,
-        mut input: storage::Owner<
-            'slot,
-            'id,
+    fn finish<S>(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
+        input: &mut (
             <Self::Codec as codec::Stateful>::Storage<S>,
             <Self::Codec as codec::Stateful>::State<'d>,
-        >,
+        ),
         _: &resident::Budget<'d>,
         _: Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
-    ) -> (
-        storage::Owner<
-            'slot,
-            'id,
-            <Self::Codec as codec::Stateful>::Storage<S>,
-            <Self::Codec as codec::Stateful>::State<'d>,
-        >,
-        Result<
-            codec::Finish<<Self::Response as response::Plan>::Delivery>,
-            <Self::Response as response::Plan>::Delivery,
-        >,
-    )
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+    ) -> Result<
+        codec::Finish<<Self::Response as response::Plan>::Delivery>,
+        <Self::Response as response::Plan>::Delivery,
+    >
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let (storage, state) = input.parts();
-        let finish = match owner.logic().codec.finish(storage.as_ref().len(), state) {
+        let (storage, state) = input;
+        let port = owner.root().port();
+        let finish = match port.codec.eof(storage.as_ref().len(), state) {
             Some(failure) => {
-                reply::reject(owner.root().port(), failure, ctx);
+                reply::reject(port, failure, ctx);
                 codec::Finish::Item(response::Outcome::committed())
             }
             None => codec::Finish::Empty,
         };
-        (input, Ok(finish))
+        Ok(finish)
     }
 }

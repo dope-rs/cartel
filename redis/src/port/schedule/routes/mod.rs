@@ -1,6 +1,6 @@
 use std::{cell, mem};
 
-use cartel_core::reply::{layout::Position, order::Cutoff};
+use cartel_core::reply::order::Cutoff;
 
 use dope::{
     core::driver::{route, schedule::ready},
@@ -26,14 +26,14 @@ use slot::Slot;
 #[repr(transparent)]
 struct Active(usize);
 
-pub(crate) struct Routes<'b, 'd, const ID: u8> {
-    conns: shared::Fifo<Position<'b, 'd, route::KeyTag<ID>>, Conn<'b, 'd, ID>, 2>,
+pub(crate) struct Routes<'d, const ID: u8> {
+    conns: shared::Fifo<Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2>,
     next: cell::Cell<usize>,
     active: cell::Cell<Active>,
 }
 
-impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
-    pub(super) fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
+impl<'d, const ID: u8> Routes<'d, ID> {
+    pub(in crate::port) fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
         Ok(Self {
             conns: shared::Fifo::try_new(capacity)?,
             next: cell::Cell::new(0),
@@ -45,7 +45,7 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
         self.get(token.index().into_usize())?.target(token)
     }
 
-    pub(super) fn get(&self, lane: usize) -> Option<Slot<'_, 'b, 'd, ID>> {
+    pub(super) fn get(&self, lane: usize) -> Option<Slot<'_, 'd, ID>> {
         self.conns.get(lane).map(Slot)
     }
 
@@ -53,7 +53,7 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
         self.conns.capacity()
     }
 
-    pub(super) fn next(&self) -> Option<Slot<'_, 'b, 'd, ID>> {
+    pub(super) fn next(&self) -> Option<Slot<'_, 'd, ID>> {
         let len = self.conns.capacity();
         let index = self.next.get();
         let slot = self.get(index)?;
@@ -61,15 +61,15 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
         Some(slot)
     }
 
-    pub(super) fn pop<const P: usize>(&self) -> Option<slot::Bound<'_, 'b, 'd, ID>> {
-        self.conns.next::<P>().map(|(slot, position)| slot::Bound {
+    pub(super) fn pop<const P: usize>(&self) -> Option<slot::Bound<'_, 'd, ID>> {
+        self.conns.next::<P>().map(|(slot, connection)| slot::Bound {
             slot: Slot(slot),
-            position,
+            connection,
         })
     }
 
     pub(super) fn front<const P: usize>(&self) -> Option<Id<'d, route::KeyTag<ID>>> {
-        self.conns.front::<P>().map(Position::connection)
+        self.conns.front::<P>()
     }
 
     pub(in crate::port) fn is_active(&self) -> bool {
@@ -79,13 +79,13 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
     pub(super) fn mark_ready(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-    ) -> Option<slot::Bound<'_, 'b, 'd, ID>> {
+    ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let position = conn.mark_ready(token)?;
+        let connection = conn.mark_ready(token)?;
         self.active.set(Active(self.active.get().0.wrapping_add(1)));
         Some(slot::Bound {
             slot: conn,
-            position,
+            connection,
         })
     }
 
@@ -93,16 +93,16 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
         &self,
         token: Id<'d, route::KeyTag<ID>>,
         fail: client::Failure<'d>,
-    ) -> Option<slot::Bound<'_, 'b, 'd, ID>> {
+    ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let position = {
+        let connection = {
             // SAFETY: this thread-local leaf replaces only Copy Bound variants
             // or a resource-free remote-close cause refined by EOF validation.
             // No callback runs while phase is borrowed; rejected owners remain untouched.
             let phase = unsafe { &mut *conn.phase.get() };
             let bound = match phase {
                 State::Closing(closing)
-                    if closing.bound.position.connection() == token
+                    if closing.bound.connection == token
                         && matches!(
                             closing.failure,
                             client::Failure::Closed(close::Reason::Remote)
@@ -115,14 +115,14 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
                             ) | client::Failure::ResponseFrameCapacity(_)
                         ) =>
                 {
-                    let position = closing.bound.position;
+                    let connection = closing.bound.connection;
                     closing.failure = fail;
                     return Some(slot::Bound {
                         slot: conn,
-                        position,
+                        connection,
                     });
                 }
-                State::Initializing(bound) if bound.position.connection() == token => {
+                State::Initializing(bound) if bound.connection == token => {
                     let bound = *bound;
                     *phase = State::Closing(Closing {
                         bound,
@@ -130,11 +130,11 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
                     });
                     return Some(slot::Bound {
                         slot: conn,
-                        position: bound.position,
+                        connection: bound.connection,
                     });
                 }
                 State::Shared(bound, _) | State::Exclusive(bound, _)
-                    if bound.position.connection() == token =>
+                    if bound.connection == token =>
                 {
                     *bound
                 }
@@ -144,44 +144,37 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
                 bound,
                 failure: fail,
             });
-            bound.position
+            bound.connection
         };
         self.active.set(Active(self.active.get().0.wrapping_sub(1)));
         Some(slot::Bound {
             slot: conn,
-            position,
+            connection,
         })
     }
 
     pub(super) fn reconnect(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-        fail: client::Failure<'d>,
-    ) -> Option<slot::Bound<'_, 'b, 'd, ID>> {
+    ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let position = {
-            // SAFETY: this thread-local leaf replaces only a Copy Bound variant.
-            // The phase borrow ends before the external wake or rejected failure drop.
-            let phase = unsafe { &mut *conn.phase.get() };
-            let bound = match phase {
-                State::Shared(bound, _) | State::Exclusive(bound, _)
-                    if bound.position.connection() == token =>
-                {
-                    *bound
-                }
-                _ => return None,
-            };
-            *phase = State::Reconnecting(Closing {
-                bound,
-                failure: fail,
-            });
-            bound.position
+        // SAFETY: this thread-local transition moves only Copy fields and ends the
+        // exclusive phase borrow before waking the bound target.
+        let phase = unsafe { &mut *conn.phase.get() };
+        let bound = match phase {
+            State::Shared(bound, _) | State::Exclusive(bound, _)
+                if bound.connection == token =>
+            {
+                *bound
+            }
+            _ => return None,
         };
-        conn.wake();
+        *phase = State::Reconnecting(bound);
+        bound.ready.wake();
         self.active.set(Active(self.active.get().0.wrapping_sub(1)));
         Some(slot::Bound {
             slot: conn,
-            position,
+            connection: bound.connection,
         })
     }
 
@@ -190,21 +183,20 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
     pub(crate) fn retire<
         'r,
         's,
-        'storage,
-        'c,
         P,
-        I: client::ops::scripts::Invocation + Unpin,
+        I: Unpin,
         const EXPECTED: i64,
         const COUNT: usize,
     >(
         &self,
-        proof: turns::Drained<'d, route::KeyTag<ID>, Owner<'r, 's, 'd, P, ID, I, EXPECTED, COUNT>>,
+        proof: turns::Drained<
+            'd,
+            route::KeyTag<ID>,
+            Owner<'r, 'd, P, client::settings::init::Plan<I, EXPECTED, COUNT>, ID>,
+        >,
     ) where
-        's: 'b,
-        'b: 'storage,
-        'c: 'b,
-        'd: 'c,
-        P: client::Root<'d, ID, Port = crate::Port<'s, 'storage, 'b, 'c, 'd, ID>>,
+        'd: 's,
+        P: client::Root<'d, ID, Port = crate::Port<'s, 'd, ID>>,
     {
         let index = proof.connection().index().into_usize();
         // SAFETY: the invariant source is this Port domain. Its unique admitted
@@ -213,49 +205,42 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
         let live: depot::raw::Proof<_, Initialized<()>> =
             unsafe { depot::raw::Proof::new((&self.conns, index)) };
         let conn = Slot(live.into());
-        let previous = conn.transition(|phase| mem::replace(phase, State::Vacant));
+        // SAFETY: native retirement holds this exact initialized slot; no phase loan escapes.
+        let previous = unsafe { mem::replace(&mut *conn.phase.get(), State::Vacant) };
         drop(previous);
     }
 
-    pub(super) fn bound<'a, R>(
-        &'a self,
+    pub(super) fn bound(
+        &self,
         token: Id<'d, route::KeyTag<ID>>,
-        apply: impl FnOnce(slot::Bound<'a, 'b, 'd, ID>, Option<[Cutoff<'b>; 2]>) -> R,
-    ) -> Option<R> {
+    ) -> Option<(slot::Bound<'_, 'd, ID>, Option<[Cutoff; 2]>)> {
         let conn = self.get(token.index().into_usize())?;
-        conn.0.state().bound(token, |position, frontier| {
-            apply(
-                slot::Bound {
-                    slot: conn,
-                    position,
-                },
-                frontier,
-            )
-        })
+        let (connection, frontier) = conn.0.state().bound(token)?;
+        Some((slot::Bound { slot: conn, connection }, frontier))
     }
 
     pub(super) fn exclusive(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-    ) -> Option<slot::Bound<'_, 'b, 'd, ID>> {
+    ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let (position, access) = conn.access()?;
-        (position.connection() == token && access == Access::Exclusive).then_some(slot::Bound {
+        let (connection, access) = conn.access()?;
+        (connection == token && access == Access::Exclusive).then_some(slot::Bound {
             slot: conn,
-            position,
+            connection,
         })
     }
 
     pub(super) fn failure(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-    ) -> Option<(slot::Bound<'_, 'b, 'd, ID>, client::Failure<'d>)> {
+    ) -> Option<(slot::Bound<'_, 'd, ID>, client::Failure<'d>)> {
         let conn = self.get(token.index().into_usize())?;
-        let (position, failure) = conn.failure(token)?;
+        let (connection, failure) = conn.failure(token)?;
         Some((
             slot::Bound {
                 slot: conn,
-                position,
+                connection,
             },
             failure,
         ))
@@ -263,16 +248,16 @@ impl<'b, 'd, const ID: u8> Routes<'b, 'd, ID> {
 }
 
 const _: [(); mem::size_of::<usize>()] = [(); mem::size_of::<Active>()];
-const _: [(); 48] = [(); mem::size_of::<Routes<'_, '_, 0>>()];
+const _: [(); 48] = [(); mem::size_of::<Routes<'_, 0>>()];
 
 #[derive(Clone, Copy)]
-struct Bound<'b, 'd, const ID: u8> {
-    position: Position<'b, 'd, route::KeyTag<ID>>,
+struct Bound<'d, const ID: u8> {
+    connection: Id<'d, route::KeyTag<ID>>,
     ready: ready::Target<'d>,
 }
 
-struct Closing<'b, 'd, const ID: u8> {
-    bound: Bound<'b, 'd, ID>,
+struct Closing<'d, const ID: u8> {
+    bound: Bound<'d, ID>,
     failure: client::Failure<'d>,
 }
 
@@ -294,23 +279,36 @@ pub(in crate::port::schedule) enum Access {
     Exclusive,
 }
 
-enum State<'b, 'd, const ID: u8> {
+enum State<'d, const ID: u8> {
     Vacant,
-    Initializing(Bound<'b, 'd, ID>),
-    Shared(Bound<'b, 'd, ID>, [Cutoff<'b>; 2]),
-    Exclusive(Bound<'b, 'd, ID>, [Cutoff<'b>; 2]),
-    Closing(Closing<'b, 'd, ID>),
-    Reconnecting(Closing<'b, 'd, ID>),
+    Initializing(Bound<'d, ID>),
+    Shared(Bound<'d, ID>, [Cutoff; 2]),
+    Exclusive(Bound<'d, ID>, [Cutoff; 2]),
+    Closing(Closing<'d, ID>),
+    Reconnecting(Bound<'d, ID>),
 }
 
-impl<'b, 'd, const ID: u8> State<'b, 'd, ID> {
-    fn bound(&self) -> Option<Bound<'b, 'd, ID>> {
-        match self {
-            State::Vacant => None,
-            State::Initializing(bound) | State::Shared(bound, _) | State::Exclusive(bound, _) => {
-                Some(*bound)
-            }
-            State::Closing(closing) | State::Reconnecting(closing) => Some(closing.bound),
-        }
+impl<'d, const ID: u8> State<'d, ID> {
+    fn frontier(
+        &mut self,
+        token: Id<'d, route::KeyTag<ID>>,
+    ) -> Option<(Id<'d, route::KeyTag<ID>>, Access, &mut [Cutoff; 2])> {
+        let (bound, access, frontier) = match self {
+            Self::Shared(bound, frontier) => (bound, Access::Shared, frontier),
+            Self::Exclusive(bound, frontier) => (bound, Access::Exclusive, frontier),
+            _ => return None,
+        };
+        (bound.connection == token).then_some((bound.connection, access, frontier))
+    }
+
+    fn bound(&self) -> Option<Bound<'d, ID>> {
+        Some(match self {
+            State::Vacant => return None,
+            State::Initializing(bound)
+            | State::Shared(bound, _)
+            | State::Exclusive(bound, _)
+            | State::Reconnecting(bound) => *bound,
+            State::Closing(closing) => closing.bound,
+        })
     }
 }

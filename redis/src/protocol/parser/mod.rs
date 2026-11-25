@@ -1,10 +1,6 @@
 use crate::protocol::{self, parser};
-use dope::{core::io::transfer, manifold::client::session::codec};
 pub use frame::Reader;
-use o3::{
-    alloc::{self, BoxSliceExt as _},
-    buffer::{self, write::consume::scope},
-};
+use o3::alloc::{self, BoxSliceExt as _};
 use parser::limit::Body;
 use std::{cell, marker, mem, num, ops};
 
@@ -238,6 +234,16 @@ impl<'a, 'd> Parser<'a, 'd> {
         self.builder.reset();
     }
 
+    pub(crate) fn eof(
+        &mut self,
+        buffered: usize,
+        frame: limit::Bound<limit::Frame>,
+    ) -> Option<protocol::Failure> {
+        let failure = num::NonZero::new(buffered).map(|actual| self.finish(actual, frame));
+        self.reset();
+        failure
+    }
+
     pub(super) fn finish(
         &self,
         actual: num::NonZero<usize>,
@@ -250,32 +256,24 @@ impl<'a, 'd> Parser<'a, 'd> {
     }
 }
 
-pub(crate) enum Scan<'id, 'input, 'd, 'storage, 'g, R: buffer::Cursor> {
+enum Scan<'s, 'g> {
     Pending,
     Blocked,
-    Complete(
-        frame::Parsed<'input, 'd, 'storage, 'g, R>,
-        scope::End<'id, { transfer::MAX_BYTES as u32 }>,
-    ),
-    Rejected(
-        protocol::Failure,
-        scope::End<'id, { transfer::MAX_BYTES as u32 }>,
-    ),
     RetainCapacity,
-    Source(scope::Error),
+    End(
+        num::NonZero<usize>,
+        Result<storage::Finished<'s, 'g>, protocol::Failure>,
+    ),
 }
 
-impl<'storage, 'g> Parser<'storage, 'g> {
-    pub(crate) fn scan<'id, 'input, 'd, R: buffer::Cursor>(
+impl<'s, 'g> Parser<'s, 'g> {
+    fn scan(
         &mut self,
-        buf: &codec::Input<'id, 'input, 'd, R>,
+        bytes: &[u8],
         frame: limit::Bound<limit::Frame>,
-        value: limit::Bound<limit::Value>,
-    ) -> Scan<'id, 'input, 'd, 'storage, 'g, R>
-    where
-        'd: 'input,
-    {
-        self.state.scan(&mut self.builder, buf, frame, value)
+        values: limit::Bound<limit::Value>,
+    ) -> Scan<'s, 'g> {
+        self.state.scan(&mut self.builder, bytes, frame, values)
     }
 }
 
@@ -346,7 +344,9 @@ impl Pool {
     }
 
     fn first(&self, value: &parser::Kind) -> Option<parser::Key<parser::Occupied>> {
-        self.insert(value, std::convert::identity)
+        let key = self.take()?.occupy();
+        self.write(key, parser::Node::new(key, *value));
+        Some(key)
     }
 
     fn append(
@@ -354,19 +354,15 @@ impl Pool {
         tail: parser::Key<parser::Occupied>,
         value: &parser::Kind,
     ) -> Option<parser::Key<parser::Occupied>> {
-        self.insert(value, |key| {
-            let tail = self.node(tail);
-            let node = tail.get();
-            tail.set(node.with_next(key));
-            node.next()
-        })
+        let key = self.take()?.occupy();
+        let tail = self.node(tail);
+        let node = tail.get();
+        tail.set(node.with_next(key));
+        self.write(key, parser::Node::new(node.next(), *value));
+        Some(key)
     }
 
-    fn insert(
-        &self,
-        value: &parser::Kind,
-        next: impl FnOnce(parser::Key<parser::Occupied>) -> parser::Key<parser::Occupied>,
-    ) -> Option<parser::Key<parser::Occupied>> {
+    fn take(&self) -> Option<parser::Key<parser::Vacant>> {
         let free = self.free.get()?;
         let tail = self.node(free);
         let key = tail.get().vacant_next();
@@ -376,8 +372,6 @@ impl Pool {
             let next = self.node(key).get().vacant_next();
             tail.set(tail.get().with_free(next));
         }
-        let key = key.occupy();
-        self.write(key, parser::Node::new(next(key), *value));
         Some(key)
     }
 }

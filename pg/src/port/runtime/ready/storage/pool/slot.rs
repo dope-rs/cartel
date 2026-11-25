@@ -1,16 +1,15 @@
 use std::{cell, mem::MaybeUninit, num};
 
-use cartel_core::queue;
 use dope::{
     core::driver::{route::KeyTag, schedule::ready},
-    manifold::client::{close, conn},
-    net::link::egress,
+    manifold::client::{conn, session::turns},
 };
-use o3::base::{cell::region, num::bounded};
+use o3::base::num::bounded;
 use o3::depot::{self, index::Initialized};
+use o3::mem::slot::Storage;
 
 use crate::{
-    port::{Disposition, Retirement, pool::key, replies, requests},
+    port::{self, Disposition, Retirement, pool::backend, replies, requests},
     protocol,
 };
 
@@ -32,78 +31,51 @@ pub(crate) struct Bound<'d, const ID: u8> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Bind {
-    Bound,
-    Occupied,
-}
-
-pub(crate) enum Egress {
-    Open,
-    Close(close::Directive),
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Lifecycle {
+#[repr(u8)]
+pub(in crate::port) enum Lifecycle {
     Handshaking,
     Ready {
-        access: access::State,
+        access: access::Kind,
         receiving: bool,
     },
     Closing {
-        failure: replies::Failure,
         disposition: Disposition,
     },
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+union Value {
+    empty: (),
+    sequence: access::Sequence,
+    generation: access::Generation,
+    failure: crate::Error,
+}
+
 impl Sync {
-    fn try_next(self, edge: requests::Boundary) -> Result<Self, crate::Error> {
+    fn try_change(self, edge: requests::Boundary) -> Result<Option<Self>, crate::Error> {
+        use requests::Boundary::{Begin, Close, Commit, External, Group, Open, Required};
+
         match (self, edge) {
-            (
-                Self::Synced,
-                requests::Boundary::Close
-                | requests::Boundary::Required
-                | requests::Boundary::Begin
-                | requests::Boundary::Commit,
-            )
-            | (Self::Synced, requests::Boundary::Group)
-            | (
-                Self::Automatic(_),
-                requests::Boundary::Close
-                | requests::Boundary::Required
-                | requests::Boundary::Begin
-                | requests::Boundary::Commit,
-            ) => Ok(Self::Synced),
-            (Self::Automatic(depth) | Self::Explicit(depth), requests::Boundary::Group) => {
+            (Self::Synced, Close | Required | Begin | Commit | Group) => Ok(None),
+            (Self::Automatic(_), Close | Required | Begin | Commit) => Ok(Some(Self::Synced)),
+            (Self::Automatic(depth) | Self::Explicit(depth), Group) => {
                 Err(crate::Error::GroupOpen { depth })
             }
-            (Self::Synced, requests::Boundary::Open) => {
-                Ok(Self::Automatic(num::NonZero::<u32>::MIN))
-            }
-            (Self::Automatic(depth), requests::Boundary::Open) => {
+            (Self::Synced, Open) => Ok(Some(Self::Automatic(num::NonZero::<u32>::MIN))),
+            (Self::Automatic(depth), Open) => {
                 let depth = depth
                     .checked_add(1)
                     .ok_or(crate::Error::RequestDepthOverflow { depth })?;
-                Ok(Self::Automatic(depth))
+                Ok(Some(Self::Automatic(depth)))
             }
-            (Self::Synced, requests::Boundary::External) => {
-                Ok(Self::Explicit(num::NonZero::<u32>::MIN))
+            (Self::Synced, External) => Ok(Some(Self::Explicit(num::NonZero::<u32>::MIN))),
+            (Self::Explicit(depth), Close | Required | Begin | Commit) => {
+                Err(crate::Error::RequestCloseDuringCopy { depth })
             }
-            (
-                Self::Explicit(depth),
-                requests::Boundary::Close
-                | requests::Boundary::Required
-                | requests::Boundary::Begin
-                | requests::Boundary::Commit,
-            ) => Err(crate::Error::RequestCloseDuringCopy { depth }),
-            (Self::Explicit(depth), requests::Boundary::Open) => {
-                Err(crate::Error::RequestOpenDuringCopy { depth })
-            }
-            (Self::Automatic(depth), requests::Boundary::External) => {
-                Err(crate::Error::CopyDuringPipeline { depth })
-            }
-            (Self::Explicit(depth), requests::Boundary::External) => {
-                Err(crate::Error::CopyAlreadyOpen { depth })
-            }
+            (Self::Explicit(depth), Open) => Err(crate::Error::RequestOpenDuringCopy { depth }),
+            (Self::Automatic(depth), External) => Err(crate::Error::CopyDuringPipeline { depth }),
+            (Self::Explicit(depth), External) => Err(crate::Error::CopyAlreadyOpen { depth }),
         }
     }
 }
@@ -111,8 +83,8 @@ impl Sync {
 pub(crate) struct Slot<'d, const ID: u8> {
     bound: cell::Cell<MaybeUninit<Bound<'d, ID>>>,
     phase: cell::Cell<Option<Lifecycle>>,
-    pub(super) key: cell::Cell<key::Key>,
-    pub(super) pid: cell::Cell<Option<i32>>,
+    value: cell::UnsafeCell<Value>,
+    pub(super) key: cell::UnsafeCell<Storage<backend::Key>>,
     sync: cell::Cell<Sync>,
     batch: cell::Cell<replies::Batch>,
     pending: cell::Cell<Pending>,
@@ -123,48 +95,17 @@ pub(crate) struct Ready<'a, 'd, const ID: u8> {
     slot: &'a Slot<'d, ID>,
 }
 
-#[repr(u8)]
-pub(crate) enum Closed<'d, const ID: u8> {
-    Handshaking,
-    Shared,
-    Reserved(access::Transaction<'d, ID>),
-    Held(access::Transaction<'d, ID>),
-    Finalizing(access::Transaction<'d, ID>),
-    Draining,
-    Closing,
-}
-
 #[must_use = "a PostgreSQL reply sync transition must be committed or discarded"]
 pub(crate) struct Permit<'a, 'd, const ID: u8> {
-    slot: &'a Slot<'d, ID>,
-    next: Sync,
+    ready: Ready<'a, 'd, ID>,
+    // None closes a batch on an already synced connection.
+    change: Option<Sync>,
     current: replies::Batch,
 }
 
 impl<'a, 'd, const ID: u8> Permit<'a, 'd, ID> {
-    pub(in crate::port) const fn slot(&self) -> &'a Slot<'d, ID> {
-        self.slot
-    }
-
-    pub(in crate::port) const fn batch(&self) -> replies::Batch {
+    pub(crate) const fn batch(&self) -> replies::Batch {
         self.current
-    }
-
-    /// Publication admits an order, or an existing automatic/COPY order owns its Sync.
-    /// Future Syncs retain an order; only the current Sync may outlive its orders.
-    /// This synchronous slot transition retains at most u32::MAX / 2 orders plus one Sync.
-    pub(in crate::port) fn commit(self) -> bool {
-        let unchanged =
-            !matches!(self.next, Sync::Synced) || matches!(self.slot.sync.get(), Sync::Synced);
-        self.slot.sync.set(self.next);
-        if matches!(self.next, Sync::Synced) {
-            self.slot.batch.set(self.current.next());
-            let count = self.slot.pending.get().get() + 1;
-            // SAFETY: consumed Sync admission retains at most one pending Sync
-            // per live order plus the single currently parsed Sync.
-            self.slot.pending.set(unsafe { bounded::raw::u32(count) });
-        }
-        unchanged
     }
 }
 
@@ -185,17 +126,21 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
         Self { slot: proof.slot }
     }
 
-    pub(crate) fn connection(&self) -> conn::Id<'d, KeyTag<ID>> {
+    fn binding(&self) -> Bound<'d, ID> {
         // SAFETY: every Ready constructor retains its original initialized binding.
-        Slot::bound(unsafe { depot::raw::Proof::new(self.slot) }).token
+        Slot::bound(unsafe { depot::raw::Proof::new(self.slot) })
+    }
+
+    pub(crate) fn connection(&self) -> conn::Id<'d, KeyTag<ID>> {
+        self.binding().token
     }
 
     pub(crate) fn try_reply(
         self,
         boundary: requests::Boundary,
     ) -> Result<Permit<'a, 'd, ID>, crate::Error> {
-        let next = self.slot.sync.get().try_next(boundary)?;
-        Ok(self.slot.permit(next))
+        let change = self.slot.sync.get().try_change(boundary)?;
+        Ok(self.permit(change))
     }
 
     pub(crate) fn try_finish(self) -> Result<Permit<'a, 'd, ID>, crate::Error> {
@@ -206,15 +151,28 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
                 return Err(crate::Error::CopyFinishDuringPipeline { depth });
             }
         }
-        Ok(self.slot.permit(Sync::Synced))
+        Ok(self.permit(Some(Sync::Synced)))
+    }
+
+    fn permit(self, change: Option<Sync>) -> Permit<'a, 'd, ID> {
+        Permit {
+            current: self.slot.batch.get(),
+            change,
+            ready: self,
+        }
     }
 
     pub(crate) fn wake(self) {
-        self.slot.wake();
+        self.binding().ready.wake();
     }
 }
 
 impl<'d, const ID: u8> Slot<'d, ID> {
+    #[inline]
+    pub(in crate::port) fn phase(&self) -> Option<Lifecycle> {
+        self.phase.get()
+    }
+
     pub(crate) fn is_receiving(&self) -> bool {
         matches!(
             self.phase.get(),
@@ -225,11 +183,41 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         )
     }
 
-    fn set_access(&self, access: access::State) {
+    fn set_access(&self, access: access::Kind) {
         self.phase.set(Some(Lifecycle::Ready {
             access,
             receiving: self.is_receiving(),
         }));
+    }
+
+    fn access_value(&self, kind: access::Kind) -> access::State {
+        match kind {
+            access::Kind::Shared => access::State::Shared,
+            access::Kind::Reserved => {
+                // SAFETY: Reserved publishes the generation initialized by commit.
+                access::State::Reserved(unsafe { (*self.value.get()).generation })
+            }
+            access::Kind::Held => {
+                // SAFETY: Held retains that same committed generation.
+                access::State::Held(unsafe { (*self.value.get()).generation })
+            }
+            access::Kind::Finalizing => {
+                // SAFETY: Finalizing retains that same committed generation.
+                access::State::Finalizing(unsafe { (*self.value.get()).generation })
+            }
+            access::Kind::Draining => access::State::Draining,
+        }
+    }
+
+    fn start_close(&self, cause: &crate::Error, fate: Disposition) {
+        self.sync.set(Sync::Synced);
+        self.pending.set(Pending::exact::<0>());
+        // SAFETY: key borrows end within PID lookup or packet admission. Drop the
+        // installed secret in its physical slot before publishing Closing.
+        unsafe { *self.key.get() = Storage::new(()) };
+        // SAFETY: no value loan survives this synchronous owner transition.
+        unsafe { (*self.value.get()).failure = *cause };
+        self.phase.set(Some(Lifecycle::Closing { disposition: fate }));
     }
 
     pub(super) fn snapshot(&self) -> Option<(Bound<'d, ID>, Lifecycle)> {
@@ -244,6 +232,13 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         unsafe { proof.into_inner().bound.get().assume_init() }
     }
 
+    pub(in crate::port) fn failure(
+        proof: depot::raw::Proof<&Self, Initialized<crate::Error>>,
+    ) -> crate::Error {
+        // SAFETY: Closing is published only after its exact failure is initialized.
+        unsafe { (*proof.into_inner().value.get()).failure }
+    }
+
     pub(crate) fn is_synced(&self) -> bool {
         matches!(self.sync.get(), Sync::Synced)
     }
@@ -256,53 +251,45 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         Self {
             bound: cell::Cell::new(MaybeUninit::uninit()),
             phase: cell::Cell::new(None),
-            key: cell::Cell::new(key::Key::empty()),
-            pid: cell::Cell::new(None),
+            value: cell::UnsafeCell::new(Value { empty: () }),
+            key: cell::UnsafeCell::new(Storage::new(())),
             sync: cell::Cell::new(Sync::Synced),
             batch: cell::Cell::new(replies::Batch::INITIAL),
             pending: cell::Cell::new(Pending::exact::<0>()),
         }
     }
 
-    pub(crate) fn bind(&self, token: conn::Id<'d, KeyTag<ID>>, ready: ready::Target<'d>) -> Bind {
+    pub(crate) fn bind(&self, token: conn::Id<'d, KeyTag<ID>>, ready: ready::Target<'d>) -> bool {
         if self.phase.get().is_some() {
-            return Bind::Occupied;
+            return false;
         }
         self.batch.set(replies::Batch::INITIAL);
         self.bound.set(MaybeUninit::new(Bound { token, ready }));
         self.phase.set(Some(Lifecycle::Handshaking));
-        Bind::Bound
+        true
     }
 
     pub(crate) fn try_ready(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
     ) -> Result<(), protocol::Reason> {
-        match self.snapshot() {
-            Some((bound, Lifecycle::Handshaking)) if bound.token == token => {
-                self.phase.set(Some(Lifecycle::Ready {
-                    access: access::State::Shared(access::Sequence::INITIAL),
-                    receiving: false,
-                }));
-                Ok(())
-            }
-            _ => Err(protocol::Reason::PrepareReady),
+        if self.current(token).is_none()
+            || !matches!(self.phase.get(), Some(Lifecycle::Handshaking))
+        {
+            return Err(protocol::Reason::PrepareReady);
         }
+        // SAFETY: Handshaking has no value borrower; initialize before Ready publication.
+        unsafe { (*self.value.get()).sequence = access::Sequence::INITIAL };
+        self.phase.set(Some(Lifecycle::Ready {
+            access: access::Kind::Shared,
+            receiving: false,
+        }));
+        Ok(())
     }
 
-    pub(crate) fn matches(&self, token: conn::Id<'d, KeyTag<ID>>) -> bool {
-        self.snapshot()
-            .is_some_and(|(bound, _)| bound.token == token)
-    }
-
-    pub(crate) fn ready(
-        &self,
-        token: conn::Id<'d, KeyTag<ID>>,
-    ) -> Result<Ready<'_, 'd, ID>, crate::Error> {
-        match self.access(token) {
-            Some(access::State::Draining) | None => Err(crate::Error::Closed),
-            Some(_) => Ok(Ready { slot: self }),
-        }
+    fn current(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<Bound<'d, ID>> {
+        let (bound, _) = self.snapshot()?;
+        (bound.token == token).then_some(bound)
     }
 
     pub(crate) fn select(
@@ -311,12 +298,16 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         generation: Option<access::Generation>,
     ) -> Option<Ready<'_, 'd, ID>> {
         match (self.access(token)?, generation) {
-            (access::State::Shared(_), None) => Some(Ready { slot: self }),
+            (access::State::Shared, None) => Some(Ready { slot: self }),
             (access::State::Held(current), Some(generation)) if current == generation => {
                 Some(Ready { slot: self })
             }
             _ => None,
         }
+    }
+
+    pub(in crate::port) fn settled(&self) -> bool {
+        self.pending.get().get() == 0 && self.is_synced()
     }
 
     pub(crate) fn barriers(&self) -> usize {
@@ -330,152 +321,174 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         Some(())
     }
 
-    pub(crate) fn egress(&self) -> Egress {
-        match self.phase.get() {
-            Some(Lifecycle::Closing {
-                failure: cause,
-                disposition: Disposition::Reconnect,
-            }) => Egress::Close(close::Directive::cut_retry(cause.close_reason())),
-            Some(Lifecycle::Closing {
-                failure: cause,
-                disposition: Disposition::Permanent,
-            }) => Egress::Close(close::Directive::cut_final(cause.close_reason())),
-            _ => Egress::Open,
+    pub(in crate::port) fn automatic_sync(&self) -> Option<Permit<'_, 'd, ID>> {
+        (matches!(self.phase.get(), Some(Lifecycle::Ready { .. }))
+            && matches!(self.sync.get(), Sync::Automatic(_)))
+        .then(|| Ready { slot: self }.permit(Some(Sync::Synced)))
+    }
+}
+
+impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID>
+{
+    pub(crate) fn deactivate(
+        &self,
+        drain: turns::Drained<
+            'd,
+            KeyTag<ID>,
+            protocol::logic::Owner<'_, 'd, I, ID>,
+        >,
+    ) {
+        let token = drain.connection();
+        self.shared.wake_all();
+        let Some(slot) = self.shared.connection(token) else {
+            return;
+        };
+        let phase = match slot.phase.get() {
+            Some(Lifecycle::Closing { .. }) => {
+                slot.phase.set(None);
+                return;
+            }
+            Some(Lifecycle::Handshaking) => Retirement::Handshaking,
+            Some(Lifecycle::Ready { access, .. }) => match access {
+                access::Kind::Shared => Retirement::Shared,
+                access::Kind::Reserved => Retirement::Reserved,
+                access::Kind::Held => Retirement::Held,
+                access::Kind::Finalizing => Retirement::Finalizing,
+                access::Kind::Draining => Retirement::Draining,
+            },
+            None => return,
+        };
+        self.shared.fail(crate::Error::Retirement {
+            slot: token.index(),
+            phase,
+        });
+    }
+}
+
+impl<'d, const ID: u8, P: protocol::runtime::ready::Policy> protocol::runtime::Shared<'d, ID, P> {
+    pub(in crate::port) fn slot(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Option<&Slot<'d, ID>> {
+        self.index.values().get(lane.slot().index().into_usize())
+    }
+
+    pub(crate) fn connection(
+        &self,
+        token: conn::Id<'d, KeyTag<ID>>,
+    ) -> Option<&Slot<'d, ID>> {
+        self.slot(token.lane())
+            .filter(|slot| slot.current(token).is_some())
+    }
+
+    #[inline(always)]
+    pub(in crate::port) fn commit_sync<'a>(&self, permit: Permit<'a, 'd, ID>) -> Ready<'a, 'd, ID> {
+        let slot = permit.ready.slot;
+        if let Some(change) = permit.change {
+            slot.sync.set(change);
+            if !matches!(change, Sync::Synced) {
+                return permit.ready;
+            }
+        }
+        slot.batch.set(permit.current.next());
+        let count = slot.pending.get().get() + 1;
+        // SAFETY: each future Sync retains a live order. Only the current
+        // parsed Sync can outlive its orders, so the bounded count fits.
+        slot.pending.set(unsafe { bounded::raw::u32(count) });
+        if permit.change.is_some() {
+            self.wake_ready();
+        }
+        permit.ready
+    }
+
+    pub(in crate::port) fn ready(
+        &self,
+        token: conn::Id<'d, KeyTag<ID>>,
+    ) -> Result<Ready<'_, 'd, ID>, crate::Error> {
+        let slot = self.slot(token.lane()).ok_or(crate::Error::Closed)?;
+        match slot.access(token) {
+            Some(access::State::Draining) | None => Err(crate::Error::Closed),
+            Some(_) => Ok(Ready { slot }),
         }
     }
 
-    pub(crate) fn wake(&self) {
-        if let Some((bound, _)) = self.snapshot() {
+    pub(crate) fn abort_transaction<const FINAL: bool>(
+        &self,
+        conn: conn::Id<'d, KeyTag<ID>>,
+        generation: access::Generation,
+        cause: &crate::Error,
+    ) {
+        let Some(entry) = self.entry(conn.index().into_usize()) else {
+            return;
+        };
+        let slot = entry.slot();
+        match (FINAL, slot.access(conn)) {
+            (true, Some(access::State::Finalizing(current)))
+            | (false, Some(access::State::Reserved(current) | access::State::Held(current)))
+                if current == generation => {}
+            _ => return,
+        }
+        slot.start_close(cause, Disposition::Reconnect);
+        entry.remove_transaction::<FINAL>(conn, generation);
+        // SAFETY: the matching Ready generation keeps its binding throughout synchronous close.
+        Slot::bound(unsafe { depot::raw::Proof::new(slot) })
+            .ready
+            .wake();
+    }
+
+    pub(crate) fn wake_connection(&self, id: conn::Id<'d, KeyTag<ID>>) {
+        if let Some(bound) = self.slot(id.lane()).and_then(|slot| slot.current(id)) {
             bound.ready.wake();
         }
     }
 
-    pub(crate) fn try_close(
+    pub(in crate::port) fn closing_failure(
         &self,
-        token: conn::Id<'d, KeyTag<ID>>,
-        cause: &mut replies::Failure,
-        fate: Disposition,
-    ) -> Option<Closed<'d, ID>> {
-        let (state, fate) = match self.snapshot() {
-            Some((bound, Lifecycle::Handshaking)) if bound.token == token => {
-                (Closed::Handshaking, fate)
-            }
-            Some((bound, Lifecycle::Ready { access: state, .. })) if bound.token == token => {
-                let state = match state {
-                    access::State::Shared(_) => Closed::Shared,
-                    access::State::Reserved(value) => Closed::Reserved(access::Transaction {
-                        conn: token,
-                        generation: value,
-                    }),
-                    access::State::Held(value) => Closed::Held(access::Transaction {
-                        conn: token,
-                        generation: value,
-                    }),
-                    access::State::Finalizing(value) => Closed::Finalizing(access::Transaction {
-                        conn: token,
-                        generation: value,
-                    }),
-                    access::State::Draining => Closed::Draining,
-                };
-                (state, fate)
-            }
-            Some((
-                bound,
-                Lifecycle::Closing {
-                    failure,
-                    disposition: old,
-                },
-            )) if bound.token == token => {
-                *cause = failure;
-                let fate = if matches!(fate, Disposition::Permanent) {
-                    Disposition::Permanent
-                } else {
-                    old
-                };
-                (Closed::Closing, fate)
-            }
-            _ => return None,
+        id: conn::Id<'d, KeyTag<ID>>,
+    ) -> Option<crate::Error> {
+        let slot = self.connection(id)?;
+        let Some(Lifecycle::Closing { .. }) = slot.phase.get() else {
+            return None;
         };
-        self.sync.set(Sync::Synced);
-        self.pending.set(Pending::exact::<0>());
-        self.pid.set(None);
-        self.key.set(key::Key::empty());
-        self.phase.set(Some(Lifecycle::Closing {
-            failure: *cause,
-            disposition: fate,
-        }));
-        Some(state)
-    }
-
-    pub(super) fn try_retire(&self, token: conn::Id<'d, KeyTag<ID>>) -> Result<(), crate::Error> {
-        let phase = match self.snapshot() {
-            Some((bound, Lifecycle::Closing { .. })) if bound.token == token => {
-                self.phase.set(None);
-                return Ok(());
-            }
-            Some((bound, Lifecycle::Handshaking)) if bound.token == token => {
-                Retirement::Handshaking
-            }
-            Some((bound, Lifecycle::Ready { access, .. })) if bound.token == token => {
-                match access {
-                    access::State::Shared(_) => Retirement::Shared,
-                    access::State::Reserved(_) => Retirement::Reserved,
-                    access::State::Held(_) => Retirement::Held,
-                    access::State::Finalizing(_) => Retirement::Finalizing,
-                    access::State::Draining => Retirement::Draining,
-                }
-            }
-            _ => return Ok(()),
-        };
-        Err(crate::Error::Retirement {
-            slot: token.index(),
-            phase,
-        })
-    }
-
-    fn permit(&self, next: Sync) -> Permit<'_, 'd, ID> {
-        Permit {
-            slot: self,
-            next,
-            current: self.batch.get(),
-        }
+        // SAFETY: the same live slot is Closing for this exact connection.
+        Some(Slot::failure(unsafe { depot::raw::Proof::new(slot) }))
     }
 }
 
 impl<'d, const ID: u8, P: protocol::runtime::ready::Policy>
     protocol::runtime::ready::Entry<'_, 'd, ID, P>
 {
-    pub(crate) fn try_flush<E>(
+    pub(in crate::port::runtime) fn close(
         self,
-        requests: queue::Lane<'_, 'd, egress::NonEmpty<requests::Frame<'d>>>,
-        region: &mut region::Token<region::Identity<'d>>,
-        send: impl FnOnce(&mut region::Token<region::Identity<'d>>) -> Result<(), E>,
-    ) -> Result<(), E> {
+        id: conn::Id<'d, KeyTag<ID>>,
+        cause: &mut crate::Error,
+        fate: Disposition,
+    ) -> Option<ready::Target<'d>> {
         let slot = self.slot();
-        if !matches!(slot.phase.get(), Some(Lifecycle::Ready { .. }))
-            || !matches!(slot.sync.get(), Sync::Automatic(_))
-        {
-            return Ok(());
+        let bound = slot.current(id)?;
+        let access = match slot.phase.get()? {
+            Lifecycle::Closing { disposition } => {
+                if fate == Disposition::Permanent {
+                    // SAFETY: this arm retains the same initialized Closing failure.
+                    *cause = Slot::failure(unsafe { depot::raw::Proof::new(slot) });
+                    if disposition == Disposition::Reconnect {
+                        slot.phase.set(Some(Lifecycle::Closing { disposition: fate }));
+                    }
+                }
+                return Some(bound.ready);
+            }
+            Lifecycle::Handshaking => None,
+            Lifecycle::Ready { access, .. } => Some(slot.access_value(access)),
+        };
+        slot.start_close(cause, fate);
+        match access {
+            Some(access) => self.remove_ready(id, access),
+            None => self.core.wake_ready(),
         }
-        let sync = slot.permit(Sync::Synced);
-        if !requests.is_empty(region) {
-            return Ok(());
-        }
-        send(region)?;
-        if !sync.commit() {
-            self.core.wake_ready();
-        }
-        Ok(())
+        Some(bound.ready)
     }
 }
 
 const _: () = {
-    assert!(
-        std::mem::size_of::<Closed<'static, 0>>()
-            == std::mem::size_of::<access::Transaction<'static, 0>>()
-                + std::mem::align_of::<access::Transaction<'static, 0>>()
-    );
-    assert!(std::mem::size_of::<Slot<'static, 0>>() == 17 * std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<Option<Sync>>() == std::mem::size_of::<Sync>());
+    assert!(std::mem::size_of::<Slot<'static, 0>>() <= 16 * std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<Permit<'static, 'static, 0>>() <= 7 * std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<Ready<'static, 'static, 0>>() == std::mem::size_of::<&()>());
 };

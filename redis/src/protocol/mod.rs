@@ -4,9 +4,9 @@ use o3::buffer::{self, hold, resident};
 use std::{mem, num};
 
 use crate::client::settings::init::Step;
-use codec::staging::{Buffered, Limit, Policy};
+use codec::staging::{Buffered, Policy};
 use codec::storage;
-use dope::manifold::client::session::{codec, response};
+use dope::manifold::client::session::codec;
 
 pub mod parser;
 use parser::{frame, limit, storage::Storage};
@@ -147,7 +147,6 @@ pub struct Codec<'a, 'd> {
     frame: limit::Bound<limit::Frame>,
     values: limit::Bound<limit::Value>,
     store: &'a Storage<'d>,
-    keep: hold::Policy,
 }
 
 impl<'a, 'd> Codec<'a, 'd> {
@@ -156,20 +155,18 @@ impl<'a, 'd> Codec<'a, 'd> {
         frame: limit::Bound<limit::Frame>,
         values: limit::Bound<limit::Value>,
         store: &'a Storage<'d>,
-        keep: hold::Policy,
     ) -> Self {
         Self {
             frame,
             values,
             store,
-            keep,
         }
     }
 }
 
 impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
     type Head<'input, 'd, R: buffer::Cursor>
-        = Result<frame::Parsed<'input, 'd, 'storage, 'g, R>, Failure>
+        = std::convert::Infallible
     where
         R: 'input,
         'd: 'input;
@@ -181,11 +178,11 @@ impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
     }
 }
 
-/// One decoded RESP frame that outlives its exact decode input.
-///
-/// Retention is part of decode, so a frame the connection cannot keep inside
-/// its resident budget reports that exact failure instead of decoding.
+/// Progress, a failure, or the retained frame from one raw RESP read.
 pub enum Decoded<'storage, 'd, 'g> {
+    More,
+    Blocked,
+    Capacity,
     /// A retained frame and its parser charge until reply admission or discard.
     Frame(
         frame::Stored<'storage, 'd>,
@@ -222,59 +219,12 @@ impl<'storage, 'g> codec::Stateful for Codec<'storage, 'g> {
     }
 }
 
-impl<'storage, 'g> Codec<'storage, 'g> {
-    pub fn decode<'d, S, T>(
-        &self,
-        storage: &mut S,
-        state: &mut parser::Parser<'storage, 'g>,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
-        deliver: impl FnOnce(Result<Decoded<'storage, 'd, 'g>, scope::Error>) -> T::Accepted,
-    ) -> codec::Step<T>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-        T: response::Outcome,
-    {
-        codec::Input::commit(storage, budget, limit, |input| {
-            let (decoded, consumed) = match state.scan(&input, self.frame, self.values) {
-                parser::Scan::Source(error) => {
-                    state.reset();
-                    return Err(T::accept(deliver(Err(error))));
-                }
-                parser::Scan::Blocked => return Ok(codec::Parse::Blocked),
-                parser::Scan::Pending => {
-                    return Ok(match input.need_more(None) {
-                        Some(need) => codec::Parse::More(need),
-                        None => codec::Parse::CapacityExhausted,
-                    });
-                }
-                parser::Scan::Complete(frame, consumed) => {
-                    let decoded = match frame.into_stored(self.keep) {
-                        Ok((frame, lane)) => Decoded::Frame(frame, lane),
-                        Err(error) => Decoded::Retain(error),
-                    };
-                    (decoded, consumed)
-                }
-                parser::Scan::Rejected(failure, consumed) => {
-                    state.reset();
-                    (Decoded::Rejected(failure), consumed)
-                }
-                parser::Scan::RetainCapacity => return Ok(codec::Parse::CapacityExhausted),
-            };
-            Ok(codec::Parse::Item {
-                head: T::accept(deliver(Ok(decoded))),
-                consumed,
-            })
-        })
-    }
-
-    pub fn finish(
+impl<'s, 'g> Codec<'s, 'g> {
+    pub(crate) fn eof(
         &self,
         buffered: usize,
-        state: &mut parser::Parser<'storage, 'g>,
+        state: &mut parser::Parser<'s, 'g>,
     ) -> Option<Failure> {
-        let failure = num::NonZero::new(buffered).map(|actual| state.finish(actual, self.frame));
-        state.reset();
-        failure
+        state.eof(buffered, self.frame)
     }
 }

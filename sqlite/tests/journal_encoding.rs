@@ -1,7 +1,6 @@
 use cartel_sqlite::runtime::{self, Runtime};
-use common::catalog::{Stable, open, try_limits, try_memory};
-use common::{assert_reclaimed, assert_retirement, database, plan};
-use dope_core::driver::life::recovery::Policy;
+use common::catalog::{LIMITS, MEMORY, Stable, open};
+use common::{database, plan};
 use dope_test::harness::support::file::Directory;
 use std::path::Path;
 
@@ -22,12 +21,8 @@ fn reopen_utf16_journal() -> Result<(), plan::Error> {
     // exclusively owned by their originating worker.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let count = plan::Plan::try_new(open(runtime, &path)?, try_limits()?, try_memory()?)?
-        .try_count(
-            Stable::COUNT,
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
-        )
+    let count = plan::Plan::try_new(open(runtime, &path)?, LIMITS, MEMORY)?
+        .try_count(Stable::COUNT)
         .expect("UTF-16 database opens")?;
     assert_eq!(count, 1);
     Ok(())

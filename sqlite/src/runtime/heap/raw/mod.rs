@@ -1,13 +1,11 @@
 mod block;
 mod hooks;
-mod local;
 mod retained;
 mod span;
 use std::{cell, cmp, mem, num, ptr};
 
 use heap::layout::Layout;
 pub(in crate::runtime) use hooks::{foreign, methods};
-pub(crate) use local::Local;
 use o3::{base::marker::ThreadBound, depot::array};
 pub(crate) use retained::Retained;
 pub(crate) use span::Span;

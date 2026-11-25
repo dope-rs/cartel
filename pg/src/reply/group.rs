@@ -1,6 +1,6 @@
 //! Retained diagnostics from one explicitly synchronized command group.
 
-use std::{mem::MaybeUninit, num::NonZero, slice};
+use std::{mem::MaybeUninit, num::NonZero, ptr::NonNull, slice};
 
 use o3::{buffer::storage, depot::arena::pool};
 
@@ -15,8 +15,8 @@ pub(crate) struct Record {
 
 /// One exclusively borrowed backing with its published diagnostic prefix.
 #[derive(Debug)]
-pub(crate) struct Records<'s> {
-    slots: &'s mut [MaybeUninit<Record>],
+pub(crate) struct Records {
+    slots: NonNull<[MaybeUninit<Record>]>,
     len: usize,
     unknown: Option<NonZero<usize>>,
 }
@@ -28,8 +28,8 @@ pub(crate) struct Vacant<'a> {
     unknown: &'a mut Option<NonZero<usize>>,
 }
 
-impl<'s> Records<'s> {
-    pub(crate) fn new(slots: &'s mut [MaybeUninit<Record>]) -> Self {
+impl Records {
+    pub(crate) unsafe fn new(slots: NonNull<[MaybeUninit<Record>]>) -> Self {
         Self {
             slots,
             len: 0,
@@ -49,12 +49,12 @@ impl<'s> Records<'s> {
     pub(crate) fn as_slice(&self) -> &[Record] {
         // SAFETY: only an admitted vacancy can extend this same backing's
         // published prefix, and it writes the complete record before extending.
-        unsafe { slice::from_raw_parts(self.slots.as_ptr().cast(), self.len) }
+        unsafe { slice::from_raw_parts(self.slots.as_ptr().cast::<MaybeUninit<Record>>().cast(), self.len) }
     }
 
     pub(crate) fn vacancy(&mut self) -> Option<Vacant<'_>> {
         Some(Vacant {
-            slot: self.slots.get_mut(self.len)?,
+            slot: unsafe { self.slots.as_mut() }.get_mut(self.len)?,
             len: &mut self.len,
             unknown: &mut self.unknown,
         })
@@ -68,7 +68,7 @@ impl<'s> Records<'s> {
         // SAFETY: commit alone records this prefix length, after writing this exact
         // backing's next record. No operation removes records before clear,
         // which clears the unknown position along with the published length.
-        unsafe { self.slots.get_unchecked_mut(index).assume_init_mut() }.position = position;
+        unsafe { self.slots.as_mut().get_unchecked_mut(index).assume_init_mut() }.position = position;
         true
     }
 }
@@ -83,24 +83,24 @@ impl Vacant<'_> {
     }
 }
 
-const _: () = assert!(size_of::<Records<'static>>() == 4 * size_of::<usize>());
+const _: [(); size_of::<Records>()] = [(); 4 * size_of::<usize>()];
 
-const _: () = assert!(size_of::<Record>() == size_of::<Position>() + 2 * size_of::<u32>());
+const _: [(); size_of::<Record>()] = [(); size_of::<Position>() + 2 * size_of::<u32>()];
 
 /// An immutable snapshot of the diagnostics observed before group completion.
 ///
 /// Its storage remains independent of the query and transaction borrow. A
 /// timed-out group's later protocol drain cannot change this snapshot.
-pub struct Ledger<'r, 's> {
-    pub(crate) inner: Option<Retained<'r, 's>>,
+pub struct Ledger<'r> {
+    pub(crate) inner: Option<Retained<'r>>,
 }
 
-pub(crate) struct Retained<'r, 's> {
-    pub(crate) records: pool::Unique<'r, Records<'s>>,
+pub(crate) struct Retained<'r> {
+    pub(crate) records: pool::Unique<'r, Records>,
     pub(crate) bytes: storage::Shared,
 }
 
-impl Ledger<'_, '_> {
+impl Ledger<'_> {
     pub(crate) const fn empty() -> Self {
         Self { inner: None }
     }
@@ -111,7 +111,7 @@ pub struct Iter<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-impl group::Diagnostics for Ledger<'_, '_> {
+impl group::Diagnostics for Ledger<'_> {
     type Iter<'a>
         = Iter<'a>
     where

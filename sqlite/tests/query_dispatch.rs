@@ -1,8 +1,8 @@
 use crate::common::plan;
 use crate::{common::database::IntegrationDatabase, common::schema::Keyword};
-use cartel_sqlite::{Action, Error};
 use cartel_sqlite::row;
 use cartel_sqlite::runtime::{self, Runtime};
+use cartel_sqlite::{Action, Error};
 use common::{query::dispatch::*, schema};
 use dope_test::fibers;
 
@@ -41,8 +41,7 @@ fn dispatch_kinds(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
 
                 ::core::assert!(::core::matches!(
-                    conn.query()
-                        .run_no_rows(IntegrationDatabase::MULTIPLE_ROWS, ())
+                    IntegrationDatabase::MULTIPLE_ROWS.execute(&mut conn, ())
                         .await,
                     Err(Error::UnexpectedRows {
                         expected: 0,
@@ -51,35 +50,27 @@ fn dispatch_kinds(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
 
                 assert!(matches!(
-                    conn.query()
-                        .run_all::<common::query::StepError, _, _>(IntegrationDatabase::MULTIPLE_ROWS, ())
+                    IntegrationDatabase::MULTIPLE_ROWS.fetch_all::<common::query::StepError>(&mut conn, ())
                         .await,
                     Err(Error::RowLayout { required: 128, available: 64 })
                 ));
 
                 assert!(matches!(
-                    conn.query()
-                        .run_one::<common::query::StepError, _, _>(IntegrationDatabase::MULTIPLE_ROWS, ())
+                    IntegrationDatabase::MULTIPLE_ROWS.fetch_one::<common::query::StepError>(&mut conn, ())
                         .await,
                     Err(Error::Sqlite { action: Action::Step, code })
                         if code.get() == libsqlite3_sys::SQLITE_CONSTRAINT
                 ));
 
-                let first = conn
-                    .query()
-                    .run_one::<i64, _, _>(IntegrationDatabase::MULTIPLE_ROWS, ())
+                let first = IntegrationDatabase::MULTIPLE_ROWS.fetch_one::<i64>(&mut conn, ())
                     .await?;
                 ::core::assert_eq!(first, 1);
 
-                let first = conn
-                    .query()
-                    .run_one::<String, _, _>(IntegrationDatabase::MULTIPLE_TEXT_ROWS, ())
+                let first = IntegrationDatabase::MULTIPLE_TEXT_ROWS.fetch_one::<String>(&mut conn, ())
                     .await?;
                 ::core::assert_eq!(first, "first");
 
-                let error = (conn
-                    .query()
-                    .run_first::<i64, _, _>(IntegrationDatabase::ROWS_OVER_LIMIT, ())
+                let error = (IntegrationDatabase::ROWS_OVER_LIMIT.fetch_optional::<i64>(&mut conn, ())
                     .await)
                     .expect_err("scan exceeded its row capacity");
                 assert!(matches!(error, Error::ScanRows { capacity: 1_024 }));
@@ -126,32 +117,24 @@ fn type_roundtrips(runtime: Runtime) -> Result<(), plan::Error> {
 fn raw_values_keep_classes(runtime: Runtime) -> Result<(), plan::Error> {
     schema::run(runtime, |driver, mut conn| {
         fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
-            let values = conn
-                .query()
-                .run_one::<(Option<String>, String, Vec<u8>, String), _, _>(
-                    IntegrationDatabase::VALUE_CLASSES,
-                    (),
-                )
+            let values = IntegrationDatabase::VALUE_CLASSES
+                .fetch_one::<(Option<String>, String, Vec<u8>, String)>(&mut conn, ())
                 .await?;
             ::core::assert_eq!(values.0, None);
             ::core::assert_eq!(values.1, "");
             ::core::assert_eq!(values.2, &[]);
             ::core::assert_eq!(values.3, "한국어 √");
 
-            let composites = conn
-                .query()
-                .run_one::<(Option<(i64, String)>, i64, Option<(Option<i64>, String)>, i64), _, _>(
-                    IntegrationDatabase::NULL_COMPOSITES,
-                    (),
+            let composites = IntegrationDatabase::NULL_COMPOSITES
+                .fetch_one::<(Option<(i64, String)>, i64, Option<(Option<i64>, String)>, i64)>(
+                    &mut conn, (),
                 )
                 .await?;
             ::core::assert_eq!(composites, (None, 23, Some((None, "mixed")), 47));
 
-            let error = (conn
-                .query()
-                .run_one::<(Option<(i64, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _, _>(
-                    IntegrationDatabase::NULL_COMPOSITES,
-                    (),
+            let error = (IntegrationDatabase::NULL_COMPOSITES
+                .fetch_one::<(Option<(i64, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64)>(
+                    &mut conn, (),
                 )
                 .await)
                 .expect_err("NULL prefix decoded as an integer");
@@ -163,24 +146,18 @@ fn raw_values_keep_classes(runtime: Runtime) -> Result<(), plan::Error> {
                     actual: row::Kind::Null
                 }
             ));
-            let prefixes = conn
-                .query()
-                .run_one::<(Option<(Option<i64>, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _, _>(
-                    IntegrationDatabase::NULL_COMPOSITES,
-                    (),
+            let prefixes = IntegrationDatabase::NULL_COMPOSITES
+                .fetch_one::<(Option<(Option<i64>, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64)>(
+                    &mut conn, (),
                 )
                 .await?;
             ::core::assert_eq!(prefixes, (Some((None, None, 23)), Some((None, "mixed")), 47));
 
-            let numbers = conn
-                .query()
-                .run_one::<(i64, f64, bool), _, _>(IntegrationDatabase::NUMERIC_CLASSES, ())
+            let numbers = IntegrationDatabase::NUMERIC_CLASSES.fetch_one::<(i64, f64, bool)>(&mut conn, ())
                 .await?;
             ::core::assert_eq!(numbers, (-7, 1.25, true));
 
-            let error = (conn
-                .query()
-                .run_one::<Vec<u8>, _, _>(IntegrationDatabase::MULTIPLE_TEXT_ROWS, ())
+            let error = (IntegrationDatabase::MULTIPLE_TEXT_ROWS.fetch_one::<Vec<u8>>(&mut conn, ())
                 .await)
                 .expect_err("text column decoded as a blob");
             assert!(matches!(
@@ -191,9 +168,7 @@ fn raw_values_keep_classes(runtime: Runtime) -> Result<(), plan::Error> {
                     actual: row::Kind::Text
                 }
             ));
-            let error = (conn
-                .query()
-                .run_one::<String, _, _>(IntegrationDatabase::INVALID_TEXT, ())
+            let error = (IntegrationDatabase::INVALID_TEXT.fetch_one::<String>(&mut conn, ())
                 .await)
                 .expect_err("invalid UTF-8 column decoded");
             assert!(matches!(

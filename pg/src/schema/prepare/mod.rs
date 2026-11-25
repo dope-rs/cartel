@@ -1,252 +1,249 @@
-use std::mem;
+use std::marker::PhantomData;
 
 pub(super) mod catalog;
 mod frames;
-use frames::{add, statement_lengths, write_query, write_slice, write_statement};
+use frames::{add, statement_lengths, write_statement};
 
 use crate::{
     protocol::encode,
-    schema::{self, desc},
+    schema::{
+        self, desc,
+        groups::{Entries, List, Queries},
+        result,
+    },
 };
 
-/// Exact, compile-time PostgreSQL preparation workload for one query set.
 #[derive(Clone, Copy)]
-pub struct Prepare<'a> {
-    pub(super) wire: &'a [u8],
-    pub(super) statements: u32,
-    pub(super) groups: &'a [&'a [schema::QueryMeta<'a>]],
-    pub(super) flags: u8,
+pub(crate) struct Reply {
+    pub(crate) param_oids: &'static [u32],
+    pub(crate) result: result::Kind,
 }
 
-const _: () = assert!(mem::size_of::<Prepare<'_>>() <= 5 * mem::size_of::<usize>());
+/// Exact, compile-time PostgreSQL preparation workload for one query set.
+pub struct Prepare<I> {
+    wire: &'static [u8],
+    replies: &'static [Reply],
+    flags: u8,
+    set: PhantomData<fn(I) -> I>,
+}
 
 const LTREE_PROBE_SQL: &str = "SELECT NULL::ltree";
 
-const fn count(groups: &[&[schema::QueryMeta<'_>]]) -> Result<u32, encode::Error> {
-    let mut total = 0u32;
-    let mut group_i = 0;
-    while group_i < groups.len() {
-        let len = groups[group_i].len();
-        if len > u32::MAX as usize {
-            return Err(encode::Error::StatementCount {
-                current: total,
-                additional: len,
-            });
+#[derive(Clone, Copy)]
+struct Statements {
+    groups: Entries<(usize, Queries)>,
+    items: Queries,
+    group: u32,
+    query: u32,
+}
+
+impl Statements {
+    const fn new<L: List>() -> Self {
+        Self {
+            groups: L::ENTRIES,
+            items: None,
+            group: 0,
+            query: 0,
         }
-        let group = len as u32;
-        let Some(next) = total.checked_add(group) else {
-            return Err(encode::Error::StatementCount {
-                current: total,
-                additional: len,
-            });
-        };
-        total = next;
-        group_i += 1;
     }
-    Ok(total)
-}
 
-const fn dynamic(groups: &[&[schema::QueryMeta<'_>]]) -> u8 {
-    let mut dynamic = 0u8;
-    let mut group_i = 0;
-    while group_i < groups.len() {
-        let group = groups[group_i];
-        let mut query_i = 0;
-        while query_i < group.len() {
-            dynamic |= group[query_i].dynamic_types;
-            query_i += 1;
+    const fn next(&mut self) -> Option<(encode::Position, schema::QueryMeta<'static>)> {
+        loop {
+            if let Some(entry) = self.items {
+                let position = encode::Position {
+                    group: self.group - 1,
+                    query: self.query,
+                };
+                self.query += 1;
+                self.items = entry.tail;
+                return Some((position, entry.head));
+            }
+            let Some(group) = self.groups else {
+                return None;
+            };
+            self.groups = group.tail;
+            self.group += 1;
+            self.query = 0;
+            self.items = group.head.1;
         }
-        group_i += 1;
     }
-    dynamic
 }
 
-const fn details(groups: &[&[schema::QueryMeta<'_>]]) -> Result<(u32, u8), encode::Error> {
-    if groups.len() > u32::MAX as usize {
-        return Err(encode::Error::GroupCount {
-            actual: groups.len(),
-        });
-    }
-    let mut stmts = match count(groups) {
-        Ok(stmts) => stmts,
-        Err(error) => return Err(error),
-    };
-    if let Err(error) = unique(groups) {
-        return Err(error);
-    }
-    let flags = dynamic(groups);
-    if flags & desc::DYNAMIC_LTREE != 0 {
-        let Some(total) = stmts.checked_add(1) else {
-            return Err(encode::Error::StatementCount {
-                current: stmts,
-                additional: 1,
-            });
-        };
-        stmts = total;
-    }
-    Ok((stmts, flags))
+struct Layout {
+    bytes: usize,
+    flags: u8,
 }
 
-const fn unique(groups: &[&[schema::QueryMeta<'_>]]) -> Result<(), encode::Error> {
-    let mut lg = 0;
-    while lg < groups.len() {
-        let mut lq = 0;
-        while lq < groups[lg].len() {
-            let name = groups[lg][lq].name;
-            let mut rg = lg;
-            let mut rq = lq + 1;
-            while rg < groups.len() {
-                while rq < groups[rg].len() {
-                    if crate::sql::raw::Parts::new(&[name]).matches(groups[rg][rq].name) {
-                        return Err(encode::Error::DuplicateStatement {
-                            first: encode::Position {
-                                group: lg as u32,
-                                query: lq as u32,
-                            },
-                            second: encode::Position {
-                                group: rg as u32,
-                                query: rq as u32,
-                            },
-                        });
-                    }
-                    rq += 1;
+impl Layout {
+    const fn new<L: List>() -> Result<Self, encode::Error> {
+        if L::COUNT > u32::MAX as usize {
+            return Err(encode::Error::GroupCount { actual: L::COUNT });
+        }
+        let mut total = 0u32;
+        let mut groups = L::ENTRIES;
+        while let Some(group) = groups {
+            let len = group.head.0;
+            if len > (u32::MAX - total) as usize {
+                return Err(encode::Error::StatementCount {
+                    current: total,
+                    additional: len,
+                });
+            }
+            total += len as u32;
+            groups = group.tail;
+        }
+        let mut flags = 0;
+        let mut declarations = Statements::new::<L>();
+        while let Some((first, query)) = declarations.next() {
+            let mut rest = declarations;
+            while let Some((second, other)) = rest.next() {
+                if crate::sql::eq(query.name, other.name) {
+                    return Err(encode::Error::DuplicateStatement { first, second });
                 }
-                rg += 1;
-                rq = 0;
             }
-            lq += 1;
+            flags |= query.dynamic_types;
         }
-        lg += 1;
+
+        let mut bytes = encode::SYNC.len();
+        if flags & desc::DYNAMIC_LTREE != 0 {
+            if total == u32::MAX {
+                return Err(encode::Error::StatementCount {
+                    current: total,
+                    additional: 1,
+                });
+            }
+            let probe = match statement_lengths(schema::LTREE_PROBE_NAME, LTREE_PROBE_SQL, &[]) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            bytes = match add(encode::Scope::Preparation, bytes, probe.wire) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+        }
+        let mut declarations = Statements::new::<L>();
+        while let Some((_, query)) = declarations.next() {
+            let lengths = match statement_lengths(query.name, query.sql, query.param_oids) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            bytes = match add(encode::Scope::Preparation, bytes, lengths.wire) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(Self { bytes, flags })
     }
-    Ok(())
 }
 
-impl<'a> Prepare<'a> {
-    pub const EMPTY: Self = Self {
-        wire: encode::SYNC,
-        statements: 0,
-        groups: &[],
-        flags: 0,
-    };
-
-    /// Computes the static wire bound; overflow fails compilation.
-    pub const fn fixed_len<I: schema::QuerySet>() -> usize {
-        const {
-            match Self::try_wire_len(I::QUERIES) {
-                Ok(length) => length,
-                Err(_) => panic!("prepare"),
-            }
-        }
+pub const fn try_size<L: List>() -> Result<usize, encode::Error> {
+    match Layout::new::<L>() {
+        Ok(layout) => Ok(layout.bytes),
+        Err(error) => Err(error),
     }
+}
 
-    /// Encodes one static query set; invalid metadata fails compilation.
-    pub const fn fixed<I: schema::QuerySet, const N: usize>() -> schema::Wire<'a, N> {
-        const {
-            match Self::try_build::<N>(I::QUERIES) {
-                Ok(wire) => wire,
-                Err(_) => panic!("prepare"),
-            }
-        }
-    }
+struct Wire<const B: usize, const N: usize> {
+    bytes: [u8; B],
+    replies: [Reply; N],
+    flags: u8,
+}
 
-    pub const fn try_wire_len(groups: &[&[schema::QueryMeta<'_>]]) -> Result<usize, encode::Error> {
-        let mut total = encode::SYNC.len();
-        if dynamic(groups) & desc::DYNAMIC_LTREE != 0 {
-            let lengths = match statement_lengths(schema::LTREE_PROBE_NAME, LTREE_PROBE_SQL, &[]) {
-                Ok(lengths) => lengths,
-                Err(error) => return Err(error),
-            };
-            total = match add(encode::Scope::Preparation, total, lengths.wire) {
-                Ok(total) => total,
-                Err(error) => return Err(error),
-            };
-        }
-        let mut group_i = 0;
-        while group_i < groups.len() {
-            let group = groups[group_i];
-            let mut query_i = 0;
-            while query_i < group.len() {
-                let query = &group[query_i];
-                let lengths = match statement_lengths(query.name, query.sql, query.param_oids) {
-                    Ok(lengths) => lengths,
-                    Err(error) => return Err(error),
-                };
-                total = match add(encode::Scope::Preparation, total, lengths.wire) {
-                    Ok(total) => total,
-                    Err(error) => return Err(error),
-                };
-                query_i += 1;
-            }
-            group_i += 1;
-        }
-        Ok(total)
-    }
-
-    pub const fn try_build<const N: usize>(
-        groups: &'a [&'a [schema::QueryMeta<'a>]],
-    ) -> Result<schema::Wire<'a, N>, encode::Error> {
-        let (stmts, flags) = match details(groups) {
-            Ok(details) => details,
+impl<const B: usize, const N: usize> Wire<B, N> {
+    const fn build<I: schema::QuerySet>() -> Result<Self, encode::Error> {
+        let layout = match Prepare::<I>::LAYOUT {
+            Ok(value) => value,
             Err(error) => return Err(error),
         };
-        let expected = match Self::try_wire_len(groups) {
-            Ok(expected) => expected,
-            Err(error) => return Err(error),
-        };
-        if N != expected {
+        if B != layout.bytes {
             return Err(encode::Error::PreparationSize {
-                expected,
+                expected: layout.bytes,
+                actual: B,
+            });
+        }
+        if N != I::Groups::QUERIES {
+            return Err(encode::Error::PreparationSize {
+                expected: I::Groups::QUERIES,
                 actual: N,
             });
         }
-        let mut out = [0u8; N];
-        let mut at = 0;
-        if flags & desc::DYNAMIC_LTREE != 0 {
+        let mut wire = Self {
+            bytes: [0; B],
+            replies: [Reply {
+                param_oids: &[],
+                result: result::Kind::Command,
+            }; N],
+            flags: layout.flags,
+        };
+        let mut tail = wire.bytes.as_mut_slice();
+        if layout.flags & desc::DYNAMIC_LTREE != 0 {
             let lengths = match statement_lengths(schema::LTREE_PROBE_NAME, LTREE_PROBE_SQL, &[]) {
-                Ok(lengths) => lengths,
+                Ok(value) => value,
                 Err(error) => return Err(error),
             };
             write_statement(
-                &mut out,
-                &mut at,
+                &mut tail,
                 schema::LTREE_PROBE_NAME,
                 LTREE_PROBE_SQL,
                 &[],
                 lengths,
             );
         }
-        let mut group_i = 0;
-        while group_i < groups.len() {
-            let group = groups[group_i];
-            let mut query_i = 0;
-            while query_i < group.len() {
-                let query = &group[query_i];
-                let lengths = match statement_lengths(query.name, query.sql, query.param_oids) {
-                    Ok(lengths) => lengths,
-                    Err(error) => return Err(error),
-                };
-                write_query(&mut out, &mut at, query, lengths);
-                query_i += 1;
-            }
-            group_i += 1;
+        let mut declarations = Statements::new::<I::Groups>();
+        let mut at = 0;
+        while let Some((_, query)) = declarations.next() {
+            let lengths = match statement_lengths(query.name, query.sql, query.param_oids) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            write_statement(&mut tail, query.name, query.sql, query.param_oids, lengths);
+            wire.replies[at] = Reply {
+                param_oids: query.param_oids,
+                result: query.result,
+            };
+            at += 1;
         }
-        write_slice(&mut out, &mut at, encode::SYNC);
-        Ok(schema::Wire::new(out, stmts, groups, flags))
+        encode::put(&mut tail, encode::SYNC);
+        Ok(wire)
+    }
+}
+
+impl<I: schema::QuerySet> Prepare<I> {
+    const LAYOUT: Result<Layout, encode::Error> = Layout::new::<I::Groups>();
+    pub const QUERIES: usize = I::Groups::QUERIES;
+
+    /// Computes the static wire bound; overflow fails compilation.
+    pub const fn size() -> usize {
+        const {
+            match Self::LAYOUT {
+                Ok(layout) => layout,
+                Err(_) => panic!("prepare"),
+            }
+        }
+        .bytes
     }
 
-    pub const fn wire(self) -> &'a [u8] {
+    /// Encodes one static query set; invalid metadata fails compilation.
+    pub const fn fixed<const B: usize, const N: usize>() -> Self {
+        let wire = &const {
+            match Wire::<B, N>::build::<I>() {
+                Ok(wire) => wire,
+                Err(_) => panic!("prepare"),
+            }
+        };
+        Self {
+            wire: &wire.bytes,
+            replies: &wire.replies,
+            flags: wire.flags,
+            set: PhantomData,
+        }
+    }
+
+    pub const fn wire(&self) -> &'static [u8] {
         self.wire
     }
 
-    pub const fn statements(self) -> u32 {
-        self.statements
-    }
-
-    pub const fn wire_bytes(self) -> usize {
-        self.wire.len()
-    }
-
-    pub(crate) const fn flags(self) -> u8 {
-        self.flags
+    pub const fn statements(&self) -> u32 {
+        self.replies.len() as u32 + (self.flags & desc::DYNAMIC_LTREE != 0) as u32
     }
 }

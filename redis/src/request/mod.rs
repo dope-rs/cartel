@@ -6,6 +6,7 @@ use std::num;
 
 use dope::net::link::egress::load;
 use o3::buffer::write::consume;
+pub use o3::buffer::segments::Chunks;
 
 /// Exact request representation or pool limit that rejected one frame.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -24,7 +25,7 @@ pub enum Error {
 
 /// A RESP bulk-string payload with an exact logical length.
 ///
-/// `visit` must yield exactly `len` bytes in wire order.
+/// `chunks` must yield exactly `len` bytes in wire order.
 pub trait Bulk {
     /// Returns the payload length without traversing its chunks.
     fn len(&self) -> usize;
@@ -33,8 +34,8 @@ pub trait Bulk {
         self.len() == 0
     }
 
-    /// Visits the payload without joining its borrowed chunks.
-    fn visit(&self, visit: impl FnMut(&[u8]));
+    /// Iterates the payload without joining its borrowed chunks.
+    fn chunks(&self) -> Chunks<'_, impl Iterator<Item = &[u8]>>;
 }
 
 impl<T> Bulk for T
@@ -45,8 +46,8 @@ where
         self.as_ref().len()
     }
 
-    fn visit(&self, mut visit: impl FnMut(&[u8])) {
-        visit(self.as_ref());
+    fn chunks(&self) -> Chunks<'_, impl Iterator<Item = &[u8]>> {
+        Chunks::<std::iter::Empty<_>>::One(Some(self.as_ref()))
     }
 }
 

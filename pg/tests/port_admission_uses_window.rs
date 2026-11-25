@@ -6,7 +6,7 @@ use std::{
 };
 
 use cartel_pg::{api, port, port::config, reply};
-use common::{port::*, postgres::startup::Stream as _, topology};
+use common::{port::*, postgres::startup::Stream as _, topology, wire::checked::{Bind, CountedBind}};
 use dope::manifold::timing::Throughput;
 use dope_fiber::{
     BlockOn as _,
@@ -80,9 +80,9 @@ fn admission_uses_window() {
     let config = config::Config::with_window(capacity, Positive::from_millis::<5>());
     let config = config.expect("valid pg configuration");
     {
-        let plan = port::Port::<Queries>::plan(Queries::try_config().expect("database config"), config);
+        let plan = port::Port::<Bind>::plan(Queries::try_config().expect("database config"), config);
         topology::run(plan, addr, (1, 1_024), Throughput, |mut runtime| {
-            let client: api::Client<api::Context<'_, '_, '_, '_, '_, '_, '_, _, _>> = runtime.root_client();
+            let client: api::Client<api::Context<'_, '_, '_, _, _>> = runtime.root_client();
 
             let mut held = Some(client.command("SELECT 1"));
             let mut waiting = pin!(client.acquire());
@@ -95,6 +95,10 @@ fn admission_uses_window() {
             }
             poll
             })).expect("frame drive").ok().expect("released frame wakes acquisition");
+            let calls = std::cell::Cell::new(0);
+            let mut collection = pin!(Task::new(client.collect::<CountedBind>((&calls, &calls))));
+            assert!(runtime.block_on(fibers::TEST.poll_once(collection.as_mut()))
+                .expect("exhausted frame").is_none());
             fibers::TEST.try_pause(&mut runtime, Duration::from_millis(10)).expect("original deadline fires");
             let mut query = pin!(Task::new(acquired.command("SELECT 1")));
             assert!(
@@ -105,6 +109,12 @@ fn admission_uses_window() {
             ),
             "request admission must time out"
             );
+            assert!(matches!(
+                runtime.block_on(collection.as_mut()),
+                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
+                    if timeout.phase() == cartel_pg::RequestPhase::Admission
+            ));
+            assert_eq!(calls.get(), 0);
             let acquired = runtime.block_on(client.acquire())
             .expect("frame drive").ok().expect("request frame");
             fibers::TEST.try_pause(&mut runtime, Duration::from_millis(10))

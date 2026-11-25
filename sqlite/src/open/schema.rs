@@ -27,12 +27,10 @@ impl<'t> Schema<'t> {
 
     /// Executes one columnless statement with borrowed parameters.
     pub fn execute<P: api::Bind>(self, sql: &str, params: P) -> Result<Self, crate::Error> {
+        let _scope = self.guard.work().heap.enter();
         let mut stmt = self.statement(sql, P::COUNT, 0)?;
-        let mut bound = stmt::Bound::new(&mut stmt, params, self.config, P::COUNT)?;
-        match self
-            .guard
-            .charge(bound.prepared().step(&stmt::access::Plain, exec::Tx::NONE))?
-        {
+        let mut bound = stmt::Bound::new(&mut stmt.prepared, params, self.config, P::COUNT)?;
+        match self.step(bound.prepared())? {
             sys::Step::Done => {}
             sys::Step::Row => {
                 return Err(crate::Error::UnexpectedRows {
@@ -68,15 +66,13 @@ impl<'t> Schema<'t> {
         sql: &str,
         own: impl for<'r> FnOnce(R::Borrowed<'r>) -> Result<T, crate::Error>,
     ) -> Result<Option<T>, crate::Error> {
+        let _scope = self.guard.work().heap.enter();
         let mut stmt = self.statement(sql, 0, R::N_COLS)?;
-        let value = match self
-            .guard
-            .charge(stmt.step(&stmt::access::Plain, exec::Tx::NONE))?
-        {
+        let value = match self.step(&mut stmt.prepared)? {
             sys::Step::Done => None,
             sys::Step::Row => {
                 let mut row = row::raw::Reader::new(
-                    &mut stmt,
+                    &mut stmt.prepared,
                     self.config.row_bytes().cast_unsigned(),
                     mem::size_of::<R::Borrowed<'_>>(),
                 )?;
@@ -87,12 +83,17 @@ impl<'t> Schema<'t> {
         Ok(value)
     }
 
+    fn step(&self, stmt: &mut stmt::Prepared<'_>) -> Result<sys::Step, crate::Error> {
+        let result = stmt.step(&stmt::access::Plain, exec::Tx::NONE, self.guard.work());
+        self.guard.charge().native(result)
+    }
+
     fn statement(
         &self,
         sql: &str,
         parameters: usize,
         columns: usize,
-    ) -> Result<stmt::Prepared<'t>, crate::Error> {
+    ) -> Result<stmt::Temporary<'t>, crate::Error> {
         let available = self.config.params();
         if parameters > available {
             return Err(crate::Error::ParameterItems {
@@ -100,13 +101,16 @@ impl<'t> Schema<'t> {
                 available,
             });
         }
-        self.guard.charge(stmt::Prepared::new::<0>(
+        let prepared = stmt::Prepared::new::<0>(
             self.db,
             self.guard.work(),
             sql,
             parameters,
             columns,
-        ))
+        );
+        let work = self.guard.charge();
+        let prepared = prepared.map_err(|error| error.charged(work).finish())?;
+        work.output(prepared).map_err(sys::Failure::finish)
     }
 }
 

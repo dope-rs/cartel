@@ -1,6 +1,5 @@
 use crate::{config, retry};
 use dope_core::driver::schedule::clock::timer;
-use retry::lease;
 use std::{cell, marker, mem};
 
 /// Retains the exact settings that selected this owner's timer resources.
@@ -56,14 +55,7 @@ impl<'slot, 'd> Loan<'slot, 'd> {
         &self.source.config
     }
 
-    pub(crate) fn open(&mut self) -> lease::Lease<'_, 'd, lease::Open> {
-        lease::Lease::new(self.reborrow())
-    }
-
-    pub(crate) fn call(self) -> lease::Lease<'slot, 'd, lease::Call> {
-        lease::Lease::new(self)
-    }
-
+    #[inline(always)]
     pub(crate) fn finish(&mut self) {
         self.slot_mut().finish();
     }

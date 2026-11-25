@@ -6,10 +6,8 @@ use cartel_redis::value::source::{
 use std::{num::NonZero, time::Duration};
 
 use cartel_redis::{
-    client::{
-        nonempty::Slice,
-        ops::commands::{geo::Unit, strings::Operation},
-    },
+    api::{BitOperation as Operation, GeoUnit as Unit},
+    client::nonempty::Slice,
     value::{list::bulks, reply},
 };
 use common::{
@@ -58,51 +56,51 @@ fn preserves_wire_and_geo() {
                 assert!(matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))));
                 let values = [b"a".as_slice(), b"b".as_slice()];
                 let pair = Slice::from_pair(&values);
-                assert!(matches!(runtime.block_on(redis.basic().set_millis(
+                assert!(matches!(runtime.block_on(redis.set_millis(
                     b"key", b"val", NonZero::new(1250).expect("positive TTL")
                 )), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.basic().set_absent(b"key", b"val")), Ok(Ok(true))));
-                assert!(matches!(runtime.block_on(redis.basic().set_absent(b"key", b"val")), Ok(Ok(false))));
-                assert!(matches!(runtime.block_on(redis.basic().expire(
+                assert!(matches!(runtime.block_on(redis.set_absent(b"key", b"val")), Ok(Ok(true))));
+                assert!(matches!(runtime.block_on(redis.set_absent(b"key", b"val")), Ok(Ok(false))));
+                assert!(matches!(runtime.block_on(redis.expire(
                     b"key", NonZero::new(60).expect("positive TTL")
                 )), Ok(Ok(true))));
-                assert!(matches!(runtime.block_on(redis.basic().incr_float(b"key", 1.25)), Ok(Ok(value)) if value == 2.5));
-                assert!(matches!(runtime.block_on(redis.sorted_sets().scored_range(b"board", 0, -1)),
+                assert!(matches!(runtime.block_on(redis.incr_float(b"key", 1.25)), Ok(Ok(value)) if value == 2.5));
+                assert!(matches!(runtime.block_on(redis.zrange_scored(b"board", 0, -1)),
                     Ok(Ok(values)) if values.iter().eq([(b"a".as_slice(), 2.5)])));
-                assert!(matches!(runtime.block_on(redis.sorted_sets().score_range(b"board", f64::NEG_INFINITY, f64::INFINITY)),
+                assert!(matches!(runtime.block_on(redis.zrange_by_score(b"board", f64::NEG_INFINITY, f64::INFINITY)),
                     Ok(Ok(found)) if found.iter().eq(values)));
-                assert!(matches!(runtime.block_on(redis.lists().push_front(b"list", pair)), Ok(Ok(2))));
-                assert!(matches!(runtime.block_on(redis.lists().push_back(b"list", pair)), Ok(Ok(4))));
-                assert!(matches!(runtime.block_on(redis.lists().pop_front(b"list")),
+                assert!(matches!(runtime.block_on(redis.lpush(b"list", pair)), Ok(Ok(2))));
+                assert!(matches!(runtime.block_on(redis.rpush(b"list", pair)), Ok(Ok(4))));
+                assert!(matches!(runtime.block_on(redis.lpop(b"list")),
                     Ok(Ok(Some(value))) if value.as_slice() == b"b"));
-                assert!(matches!(runtime.block_on(redis.lists().pop_back(b"list")), Ok(Ok(None))));
-                assert!(matches!(runtime.block_on(redis.lists().range(b"list", 0, -1)),
+                assert!(matches!(runtime.block_on(redis.rpop(b"list")), Ok(Ok(None))));
+                assert!(matches!(runtime.block_on(redis.lrange(b"list", 0, -1)),
                     Ok(Ok(found)) if found.iter().eq(values)));
-                assert!(matches!(runtime.block_on(redis.lists().len(b"list")), Ok(Ok(2))));
-                assert!(matches!(runtime.block_on(redis.bits().count(b"bits")), Ok(Ok(7))));
-                assert!(matches!(runtime.block_on(redis.bits().count_range(b"bits", 0, -1)), Ok(Ok(7))));
-                assert!(matches!(runtime.block_on(redis.bits().set(b"bits", 9, true)), Ok(Ok(false))));
-                assert!(matches!(runtime.block_on(redis.bits().get(b"bits", 9)), Ok(Ok(true))));
-                assert!(matches!(runtime.block_on(redis.bits().position(b"bits", false)), Ok(Ok(-1))));
+                assert!(matches!(runtime.block_on(redis.llen(b"list")), Ok(Ok(2))));
+                assert!(matches!(runtime.block_on(redis.bit_count(b"bits")), Ok(Ok(7))));
+                assert!(matches!(runtime.block_on(redis.bit_count_range(b"bits", 0, -1)), Ok(Ok(7))));
+                assert!(matches!(runtime.block_on(redis.bit_set(b"bits", 9, true)), Ok(Ok(false))));
+                assert!(matches!(runtime.block_on(redis.bit_get(b"bits", 9)), Ok(Ok(true))));
+                assert!(matches!(runtime.block_on(redis.bit_position(b"bits", false)), Ok(Ok(-1))));
                 for op in [Operation::And, Operation::Or, Operation::Xor] {
-                    assert!(matches!(runtime.block_on(redis.bits().combine(op, b"out", pair)), Ok(Ok(2))));
+                    assert!(matches!(runtime.block_on(redis.bit_combine(op, b"out", pair)), Ok(Ok(2))));
                 }
-                assert!(matches!(runtime.block_on(redis.bits().not(b"out", b"a")), Ok(Ok(1))));
-                assert!(matches!(runtime.block_on(redis.hyperloglog().add(b"hll", &values)), Ok(Ok(true))));
-                assert!(matches!(runtime.block_on(redis.hyperloglog().add(b"hll", &[])), Ok(Ok(false))));
-                assert!(matches!(runtime.block_on(redis.hyperloglog().count(pair)), Ok(Ok(2))));
-                assert!(matches!(runtime.block_on(redis.hyperloglog().merge(b"out", &values)), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.hyperloglog().merge(b"out", &[])), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.geo().add(b"map", 1.25, -2.5, b"a")), Ok(Ok(1))));
-                assert!(matches!(runtime.block_on(redis.geo().distance(b"map", b"a", b"b", None)), Ok(Ok(None))));
+                assert!(matches!(runtime.block_on(redis.bit_not(b"out", b"a")), Ok(Ok(1))));
+                assert!(matches!(runtime.block_on(redis.pf_add(b"hll", &values)), Ok(Ok(true))));
+                assert!(matches!(runtime.block_on(redis.pf_add(b"hll", &[])), Ok(Ok(false))));
+                assert!(matches!(runtime.block_on(redis.pf_count(pair)), Ok(Ok(2))));
+                assert!(matches!(runtime.block_on(redis.pf_merge(b"out", &values)), Ok(Ok(()))));
+                assert!(matches!(runtime.block_on(redis.pf_merge(b"out", &[])), Ok(Ok(()))));
+                assert!(matches!(runtime.block_on(redis.geo_add(b"map", 1.25, -2.5, b"a")), Ok(Ok(1))));
+                assert!(matches!(runtime.block_on(redis.geo_distance(b"map", b"a", b"b", None)), Ok(Ok(None))));
                 for unit in [Unit::Meters, Unit::Kilometers, Unit::Miles, Unit::Feet] {
-                    assert!(matches!(runtime.block_on(redis.geo().distance(b"map", b"a", b"b", Some(unit))),
+                    assert!(matches!(runtime.block_on(redis.geo_distance(b"map", b"a", b"b", Some(unit))),
                         Ok(Ok(Some(value))) if value == 4.25));
                 }
-                let coords = runtime.block_on(redis.geo().positions(b"map", &values))
+                let coords = runtime.block_on(redis.geo_positions(b"map", &values))
                     .expect("coordinate operation").ok().expect("coordinate reply");
-                assert!(matches!(runtime.block_on(redis.server().ping()), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.geo().search(b"map", 1.25, -2.5, 3.5, Unit::Kilometers)),
+                assert!(matches!(runtime.block_on(redis.ping()), Ok(Ok(()))));
+                assert!(matches!(runtime.block_on(redis.geo_search(b"map", 1.25, -2.5, 3.5, Unit::Kilometers)),
                     Ok(Ok(found)) if found.iter().eq(values)));
                 let usage = Tracker::begin();
                 assert_eq!(coords.len(), 2);
@@ -114,18 +112,18 @@ fn preserves_wire_and_geo() {
                 assert!(iter.next().is_none());
                 assert_eq!(usage.finish(), Activity::default());
                 drop(coords);
-                assert!(matches!(runtime.block_on(redis.geo().positions(b"map", &values[..1])),
+                assert!(matches!(runtime.block_on(redis.geo_positions(b"map", &values[..1])),
                     Ok(Err(reply::Failure::Decode(reply::Decode::ArrayLength {
                         expected: 2, actual: 1,
                     })))));
-                assert!(matches!(runtime.block_on(redis.geo().positions(b"map", &values[..1])),
+                assert!(matches!(runtime.block_on(redis.geo_positions(b"map", &values[..1])),
                     Ok(Err(reply::Failure::Decode(reply::Decode::Expected {
                         expected: reply::Expectation::ArrayOrNil,
                         actual: reply::Actual::Status(value),
                     }))) if value.as_slice() == b"bad"));
-                let error = runtime.block_on(redis.geo().positions(b"map", &values))
+                let error = runtime.block_on(redis.geo_positions(b"map", &values))
                     .expect("invalid coordinate operation").err().expect("late malformed latitude");
-                assert!(matches!(runtime.block_on(redis.geo().positions(b"map", &[])),
+                assert!(matches!(runtime.block_on(redis.geo_positions(b"map", &[])),
                     Ok(Ok(found)) if found.is_empty() && found.len() == 0 && found.iter().next().is_none()));
                 assert!(matches!(error,
                     reply::Failure::Number(reply::Number::Float {
@@ -135,17 +133,17 @@ fn preserves_wire_and_geo() {
                             ..
                         },
                     }) if value.as_slice() == b"x.y"));
-                assert!(matches!(runtime.block_on(redis.keyspace().kind(b"key")),
+                assert!(matches!(runtime.block_on(redis.kind(b"key")),
                     Ok(Ok(value)) if value.as_slice() == b"string"));
-                assert!(matches!(runtime.block_on(redis.keyspace().kind(b"key")),
+                assert!(matches!(runtime.block_on(redis.kind(b"key")),
                     Ok(Err(reply::Failure::Decode(reply::Decode::Expected {
                         expected: reply::Expectation::TypeName,
                         actual: reply::Actual::Ok,
                     })))));
-                assert!(matches!(runtime.block_on(redis.keyspace().scan(
+                assert!(matches!(runtime.block_on(redis.scan(
                     17, Some(b"a*"), NonZero::new(100)
                 )), Ok(Ok(_))));
-                let scan = runtime.block_on(redis.sorted_sets().scan(
+                let scan = runtime.block_on(redis.zscan(
                     b"board", 17, NonZero::new(100)
                 )).expect("ZSCAN operation").ok().expect("ZSCAN reply");
                 assert_eq!(scan.cursor(), 23);
@@ -153,50 +151,50 @@ fn preserves_wire_and_geo() {
                     b"a".as_slice(), b"2.5", b"b", b"-1"
                 ]));
                 drop(scan);
-                assert!(matches!(runtime.block_on(redis.server().ping()), Ok(Ok(()))));
-                let error = runtime.block_on(redis.server().ping())
+                assert!(matches!(runtime.block_on(redis.ping()), Ok(Ok(()))));
+                let error = runtime.block_on(redis.ping())
                     .expect("nested error operation").expect_err("nested server error");
-                assert!(matches!(runtime.block_on(redis.server().ping()), Ok(Ok(()))));
+                assert!(matches!(runtime.block_on(redis.ping()), Ok(Ok(()))));
                 assert!(matches!(error, reply::Failure::Server(value)
                     if value.as_slice() == b"ERR first"));
                 let fields = [b"\0".as_slice(), b"".as_slice()];
-                assert!(matches!(runtime.block_on(redis.streams().add(
+                assert!(matches!(runtime.block_on(redis.xadd(
                     b"key", b"*", Slice::from_pair(&fields)
                 )), Ok(Ok(value)) if value.as_slice() == b"1-0"));
                 let field = b"field".as_slice();
-                assert!(matches!(runtime.block_on(redis.streams().add(
+                assert!(matches!(runtime.block_on(redis.xadd(
                     b"key", b"*", Slice::from_ref(&field)
                 )), Ok(Err(reply::Failure::Server(value)))
                     if value.as_slice() == b"ERR wrong number of arguments for 'xadd' command"));
-                assert!(matches!(runtime.block_on(redis.streams().range::<()>(
+                assert!(matches!(runtime.block_on(redis.xrange::<()>(
                     b"key", b"(1-0", b"+", None
                 )), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.streams().rev_range::<()>(
+                assert!(matches!(runtime.block_on(redis.xrevrange::<()>(
                     b"key", b"+", b"-", Some(NonZero::<u64>::MIN)
                 )), Ok(Ok(()))));
                 let ids = [String::from("1-0"), String::from("2-0")];
-                assert!(matches!(runtime.block_on(redis.streams().remove(
+                assert!(matches!(runtime.block_on(redis.xdel(
                     b"key", Slice::from_pair(&ids)
                 )), Ok(Ok(2))));
-                assert!(matches!(runtime.block_on(redis.streams().len(b"key")), Ok(Ok(0))));
-                assert!(matches!(runtime.block_on(redis.streams().create_group(
+                assert!(matches!(runtime.block_on(redis.xlen(b"key")), Ok(Ok(0))));
+                assert!(matches!(runtime.block_on(redis.xgroup_create(
                     b"key", b"group", b"0-0"
                 )), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.streams().set_group_id(
+                assert!(matches!(runtime.block_on(redis.xgroup_set_id(
                     b"key", b"group", b"2-0"
                 )), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.streams().read_group::<()>(
+                assert!(matches!(runtime.block_on(redis.xread_group::<()>(
                     b"key", b"group", b"worker", NonZero::<u64>::MIN
                 )), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.streams().pending::<()>(
+                assert!(matches!(runtime.block_on(redis.xpending::<()>(
                     b"key", b"group"
                 )), Ok(Ok(()))));
-                assert!(matches!(runtime.block_on(redis.sorted_sets().add_existing(
+                assert!(matches!(runtime.block_on(redis.zadd_existing(
                     b"board", 0.0, b"missing"
                 )), Ok(Ok(0))));
-                assert!(matches!(runtime.block_on(redis.keyspace().dump(b"key")),
+                assert!(matches!(runtime.block_on(redis.dump(b"key")),
                     Ok(Ok(Some(value))) if value.as_slice() == b"\0\xff"));
-                let user = runtime.block_on(redis.server().get_user::<decode::Reply>(b"user"))
+                let user = runtime.block_on(redis.acl_get_user::<decode::Reply>(b"user"))
                     .expect("ACL operation").ok().expect("ACL reply");
                 let mut reader = user.reader();
                 assert!(matches!(reader.next_event(), Some(cartel_redis::value::Event::Nil)));
@@ -209,10 +207,10 @@ fn preserves_wire_and_geo() {
                 assert!(empty.is_empty());
                 drop(empty);
                 let rules = [b"on".as_slice(), b">s\0".as_slice()];
-                assert!(matches!(runtime.block_on(redis.server().set_user(b"user", &rules)),
+                assert!(matches!(runtime.block_on(redis.acl_set_user(b"user", &rules)),
                     Ok(Err(reply::Failure::Server(value)))
                         if value.as_slice() == b"ERR invalid ACL rule"));
-                assert!(matches!(runtime.block_on(redis.server().del_user(b"user")),
+                assert!(matches!(runtime.block_on(redis.acl_del_user(b"user")),
                     Ok(Ok(0))));
             },
         );

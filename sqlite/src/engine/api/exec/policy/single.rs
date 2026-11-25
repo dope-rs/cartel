@@ -1,65 +1,68 @@
-use crate::api::exec;
-use crate::row::modes::{self, Kind as _};
-use crate::{config, row, runtime};
-use exec::{Create, Policy};
-use std::{convert, ops, result};
+use crate::{api, catalogs, row};
+use api::{exec, stmt::access::Access};
+use exec::rows;
+use row::modes::{self, Kind as _};
+use std::{convert, ops};
 
-pub(crate) struct Single<'query, R: row::raw::Decode, M> {
-    init: <R::Retention as modes::Kind>::Init<'query>,
-    finish: M,
+#[repr(transparent)]
+pub(crate) struct Single<I, const REQUIRED: bool>(pub(crate) I);
+
+pub(crate) trait Cardinality<T> {
+    type Output;
+
+    fn finish(value: Option<T>) -> Result<Self::Output, crate::Error>;
 }
 
-pub(crate) struct Take<'query, R: row::raw::Decode, M> {
-    state: <R::Retention as modes::Kind>::State<'query, ()>,
-    value: Option<R::Borrowed<'query>>,
-    finish: M,
-}
+impl<I, T> Cardinality<T> for Single<I, true> {
+    type Output = T;
 
-impl<'query, R: row::raw::Decode, M> Single<'query, R, M> {
-    pub(crate) fn new(arena: &'query mut runtime::raw::Span, finish: M) -> Self {
-        Self {
-            init: R::Retention::init(modes::Input::new(arena)),
-            finish,
-        }
+    fn finish(value: Option<T>) -> Result<T, crate::Error> {
+        value.ok_or(crate::Error::QueryReturnedNoRows)
     }
 }
 
-impl<'query, R, M> Create<R> for Single<'query, R, M>
-where
-    R: row::raw::Decode + 'query,
-    Take<'query, R, M>: Policy<R>,
-{
-    type Policy = Take<'query, R, M>;
+impl<I, T> Cardinality<T> for Single<I, false> {
+    type Output = Option<T>;
 
-    fn create(self, _config: &config::Config) -> result::Result<Self::Policy, crate::Error> {
-        let state = R::Retention::start(self.init, 1)?;
-        Ok(Take {
-            state,
-            value: None,
-            finish: self.finish,
-        })
+    fn finish(value: Option<T>) -> Result<Self::Output, crate::Error> {
+        Ok(value)
     }
 }
 
-impl<'query, R, M, O> Policy<R> for Take<'query, R, M>
+impl<'query, R, Q, const REQUIRED: bool> exec::Mode<'query>
+    for exec::Rows<R, Q, Single<<R::Retention as modes::Kind>::Init<'query>, REQUIRED>>
 where
     R: row::raw::Decode + 'query,
-    M: FnOnce(Option<R::Borrowed<'query>>) -> result::Result<O, crate::Error>,
+    Q: catalogs::TypedQuery,
+    Single<<R::Retention as modes::Kind>::Init<'query>, REQUIRED>: Cardinality<R::Borrowed<'query>>,
 {
-    type Output = O;
+    type State = rows::Scan<(
+        <R::Retention as modes::Kind>::State<'query, ()>,
+        Option<R::Borrowed<'query>>,
+    )>;
+    type Output = <Single<<R::Retention as modes::Kind>::Init<'query>, REQUIRED>
+        as Cardinality<R::Borrowed<'query>>>::Output;
     type Break = convert::Infallible;
 
-    fn row<'row>(
-        &mut self,
-        value: R::Borrowed<'row>,
-    ) -> result::Result<ops::ControlFlow<Self::Break>, crate::Error> {
-        if self.value.is_none() {
-            self.value = Some(R::retain(value, &mut self.state)?);
+    fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error> {
+        let Single(init) = self.0;
+        let (remaining, bytes) = rows::limits(config);
+        Ok(((R::Retention::start(init, 1)?, None), remaining, bytes))
+    }
+
+    fn row<P, A: Access>(
+        active: &mut exec::Active<'_, '_, '_, P, A>,
+        ((retention, first), remaining, bytes): &mut Self::State,
+    ) -> Result<ops::ControlFlow<Self::Break>, crate::Error> {
+        let mut reader = rows::reader::<R, _, _>(active, remaining, *bytes)?;
+        let value = R::borrow(&mut reader)?;
+        if first.is_none() {
+            *first = Some(R::retain(value, retention)?);
         }
         Ok(ops::ControlFlow::Continue(()))
     }
 
-    fn done(self) -> result::Result<Self::Output, crate::Error> {
-        (self.finish)(self.value)
+    fn done(((_retention, first), _, _): Self::State) -> Result<Self::Output, crate::Error> {
+        Single::<<R::Retention as modes::Kind>::Init<'query>, REQUIRED>::finish(first)
     }
 }

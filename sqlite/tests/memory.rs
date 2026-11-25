@@ -1,11 +1,9 @@
 use cartel_sqlite::{Action, Error, Lookaside, OpenOptions, database, open, runtime};
 use common::{
-    assert_reclaimed, assert_retirement,
     catalog::{self, Commands},
     engine::memory::settings,
     plan,
 };
-use dope_core::driver::life::recovery::Policy;
 use dope_runtime::topology;
 use std::path;
 
@@ -79,7 +77,7 @@ fn native_profile() -> Result<(), plan::Error> {
     }
     let runtime = result.map_err(plan::Error::Runtime)?;
     assert_eq!(pages[0], u64::MAX);
-    let mut memory = catalog::try_memory()?;
+    let mut memory = catalog::MEMORY;
     for (bytes, expected) in [
         ((64 << 10) - 64, runtime::Error::SqliteBytes),
         ((64 << 10) + 1, runtime::Error::SqliteBytes),
@@ -90,7 +88,7 @@ fn native_profile() -> Result<(), plan::Error> {
             OpenOptions::new()
                 .open_memory(runtime)
                 .map_err(plan::Error::Client)?
-                .plan::<Commands>(catalog::try_limits()?, memory),
+                .plan::<Commands>(catalog::LIMITS, memory),
             Err(database::Error::Runtime(actual)) if actual == expected
         ));
     }
@@ -99,7 +97,7 @@ fn native_profile() -> Result<(), plan::Error> {
         OpenOptions::new()
             .open_memory(runtime)
             .map_err(plan::Error::Client)?
-            .plan::<Commands>(catalog::try_limits()?, memory)
+            .plan::<Commands>(catalog::LIMITS, memory)
             .is_ok()
     );
     memory.sqlite_bytes += 64;
@@ -107,7 +105,7 @@ fn native_profile() -> Result<(), plan::Error> {
         OpenOptions::new()
             .open_memory(runtime)
             .map_err(plan::Error::Client)?
-            .plan::<Commands>(catalog::try_limits()?, memory),
+            .plan::<Commands>(catalog::LIMITS, memory),
         Err(database::Error::Runtime(runtime::Error::SqliteMemory { actual }))
             if actual == i32::MAX as usize + 1
     ));
@@ -115,10 +113,7 @@ fn native_profile() -> Result<(), plan::Error> {
     assert!(!path.exists());
     let target = catalog::readonly(runtime, path)?;
     let result =
-        plan::Plan::<Commands>::try_new(target, catalog::try_limits()?, catalog::try_memory()?)?
-            .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                result.expect("SQLite scope")
-            });
+        plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install();
     assert!(matches!(result,
         Err(plan::Failure::Install(
             topology::InstallError::Install(open::Error::Step(Error::Sqlite {

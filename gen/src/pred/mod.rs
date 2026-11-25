@@ -267,7 +267,7 @@ fn build_into(
                     "predicate methods do not take generic arguments",
                 ));
             }
-            let name = syntax.method.to_string();
+            let name = &syntax.method;
             let mut args = syntax.args.iter();
             let Some(arg) = args.next() else {
                 return Err(syn::Error::new(
@@ -291,9 +291,8 @@ fn build_into(
                     ),
                 ));
             };
-            dialect.reject_op(&name, syntax.method.span())?;
-            let (method, value) = match kind {
-                Method::In | Method::NotIn => {
+            let (method, value) = match (kind, dialect.kind) {
+                (Method::In | Method::NotIn, backend::Kind::Pg) => {
                     let capture = params.resolve_ref(arg)?;
                     let keyword = if matches!(kind, Method::In) {
                         " = ANY("
@@ -305,7 +304,7 @@ fn build_into(
                     sql.push(fragment(PAREN_CLOSE));
                     ("is_in", quote::quote!(#arg))
                 }
-                Method::Fts => {
+                (Method::Fts, backend::Kind::Pg) => {
                     sql.push(cmp::Cmp::FtsMatch.sql_ref());
                     let value = match scope.parse_into(arg, Some(params), dialect, cte_map, sql)? {
                         Some(value) => value,
@@ -316,7 +315,14 @@ fn build_into(
                     };
                     ("is_match", value)
                 }
-                Method::Compare(op) => {
+                (Method::Compare(op), backend)
+                    if match backend {
+                        backend::Kind::Pg => !matches!(op, cmp::Cmp::Glob),
+                        backend::Kind::Sqlite => {
+                            matches!(op, cmp::Cmp::Like | cmp::Cmp::NotLike | cmp::Cmp::Glob)
+                        }
+                    } =>
+                {
                     let capture = params.resolve_ref(arg)?;
                     sql.push(op.sql_ref());
                     op.capture(capture, sql);
@@ -327,8 +333,14 @@ fn build_into(
                     };
                     (method, quote::quote!(#arg))
                 }
+                _ => {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        format!("this backend does not support the `{name}` operator"),
+                    ));
+                }
             };
-            let method = syn::Ident::new(method, syntax.method.span());
+            let method = syn::Ident::new(method, name.span());
             let scope = backend::scope();
             Ok(quote::quote! { (#receiver).#method(#scope, #value) })
         }

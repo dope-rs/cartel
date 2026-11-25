@@ -1,12 +1,10 @@
-use dope_core::driver::settings::{claim, errors};
 mod error;
 pub mod journal;
 pub(crate) mod schema;
 
 use crate::{api, catalogs, conn, runtime};
-use dope_core::driver::settings;
-use dope_runtime::{executor::boot, topology};
-use std::marker;
+use dope_runtime::executor::boot;
+use std::pin::Pin;
 
 pub use error::Error;
 pub use schema::Schema;
@@ -42,55 +40,26 @@ impl Completion {
     }
 }
 
-pub struct Plan<I> {
-    catalog: marker::PhantomData<fn() -> I>,
-}
-
-impl<I> Plan<I> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            catalog: marker::PhantomData,
-        }
-    }
-}
-
-impl<I> settings::Resource for Plan<I> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        Ok(needs)
-    }
-}
-
-impl<I: catalogs::Catalog> Plan<I> {
+impl<'d, I: catalogs::Catalog> runtime::local::State<'d, I> {
     /// Delivers retained cleanup errors to `report` after this installation is dropped.
-    pub fn install<'local, 'scope, 'life, 'p, 'd, Q>(
-        self,
-        stage: &topology::Boot<'_, 'scope, 'life, 'p, 'd, runtime::Layout<'_, I>, Q>,
+    pub fn install<'local>(
+        self: Pin<&'local Self>,
         report: &'local mut Completion,
-    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, Error>>
-    + use<'local, 'd, I, Q>
-    where
-        'd: 'p,
-        'p: 'life,
-        'life: 'scope + 'local,
+    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, Error>> + use<'local, 'd, I>
     {
-        api::Open::new(stage.pinned(), report, schema::Autocommit)
+        api::Open::new(self, report, schema::Autocommit)
     }
 
     /// Runs schema initialization and catalog preparation in one IMMEDIATE transaction.
-    pub fn install_immediate<'local, 'scope, 'life, 'p, 'd, Q, F, E>(
-        self,
-        stage: &topology::Boot<'_, 'scope, 'life, 'p, 'd, runtime::Layout<'_, I>, Q>,
+    pub fn install_immediate<'local, F, E>(
+        self: Pin<&'local Self>,
         report: &'local mut Completion,
         initialize: F,
-    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, E>>
-    + use<'local, 'd, I, Q, F, E>
+    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, E>> + use<'local, 'd, I, F, E>
     where
-        'd: 'p,
-        'p: 'life,
-        'life: 'scope + 'local,
         F: for<'t> FnOnce(Schema<'t>) -> Result<Schema<'t>, E>,
         E: From<Error>,
     {
-        api::Open::new(stage.pinned(), report, schema::Immediate(initialize))
+        api::Open::new(self, report, schema::Immediate(initialize))
     }
 }

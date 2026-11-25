@@ -11,14 +11,9 @@ pub mod transaction;
 pub mod types;
 pub mod wire;
 
-pub fn recover(
-    failure: dope::core::driver::life::recovery::Recovery<'_, '_>,
-) -> std::convert::Infallible {
-    failure.abort()
-}
 
-pub fn entry_error<O, T>(
-    error: dope::runtime::topology::EnterError<'_, std::convert::Infallible, O, T>,
+pub fn entry_error<O>(
+    error: dope_test::scope::Error<'_, O>,
 ) -> String {
     format!("{:?}", error.cause())
 }

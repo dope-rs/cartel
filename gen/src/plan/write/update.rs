@@ -29,9 +29,11 @@ fn where_clause(
 ) -> syn::Result<()> {
     let scope = pred::RowScope::for_source(&selection.source, &selection.idents)?;
     sql.push(fragment(WHERE));
-    let filter = pred::build(selection.predicate, &scope, false, &state.context())?;
-    state.condition(&scope, filter.rust);
-    state.render_into(filter.sql, sql);
+    sql.extend(
+        state
+            .predicate(selection.predicate, &scope, false)?
+            .tokens(state),
+    );
     Ok(())
 }
 
@@ -60,7 +62,7 @@ pub(in crate::plan) fn build<'a>(
     sql.push(fragment(SET));
     super::assignments(state, &mut sql, assigns);
     sql.extend(conditions);
-    Ok(reply::build(state, sql, table, source.qualifier(0), output))
+    Ok(reply::build(state, sql, source, output))
 }
 
 pub(in crate::plan) fn delete<'a>(
@@ -75,7 +77,7 @@ pub(in crate::plan) fn delete<'a>(
     let mut sql = vec![fragment("DELETE FROM ")];
     sql.extend(source.render_base());
     where_clause(state, selection, &mut sql)?;
-    Ok(reply::build(state, sql, table, source.qualifier(0), output))
+    Ok(reply::build(state, sql, source, output))
 }
 
 pub(in crate::plan) fn each<'a>(
@@ -111,8 +113,7 @@ pub(in crate::plan) fn each<'a>(
     let scope = pred::RowScope::for_source(source, slice::from_ref(row_var))?
         .with_unnest(col_vars, &inputs);
 
-    let filter = pred::build(Some(*pred), &scope, true, &state.context())?;
-    state.condition(&scope, filter.rust);
+    let filter = state.predicate(Some(*pred), &scope, true)?;
     let changes = assign::Assign::collect::<false>(
         set_body,
         row_var,
@@ -125,7 +126,6 @@ pub(in crate::plan) fn each<'a>(
     sql.extend(source.render_base());
     sql.push(fragment(SET));
     super::assignments(state, &mut sql, changes);
-    let filter = state.render(filter.sql);
 
     let mut cols = String::new();
     let mut digits = core::fmt::NumBuffer::<usize>::new();
@@ -152,7 +152,7 @@ pub(in crate::plan) fn each<'a>(
     sql.push(quote::quote! { #cols });
     sql.push(fragment(PAREN_CLOSE));
     sql.push(fragment(WHERE));
-    sql.extend(filter);
+    sql.extend(filter.tokens(state));
 
-    Ok(reply::build(state, sql, table, source.qualifier(0), output))
+    Ok(reply::build(state, sql, source, output))
 }

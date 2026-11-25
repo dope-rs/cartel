@@ -1,6 +1,4 @@
-use crate::api::work::guard::{Guard, open};
-use crate::{catalogs, database, options, retry, runtime, sys};
-use retry::lease;
+use crate::{catalogs, database, options, runtime, sys};
 use runtime::{local, slot};
 use std::pin;
 
@@ -56,6 +54,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         report: &'local mut crate::open::Completion,
     ) -> Result<(Self, crate::conn::raw::Vacant<'local, 'd, I>), crate::open::Error> {
         let (database, lease, vacant) = local.try_lease(report)?;
+        let _scope = lease.work().heap.enter();
         let (location, options, commands) = database.into_parts();
         let flags = match &location {
             database::Location::File(_) => options.flags(),
@@ -84,16 +83,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         ))
     }
 
-    pub(super) fn retry(
-        &mut self,
-    ) -> (
-        &Guard<'local, open::Open>,
-        lease::Lease<'_, 'd, lease::Open>,
-    ) {
-        self.resources.retry()
-    }
-
-    pub(super) fn configure_next(&mut self) -> Result<Progress, crate::Error> {
+    pub(super) fn configure_next(&mut self) -> Result<Progress, sys::Failure> {
         match self.phase {
             Phase::Configure(step) => self.configure(step),
             Phase::Settings(step) => self.settings(step),
@@ -101,21 +91,17 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         }
     }
 
-    pub(super) fn command(&mut self) -> Result<Progress, crate::Error> {
+    pub(super) fn command(&mut self) -> Result<Progress, sys::Failure> {
         let Some((sql, tail)) = self.commands.split_first() else {
             return Ok(Progress::Ready);
         };
-        self.resources.call().execute(sql)?;
+        self.resources.call.execute(sql)?;
         self.commands = tail;
         Ok(Progress::Pending)
     }
 
-    pub(super) fn prepare(self) -> slot::Prepare<'local, 'd, I> {
-        self.resources.prepare()
-    }
-
-    fn configure(&mut self, step: Configure) -> Result<Progress, crate::Error> {
-        let call = self.resources.call();
+    fn configure(&mut self, step: Configure) -> Result<Progress, sys::Failure> {
+        let call = &self.resources.call;
         self.phase = Phase::Configure(match step {
             Configure::Limits => {
                 self.limits()?;
@@ -142,33 +128,33 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         Ok(Progress::Pending)
     }
 
-    fn settings(&mut self, step: Settings) -> Result<Progress, crate::Error> {
-        let call = self.resources.call();
+    fn settings(&mut self, step: Settings) -> Result<Progress, sys::Failure> {
+        let call = &self.resources.call;
         self.phase = Phase::Settings(match step {
             Settings::Journal => {
                 match self.storage {
-                    database::Kind::File => self.options.set_journal(&call)?,
+                    database::Kind::File => self.options.set_journal(call)?,
                     database::Kind::Memory => {}
                 }
                 Settings::JournalLimit
             }
             Settings::JournalLimit => {
                 match self.storage {
-                    database::Kind::File => self.options.retain(&call)?,
+                    database::Kind::File => self.options.retain(call)?,
                     database::Kind::Memory => {}
                 }
                 Settings::Mapped
             }
             Settings::Mapped => {
-                self.options.set_mapped(&call, self.storage)?;
+                self.options.set_mapped(call, self.storage)?;
                 Settings::Synchronous
             }
             Settings::Synchronous => {
-                self.options.sync(&call)?;
+                self.options.sync(call)?;
                 Settings::Checkpoint
             }
             Settings::Checkpoint => {
-                self.options.checkpoint(&call)?;
+                self.options.checkpoint(call)?;
                 self.phase = Phase::Verify(Verify::Mapped);
                 return Ok(Progress::Pending);
             }
@@ -176,8 +162,8 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         Ok(Progress::Pending)
     }
 
-    fn verify(&mut self, step: Verify) -> Result<Progress, crate::Error> {
-        let call = self.resources.call();
+    fn verify(&mut self, step: Verify) -> Result<Progress, sys::Failure> {
+        let call = &self.resources.call;
         match step {
             Verify::Mapped => {
                 let found = match self.storage {
@@ -189,14 +175,15 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
                     return Err(crate::Error::Mapped {
                         expected,
                         actual: found,
-                    });
+                    }
+                    .into());
                 }
                 self.phase = Phase::Verify(Verify::TemporaryStore);
             }
             Verify::TemporaryStore => {
                 let actual = call.query_i64("PRAGMA temp_store")?;
                 if actual != 1 {
-                    return Err(crate::Error::TemporaryStore { actual });
+                    return Err(crate::Error::TemporaryStore { actual }.into());
                 }
                 self.phase = Phase::Verify(Verify::MainCache);
             }
@@ -204,7 +191,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
                 let expected = i64::from(-self.resources.config().main_kib());
                 let actual = call.query_i64("PRAGMA cache_size")?;
                 if actual != expected {
-                    return Err(crate::Error::MainCache { expected, actual });
+                    return Err(crate::Error::MainCache { expected, actual }.into());
                 }
                 self.phase = Phase::Verify(Verify::TemporaryCache);
             }
@@ -212,7 +199,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
                 let expected = i64::from(-self.resources.config().temp_kib());
                 let actual = call.query_i64("PRAGMA temp.cache_size")?;
                 if actual != expected {
-                    return Err(crate::Error::TemporaryCache { expected, actual });
+                    return Err(crate::Error::TemporaryCache { expected, actual }.into());
                 }
                 return Ok(Progress::Ready);
             }
@@ -220,7 +207,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         Ok(Progress::Pending)
     }
 
-    fn limits(&mut self) -> Result<(), crate::Error> {
+    fn limits(&mut self) -> Result<(), sys::Failure> {
         self.resources.install()?;
         let max = self
             .resources
@@ -229,7 +216,8 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
             return Err(crate::Error::StatementSqlLimit {
                 requested: self.statement_sql_bytes,
                 available: max,
-            });
+            }
+            .into());
         }
         self.resources
             .limit(libsqlite3_sys::SQLITE_LIMIT_LENGTH, self.value_bytes);

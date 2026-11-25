@@ -1,6 +1,6 @@
 use crate::api::stmt::{Binder, Prepared};
-use crate::{api, config, row};
-use std::{marker, mem, num, result};
+use crate::{api, config};
+use std::{marker, result};
 
 pub(crate) struct Bound<'statement, 'connection, P> {
     statement: &'statement mut Prepared<'connection>,
@@ -68,14 +68,5 @@ impl<'connection, P> Bound<'_, 'connection, P> {
             return Err(crate::Error::ColumnCount { expected, actual });
         }
         Ok(())
-    }
-
-    pub(crate) fn read<'row, R: row::raw::Decode>(
-        &'row mut self,
-        bytes: num::NonZero<u32>,
-    ) -> result::Result<R::Borrowed<'row>, crate::Error> {
-        let layout = mem::size_of::<R::Borrowed<'row>>();
-        let mut reader = row::raw::Reader::new(self.statement, bytes, layout)?;
-        R::borrow(&mut reader)
     }
 }

@@ -1,95 +1,58 @@
 use crate::api::{stmt, work};
 use crate::retry::lease;
 use crate::runtime::slot::{Ready, lease::Lease};
-use crate::{catalogs, runtime};
+use crate::{catalogs, runtime, sys};
+use dope_core::driver::schedule::{clock, ready::wake};
 use o3::mem::lease::Open;
+use std::task;
 use work::guard::{self, open};
 
-pub(crate) struct Stage<'slot, 'd, I: catalogs::Catalog, S> {
-    pub(super) statements: S,
-    pub(super) opening: Owner<'slot, 'd, I>,
-}
-
-pub(super) struct Owner<'slot, 'd, I: catalogs::Catalog> {
+pub(crate) struct Owner<'slot, 'd, I: catalogs::Catalog> {
     pub(super) arena: &'slot mut runtime::raw::Span,
-    pub(super) guard: guard::Guard<'slot, open::Open>,
+    pub(crate) guard: guard::Guard<'slot, open::Open>,
     pub(super) lease: Lease<'slot, 'd, I, Open>,
 }
 
-pub(crate) type Prepare<'s, 'd, I> = Stage<'s, 'd, I, stmt::Prepare<'s, I>>;
-pub(crate) type Complete<'s, 'd, I> = Stage<'s, 'd, I, stmt::Engine<'s, I>>;
-pub(crate) type Failed<'s, 'd, I> = Stage<'s, 'd, I, stmt::Retirement<'s>>;
-
-impl<'s, 'd, I: catalogs::Catalog, S> Stage<'s, 'd, I, S> {
-    pub(crate) fn retry(
-        &mut self,
-    ) -> (
-        &guard::Guard<'s, open::Open>,
-        lease::Lease<'_, 'd, lease::Open>,
-    ) {
-        (&self.opening.guard, self.opening.lease.open())
-    }
-}
-
-impl<'s, 'd, I: catalogs::Catalog> Prepare<'s, 'd, I> {
-    pub(crate) fn advance(
-        self,
-    ) -> Result<stmt::Progress<Self, Complete<'s, 'd, I>>, (Self, crate::Error)> {
-        match self.statements.advance(&self.opening.guard) {
-            Ok(stmt::Progress::Pending(statements)) => {
-                Ok(stmt::Progress::Pending(Self { statements, ..self }))
-            }
-            Ok(stmt::Progress::Ready(statements)) => Ok(stmt::Progress::Ready(Stage {
-                statements,
-                opening: self.opening,
-            })),
-            Err((statements, error)) => Err((Self { statements, ..self }, error)),
-        }
+impl<'s, 'd, I: catalogs::Catalog> Owner<'s, 'd, I> {
+    pub(crate) fn retry(&mut self) -> (&guard::Guard<'s, open::Open>, lease::Open<'_, 'd>) {
+        (&self.guard, self.lease.open())
     }
 
-    pub(crate) fn retire(mut self) -> Failed<'s, 'd, I> {
-        Stage {
-            statements: self.statements.retire(),
-            opening: self.opening,
-        }
-    }
-}
-
-impl<'s, 'd, I: catalogs::Catalog> Complete<'s, 'd, I> {
-    pub(crate) fn ready(self) -> Ready<'s, 'd, I> {
-        drop(self.opening.guard);
+    pub(crate) fn ready(self, engine: stmt::Engine<'s, I>) -> Ready<'s, 'd, I> {
+        drop(self.guard);
         Ready {
-            engine: self.statements,
-            arena: self.opening.arena,
-            lease: self.opening.lease.ready(),
+            engine,
+            arena: self.arena,
+            lease: self.lease.ready(),
         }
     }
 
     pub(crate) fn commit(
-        &mut self,
+        &self,
+        statements: &mut stmt::Engine<'s, I>,
         _: crate::open::schema::Transaction,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), sys::Failure> {
         // Charge the fixed control before its irreversible native completion.
-        let guard = &self.opening.guard;
-        let meter = guard.work().control();
-        guard.charge(Ok(()))?;
-        let result = meter.run(|| self.statements.controls().execute(stmt::Control::Commit));
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) => guard.check(Err(error)),
+        let guard = &self.guard;
+        if !guard.charge().available() {
+            return Err(crate::Error::WorkExhausted.into());
         }
-    }
-
-    pub(crate) fn retire(self) -> Failed<'s, 'd, I> {
-        Stage {
-            statements: self.statements.retire(),
-            opening: self.opening,
+        match stmt::control::COMMIT.execute(statements.controls(), guard.work()) {
+            Ok(()) => Ok(()),
+            Err(fault) => Err(sys::Failure::Native(fault.charged(guard.work()))),
         }
     }
 }
 
-impl<I: catalogs::Catalog> Failed<'_, '_, I> {
-    pub(crate) fn retire_one(&mut self) -> stmt::Inventory {
-        self.statements.retire_one()
+pub(crate) fn defer<'d>(
+    fault: sys::Fault,
+    (guard, mut retry): (&guard::Guard<'_, open::Open>, lease::Open<'_, 'd>),
+    now: clock::Moment<'d>,
+    wake: wake::Waker<'d>,
+) -> task::Poll<Result<(), crate::Error>> {
+    if guard.work().available() {
+        retry.defer(now, fault, wake)
+    } else {
+        task::Poll::Ready(Err(fault.busy()))
     }
 }

@@ -1,40 +1,29 @@
-use o3::buffer::{storage::inline, write::Sink as _};
-use std::str;
+use o3::buffer::write::{self, Sink as _};
+use std::{mem::MaybeUninit, str};
 
-pub(super) struct Pragma {
-    bytes: inline::Bytes<96>,
-}
-
-impl Pragma {
-    pub(super) fn try_new(name: &str, value: i64) -> Result<Self, crate::Error> {
-        let mut pragma = Self {
-            bytes: inline::Bytes::new(),
-        };
-        pragma.push(b"PRAGMA ")?;
-        pragma.push(name.as_bytes())?;
-        pragma.push(b"=")?;
-        if value.is_negative() {
-            pragma.push(b"-")?;
+pub(super) fn sql<'a>(
+    buffer: &'a mut [MaybeUninit<u8>; 96],
+    name: &str,
+    value: i64,
+) -> Result<super::Sql<'a>, crate::Error> {
+    let capacity = buffer.len();
+    let mut output = write::Slice::uninit(buffer);
+    let failure = |error: write::consume::Error| {
+        let (added, available) = error.into_parts();
+        crate::Error::PragmaBytes {
+            start: capacity - available,
+            added: added.get(),
         }
-        let mut digits = [0; 20];
-        let start = cartel_core::write_digits(&mut digits, value.unsigned_abs());
-        pragma.push(&digits[start..])?;
-        Ok(pragma)
+    };
+    output
+        .write_slices([b"PRAGMA ", name.as_bytes(), b"="])
+        .map_err(failure)?;
+    if value.is_negative() {
+        output.write_byte(b'-').map_err(failure)?;
     }
-
-    pub(super) fn as_str(&self) -> &str {
-        // SAFETY: try_new appends only complete UTF-8 strings and ASCII bytes;
-        // this private buffer's admitted prefix is unchanged afterward.
-        unsafe { str::from_utf8_unchecked(self.bytes.as_ref()) }
-    }
-
-    fn push(&mut self, value: &[u8]) -> Result<(), crate::Error> {
-        let start = self.bytes.len();
-        self.bytes
-            .write_slice(value)
-            .map_err(|_| crate::Error::PragmaBytes {
-                start,
-                added: value.len(),
-            })
-    }
+    let mut digits = [0; 20];
+    let start = cartel_core::write_digits(&mut digits, value.unsigned_abs());
+    output.write_slice(&digits[start..]).map_err(failure)?;
+    // SAFETY: the initialized prefix contains the UTF-8 name and ASCII syntax and digits.
+    super::Sql::new(unsafe { str::from_utf8_unchecked(output.into_mut()) })
 }

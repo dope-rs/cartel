@@ -33,7 +33,7 @@ fn waits_expire() {
         let redis = runtime.root_client();
 
         assert!(matches!(
-            runtime.block_on(redis.server().ping()),
+            runtime.block_on(redis.ping()),
             Ok(Err(cartel_redis::value::reply::Failure::Control(
                 cartel_redis::Error::RequestTimeout(timeout)
             )))
@@ -47,7 +47,7 @@ fn waits_expire() {
         fibers::TEST
             .try_pause(&mut runtime, Duration::from_millis(10))
             .expect("original deadline fires");
-        let mut command = pin!(Task::new(acquired.server().ping()));
+        let mut command = pin!(Task::new(acquired.ping()));
         assert!(matches!(
             runtime.block_on(fibers::TEST.poll_once(command.as_mut())),
             Ok(Some(Err(cartel_redis::value::reply::Failure::Control(
@@ -99,7 +99,7 @@ fn detached_blocks_lease() {
                 assert!(
                     matches!(
                         runtime.block_on(
-                            fibers::TEST.poll_once(redis.server().ping())
+                            fibers::TEST.poll_once(redis.ping())
                         ),
                         Ok(None)
                     ),
@@ -130,7 +130,7 @@ fn pool_timeout_reconnects() {
 
             assert!(matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))));
             assert!(matches!(
-                runtime.block_on(redis.server().ping()),
+                runtime.block_on(redis.ping()),
                 Ok(Err(cartel_redis::value::reply::Failure::Control(
                     cartel_redis::Error::RequestTimeout(timeout)
                 )))
@@ -143,7 +143,7 @@ fn pool_timeout_reconnects() {
                 ),
                 "replacement connection becomes active"
             );
-            let mut ping = pin!(redis.server().ping());
+            let mut ping = pin!(redis.ping());
             let mut alarms = Vec::new();
             let result = runtime.block_on(poll_fn(|mut context| {
                 let timer = context.as_mut().driver().driver_ref().timer();
@@ -192,7 +192,7 @@ fn completed_pool_timeout_preserves_new_lease() {
                     runtime.block_on(redis.wait_active()),
                     Ok(Ok(()))
                 ));
-                let mut old = Box::pin(Task::new(redis.server().ping()));
+                let mut old = Box::pin(Task::new(redis.ping()));
                 assert!(
                     runtime
                         .block_on(fibers::TEST.poll_once(old.as_mut()))
@@ -322,7 +322,7 @@ fn release_wakes_waiters() {
                     .expect("drive second connection");
                 let second = second.ok().expect("lease second connection");
                 let joined = Box::pin(Task::new(Join::new(
-                    redis.server().ping(),
+                    redis.ping(),
                     redis.connection(),
                 )));
                 let release = release_after_poll(joined, (first, second));

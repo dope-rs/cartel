@@ -3,105 +3,73 @@ use o3::buffer::{self, hold};
 
 use crate::{
     port::{
+        Disposition, Instance, Port,
         pool::access,
         replies::{Kind, Tag},
     },
     protocol::{
-        Reason, frame,
-        logic::{self, payloads, state, turn::Turn},
-        messages,
+        Reason, Wire, frame,
+        logic::{self, Context, payloads, state},
+        messages::Be,
         runtime::{ready::Entry, tx::poll},
     },
     reply,
 };
 
-impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, const ID: u8>
-    Turn<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd, I, ID>
-{
+impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     /// Command completion retains Ready replies until Sync resolves the transaction.
-    pub(super) fn ready<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
+    pub(super) fn ready(
+        &self,
+        ctx: &mut Context<'_, 'd, I, ID>,
         typ: u8,
-        data: frame::Payload<'input, 'd, R>,
-        entry: Entry<'life, 'd, ID, I::Policy>,
-    ) -> Result<Option<logic::Pending<'d>>, crate::Error>
-    where
-        'd: 'input,
-    {
-        if !matches!(self.state.progress, state::Progress::Running)
-            && !matches!(
-                typ,
-                messages::Be::PARAMETER_STATUS
-                    | messages::Be::NOTIFICATION_RESPONSE
-                    | messages::Be::READY_FOR_QUERY
-            )
+        data: Wire<'_>,
+        entry: Entry<'_, 'd, ID, I::Policy>,
+    ) -> Result<Option<poll::Status>, crate::Error> {
+        if !matches!(ctx.state.progress, state::Progress::Running)
+            && !matches!(typ, Be::PARAMETER_STATUS | Be::READY_FOR_QUERY)
         {
             return Err(crate::Error::UnexpectedReadyMessage(typ));
         }
         let copy = matches!(
-            self.state.phase,
+            ctx.state.phase,
             state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
         );
         match typ {
-            messages::Be::ROW_DESCRIPTION | messages::Be::PARAMETER_DESCRIPTION => {
-                if copy {
-                    return Err(crate::Error::UnexpectedReadyMessage(typ));
-                }
-                Ok(None)
+            Be::ROW_DESCRIPTION | Be::PARAMETER_DESCRIPTION if !copy => {}
+            Be::PARAMETER_STATUS => payloads::parameter(data)?,
+            Be::PARSE_COMPLETE | Be::BIND_COMPLETE | Be::NO_DATA | Be::PORTAL_SUSPENDED
+                if !copy =>
+            {
+                payloads::empty(typ, data)?;
             }
-            messages::Be::PARAMETER_STATUS => {
-                payloads::parameter(data.wire())?;
-                Ok(None)
+            Be::COPY_DONE if matches!(ctx.state.phase, state::Phase::CopyOutActive(_)) => {
+                payloads::empty(typ, data)?;
+                ctx.state.phase = state::Phase::Ready(entry.index());
             }
-            messages::Be::PARSE_COMPLETE
-            | messages::Be::BIND_COMPLETE
-            | messages::Be::NO_DATA
-            | messages::Be::PORTAL_SUSPENDED => {
-                if copy {
-                    return Err(crate::Error::UnexpectedReadyMessage(typ));
-                }
-                payloads::empty(typ, data.wire())?;
-                Ok(None)
+            Be::COPY_IN_RESPONSE | Be::COPY_OUT_RESPONSE if !copy => {
+                payloads::copy_format(data)?;
+                ctx.state.phase = if typ == Be::COPY_IN_RESPONSE {
+                    state::Phase::CopyInActive(entry.index())
+                } else {
+                    state::Phase::CopyOutActive(entry.index())
+                };
             }
-            messages::Be::COPY_DONE => {
-                if !matches!(self.state.phase, state::Phase::CopyOutActive(_)) {
-                    return Err(crate::Error::UnexpectedReadyMessage(typ));
-                }
-                payloads::empty(typ, data.wire())?;
-                self.state.phase = state::Phase::Ready(entry);
-                Ok(None)
-            }
-            messages::Be::COPY_IN_RESPONSE => {
-                if copy {
-                    return Err(crate::Error::UnexpectedReadyMessage(typ));
-                }
-                payloads::copy_format(data.wire())?;
-                self.state.phase = state::Phase::CopyInActive(entry);
-                Ok(None)
-            }
-            messages::Be::COPY_OUT_RESPONSE => {
-                if copy {
-                    return Err(crate::Error::UnexpectedReadyMessage(typ));
-                }
-                payloads::copy_format(data.wire())?;
-                self.state.phase = state::Phase::CopyOutActive(entry);
-                Ok(None)
-            }
-            messages::Be::COMMAND_COMPLETE | messages::Be::EMPTY_QUERY_RESPONSE => {
+            Be::COMMAND_COMPLETE | Be::EMPTY_QUERY_RESPONSE => {
+                let batch = ctx.state.batch;
                 let mut queue =
-                    crate::port::replies::Lane::new(self.port, self.conn, entry, self.region);
+                    crate::port::replies::Lane::new(self, ctx.conn_id, entry, ctx.region());
+                let lane = queue.lane;
                 let selected = queue.ordered();
-                let end =
-                    Tag::current(selected.tag(), self.state.batch).map(|tag| tag.map(Tag::kind));
-                let found = if typ == messages::Be::COMMAND_COMPLETE {
+                let end = Tag::current(selected.tag(), batch).map(|tag| tag.map(Tag::kind));
+                let found = if typ == Be::COMMAND_COMPLETE {
                     if matches!(end, Ok(Some(Kind::Required))) {
-                        payloads::update(data.wire())?
+                        payloads::update(data)?
                     } else {
-                        payloads::command(typ, data.wire())?;
+                        payloads::command(typ, data)?;
                         true
                     }
                 } else {
-                    payloads::empty(typ, data.wire())?;
+                    payloads::empty(typ, data)?;
                     true
                 };
                 let Some(end) = end? else {
@@ -109,37 +77,33 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
                 };
                 match end {
                     Kind::Command | Kind::Group(..) => {
-                        let depth = selected.into_push().complete();
+                        let depth = Tag::complete(selected, lane);
                         queue.reindex(depth);
                     }
                     Kind::Last(..) => {
-                        let depth = selected.into_push().complete();
+                        let depth = Tag::complete(selected, lane);
                         queue.reindex(depth);
-                        self.state.progress = state::Progress::Complete;
+                        ctx.state.progress = state::Progress::Complete;
                     }
                     Kind::Ready | Kind::Begin => {
-                        self.state.progress = state::Progress::Complete;
+                        ctx.state.progress = state::Progress::Complete;
                     }
                     Kind::Required => {
-                        if typ == messages::Be::EMPTY_QUERY_RESPONSE {
+                        if typ == Be::EMPTY_QUERY_RESPONSE {
                             return Err(crate::Error::UnexpectedReadyMessage(typ));
                         }
-                        self.state.progress = if found {
+                        ctx.state.progress = if found {
                             state::Progress::Complete
                         } else {
                             state::Progress::Missing
                         };
                     }
-                    Kind::Commit => match data.wire().as_slice() {
-                        b"COMMIT\0" => self.state.progress = state::Progress::Complete,
+                    Kind::Commit => match data.as_slice() {
+                        b"COMMIT\0" => ctx.state.progress = state::Progress::Complete,
                         b"ROLLBACK\0" => {
-                            let depth = selected.into_push().fail_one(
-                                crate::port::replies::Failure::from_error(
-                                    crate::Error::CommitRolledBack,
-                                ),
-                            );
+                            let depth = Tag::fail(selected, lane, &crate::Error::CommitRolledBack);
                             queue.after_failure(depth);
-                            self.state.progress = state::Progress::Skipping;
+                            ctx.state.progress = state::Progress::Skipping;
                         }
                         _ => return Err(crate::Error::Protocol(Reason::CommitTag)),
                     },
@@ -148,28 +112,17 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
                     }
                 }
                 if copy {
-                    self.state.phase = state::Phase::Ready(entry);
+                    ctx.state.phase = state::Phase::Ready(entry.index());
                 }
-                Ok(None)
             }
-            messages::Be::NOTIFICATION_RESPONSE => {
-                payloads::notification(data, &self.port.shared.notifications, self.region)?;
-                Ok(None)
-            }
-            messages::Be::READY_FOR_QUERY => {
-                let status = payloads::ready_status(data.wire())?;
-                match (status, entry.slot().access(self.conn)) {
+            Be::READY_FOR_QUERY => {
+                let status = payloads::ready_status(data)?;
+                match (status, entry.slot().access(ctx.conn_id)) {
                     (poll::Status::Transaction, Some(access::State::Reserved(_))) => {
-                        let queue = crate::port::replies::Lane::new(
-                            self.port,
-                            self.conn,
-                            entry,
-                            self.region,
-                        );
-                        if !matches!(
-                            queue.current(self.state.batch)?.map(Tag::kind),
-                            Some(Kind::Begin)
-                        ) {
+                        let batch = ctx.state.batch;
+                        let queue =
+                            crate::port::replies::Lane::new(self, ctx.conn_id, entry, ctx.region());
+                        if !matches!(queue.current(batch)?.map(Tag::kind), Some(Kind::Begin)) {
                             return Err(crate::Error::Protocol(Reason::TransactionLease));
                         }
                     }
@@ -184,74 +137,59 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
                     (poll::Status::Idle, _) => {}
                 }
                 if copy {
-                    self.state.phase = state::Phase::Ready(entry);
+                    ctx.state.phase = state::Phase::Ready(entry.index());
                 }
-                Ok(Some(logic::Pending::ready(status)))
+                return Ok(Some(status));
             }
-            other => Err(crate::Error::UnexpectedReadyMessage(other)),
+            other => return Err(crate::Error::UnexpectedReadyMessage(other)),
         }
+        Ok(None)
     }
 
     pub(super) fn push<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
+        &self,
         frame: frame::Complete<'id, 'input, 'd, R>,
-        entry: Entry<'life, 'd, ID, I::Policy>,
+        entry: Entry<'_, 'd, ID, I::Policy>,
+        ctx: &mut Context<'_, 'd, I, ID>,
     ) -> frame::Item<'id, Result<Option<logic::Pending<'d>>, crate::Error>>
     where
         'd: 'input,
     {
         use crate::port::replies;
 
-        let mut queue = replies::Lane::new(self.port, self.conn, entry, self.region);
+        let batch = ctx.state.batch;
+        let mut queue = replies::Lane::new(self, ctx.conn_id, entry, ctx.region());
         let selected = queue.ordered();
-        match Tag::current(selected.tag(), self.state.batch).map(|tag| tag.map(Tag::kind)) {
-            Err(error) => return frame.message(|_| Err(error)),
-            Ok(None) => {
-                return frame.message(|_| Err(crate::Error::Protocol(Reason::RowEmpty)));
-            }
-            Ok(Some(Kind::Sync(_))) => {
-                return frame.message(|_| match selected.into_push().front() {
+        let result = match Tag::current(selected.tag(), batch) {
+            Err(error) => Err(error),
+            Ok(None) => Err(crate::Error::Protocol(Reason::RowEmpty)),
+            Ok(Some(tag)) if matches!(tag.kind(), Kind::Sync(_)) => {
+                match selected.front() {
                     Front::Detached => Ok(None),
                     Front::Open | Front::Denied => Err(crate::Error::Protocol(Reason::CommandData)),
                     Front::Empty => Err(crate::Error::Protocol(Reason::ReadyUnknown)),
-                });
+                }
             }
-            Ok(Some(
-                Kind::Command
-                | Kind::Group(..)
-                | Kind::Last(..)
-                | Kind::Ready
-                | Kind::Required
-                | Kind::Begin
-                | Kind::Commit,
-            )) => {}
-        }
-        let headroom = self.port.shared.config.retention_headroom();
-        match selected.into_push().input() {
-            Ok(Target::Collected(target)) => frame.collected(|data, rows| {
-                Self::row_result(
-                    target.try_build(replies::Run::new(data, rows, headroom)),
-                    |_, cause| {
-                        Err(crate::Error::ReplyCapacity(usage::Capacity::Unavailable(
-                            cause,
-                        )))
-                    },
-                )
-            }),
-            Ok(Target::Single(target)) => frame.message(|message| {
-                Self::row_result(
-                    target.try_build(replies::RowPlan::row(message.payload, headroom)),
-                    |build, _| {
-                        build
-                            .into_pending()
-                            .map(|row| Some(logic::Pending::row(row)))
-                            .map_err(|(_, error)| crate::Error::ResponseRetention(error))
-                    },
-                )
-            }),
-            Ok(Target::Discard) => frame.message(|_| Ok(None)),
-            Err(front) => frame.message(|_| Self::row_front(front)),
-        }
+            Ok(Some(_)) => match selected.input() {
+                Ok(Target::Collected(target)) => {
+                    let ((data, rows), end) = frame.collected()?;
+                    let result = Self::row_result::<_, _, true>(
+                        target.try_build(replies::Run::new(data, rows, self.retention_headroom)),
+                    );
+                    return Ok((result, end));
+                }
+                Ok(Target::Single(target)) => {
+                    let (data, end) = frame.try_payload()?;
+                    let result = Self::row_result::<_, _, false>(
+                        target.try_build(replies::RowPlan::row(data, self.retention_headroom)),
+                    );
+                    return Ok((result, end));
+                }
+                Ok(Target::Discard) => Ok(None),
+                Err(front) => Self::row_front(front),
+            },
+        };
+        Ok((result, frame.try_payload()?.1))
     }
 
     fn row_front(front: Front) -> Result<Option<logic::Pending<'d>>, crate::Error> {
@@ -263,21 +201,29 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
         }
     }
 
-    fn row_result<B, V>(
-        result: Result<(), usage::PushError<B, hold::Error, V>>,
-        pressure: impl FnOnce(
-            B,
-            usage::Backpressure,
-        ) -> Result<Option<logic::Pending<'d>>, crate::Error>,
-    ) -> Result<Option<logic::Pending<'d>>, crate::Error> {
+    fn row_result<B, V, const COLLECTED: bool>(
+        result: Result<(), usage::PushError<B, (B, hold::Error), V>>,
+    ) -> Result<Option<logic::Pending<'d>>, crate::Error>
+    where
+        B: usage::Build<V, Error = (B, hold::Error)>,
+        V: usage::Footprint + Into<crate::port::replies::Row<'d>>,
+    {
         match result {
             Ok(()) => Ok(None),
-            Err(usage::PushError::Backpressure { builder, cause }) => pressure(builder, cause),
+            Err(usage::PushError::Backpressure { builder, cause }) => {
+                if COLLECTED {
+                    Err(crate::Error::ReplyCapacity(usage::Capacity::Unavailable(cause)))
+                } else {
+                    <B as usage::Build<V>>::try_build(builder)
+                        .map(|row| Some(logic::Pending::reply(Ok(row.into()))))
+                        .map_err(|(_, error)| crate::Error::ResponseRetention(error))
+                }
+            }
             Err(usage::PushError::Capacity { cause, .. }) => {
                 Err(crate::Error::ReplyCapacity(cause))
             }
             Err(usage::PushError::Front { front, .. }) => Self::row_front(front),
-            Err(usage::PushError::Build { error, .. }) => {
+            Err(usage::PushError::Build((_, error))) => {
                 Err(crate::Error::ResponseRetention(error))
             }
             Err(usage::PushError::Footprint {
@@ -292,98 +238,80 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
     }
 
     pub(super) fn reply_error<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
+        &self,
+        ctx: &mut Context<'_, 'd, I, ID>,
         plan: reply::Plan<'input, 'd, R>,
-        entry: Entry<'life, 'd, ID, I::Policy>,
+        scope: reply::Scope,
+        entry: Entry<'_, 'd, ID, I::Policy>,
     ) -> Result<Option<logic::Pending<'d>>, crate::Error>
     where
         'd: 'input,
     {
-        use crate::port::replies;
+        use crate::{api::results::group::Position, port::replies};
 
+        let parts = ctx.parts();
+        let regions = parts.driver.into_regions();
         if matches!(
-            self.state.phase,
+            parts.state.phase,
             state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
         ) {
-            self.state.phase = state::Phase::Ready(entry);
+            parts.state.phase = state::Phase::Ready(entry.index());
         }
-        let mut queue = replies::Lane::new(self.port, self.conn, entry, self.region);
+        let mut queue = replies::Lane::new(self, parts.conn_id, entry, &mut regions.0);
+        let lane = queue.lane;
         let selected = queue.ordered();
-        let plan = match Tag::current(selected.tag(), self.state.batch)? {
-            None => {
-                self.fail_server(plan.class(), plan.try_build()?);
-                return Ok(None);
-            }
-            Some(tag) => {
-                let skipping = matches!(
-                    self.state.progress,
-                    state::Progress::Skipping | state::Progress::Unknown
-                );
-                match tag.record_error(skipping, plan)? {
-                    replies::ErrorRoute::Single(plan) => plan,
-                    replies::ErrorRoute::Group {
-                        scope,
-                        class,
-                        command,
-                    } => {
-                        match scope {
-                            reply::Scope::Connection => {
-                                self.fail_classified(class);
-                            }
-                            reply::Scope::Command | reply::Scope::Unknown if skipping => {}
-                            reply::Scope::Unknown => self.state.progress = state::Progress::Unknown,
-                            reply::Scope::Command => {
-                                if command {
-                                    let selected = selected.into_push();
-                                    if matches!(selected.front(), Front::Detached) {
-                                        let depth = selected.complete();
-                                        queue.reindex(depth);
-                                    } else {
-                                        let depth = selected.fail_one(replies::GroupServer);
-                                        queue.after_failure(depth);
-                                    }
-                                }
-                                self.state.progress = state::Progress::Skipping;
-                            }
-                        }
-                        return Ok(None);
+        let Some(tag) = Tag::current(selected.tag(), parts.state.batch)? else {
+            let _diagnostic = plan.try_build()?;
+            self.server_closed(ctx, Disposition::Reconnect);
+            return Ok(None);
+        };
+        let pending = if let Some((group, command)) = tag.diagnostic() {
+            let skipping = matches!(
+                parts.state.progress,
+                state::Progress::Skipping | state::Progress::Unknown
+            );
+            let position = match scope {
+                reply::Scope::Connection => Position::Connection,
+                reply::Scope::Command | reply::Scope::Unknown if skipping => Position::Recovery,
+                reply::Scope::Unknown => Position::Unknown,
+                reply::Scope::Command => command,
+            };
+            regions.1.borrow_mut(group).record(position, plan)?;
+            match position {
+                Position::Recovery => return Ok(None),
+                Position::Unknown => {
+                    parts.state.progress = state::Progress::Unknown;
+                    return Ok(None);
+                }
+                Position::Command(_) => {
+                    if matches!(selected.front(), Front::Detached) {
+                        let depth = Tag::complete(selected, lane);
+                        queue.reindex(depth);
+                    } else {
+                        let depth = Tag::fail(selected, lane, &replies::GroupServer);
+                        queue.after_failure(depth);
                     }
                 }
+                Position::Sync | Position::Connection => {}
             }
-        };
-        let scope = plan.scope();
-        let class = plan.class();
-        let pending = match selected.into_push().try_failure() {
-            Ok(failure) => match failure.try_fail(replies::ReplyFailure::Server(plan.try_build()?))
-            {
-                Ok(depth) => {
-                    queue.reindex(depth);
+            None
+        } else {
+            match selected.try_failure() {
+                Ok(slot) => logic::Pending::try_publish(entry, lane, slot, plan.try_build()?)?,
+                Err(Front::Detached) => {
+                    queue.complete();
                     None
                 }
-                Err((value, usage::Acquire::Backpressure(_))) => {
-                    Some(logic::Pending::row(replies::Pending::Failure(value)))
-                }
-                Err((_, usage::Acquire::Capacity(cause))) => {
-                    return Err(crate::Error::ReplyCapacity(cause));
-                }
-            },
-            Err(Front::Detached) => {
-                queue.complete();
-                None
-            }
-            Err(Front::Empty) => {
-                return Err(crate::Error::Protocol(Reason::ReadyUnknown));
-            }
-            Err(front) => {
-                return Err(crate::Error::ReplyFront(front));
+                Err(Front::Empty) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
+                Err(front) => return Err(crate::Error::ReplyFront(front)),
             }
         };
         match scope {
             reply::Scope::Connection => {
-                self.fail_classified(class);
+                self.server_closed(ctx, Disposition::Reconnect);
             }
             reply::Scope::Command | reply::Scope::Unknown => {
-                self.state.progress = state::Progress::Skipping;
+                parts.state.progress = state::Progress::Skipping;
             }
         }
         Ok(pending)

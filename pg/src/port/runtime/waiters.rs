@@ -1,16 +1,13 @@
-use crate::port::pool::access;
+use super::ready::{Entry, Policy};
+use crate::port::{Instance, Port, pool::access};
+use cartel_core::reply;
 use dope::core::driver::{self, route::table::conn, schedule::app};
+use dope::{core::driver::route::KeyTag, manifold::client::conn::Id};
 use dope_fiber::{context, wait};
-use o3::alloc;
+use o3::base::cell::region;
 use o3::depot::queue::indexed::shared;
+use o3::{alloc, depot};
 use std::{cell, pin};
-
-fn index_error<'d>(cause: shared::Bounds) -> wait::Error<'d> {
-    wait::Error::Index {
-        index: wait::Index::new(cause.index),
-        slots: wait::Slots::new(cause.capacity),
-    }
-}
 
 pub(super) struct Table<'d, const ID: u8> {
     slots: shared::Fifo<access::Transaction<'d, ID>, Registration<'d, ID>>,
@@ -32,32 +29,6 @@ impl<'d, const ID: u8> Table<'d, ID> {
             slots: shared::Fifo::try_new(slots.entries().get())?,
             driver,
         })
-    }
-
-    pub(super) fn try_register<'target, 'poll>(
-        &'target self,
-        target: access::Transaction<'d, ID>,
-        waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        context: pin::Pin<&context::Context<'poll, 'd>>,
-    ) -> Result<(), wait::Error<'d>> {
-        if !context.waker().belongs_to(self.driver) {
-            return Err(wait::Error::Foreign);
-        }
-        let slot = self
-            .slots
-            .try_entry(target.conn.index().into_usize())
-            .map_err(index_error)?;
-        slot.state().waiter.try_register(waiter, context)?;
-        slot.state().target.set(Some(target));
-        Ok(())
-    }
-
-    pub(super) fn wake(&self, target: access::Transaction<'d, ID>) -> Result<(), shared::Bounds> {
-        let slot = self.slots.try_entry(target.conn.index().into_usize())?;
-        if slot.get::<0>() != Some(target) {
-            slot.push::<0>(target);
-        }
-        Ok(())
     }
 
     pub(super) fn wake_all(&self) {
@@ -89,6 +60,42 @@ impl<'d, const ID: u8> Table<'d, ID> {
     }
 }
 
+impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
+    fn transaction_slot(
+        self,
+    ) -> shared::Slot<'a, access::Transaction<'d, ID>, Registration<'d, ID>, 1> {
+        let (core, index) = self.location();
+        // SAFETY: this entry comes from core's ready index. Its FIFO initializes every
+        // lane of the same fixed primary capacity and stays borrowed for the entry's lifetime.
+        unsafe { depot::raw::Proof::new((&core.transactions.slots, index)) }.into()
+    }
+
+    pub(super) fn try_register(
+        self,
+        target: access::Transaction<'d, ID>,
+        waiter: pin::Pin<&wait::Waiter<'a, 'd>>,
+        context: pin::Pin<&context::Context<'_, 'd>>,
+    ) -> Result<(), wait::Error<'d>> {
+        let (core, _) = self.location();
+        if !context.waker().belongs_to(core.transactions.driver) {
+            return Err(wait::Error::Foreign);
+        }
+        let slot = self.transaction_slot();
+        slot.state().waiter.try_register(waiter, context)?;
+        slot.state().target.set(Some(target));
+        Ok(())
+    }
+
+    pub(super) fn wake_tx(self, conn: Id<'d, KeyTag<ID>>, generation: access::Generation) {
+        let slot = self.transaction_slot();
+        let target = access::Transaction { conn, generation };
+        if slot.get::<0>() != Some(target) {
+            slot.push::<0>(target);
+        }
+        self.location().0.wake_ready();
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Step {
     Retire,
@@ -112,49 +119,28 @@ impl Step {
     }
 }
 
-pub(crate) struct Set<'a, 'd, const ID: u8> {
-    next: &'a cell::Cell<Step>,
-    ready: &'a wait::Notifier<'d>,
-    transactions: &'a Table<'d, ID>,
-    notifications: &'a wait::Notifier<'d>,
-    egress: &'a wait::Notifier<'d>,
-    frames: &'a wait::Notifier<'d>,
-}
-
-impl<'a, 'd, const ID: u8> Set<'a, 'd, ID> {
-    pub(super) const fn new(
-        next: &'a cell::Cell<Step>,
-        ready: &'a wait::Notifier<'d>,
-        tx: &'a Table<'d, ID>,
-        notices: &'a wait::Notifier<'d>,
-        egress: &'a wait::Notifier<'d>,
-        frames: &'a wait::Notifier<'d>,
-    ) -> Self {
-        Self {
-            next,
-            ready,
-            transactions: tx,
-            notifications: notices,
-            egress,
-            frames,
-        }
-    }
-
-    pub(crate) fn flush(&self, work: app::Work<'_, 'd>, mut retire: impl FnMut()) {
+impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
+    pub(crate) fn park(
+        &self,
+        work: app::Work<'_, 'd>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) {
+        self.notify_frames();
+        let shared = &self.shared;
         // Each source consumes at most one credit. Rotate only a short turn.
         if work.remaining() >= 6 {
-            retire();
-            self.ready.flush(work);
-            self.transactions.flush(work);
-            self.notifications.flush(work);
-            self.egress.flush(work);
-            self.frames.flush(work);
+            self.maintain(work, region);
+            shared.ready_waiters.flush(work);
+            shared.transactions.flush(work);
+            shared.notifications.waiters.flush(work);
+            shared.signals.egress.flush(work);
+            shared.frame_waiters.flush(work);
             return;
         }
         let first = match work.remaining() {
             1..6 => {
-                let first = self.next.get();
-                self.next.set(first.next());
+                let first = shared.next.get();
+                shared.next.set(first.next());
                 first
             }
             _ => Step::Retire,
@@ -162,12 +148,12 @@ impl<'a, 'd, const ID: u8> Set<'a, 'd, ID> {
         let mut step = first;
         loop {
             match step {
-                Step::Retire => retire(),
-                Step::Ready => self.ready.flush(work),
-                Step::Transaction => self.transactions.flush(work),
-                Step::Notification => self.notifications.flush(work),
-                Step::Admission => self.egress.flush(work),
-                Step::Frame => self.frames.flush(work),
+                Step::Retire => self.maintain(work, region),
+                Step::Ready => shared.ready_waiters.flush(work),
+                Step::Transaction => shared.transactions.flush(work),
+                Step::Notification => shared.notifications.waiters.flush(work),
+                Step::Admission => shared.signals.egress.flush(work),
+                Step::Frame => shared.frame_waiters.flush(work),
             }
             step = step.next();
             if step == first {
@@ -176,19 +162,35 @@ impl<'a, 'd, const ID: u8> Set<'a, 'd, ID> {
         }
     }
 
-    pub(crate) fn is_pending(&self) -> bool {
-        self.ready.is_pending()
-            || self.transactions.is_pending()
-            || self.notifications.is_pending()
-            || self.egress.is_pending()
-            || self.frames.is_pending()
+    fn notify_frames(&self) {
+        if self.requests.available() != 0 {
+            self.shared.frame_waiters.notify();
+        }
     }
 
+    pub(crate) fn progress(&self) -> std::ops::ControlFlow<()> {
+        self.notify_frames();
+        let shared = &self.shared;
+        if matches!(self.responses.work(), reply::Work::Pending)
+            || shared.ready_waiters.is_pending()
+            || shared.transactions.is_pending()
+            || shared.notifications.waiters.is_pending()
+            || shared.signals.egress.is_pending()
+            || shared.frame_waiters.is_pending()
+        {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+}
+
+impl<'d, const ID: u8, P: Policy> super::Shared<'d, ID, P> {
     pub(crate) fn wake_all(&self) {
-        self.ready.notify();
+        self.ready_waiters.notify();
         self.transactions.wake_all();
-        self.notifications.notify();
-        self.egress.notify();
-        self.frames.notify();
+        self.notifications.waiters.notify();
+        self.signals.egress.notify();
+        self.frame_waiters.notify();
     }
 }

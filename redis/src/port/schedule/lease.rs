@@ -3,20 +3,20 @@ use dope::{core::driver::route, manifold::client::conn};
 use crate::{client, port::schedule::routes::slot};
 
 #[must_use = "a Redis connection lease releases its exact generation when dropped"]
-pub(crate) struct Lease<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> {
-    redis: client::Redis<'app, 's, 'b, 'c, 'd, B, ID>,
-    slot: slot::Bound<'app, 'b, 'd, ID>,
+pub(crate) struct Lease<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
+    redis: client::Redis<'app, 's, 'd, B, ID>,
+    slot: slot::Bound<'app, 'd, ID>,
 }
 
-impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> Lease<'app, 's, 'b, 'c, 'd, B, ID> {
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Lease<'app, 's, 'd, B, ID> {
     pub(super) const fn new(
-        redis: client::Redis<'app, 's, 'b, 'c, 'd, B, ID>,
-        slot: slot::Bound<'app, 'b, 'd, ID>,
+        redis: client::Redis<'app, 's, 'd, B, ID>,
+        slot: slot::Bound<'app, 'd, ID>,
     ) -> Self {
         Self { redis, slot }
     }
 
-    pub(crate) const fn redis(&self) -> client::Redis<'app, 's, 'b, 'c, 'd, B, ID> {
+    pub(crate) const fn redis(&self) -> client::Redis<'app, 's, 'd, B, ID> {
         self.redis
     }
 
@@ -25,21 +25,18 @@ impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> Lease<'app, 's, 'b, 'c
     }
 }
 
-impl<B: ?Sized, const ID: u8> Drop for Lease<'_, '_, '_, '_, '_, B, ID> {
+impl<B: ?Sized, const ID: u8> Drop for Lease<'_, '_, '_, B, ID> {
     fn drop(&mut self) {
-        self.redis
-            .port
-            .schedule
-            .release(&self.slot, &self.redis.port.activity);
+        self.redis.port.release(&self.slot);
     }
 }
 
-impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8>
-    AsRef<crate::Port<'s, 'app, 'b, 'c, 'd, ID>> for Lease<'app, 's, 'b, 'c, 'd, B, ID>
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8>
+    AsRef<crate::Port<'s, 'd, ID>> for Lease<'app, 's, 'd, B, ID>
 {
-    fn as_ref(&self) -> &crate::Port<'s, 'app, 'b, 'c, 'd, ID> {
+    fn as_ref(&self) -> &crate::Port<'s, 'd, ID> {
         &self.redis.port
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Lease<'_, '_, '_, '_, '_, (), 0>>() == 40);
+const _: () = assert!(std::mem::size_of::<Lease<'_, '_, '_, (), 0>>() == 40);

@@ -14,6 +14,8 @@ use dope_fiber::{
 };
 use std::{pin::Pin, task::Poll};
 
+pub static SELECT_ONE_IDLE: [u8; 20] = *b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";
+
 pub struct Quarantine<F, C> {
     query: Option<Pin<Box<Task<F>>>>,
     admitted: bool,

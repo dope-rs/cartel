@@ -106,10 +106,10 @@ fn commit_reports_rollback() {
         let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
             let tx = client.transaction().begin().await.map_err(own::Error::Query)?;
             let pid = tx.cancel_token().expect("backend key").pid();
-            Write::add(&tx, 101, "rolled-back".into(), 30, 1.0, true)
+            Write::add(tx.query(), 101, "rolled-back".into(), 30, 1.0, true)
                 .await
                 .try_own()?;
-            let error = Write::add(&tx, 1, "duplicate".into(), 30, 1.0, true).await;
+            let error = Write::add(tx.query(), 1, "duplicate".into(), 30, 1.0, true).await;
             ::core::assert_eq!(
                 error.as_ref().err().and_then(|error| error.as_server())
                     .map(|error| error.fields().code().as_str()),
@@ -146,10 +146,10 @@ fn explicit_end() {
                 .begin()
                 .await
                 .map_err(own::Error::Query)?;
-            Write::rename(&tx, 1, "explicit-saved".into())
+            Write::rename(tx.query(), 1, "explicit-saved".into())
                 .await
                 .try_own()?;
-            let saved = Lookup::by_id(&tx, 1)
+            let saved = Lookup::by_id(tx.query(), 1)
                 .await
                 .try_own()?;
             let name = cartel_pg::api::traits::Transaction::finish(
@@ -173,7 +173,7 @@ fn explicit_end() {
                 .begin()
                 .await
                 .map_err(own::Error::Query)?;
-            Write::rename(&tx, 1, "explicit-rolled-back".into())
+            Write::rename(tx.query(), 1, "explicit-rolled-back".into())
                 .await
                 .try_own()?;
             let operation = String::from("operation failed");
@@ -207,11 +207,11 @@ fn ends() {
                     .begin()
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&tx, 1, "tx-renamed".into())
+                Write::rename(tx.query(), 1, "tx-renamed".into())
                     .await
                     .try_own()?;
                 ::core::assert_eq!(
-                    Lookup::by_id(&tx, 1)
+                    Lookup::by_id(tx.query(), 1)
                         .await
                         .try_own()?
                         .name,
@@ -233,7 +233,7 @@ fn ends() {
                     .begin()
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&tx, 1, "tx-saved".into())
+                Write::rename(tx.query(), 1, "tx-saved".into())
                     .await
                     .try_own()?;
                 tx.commit().await.map_err(own::Error::Query)?;
@@ -263,7 +263,7 @@ fn routes_pin() {
                 .begin()
                 .await
                 .map_err(own::Error::Query)?;
-            Write::rename(&tx, 1, "tx-only".into())
+            Write::rename(tx.query(), 1, "tx-only".into())
                 .await
                 .try_own()?;
             let outside = Write::rename(client, 1, "outside".into()).await;
@@ -316,7 +316,7 @@ fn cancels_tx() {
                 .begin()
                 .await
                 .map_err(own::Error::Query)?;
-            Write::rename(&tx, 1, "cancelled-finalizer".into())
+            Write::rename(tx.query(), 1, "cancelled-finalizer".into())
                 .await
                 .try_own()?;
             drop(tx.finish::<(), Infallible>(Ok(())));

@@ -36,34 +36,26 @@ impl State<'_, '_> {
         }
     }
 
-    pub(super) fn condition(&mut self, scope: &pred::RowScope<'_>, rust: proc_macro2::TokenStream) {
-        let value = scope.bound(rust);
+    pub(super) fn predicate(
+        &mut self,
+        expr: Option<&syn::Expr>,
+        scope: &pred::RowScope<'_>,
+        columns: bool,
+    ) -> syn::Result<Sql> {
+        let operand = pred::build(expr, scope, columns, &self.context())?;
+        let value = scope.bound(operand.rust);
         self.checks.extend(quote::quote! { let _: bool = #value; });
+        Ok(operand.sql)
     }
 
-    pub(super) fn mark_nonneg(&mut self, index: usize, bound: Bound) {
-        if self.nonnegative.iter().all(|current| current.0 != index) {
-            self.nonnegative.push((index, bound));
-        }
-    }
+    
 
     pub(super) fn parse(
         &self,
         scope: &pred::RowScope<'_>,
         expr: &syn::Expr,
-        error: impl FnOnce() -> syn::Error,
-    ) -> syn::Result<pred::sql::Operand> {
-        let sql = scope.parse(expr, Some(self.params), self.dialect, &self.cte_map)?;
-        sql.ok_or_else(error)
+    ) -> syn::Result<Option<pred::sql::Operand>> {
+        scope.parse(expr, Some(self.params), self.dialect, &self.cte_map)
     }
 
-    pub(super) fn render(&mut self, sql: Sql) -> Vec<proc_macro2::TokenStream> {
-        let mut tokens = Vec::with_capacity(sql.len());
-        self.render_into(sql, &mut tokens);
-        tokens
-    }
-
-    pub(super) fn render_into(&mut self, sql: Sql, tokens: &mut Vec<proc_macro2::TokenStream>) {
-        sql.render_into(&mut self.captures, self.params, self.dialect, tokens);
-    }
 }

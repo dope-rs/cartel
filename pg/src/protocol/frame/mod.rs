@@ -3,16 +3,10 @@ use o3::buffer::{self, bytes::bounded, hold, hold::scope};
 use crate::protocol::Wire;
 
 mod codec;
-pub use codec::{Codec, Complete, Item, Parsed};
+pub use codec::{Codec, Complete, Item};
 
 pub(crate) fn declared(header: &[u8; 5]) -> u32 {
     u32::from_be_bytes([header[1], header[2], header[3], header[4]])
-}
-
-/// A decoded message retaining its exact input projection.
-pub struct Message<'input, 'd, R: buffer::Cursor> {
-    pub typ: u8,
-    pub payload: Payload<'input, 'd, R>,
 }
 
 /// The original retained range, selected with endpoints already bounded by u32.

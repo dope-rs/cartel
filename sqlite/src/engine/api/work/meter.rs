@@ -1,17 +1,13 @@
 use crate::limits;
 use std::{cell, mem};
 
-pub(crate) struct Meter {
+pub(in crate::engine::api) struct Meter {
     primary: cell::Cell<u64>,
     mode: cell::Cell<Mode>,
-    permission: cell::Cell<Permission>,
+    permission: cell::Cell<bool>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Permission {
-    Denied,
-    Granted,
-}
+pub(in crate::engine::api) struct Grant<'meter>(&'meter cell::Cell<bool>);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -26,23 +22,18 @@ pub(super) enum Tick {
     Stop,
 }
 
-pub(crate) enum Quota {
-    Available,
-    Exhausted,
-}
-
 impl Meter {
     pub(super) const fn new() -> Self {
         Self {
             primary: cell::Cell::new(0),
             mode: cell::Cell::new(Mode::Idle),
-            permission: cell::Cell::new(Permission::Denied),
+            permission: cell::Cell::new(false),
         }
     }
 
     pub(super) fn reset(&self) {
         self.mode.set(Mode::Idle);
-        self.permission.set(Permission::Denied);
+        self.permission.set(false);
     }
 
     pub(super) fn begin_call(&self, primary: limits::Progress) -> Result<(), crate::Error> {
@@ -74,29 +65,17 @@ impl Meter {
         }
     }
 
-    pub(super) fn call_quota(&self) -> Quota {
-        match self.primary.get() {
-            0 => Quota::Exhausted,
-            _ => Quota::Available,
-        }
-    }
-
     pub(super) fn finish(&self) {
         self.mode.set(Mode::Idle);
     }
 
-    pub(crate) fn run<T>(
-        &self,
-        op: impl FnOnce() -> Result<T, crate::Error>,
-    ) -> Result<T, crate::Error> {
-        self.permission.set(Permission::Granted);
-        let result = op();
-        self.permission.set(Permission::Denied);
-        result
+    pub(in crate::engine::api) fn grant(&self) -> Grant<'_> {
+        self.permission.set(true);
+        Grant(&self.permission)
     }
 
-    pub(super) fn permission(&self) -> Permission {
-        self.permission.get()
+    pub(super) fn denied(&self) -> bool {
+        !self.permission.get()
     }
 
     fn begin(&self, mode: Mode, primary: limits::Progress) -> Result<(), crate::Error> {
@@ -106,6 +85,18 @@ impl Meter {
         self.primary.set(primary.get());
         self.mode.set(mode);
         Ok(())
+    }
+}
+
+impl super::Work {
+    pub(crate) fn available(&self) -> bool {
+        self.meter.primary.get() != 0
+    }
+}
+
+impl Drop for Grant<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 

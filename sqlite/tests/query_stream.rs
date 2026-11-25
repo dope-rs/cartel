@@ -23,7 +23,7 @@ fn stream_visits_rows(runtime: Runtime) -> Result<(), plan::Error> {
             driver,
             dope_fiber::fiber!('_ => async move {
                 let mut ids = Vec::new();
-                users(conn.query(), |user| {
+                users(&mut conn, |user| {
                     ids.push(user.0);
                     if user.0 == 1 {
                         assert_eq!(user.1, "alice");
@@ -44,7 +44,7 @@ fn stream_stop_releases(runtime: Runtime) -> Result<(), plan::Error> {
             driver,
             dope_fiber::fiber!('_ => async move {
                 let mut ids = Vec::new();
-                users(conn.query(), |user| {
+                users(&mut conn, |user| {
                     ids.push(user.0);
                     if ids.len() == 2 {
                         ::core::ops::ControlFlow::Break(())
@@ -58,8 +58,7 @@ fn stream_stop_releases(runtime: Runtime) -> Result<(), plan::Error> {
 
                 fibers::Yield::new().await;
                 let seen = Cell::new(0_usize);
-                let scan = conn.query()
-                    .stream::<i64, _, _>(IntegrationDatabase::ROWS_OVER_LIMIT, (), |_| {
+                let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut conn, (), |_| {
                         seen.set(seen.get() + 1);
                         ::core::ops::ControlFlow::Continue(())
                     });
@@ -69,8 +68,7 @@ fn stream_stop_releases(runtime: Runtime) -> Result<(), plan::Error> {
                 drop(task);
 
                 let mut first = None;
-                conn.query()
-                    .stream::<i64, _, _>(IntegrationDatabase::ROWS_OVER_LIMIT, (), |row| {
+                IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut conn, (), |row| {
                         first = Some(row);
                         ::core::ops::ControlFlow::Break(())
                     })

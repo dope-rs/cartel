@@ -1,4 +1,4 @@
-use std::{mem, pin, task};
+use std::{borrow::Borrow, pin::Pin, task::Poll};
 
 use dope::core::driver::schedule::clock::timer;
 use dope_fiber::context;
@@ -33,7 +33,7 @@ impl Elapsed {
 #[derive(Clone, Copy)]
 pub struct Source<'d> {
     timer: timer::Timer<'d>,
-    window: Positive,
+    pub window: Positive,
 }
 
 impl<'d> Source<'d> {
@@ -41,96 +41,36 @@ impl<'d> Source<'d> {
         Self { timer, window }
     }
 
-    #[inline]
-    pub fn guard(self) -> Result<Guard<'d>, timer::Exhausted> {
-        Ok(Guard {
-            state: GuardState::Live {
-                alarm: self.timer.try_alarm()?,
-                window: Some(self.window),
-            },
-        })
-    }
-
     pub const fn into_parts(self) -> (timer::Timer<'d>, Positive) {
         (self.timer, self.window)
     }
 }
 
-/// One first-poll-anchored absolute deadline. Phase changes never rearm it.
-pub struct Guard<'d> {
-    state: GuardState<'d>,
+pub trait Start<'d> {
+    fn reserve(self) -> Result<timer::Alarm<'d>, timer::Exhausted>;
 }
 
-enum GuardState<'d> {
-    Live {
-        alarm: timer::Alarm<'d>,
-        window: Option<Positive>,
-    },
-    Elapsed,
-    Complete,
-}
-
-impl<'d> Guard<'d> {
-    pub fn poll_expired(
-        self: pin::Pin<&mut Self>,
-        mut ctx: pin::Pin<&mut context::Context<'_, 'd>>,
-    ) -> task::Poll<()> {
-        let state = &mut self.get_mut().state;
-        let (alarm, window) = match state {
-            GuardState::Live { alarm, window } => (alarm, window),
-            GuardState::Elapsed => return task::Poll::Ready(()),
-            GuardState::Complete => return task::Poll::Pending,
-        };
-        let wake = ctx.as_ref().completion();
-        let now = ctx.as_mut().driver().driver_ref().clock().now();
-        let expired = match window.take() {
-            Some(duration) => alarm.arm_and_poll(now.clamp_add(duration), now, wake),
-            None => alarm.poll(now, wake),
-        };
-        if expired.is_ready() {
-            *state = GuardState::Elapsed;
-            task::Poll::Ready(())
-        } else {
-            task::Poll::Pending
-        }
-    }
-
-    pub fn take(&mut self) -> Self {
-        Self {
-            state: mem::replace(&mut self.state, GuardState::Complete),
-        }
-    }
-
-    pub fn into_parts(self) -> Option<(timer::Alarm<'d>, Option<Positive>)> {
-        match self.state {
-            GuardState::Live { alarm, window } => Some((alarm, window)),
-            GuardState::Elapsed | GuardState::Complete => None,
-        }
-    }
-
-    pub fn complete(&mut self) {
-        self.state = GuardState::Complete;
+impl<'d> Start<'d> for Source<'d> {
+    fn reserve(self) -> Result<timer::Alarm<'d>, timer::Exhausted> {
+        self.into_parts().0.try_alarm()
     }
 }
 
-impl<'d> From<Source<'d>> for Result<Guard<'d>, timer::Exhausted> {
-    #[inline]
-    fn from(source: Source<'d>) -> Self {
-        source.guard()
+impl<'d> Start<'d> for timer::Alarm<'d, true> {
+    fn reserve(self) -> Result<timer::Alarm<'d>, timer::Exhausted> {
+        Ok(self.into())
     }
 }
 
-impl<'d> From<Guard<'d>> for Result<Guard<'d>, timer::Exhausted> {
-    #[inline]
-    fn from(guard: Guard<'d>) -> Self {
-        Ok(guard)
+pub fn poll<'d>(
+    alarm: &timer::Alarm<'d>,
+    window: Option<&Positive>,
+    mut cx: Pin<&mut context::Context<'_, 'd>>,
+) -> Poll<()> {
+    let wake = cx.as_ref().completion();
+    let now = cx.as_mut().driver().driver_ref().clock().now();
+    match window {
+        Some(window) => alarm.poll_after(window.borrow(), now, wake),
+        None => alarm.poll(now, wake),
     }
 }
-
-const _: () = {
-    const LIVE: usize = mem::size_of::<timer::Alarm<'static>>() + mem::size_of::<Positive>();
-
-    assert!(mem::size_of::<Guard<'static>>() == LIVE);
-    assert!(mem::size_of::<Option<Guard<'static>>>() == LIVE);
-    assert!(mem::size_of::<Result<Guard<'static>, timer::Exhausted>>() == LIVE);
-};

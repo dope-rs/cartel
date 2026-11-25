@@ -1,10 +1,34 @@
 use crate::backend;
+use proc_macro2::TokenStream;
 use syn::visit::Visit as _;
 
 pub(crate) struct Row<'a>(pub(crate) &'a syn::DeriveInput);
 
+fn product(
+    fields: &mut syn::punctuated::Pairs<'_, syn::Field, syn::Token![,]>,
+    following: usize,
+) -> (TokenStream, TokenStream) {
+    if following == 0 {
+        let mut shape = TokenStream::new();
+        let mut pattern = TokenStream::new();
+        for pair in fields.take(1) {
+            let field = pair.into_value();
+            quote::ToTokens::to_tokens(&field.ty, &mut shape);
+            quote::ToTokens::to_tokens(&field.ident, &mut pattern);
+        }
+        return (shape, pattern);
+    }
+    let left = (following - 1) / 2;
+    let (head_ty, head) = product(fields, left);
+    let (tail_ty, tail) = product(fields, following - 1 - left);
+    (
+        quote::quote! { (#head_ty, #tail_ty) },
+        quote::quote! { (#head, #tail) },
+    )
+}
+
 impl Row<'_> {
-    pub(crate) fn emit(self) -> syn::Result<proc_macro2::TokenStream> {
+    pub(crate) fn emit(self) -> syn::Result<TokenStream> {
         let input = self.0;
         if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
             return Err(syn::Error::new_spanned(
@@ -35,37 +59,22 @@ impl Row<'_> {
             ));
         }
         let name = &input.ident;
-        let fields = fields.named.pairs().map(|pair| pair.into_value());
-        let shape = fields
-            .clone()
-            .rev()
-            .fold(quote::quote! { () }, |tail, field| {
-                let ty = &field.ty;
-                quote::quote! { (#ty, #tail) }
-            });
+        let fields = fields.named.pairs();
+        let (shape, pattern) = product(&mut fields.clone(), fields.len() - 1);
         let row = quote::format_ident!("{name}View");
         let mut reserved = backend::Names::default();
         reserved.visit_derive_input(input);
         let lease = reserved.fresh("__cartel_lease_");
         let vis = &input.vis;
-        let decls = fields.clone().map(|field| {
+        let decls = fields.clone().map(|pair| {
+            let field = pair.into_value();
             let name = &field.ident;
             let vis = &field.vis;
             let ty = &field.ty;
             quote::quote! { #vis #name: <#ty as ::cartel_pg::schema::Field>::View<'row> }
         });
-        let owned = fields.clone().map(|field| {
-            let name = &field.ident;
-            let ty = &field.ty;
-            quote::quote! { #name: <#ty as ::cartel_pg::schema::Row>::decode_owned(row)? }
-        });
-        let names = fields.map(|field| &field.ident);
-        let pattern = names
-            .clone()
-            .rev()
-            .fold(quote::quote! { () }, |tail, name| {
-                quote::quote! { (#name, #tail) }
-            });
+        let names = fields.map(|pair| &pair.into_value().ident);
+        let owned = names.clone();
         Ok(quote::quote! {
             #[derive(Clone, Copy)]
             #vis struct #row<'row> {
@@ -75,25 +84,14 @@ impl Row<'_> {
 
             impl ::cartel_pg::schema::Project for #name {
                 type Fields = #shape;
-
-                fn project<'row>(fields: <Self::Fields as ::cartel_pg::schema::Row>::View<'row>) -> Self::View<'row> {
-                    let #pattern = fields;
-                    #row { #(#names,)* #lease: ::core::marker::PhantomData }
-                }
-            }
-
-            impl ::cartel_pg::schema::Row for #name {
-                type Description = <Self as ::cartel_pg::schema::Project>::Fields;
                 type View<'row> = #row<'row>;
 
-                #[inline(always)]
-                fn decode<'row>(row: &mut ::cartel_pg::protocol::value::decode::RowReader<'row>) -> ::core::result::Result<Self::View<'row>, ::cartel_pg::Error> {
-                    let fields = <<Self as ::cartel_pg::schema::Project>::Fields as ::cartel_pg::schema::Row>::decode(row)?;
-                    ::core::result::Result::Ok(<Self as ::cartel_pg::schema::Project>::project(fields))
+                fn project<'row>(#pattern: <Self::Fields as ::cartel_pg::schema::Row>::View<'row>) -> Self::View<'row> {
+                    #row { #(#names,)* #lease: ::core::marker::PhantomData }
                 }
 
-                fn decode_owned(row: &mut ::cartel_pg::protocol::value::decode::RowReader<'_>) -> ::core::result::Result<Self, ::cartel_pg::Error> {
-                    ::core::result::Result::Ok(Self { #(#owned,)* })
+                fn from_fields(#pattern: Self::Fields) -> Self {
+                    Self { #(#owned,)* }
                 }
             }
         })

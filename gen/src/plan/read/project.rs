@@ -7,7 +7,7 @@ use syn::spanned::Spanned as _;
 
 use shape::join;
 
-use crate::plan::read::{Qualify, filter, window};
+use crate::plan::read::{Qualify, window};
 
 pub(in crate::plan) fn element(
     state: &mut plan::State<'_, '_>,
@@ -22,16 +22,13 @@ pub(in crate::plan) fn element(
         lock.reject("row locking is not supported with window functions")?;
         return window::build(state, mc, scope, output);
     }
-    let parsed = state
-        .parse(
-            scope,
-            elem,
-            || syn::Error::new(
-                elem.span(),
-                "`.select(...)` element must be a column / arithmetic / function expression or a window expression `<fn>().over(|w| ...)`",
-            ),
-        )?;
-    state.render_into(parsed.sql, output);
+    let Some(parsed) = state.parse(scope, elem)? else {
+        return Err(syn::Error::new(
+            elem.span(),
+            "`.select(...)` element must be a column / arithmetic / function expression or a window expression `<fn>().over(|w| ...)`",
+        ));
+    };
+    output.extend(parsed.sql.tokens(state));
     Ok(parsed.rust)
 }
 
@@ -40,7 +37,9 @@ pub(in crate::plan) fn lateral(
     j: &join::Join<'_>,
     index: usize,
     source: &shape::QuerySource<'_>,
-) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+    groups: &mut proc_macro2::TokenStream,
+    sql: &mut Vec<proc_macro2::TokenStream>,
+) -> syn::Result<()> {
     if matches!(state.dialect.kind, crate::backend::Kind::Sqlite) {
         return Err(syn::Error::new(
             j.path.span(),
@@ -69,22 +68,25 @@ pub(in crate::plan) fn lateral(
         .extend(quote::quote! { let _: fn(#joined) -> #joined = |row: #table| -> #table { row }; });
     let scope = pred::RowScope::for_source(&inner, &idents)?.with_outer(&outer);
     let qual = Qualify::new(&quals, None, &scope, state)?;
-    let filter = filter::build(state, predicate, &scope, true)?;
+    let filter: Vec<_> = state
+        .predicate(predicate, &scope, true)?
+        .tokens(state)
+        .collect();
 
-    let columns = state
-        .dialect
-        .columns(&syn::parse_quote!(#table), inner.qualifier(0));
-    let mut sql = vec![fragment(SUBQUERY_OPEN)];
-    distinct(state, &quals, &scope, &mut sql)?;
-    sql.extend([columns, fragment(FROM)]);
+    sql.push(fragment(SUBQUERY_OPEN));
+    distinct(state, &quals, &scope, sql)?;
+    groups.extend(crate::emit::section(sql));
+    groups.extend(crate::emit::columns(table, inner.qualifier(0)));
+    sql.clear();
+    sql.push(fragment(FROM));
     sql.extend(inner.render_base());
     sql.push(fragment(WHERE));
     sql.extend(filter);
-    qual.render_into(state, &mut sql);
+    qual.render_into(state, sql);
     sql.push(fragment(PAREN_CLOSE_SPACE));
     sql.push(source.qualifier(index + 1));
     sql.push(fragment(" ON true"));
-    Ok(sql)
+    Ok(())
 }
 
 pub(in crate::plan) fn distinct(
@@ -110,7 +112,7 @@ pub(in crate::plan) fn distinct(
                 unnest_cols: &[],
                 unnest_data: &[],
             };
-            let parsed = state.parse(&local, expr, || {
+            let parsed = state.parse(&local, expr)?.ok_or_else(|| {
                 syn::Error::new(
                     expr.span(),
                     "`.distinct_on(...)` body must be a column / arithmetic / function expression",
@@ -123,7 +125,7 @@ pub(in crate::plan) fn distinct(
             );
             let rust = local.bound(parsed.rust);
             state.checks.extend(quote::quote! { let _ = #rust; });
-            state.render_into(parsed.sql, output);
+            output.extend(parsed.sql.tokens(state));
             output.push(fragment(PAREN_CLOSE_SPACE));
         }
     }

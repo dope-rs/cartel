@@ -1,8 +1,7 @@
-use crate::common::{assert_reclaimed, assert_retirement, plan};
+use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, database, open};
-use common::engine::foreign::*;
-use dope_core::driver::life::recovery::Policy;
+use common::{catalog, engine::foreign::*};
 use dope_runtime::topology;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
@@ -23,28 +22,25 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
 }
 
 fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
-    let result = plan::Plan::<Relations>::try_new(db, try_limits()?, try_memory()?)?.try_run(
-        |driver, mut conn| {
+    let result =
+        plan::Plan::<Relations>::try_new(db, LIMITS, MEMORY)?.try_run(|driver, mut conn| {
             fibers::TEST
                 .try_run(
                     driver,
-                    conn.query()
-                        .run_no_rows(Relations::INSERT_PARENT, (7_i64, ())),
+                    Relations::INSERT_PARENT.execute(&mut conn, (7_i64, ())),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             fibers::TEST
                 .try_run(
                     driver,
-                    conn.query()
-                        .run_no_rows(Relations::INSERT_CHILD, (1_i64, (7_i64, ()))),
+                    Relations::INSERT_CHILD.execute(&mut conn, (1_i64, (7_i64, ()))),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             let result = fibers::TEST.try_run(
                 driver,
-                conn.query()
-                    .run_no_rows(Relations::INSERT_CHILD, (2_i64, (8_i64, ()))),
+                Relations::INSERT_CHILD.execute(&mut conn, (2_i64, (8_i64, ()))),
             );
             assert!(matches!(result,
                 Ok(Err(Error::Sqlite { action: Action::Step, code }))
@@ -52,17 +48,13 @@ fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
             let children = fibers::TEST
                 .try_run(
                     driver,
-                    conn.query()
-                        .run_one::<i64, _, _>(Relations::COUNT_CHILDREN, ()),
+                    Relations::COUNT_CHILDREN.fetch_one::<i64>(&mut conn, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!(children, 1);
             Ok(())
-        },
-        Policy::new(assert_reclaimed, assert_retirement),
-        |result| result.expect("SQLite scope"),
-    );
+        });
     result.expect("foreign key scope failed")
 }
 
@@ -81,21 +73,15 @@ fn orphans_are_rejected(runtime: Runtime) -> Result<(), plan::Error> {
     .expect("temporary path");
     let path = dir.path().join("relations.db");
     assert_relations(
-        file_database(runtime, &path)?
+        catalog::open(runtime, &path)?
             .commands(RELATIONS_COMMANDS)
             .map_err(plan::Error::Client)?,
     )?;
-    let result = plan::Plan::<Relations>::try_new(
-        file_database(runtime, &path)?,
-        try_limits()?,
-        try_memory()?,
-    )?
-    .try_run(
-        |driver, mut conn| {
+    let result = plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
+        .try_run(|driver, mut conn| {
             let result = fibers::TEST.try_run(
                 driver,
-                conn.query()
-                    .run_no_rows(Relations::INSERT_CHILD, (3_i64, (8_i64, ()))),
+                Relations::INSERT_CHILD.execute(&mut conn, (3_i64, (8_i64, ()))),
             );
             assert!(matches!(result,
                 Ok(Err(Error::Sqlite { action: Action::Step, code }))
@@ -103,17 +89,13 @@ fn orphans_are_rejected(runtime: Runtime) -> Result<(), plan::Error> {
             let children = fibers::TEST
                 .try_run(
                     driver,
-                    conn.query()
-                        .run_one::<i64, _, _>(Relations::COUNT_CHILDREN, ()),
+                    Relations::COUNT_CHILDREN.fetch_one::<i64>(&mut conn, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!(children, 1);
             Ok(())
-        },
-        Policy::new(assert_reclaimed, assert_retirement),
-        |result| result.expect("SQLite scope"),
-    );
+        });
     result.expect("reopened foreign key scope failed")
 }
 
@@ -124,14 +106,11 @@ fn enforce_foreign_keys(runtime: Runtime) -> Result<(), plan::Error> {
     })
     .expect("temporary path");
     let path = dir.path().join("relations.db");
-    let target = file_database(runtime, &path)?
+    let target = catalog::open(runtime, &path)?
         .commands(BROKEN_COMMANDS)
         .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Relations>::try_new(target, try_limits()?, try_memory()?)?.try_install(
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
-        ),
+        plan::Plan::<Relations>::try_new(target, LIMITS, MEMORY)?.try_install(),
         Err(plan::Failure::Install(
             topology::InstallError::Install(open::Error::Step(
                 Error::Sqlite { action: Action::Step, code }
@@ -139,17 +118,9 @@ fn enforce_foreign_keys(runtime: Runtime) -> Result<(), plan::Error> {
         )) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
     ));
     assert_eq!(
-        plan::Plan::<Relations>::try_new(
-            file_database(runtime, &path)?,
-            try_limits()?,
-            try_memory()?
-        )?
-        .try_count(
-            Relations::COUNT_CHILDREN,
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
-        )
-        .expect("SQLite count scope")?,
+        plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
+            .try_count(Relations::COUNT_CHILDREN)
+            .expect("SQLite count scope")?,
         0
     );
     Ok(())

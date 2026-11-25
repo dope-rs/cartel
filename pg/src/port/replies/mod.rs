@@ -1,23 +1,22 @@
 use std::{cmp::Ordering, num::NonZero, ptr::NonNull};
 
 use cartel_core::reply::{self, order, retain, usage};
-use dope::{
-    core::driver::{result::SubmitCause, route::KeyTag, schedule::app},
-    manifold::client::{close, conn},
-};
+use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use o3::{
     base::cell::region,
     buffer,
     buffer::{Residency as _, bytes::bounded, hold},
 };
-use usage::Build as _;
 
 use crate::{
     api::{
         results::{group::Position, source},
         traits::sealed::Sealed,
     },
-    port::{self, requests::Boundary},
+    port::{
+        self,
+        requests::{self, Boundary},
+    },
     protocol::{
         self, Reason, frame,
         runtime::{ready, tx::poll},
@@ -30,35 +29,31 @@ pub(crate) mod groups;
 
 pub(crate) use batch::Batch;
 
-pub(crate) type Response<'app, 'g, 'r, 's, 'b, 'c, 'd, X> = reply::recv::Response<
-    'app,
-    'b,
-    'c,
-    'd,
-    Row<'d>,
-    X,
-    ReplyFailure<'d>,
-    Tag<'g, 'r, 's, 'b, 'c, 'd>,
->;
+pub(crate) type Orders<'port, 'd> =
+    reply::Lane<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
 
-pub(crate) struct Tag<'g, 'r, 's, 'b, 'c, 'd> {
-    batch: Batch,
-    /// Admission proves a Ready-completed order closes this exact batch.
-    kind: Kind<'g, 'r, 's, 'b, 'c, 'd>,
+pub(crate) type Registration<'port, 'd> =
+    reply::recv::Registration<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
+
+pub struct Tag<'d> {
+    pub(crate) batch: Batch,
+    pub(crate) kind: Kind<'d>,
 }
 
-pub(crate) enum Kind<'g, 'r, 's, 'b, 'c, 'd> {
+pub(crate) enum Kind<'d> {
     Command,
     Ready,
     Required,
     Begin,
     Commit,
-    Group(u32, NonNull<groups::State<'r, 's, 'b, 'c, 'd>>),
-    Last(u32, NonNull<groups::State<'r, 's, 'b, 'c, 'd>>),
-    Sync(groups::Owner<'g, 'r, 's, 'b, 'c, 'd>),
+    Group(u32, NonNull<groups::State<'d>>),
+    Last(u32, NonNull<groups::State<'d>>),
+    Sync(NonNull<o3::depot::arena::pool::Entry<
+        o3::depot::arena::pool::shared::Resident<groups::State<'d>>,
+    >>),
 }
 
-impl<'g, 'r, 's, 'b, 'c, 'd> Tag<'g, 'r, 's, 'b, 'c, 'd> {
+impl<'d> Tag<'d> {
     pub(crate) const fn new(batch: Batch, boundary: Boundary) -> Self {
         Self {
             batch,
@@ -84,160 +79,128 @@ impl<'g, 'r, 's, 'b, 'c, 'd> Tag<'g, 'r, 's, 'b, 'c, 'd> {
         }
     }
 
-    pub(crate) fn kind(&self) -> &Kind<'g, 'r, 's, 'b, 'c, 'd> {
+    pub(crate) fn kind(&self) -> &Kind<'d> {
         &self.kind
     }
-
-    pub(crate) fn record_error<'input, R: buffer::Cursor>(
-        &self,
-        skipping: bool,
-        plan: crate::reply::Plan<'input, 'd, R>,
-    ) -> Result<ErrorRoute<'input, 'd, R>, crate::Error> {
-        let Some((group, command)) = self.diagnostic() else {
-            return Ok(ErrorRoute::Single(plan));
-        };
-        let scope = plan.scope();
-        let class = plan.class();
-        let position = match scope {
-            crate::reply::Scope::Connection => Position::Connection,
-            crate::reply::Scope::Command | crate::reply::Scope::Unknown if skipping => {
-                Position::Recovery
-            }
-            crate::reply::Scope::Unknown => Position::Unknown,
-            crate::reply::Scope::Command => command,
-        };
-        group.record(position, plan)?;
-        Ok(ErrorRoute::Group {
-            scope,
-            class,
-            command: matches!(command, Position::Command(_)),
-        })
-    }
-}
-
-pub(crate) fn try_group_by<'app, 'g, 'r, 's, 'b, 'c: 'b, 'd: 'c, X, Y, I, R, const N: usize>(
-    token: &mut region::Token<region::Identity<'d>>,
-    lane: reply::Lane<'app, 'b, 'c, 'd, Row<'d>, ReplyFailure<'d>, Tag<'g, 'r, 's, 'b, 'c, 'd>>,
-    commands: &mut [Response<'app, 'g, 'r, 's, 'b, 'c, 'd, X>; N],
-    terminal: &mut Response<'app, 'g, 'r, 's, 'b, 'c, 'd, Y>,
-    batch: Batch,
-    input: I,
-    make: impl FnOnce(I) -> (groups::Owner<'g, 'r, 's, 'b, 'c, 'd>, R),
-) -> Result<(order::Depth, R), (reply::recv::attach::Error, I)>
-where
-    X: reply::recv::Extract<'app, 'b, 'c, 'd, Row<'d>, ReplyFailure<'d>>,
-    Y: reply::recv::Extract<'app, 'b, 'c, 'd, Row<'d>, ReplyFailure<'d>>,
-{
-    Response::try_group_by(token, lane, commands, terminal, input, |input| {
-        let (owner, output) = make(input);
-        let group = NonNull::from(&*owner);
-        // The admitted FIFO publishes its owning Sync last. Only front access
-        // can inspect a command; detachment never removes its ordered anchor.
-        (
-            [(); N],
-            move |index, ()| Tag {
-                batch,
-                kind: if index + 1 == N {
-                    Kind::Last(index as u32, group)
-                } else {
-                    Kind::Group(index as u32, group)
-                },
-            },
-            Tag {
-                batch,
-                kind: Kind::Sync(owner),
-            },
-            output,
-        )
-    })
 }
 
 mod raw {
-    use super::{Kind, Position, Tag, groups};
+    use super::{Kind, Position, Tag, groups, Orders, Lane, reply, order, ready};
 
-    impl<'g, 'r, 's, 'b, 'c, 'd> Tag<'g, 'r, 's, 'b, 'c, 'd> {
-        pub(crate) fn diagnostic(&self) -> Option<(&groups::State<'r, 's, 'b, 'c, 'd>, Position)> {
+    impl<'d> Tag<'d> {
+        pub(crate) fn diagnostic(&self) -> Option<(&groups::State<'d>, Position)> {
             match &self.kind {
                 Kind::Group(index, group) | Kind::Last(index, group) => {
-                    // SAFETY: try_group_by queues the owning Sync after these commands.
+                    // SAFETY: this ordered command precedes its same collector's live Sync edge.
+                    Some((unsafe { group.as_ref() }, Position::Command(*index as usize)))
+                }
+                Kind::Sync(edge) => {
+                    // SAFETY: this Tag owns the same initialized collector edge throughout the borrow.
                     Some((
-                        unsafe { group.as_ref() },
-                        Position::Command(*index as usize),
+                        unsafe { o3::depot::arena::pool::Shared::value_ptr(*edge).as_ref() },
+                        Position::Sync,
                     ))
                 }
-                Kind::Sync(owner) => Some((owner, Position::Sync)),
                 Kind::Command | Kind::Ready | Kind::Required | Kind::Begin | Kind::Commit => None,
             }
         }
     }
-}
-
-const _: () = assert!(
-    std::mem::size_of::<Tag<'static, 'static, 'static, 'static, 'static, 'static>>()
-        == 3 * std::mem::size_of::<usize>()
-);
-
-#[derive(Clone, Copy)]
-#[doc(hidden)]
-#[repr(transparent)]
-pub struct Failure(crate::Error);
-
-impl Failure {
-    pub(crate) const fn from_error(error: crate::Error) -> Self {
-        Self(error)
+    
+    impl<'d> groups::Access<'d> {
+        pub(crate) fn release_tag<'a>(tag: Tag<'d>, lane: Orders<'a, 'd>) {
+            if let Kind::Sync(edge) = tag.kind {
+                // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
+                let owner = unsafe { o3::depot::arena::pool::Shared::from_raw(edge) };
+                Self::release(owner, lane);
+            }
+        }
     }
+    impl<'d> Tag<'d> {
+        fn finish<'s>(
+            order: reply::raw::Order<'_, 's, 'd, Self>,
+            signal: &mut reply::raw::Signal<'d>,
+            lane: Orders<'s, 'd>,
+        ) -> order::Depth {
+            order.cancel_entry();
+            let (depth, tag) = order.take();
+            if let Some(tag) = tag {
+                groups::Access::release_tag(tag, lane);
+            }
+            signal.notify();
+            depth
+        }
 
-    pub(crate) const fn from_close(reason: close::Reason) -> Self {
-        Self(crate::Error::Connection(reason))
-    }
-
-    pub(crate) fn close_reason(self) -> close::Reason {
-        match self.0 {
-            crate::Error::Connection(reason) => reason,
-            crate::Error::Receive(_) => close::Reason::Transport,
-            crate::Error::Transmit(conn::Transmit::Rejected(failure)) => {
-                match failure.into_error().cause() {
-                    SubmitCause::Full => close::Reason::Capacity(close::Capacity::Transport),
-                    SubmitCause::IdentityExhausted => {
-                        close::Reason::Capacity(close::Capacity::IdentityExhausted)
-                    }
+        fn closed<'s>(
+            order: reply::raw::Order<'_, 's, 'd, Self>,
+            end: &reply::raw::End<super::ReplyFailure<'d>>,
+            lane: Orders<'s, 'd>,
+        ) -> order::Depth {
+            if matches!(end, reply::raw::End::Drained) {
+                // SAFETY: this exact selected end is Drained.
+                let (depth, tag, retired) = unsafe { order.retire() };
+                if let Some(tag) = tag {
+                    groups::Access::release_tag(tag, lane);
                 }
+                if let Some(retired) = retired {
+                    unsafe { lane.defer_retire(retired) };
+                }
+                depth
+            } else {
+                let (depth, tag) = order.take();
+                if let Some(tag) = tag {
+                    groups::Access::release_tag(tag, lane);
+                }
+                depth
             }
-            crate::Error::Transmit(conn::Transmit::Io(_) | conn::Transmit::Invalid(_)) => {
-                close::Reason::Transport
+        }
+
+        pub(crate) fn complete<'s>(
+            selected: reply::Push<'_, 's, 'd, super::Row<'d>, super::ReplyFailure<'d>, Self>,
+            lane: Orders<'s, 'd>,
+        ) -> order::Depth {
+            let Some((order, end, signal)) = (unsafe { selected.parts() }) else {
+                return order::Depth::ZERO;
+            };
+            match end {
+                reply::raw::End::Open => {
+                    *end = reply::raw::End::Complete;
+                    Self::finish(order, signal, lane)
+                }
+                end => Self::closed(order, end, lane),
             }
-            crate::Error::Closed => close::Reason::Local(close::LocalOrigin::ApiRequest),
-            crate::Error::Timeout(kind) => close::Reason::Timeout(kind),
-            crate::Error::Protocol(_)
-            | crate::Error::Auth(_)
-            | crate::Error::UnsupportedAuthMethod(_)
-            | crate::Error::ServerFirst(_)
-            | crate::Error::ServerFirstBase64(_)
-            | crate::Error::ServerFinal(_)
-            | crate::Error::ServerFinalBase64(_)
-            | crate::Error::ScramIterations { .. }
-            | crate::Error::Scram(_)
-            | crate::Error::UnexpectedStartupMessage(_)
-            | crate::Error::UnexpectedSaslMessage(_)
-            | crate::Error::UnexpectedEagerPrepareMessage(_)
-            | crate::Error::UnexpectedReadyMessage(_)
-            | crate::Error::ReplyFront(_) => close::Reason::Protocol,
-            crate::Error::CopyFinishWithoutStart
-            | crate::Error::CopyFinishDuringPipeline { .. }
-            | crate::Error::ReplyCapacity(_)
-            | crate::Error::GroupDiagnosticRecords { .. }
-            | crate::Error::GroupDiagnosticBytes(_) => {
-                close::Reason::Capacity(close::Capacity::IngressRetention)
-            }
-            crate::Error::Skipped => close::Reason::Local(close::LocalOrigin::Superseded),
-            _ => close::Reason::Local(close::LocalOrigin::ResourceFailure),
+        }
+
+        pub(crate) fn fail<'s, C>(
+            selected: reply::Push<'_, 's, 'd, super::Row<'d>, super::ReplyFailure<'d>, Self>,
+            lane: Orders<'s, 'd>,
+            cause: &C,
+        ) -> Option<order::Depth>
+        where
+            super::ReplyFailure<'d>: for<'a> From<&'a C>,
+        {
+            let (order, end, signal) = unsafe { selected.parts() }?;
+            Some(match end {
+                reply::raw::End::Open => {
+                    // SAFETY: the selected Open end consumes this zero-resource typed error.
+                    unsafe { end.fail_zero(cause) };
+                    Self::finish(order, signal, lane)
+                }
+                end => Self::closed(order, end, lane),
+            })
         }
     }
 
-    pub(crate) const fn into_error(self) -> crate::Error {
-        self.0
+    impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
+        pub(crate) fn complete(mut self) {
+            let lane = self.lane;
+            let depth = Tag::complete(lane.select(self.region), lane);
+            self.reindex(depth);
+        }
     }
 }
+
+const _: [(); std::mem::size_of::<Tag<'static>>()] =
+    [(); 3 * std::mem::size_of::<usize>()];
 
 #[doc(hidden)]
 pub struct Row<'d>(hold::Retained<'d>);
@@ -251,7 +214,8 @@ impl source::Payload for Row<'_> {
     }
 }
 
-const _: () = assert!(size_of::<Row<'static>>() == size_of::<buffer::resident::Shared<'static>>());
+const _: [(); size_of::<Row<'static>>()] =
+    [(); size_of::<buffer::resident::Shared<'static>>()];
 
 #[doc(hidden)]
 pub enum ReplyFailure<'d> {
@@ -261,15 +225,6 @@ pub enum ReplyFailure<'d> {
 }
 
 pub(crate) struct GroupServer;
-
-pub(crate) enum ErrorRoute<'input, 'd, R: buffer::Cursor> {
-    Single(crate::reply::Plan<'input, 'd, R>),
-    Group {
-        scope: crate::reply::Scope,
-        class: crate::reply::Class,
-        command: bool,
-    },
-}
 
 pub(crate) struct RowPlan<'input, 'd, R: buffer::Cursor> {
     payload: hold::scope::Deferred<'input, 'd, R>,
@@ -288,11 +243,6 @@ impl<T> Run<T> {
     }
 }
 
-pub(crate) enum Pending<'d> {
-    Row(Row<'d>),
-    Failure(ReplyFailure<'d>),
-}
-
 impl<'input, 'd, R: buffer::Cursor> RowPlan<'input, 'd, R> {
     pub(crate) fn row(payload: frame::Payload<'input, 'd, R>, headroom: usize) -> Self {
         Self {
@@ -301,12 +251,6 @@ impl<'input, 'd, R: buffer::Cursor> RowPlan<'input, 'd, R> {
         }
     }
 
-    pub(crate) fn into_pending(self) -> Result<Pending<'d>, (Self, hold::Error)>
-    where
-        R: hold::raw::Retain<'d>,
-    {
-        self.try_build().map(Pending::Row)
-    }
     #[inline(always)]
     fn try_retain(self, logical: usize) -> Result<Row<'d>, (Self, hold::Error)>
     where
@@ -337,13 +281,13 @@ impl<'input, 'd, R: buffer::Cursor> RowPlan<'input, 'd, R> {
 }
 
 impl<'d, R: buffer::Cursor + hold::raw::Retain<'d>> usage::Build<Row<'d>> for RowPlan<'_, 'd, R> {
-    type Error = hold::Error;
+    type Error = (Self, hold::Error);
 
     fn usage(&self) -> usage::Counted {
         usage::Counted::new(self.payload.as_slice().len() as u32, NonZero::<u32>::MIN)
     }
 
-    fn try_build(self) -> Result<Row<'d>, (Self, Self::Error)> {
+    fn try_build(self) -> Result<Row<'d>, Self::Error> {
         let len = self.payload.as_slice().len();
         self.try_retain(len)
     }
@@ -369,13 +313,13 @@ impl<'input, 'd, R: buffer::Cursor> Run<RowPlan<'input, 'd, R>> {
 impl<'d, R: buffer::Cursor + hold::raw::Retain<'d>> usage::Build<Run<Row<'d>>>
     for Run<RowPlan<'_, 'd, R>>
 {
-    type Error = hold::Error;
+    type Error = (Self, hold::Error);
 
     fn usage(&self) -> usage::Counted {
         self.amount()
     }
 
-    fn try_build(self) -> Result<Run<Row<'d>>, (Self, Self::Error)> {
+    fn try_build(self) -> Result<Run<Row<'d>>, Self::Error> {
         let Self { value, bytes, rows } = self;
         value
             .try_retain(bytes as usize)
@@ -403,19 +347,33 @@ impl<'d> From<Run<Row<'d>>> for Row<'d> {
 }
 
 #[doc(hidden)]
-pub struct Payload<'b, 'c, 'd>(retain::Node<'b, 'c, 'd, Row<'d>>);
+pub struct Payload<'port, 'd>(retain::Node<'port, 'd, Row<'d>>);
 
-impl<'b, 'c, 'd> Payload<'b, 'c, 'd> {
-    pub(crate) const fn from_node(node: retain::Node<'b, 'c, 'd, Row<'d>>) -> Self {
+impl<'port, 'd> Payload<'port, 'd> {
+    pub(crate) const fn from_node(node: retain::Node<'port, 'd, Row<'d>>) -> Self {
         Self(node)
     }
 }
 
-impl Sealed for Payload<'_, '_, '_> {}
+impl Sealed for Payload<'_, '_> {}
 
-impl source::Payload for Payload<'_, '_, '_> {
+impl source::Payload for Payload<'_, '_> {
     fn wire(&self) -> protocol::Wire<'_> {
         self.0.get().wire()
+    }
+}
+
+impl AsRef<[u8]> for Payload<'_, '_> {
+    fn as_ref(&self) -> &[u8] {
+        source::Payload::as_slice(self)
+    }
+}
+
+impl std::ops::Deref for Payload<'_, '_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
     }
 }
 
@@ -430,12 +388,21 @@ impl<'d> ReplyFailure<'d> {
         }
     }
 
-    pub(crate) fn into_error<const ID: u8>(self) -> Error<'d, ID> {
-        match self {
-            Self::Server(error) => Error::Server(error),
-            Self::GroupServer => crate::Error::Protocol(Reason::GroupReply).into(),
-            Self::Failed(error) => error.into(),
+}
+
+impl<'d, const ID: u8> From<ReplyFailure<'d>> for Error<'d, ID> {
+    fn from(cause: ReplyFailure<'d>) -> Self {
+        match cause {
+            ReplyFailure::Server(error) => Self::Server(error),
+            ReplyFailure::GroupServer => crate::Error::Protocol(Reason::GroupReply).into(),
+            ReplyFailure::Failed(error) => error.into(),
         }
+    }
+}
+
+impl<const ID: u8> From<o3::mem::rc::Error> for Error<'_, ID> {
+    fn from(cause: o3::mem::rc::Error) -> Self {
+        crate::Error::ResponseRetain(cause).into()
     }
 }
 
@@ -447,23 +414,31 @@ impl usage::Footprint for Row<'_> {
     }
 }
 
+impl usage::Footprint for server::Diagnostic<'_> {
+    type Amount = usage::Usage;
+
+    fn footprint(&self) -> usage::Usage {
+        usage::Usage::new(
+            usage::Bytes::new(self.payload.resident()),
+            usage::Values::new(1),
+        )
+    }
+}
+
 impl usage::Footprint for ReplyFailure<'_> {
     type Amount = usage::Usage;
 
     fn footprint(&self) -> usage::Usage {
         match self {
-            Self::Server(error) => usage::Usage::new(
-                usage::Bytes::new(error.payload.resident()),
-                usage::Values::new(1),
-            ),
+            Self::Server(error) => usage::Footprint::footprint(error),
             Self::GroupServer | Self::Failed(_) => usage::Usage::ZERO,
         }
     }
 }
 
-impl From<&Failure> for ReplyFailure<'_> {
-    fn from(cause: &Failure) -> Self {
-        Self::Failed(cause.0)
+impl From<&crate::Error> for ReplyFailure<'_> {
+    fn from(cause: &crate::Error) -> Self {
+        Self::Failed(*cause)
     }
 }
 
@@ -473,26 +448,17 @@ impl From<&GroupServer> for ReplyFailure<'_> {
     }
 }
 
-pub(crate) struct Lane<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, const ID: u8, P: ready::Policy> {
+pub(crate) struct Lane<'life, 'd: 'life, const ID: u8, P: ready::Policy> {
     entry: ready::Entry<'life, 'd, ID, P>,
-    lane: reply::Lane<'life, 'b, 'c, 'd, Row<'d>, ReplyFailure<'d>, Tag<'g, 'r, 's, 'b, 'c, 'd>>,
+    pub(crate) lane: Orders<'life, 'd>,
     region: &'life mut region::Token<region::Identity<'d>>,
 }
 
-impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, const ID: u8, P: ready::Policy>
-    Lane<'life, 'g, 'r, 's, 'b, 'c, 'd, ID, P>
+impl<'life, 'd: 'life, const ID: u8, P: ready::Policy>
+    Lane<'life, 'd, ID, P>
 {
-    pub(super) fn try_new<I: port::Instance<Policy = P>>(
-        port: &'life port::Port<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>,
-        conn: conn::Id<'d, KeyTag<ID>>,
-        region: &'life mut region::Token<region::Identity<'d>>,
-    ) -> Option<Self> {
-        let entry = port.shared.connection_entry(conn)?;
-        Some(Self::new(port, conn, entry, region))
-    }
-
     pub(crate) fn new<I: port::Instance<Policy = P>>(
-        port: &'life port::Port<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>,
+        port: &'life port::Port<'d, I, ID>,
         conn: conn::Id<'d, KeyTag<ID>>,
         entry: ready::Entry<'life, 'd, ID, P>,
         region: &'life mut region::Token<region::Identity<'d>>,
@@ -506,38 +472,26 @@ impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, const ID: u8, P: ready::Policy>
 
     pub(crate) fn set_receiving(&mut self, receiving: bool) {
         self.entry
-            .set_receiving(receiving, || self.lane.depth(self.region));
+            .set_receiving(receiving, self.lane, self.region);
     }
 
     pub(crate) fn depth(&mut self) -> order::Depth {
         self.lane.depth(self.region)
     }
 
-    pub(crate) fn try_flush<E, I: port::Instance<Policy = P>>(
+    pub(crate) fn try_flush<I: port::Instance<Policy = P>>(
         self,
-        port: &port::Port<'_, 'g, 'r, 's, 'b, 'c, 'd, I, ID>,
-        send: impl FnOnce(&mut region::Token<region::Identity<'d>>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.entry
-            .try_flush(port.request_queue.lane_for(self.lane), self.region, send)
-    }
-
-    pub(crate) fn try_push(&mut self, row: Row<'d>) -> Result<(), usage::InsertError<Row<'d>>> {
-        self.lane.select(self.region).try_push(row)
-    }
-
-    pub(crate) fn try_fail(
-        &mut self,
-        failure: ReplyFailure<'d>,
-    ) -> Result<(), usage::InsertError<ReplyFailure<'d>>> {
-        let depth = self.lane.select(self.region).try_fail(failure)?;
-        self.reindex(depth);
+        port: &port::Port<'d, I, ID>,
+        sink: &requests::Sink<'_, 'd>,
+    ) -> Result<(), crate::Error> {
+        if let Some(sync) = self.entry.slot().automatic_sync()
+            && port.queue_lane(self.lane.index()).is_empty(self.region)
+        {
+            let frame = requests::Body::Borrowed(protocol::encode::SYNC).try_complete()?;
+            requests::try_insert(sink, self.region, frame)?;
+            port.shared.commit_sync(sync);
+        }
         Ok(())
-    }
-
-    pub(crate) fn complete(mut self) {
-        let depth = self.lane.complete(self.region);
-        self.reindex(depth);
     }
 
     pub(crate) fn reindex(&mut self, depth: order::Depth) {
@@ -557,23 +511,17 @@ impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, const ID: u8, P: ready::Policy>
         self.reindex(depth);
     }
 
-    pub(crate) fn fail(self, work: app::Work<'_, 'd>, cause: Failure) -> reply::Progress {
-        reply::Retirement::new(self.region).fail(work, self.lane, &cause)
-    }
-
     pub(crate) fn current(
         &self,
         expected: Batch,
-    ) -> Result<Option<&Tag<'g, 'r, 's, 'b, 'c, 'd>>, crate::Error> {
-        Tag::current(self.lane.control().front_tag(self.region), expected)
+    ) -> Result<Option<&Tag<'d>>, crate::Error> {
+        Tag::current(self.lane.front_tag(self.region), expected)
     }
 
     pub(crate) fn ordered(
         &mut self,
-    ) -> reply::Selection<'_, 'b, 'c, 'd, Row<'d>, ReplyFailure<'d>, Tag<'g, 'r, 's, 'b, 'c, 'd>>
+    ) -> reply::Push<'_, 'life, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>
     {
-        self.lane.ordered(self.region)
+        self.lane.select(self.region)
     }
 }
-
-const _: () = assert!(std::mem::size_of::<Failure>() == std::mem::size_of::<crate::Error>());

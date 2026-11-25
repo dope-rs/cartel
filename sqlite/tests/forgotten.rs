@@ -1,8 +1,9 @@
 use cartel_sqlite::{open, runtime};
 use common::{engine::heap::*, forget, plan};
-use dope_core::{driver::life::recovery, io};
+use dope_core::{ io};
 use dope_manifold::timing::Throughput;
 use dope_runtime::topology;
+use dope_test::fibers;
 
 pub mod common;
 
@@ -14,13 +15,10 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
     let runtime = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
     let report = || {
-        recovery::Policy::new(
-            |event| assert!(matches!(event, io::Reclaimed::Shutdown)),
-            |failure: recovery::Recovery<'_, '_>| failure.abort(),
-        )
+        |event| assert!(matches!(event, io::Reclaimed::Shutdown))
     };
     for expected in [forget::Stage::Pending, forget::Stage::Installed] {
-        let (limits, memory) = try_settings()?;
+        let (limits, memory) = (LIMITS, MEMORY);
         let target = match expected {
             forget::Stage::Pending => open(runtime)?
                 .commands(forget::COMMANDS)
@@ -35,8 +33,8 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
             .try_scoped(
                 |worker| {
                     let mut cleanup = open::Completion::new();
-                    let result = worker.install_with(|open, stage| {
-                        let root = open.install(stage, &mut cleanup);
+                    let result = worker.install_with(|(), stage| {
+                        let root = stage.pinned().install(&mut cleanup);
                         forget::Forgotten {
                             root,
                             stage: expected,
@@ -55,9 +53,15 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
             );
     }
 
-    let (limits, memory) = try_settings()?;
-    let count = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_count(
-        HeapDatabase::CHECK,
+    let (limits, memory) = (LIMITS, MEMORY);
+    let count = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_app(
+        |driver| {
+            let mut conn = driver.root_client().map_err(plan::Error::Client)?;
+            fibers::TEST
+                .try_run(driver, HeapDatabase::CHECK.fetch_one::<i64>(&mut conn, ()))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)
+        },
         report(),
         |result| result.expect("SQLite scope"),
     );

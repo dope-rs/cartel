@@ -10,7 +10,7 @@ use std::num;
 use o3::buffer::write::consume::scope;
 
 pub struct Codec {
-    max_frame_bytes: u32,
+    pub(in crate::protocol) max_frame_bytes: u32,
 }
 
 impl Codec {
@@ -21,7 +21,10 @@ impl Codec {
     }
 
     #[inline]
-    fn required(max_frame_bytes: u32, bytes: &[u8]) -> Result<u32, (protocol::Reason, usize)> {
+    pub fn required(
+        max_frame_bytes: u32,
+        bytes: &[u8],
+    ) -> Result<u32, (protocol::Reason, usize)> {
         let Some(header) = bytes.first_chunk::<5>() else {
             return Ok(5);
         };
@@ -47,48 +50,29 @@ impl Codec {
         Ok(declared + 1)
     }
 
-    pub fn parse<'id, 'input, 'd, R: buffer::Cursor, C, T>(
-        &self,
-        input: codec::Input<'id, 'input, 'd, R>,
-        context: C,
-        reject: impl FnOnce(C, crate::Error) -> T,
-        deliver: impl FnOnce(C, Complete<'id, 'input, 'd, R>) -> Item<'id, T>,
-    ) -> Parsed<'id, T>
-    where
-        'd: 'input,
-    {
-        let bytes = input.as_slice();
-        let len = match Self::required(self.max_frame_bytes, bytes) {
-            Ok(len) => len as usize,
-            Err((reason, discard)) => {
-                let consumed =
-                    input.try_consumed(num::NonZero::<usize>::MIN.saturating_add(discard - 1))?;
-                return Ok(codec::Parse::Item {
-                    head: reject(context, crate::Error::Protocol(reason)),
-                    consumed,
-                });
-            }
-        };
-        if len > bytes.len() {
-            return Ok(match input.need_to(len) {
-                Some(need) => codec::Parse::More(need),
-                None => codec::Parse::CapacityExhausted,
-            });
+    /// Extends one admitted row; returns remaining bytes and the total row count.
+    #[inline]
+    pub fn following_rows(
+        max_frame_bytes: u32,
+        input: protocol::Wire<'_>,
+    ) -> (usize, num::NonZero<u32>) {
+        let mut tail = input.as_slice();
+        let mut rows = num::NonZero::<u32>::MIN;
+        while let Some([Be::DATA_ROW, ..]) = tail.first_chunk::<5>() {
+            let Ok(len) = Self::required(max_frame_bytes, tail) else {
+                break;
+            };
+            let Some(next) = tail.get(len as usize..) else {
+                break;
+            };
+            // SAFETY: one initial row plus at most u32::MAX / 5 following rows fits.
+            rows = unsafe { num::NonZero::new_unchecked(rows.get() + 1) };
+            tail = next;
         }
-        let (head, consumed) = deliver(
-            context,
-            Complete {
-                input,
-                len,
-                typ: bytes[0],
-                max_frame_bytes: self.max_frame_bytes,
-            },
-        )?;
-        Ok(codec::Parse::Item { head, consumed })
+        (tail.len(), rows)
     }
 }
 
-pub type Parsed<'id, T> = Result<codec::Parse<'id, T>, scope::Error>;
 pub type Item<'id, T> = Result<
     (
         T,
@@ -98,66 +82,56 @@ pub type Item<'id, T> = Result<
 >;
 
 pub struct Complete<'id, 'input, 'd, R: buffer::Cursor> {
-    input: codec::Input<'id, 'input, 'd, R>,
-    len: usize,
-    pub(crate) typ: u8,
-    max_frame_bytes: u32,
+    pub(in crate::protocol) input: codec::Input<'id, 'input, 'd, R>,
+    pub(in crate::protocol) len: usize,
+    pub(in crate::protocol) typ: u8,
+    pub(in crate::protocol) max_frame_bytes: u32,
 }
 
 impl<'id, 'input, 'd, R: buffer::Cursor> Complete<'id, 'input, 'd, R> {
-    pub fn message<T>(
-        self,
-        deliver: impl FnOnce(frame::Message<'input, 'd, R>) -> T,
-    ) -> Item<'id, T> {
+    pub const fn tag(&self) -> u8 {
+        self.typ
+    }
+
+    pub fn try_payload(self) -> Item<'id, frame::Payload<'input, 'd, R>> {
         let (payload, consumed) = self.input.try_prefix(
             config::FRAME_HEADER_BYTES,
             num::NonZero::<usize>::MIN.saturating_add(self.len - 1),
         )?;
-        Ok((
-            deliver(frame::Message {
-                typ: self.typ,
-                payload: frame::Payload(payload),
-            }),
-            consumed,
-        ))
+        Ok((frame::Payload(payload), consumed))
     }
 
-    pub fn collected<T>(
-        self,
-        deliver: impl FnOnce(frame::Payload<'input, 'd, R>, num::NonZero<u32>) -> T,
-    ) -> Item<'id, T>
+    pub fn collected(self) -> Item<'id, (frame::Payload<'input, 'd, R>, num::NonZero<u32>)>
     where
         R: buffer::hold::raw::Retain<'d>,
     {
-        let mut end = self.len;
-        let mut rows = num::NonZero::<u32>::MIN;
-        if self.typ == Be::DATA_ROW {
+        let (end, rows) = if self.typ == Be::DATA_ROW {
             let input = self.input.as_slice();
-            let input = &input[..input.len().min(dope::core::io::transfer::MAX_BYTES)];
-            let mut tail = &input[end..];
-            while let Some([Be::DATA_ROW, ..]) = tail.first_chunk::<5>() {
-                let Ok(len) = Codec::required(self.max_frame_bytes, tail) else {
-                    break;
-                };
-                let Some(next) = tail.get(len as usize..) else {
-                    break;
-                };
-                // SAFETY: each counted frame takes at least five of the input's MAX_BYTES bytes.
-                rows = unsafe { num::NonZero::new_unchecked(rows.get() + 1) };
-                tail = next;
-            }
-            end = input.len() - tail.len();
-        }
+            let input = match input.get(..dope::core::io::transfer::MAX_BYTES) {
+                Some(prefix) => prefix,
+                None => input,
+            };
+            // SAFETY: Complete retains a fully present first frame admitted within MAX_BYTES.
+            let tail = unsafe { input.get_unchecked(self.len..) };
+            // SAFETY: this suffix retains the admitted native input extent.
+            let tail = protocol::Wire::from_raw(unsafe {
+                o3::buffer::bytes::bounded::raw::Input::new(tail)
+            });
+            let (remaining, rows) = Codec::following_rows(self.max_frame_bytes, tail);
+            (input.len() - remaining, rows)
+        } else {
+            (self.len, num::NonZero::<u32>::MIN)
+        };
         let (payload, consumed) = self
             .input
             .try_prefix(0, num::NonZero::<usize>::MIN.saturating_add(end - 1))?;
-        Ok((deliver(frame::Payload(payload), rows), consumed))
+        Ok(((frame::Payload(payload), rows), consumed))
     }
 }
 
 impl codec::Codec for Codec {
     type Head<'input, 'd, R: buffer::Cursor>
-        = Result<frame::Message<'input, 'd, R>, crate::Error>
+        = std::convert::Infallible
     where
         R: 'input,
         'd: 'input;
@@ -192,27 +166,3 @@ impl codec::Stateful for Codec {
     }
 }
 
-impl Codec {
-    pub(crate) fn finish_with<T>(
-        &self,
-        bytes: &[u8],
-        fail: impl FnOnce(crate::Error) -> T,
-    ) -> codec::Finish<T> {
-        if bytes.is_empty() {
-            codec::Finish::Empty
-        } else {
-            let actual = match protocol::Length::try_new(bytes.len()) {
-                Ok(actual) => actual,
-                Err(error) => return codec::Finish::Item(fail(error)),
-            };
-            let reason = match Self::required(self.max_frame_bytes, bytes) {
-                Ok(required) => protocol::Reason::FrameTruncated {
-                    actual,
-                    required: protocol::Length::from_u32(required),
-                },
-                Err((reason, _)) => reason,
-            };
-            codec::Finish::Item(fail(crate::Error::Protocol(reason)))
-        }
-    }
-}

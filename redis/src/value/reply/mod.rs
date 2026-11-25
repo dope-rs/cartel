@@ -33,11 +33,11 @@ pub enum Actual<B> {
     Array { len: usize },
 }
 
-impl<'arena, 'credits, 'region> Actual<value::Bytes<'arena, 'credits, 'region>> {
+impl<'arena, 'region> Actual<value::Bytes<'arena, 'region>> {
     pub(crate) fn retained<'id>(
         node: parser::Value<frame::Selection<'id>>,
         frame: frame::Owner<'id, 'region>,
-        credit: Option<retain::Bytes<'arena, 'credits, 'region>>,
+        credit: Option<retain::Bytes<'arena, 'region>>,
     ) -> Self {
         match node {
             parser::Value::Nil => Self::Nil,
@@ -175,14 +175,14 @@ impl<C, B> From<Decode<B>> for Failure<C, B> {
 }
 
 impl<'region, const ID: u8> source::Sealed
-    for Failure<crate::Error<'region, ID>, value::Bytes<'_, '_, 'region>>
+    for Failure<crate::Error<'region, ID>, value::Bytes<'_, 'region>>
 {
 }
 
-impl<'arena, 'credits, 'region, const ID: u8> source::Error
-    for Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>
+impl<'arena, 'region, const ID: u8> source::Error
+    for Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>
 {
-    type Bytes = value::Bytes<'arena, 'credits, 'region>;
+    type Bytes = value::Bytes<'arena, 'region>;
     type DriverError = crate::Error<'region, ID>;
 
     fn kind(&self) -> Kind {

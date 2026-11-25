@@ -56,7 +56,7 @@ impl<'slot, 'd, I: catalogs::Catalog> Lease<'slot, 'd, I, Open> {
         }
     }
 
-    pub(super) fn open(&mut self) -> lease::Lease<'_, 'd, lease::Open> {
+    pub(super) fn open(&mut self) -> lease::Open<'_, 'd> {
         self.inner.item_mut().retry.open()
     }
 
@@ -86,10 +86,11 @@ impl<'slot, 'd, I: catalogs::Catalog> mem::Return for Delivery<'slot, 'd, I> {
             lifetime: marker::PhantomData,
         } = item;
         retry.finish();
-        // SAFETY: this pointer targets the pinned local slot for `'slot`.
-        // The slot drops every borrower before this Lease, and the owning Scope
-        // stays active until its statements and connection have been released.
-        unsafe { conn.as_mut() }.finish();
+        // SAFETY: this pinned slot outlives its lease and every statement loan has ended.
+        if let Some(db) = unsafe { conn.as_mut() }.connection.take() {
+            let _scope = work.heap.enter();
+            drop(db);
+        }
         if let Some(errors) = work.take_errors() {
             self.0.complete(errors);
         }

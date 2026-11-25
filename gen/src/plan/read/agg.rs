@@ -6,7 +6,7 @@ use crate::shape;
 
 use syn::spanned::Spanned as _;
 
-use crate::plan::read::{Qualify, filter, join_parts, select};
+use crate::plan::read::Qualify;
 
 pub(in crate::plan) fn build<'a>(
     state: &mut plan::State<'_, 'a>,
@@ -21,31 +21,22 @@ pub(in crate::plan) fn build<'a>(
             "DISTINCT qualifiers are not supported on aggregate queries",
         ));
     }
-    let mut explicit = match shape::ReturnShape::parse(state.return_type) {
-        shape::ReturnShape::Default => {
-            return Err(syn::Error::new(
-                state.return_type.span(),
-                "aggregate query needs an explicit return type (e.g. `-> i64` for `.count()`)",
-            ));
-        }
-        shape::ReturnShape::Explicit(explicit) => explicit,
-    };
-    let scalar = agg.group_by.is_none()
-        && matches!(agg.kind, shape::Aggregation::Column(..))
-        && explicit.kind() != shape::Terminator::Stream;
-    if scalar && matches!(state.dialect.kind, crate::backend::Kind::Sqlite) {
-        explicit.scalar();
-    }
-    let (output, row, kind) = explicit.into_parts();
+    let declared = shape::explicit(
+        state.return_type,
+        "aggregate query needs an explicit return type (e.g. `-> i64` for `.count()`)",
+    )?;
+    let (kind, row) = shape::Terminator::from_type(declared);
     let dispatch = match kind {
-        _ if scalar => emit::Kind::Aggregate(row),
         shape::Terminator::Stream => {
             return Err(syn::Error::new(
                 row.span(),
                 "aggregate (.count/.sum/.avg/.min/.max) does not support `.stream()` — aggregate returns a single row",
             ));
         }
-        kind => emit::Kind::rows(kind, row),
+        _ if agg.group_by.is_none() && matches!(agg.kind, shape::Aggregation::Column(..)) => {
+            emit::Kind::Aggregate(declared)
+        }
+        _ => emit::Kind::Rows(kind, row),
     };
     if let (Some(having), None) = (&agg.having, &agg.group_by) {
         return Err(syn::Error::new(
@@ -59,7 +50,7 @@ pub(in crate::plan) fn build<'a>(
     let group = match &agg.group_by {
         Some(group) => {
             let scope = pred::RowScope::for_source(source, &group.idents)?;
-            let mut operand = state.parse(&scope, group.body, || {
+            let mut operand = state.parse(&scope, group.body)?.ok_or_else(|| {
                 syn::Error::new(
                     group.body.span(),
                     "`.group_by(...)` body must be a column / arithmetic / function expression",
@@ -73,7 +64,7 @@ pub(in crate::plan) fn build<'a>(
     let value = match agg.kind.function() {
         Some((name, column)) => {
             let scope = pred::RowScope::for_source(source, &column.idents)?;
-            let mut sql = state.parse(&scope, column.body, || {
+            let mut sql = state.parse(&scope, column.body)?.ok_or_else(|| {
                 syn::Error::new(
                     column.body.span(),
                     format!(
@@ -91,16 +82,19 @@ pub(in crate::plan) fn build<'a>(
         Some(having) => {
             let scope = pred::RowScope::for_source(source, &having.row_args)?
                 .with_agg(having.agg_arg.clone());
-            let predicate = pred::build(Some(having.pred), &scope, false, &state.context())?;
-            state.condition(&scope, predicate.rust);
-            Some(predicate.sql)
+            Some(state.predicate(Some(having.pred), &scope, false)?)
         }
         None => None,
     };
     let quals = Qualify::new(&agg.qualifiers, None, &scope, state)?;
-    let joins = join_parts(state, source)?;
+    let (from, mut tail) = super::from(state, source)?;
 
-    let pred = filter::build(state, agg.selection.predicate, &scope, false)?;
+    tail.push(fragment(WHERE));
+    tail.extend(
+        state
+            .predicate(agg.selection.predicate, &scope, false)?
+            .tokens(state),
+    );
 
     let witness = crate::backend::scope();
     let result = match (&group, &value) {
@@ -119,41 +113,35 @@ pub(in crate::plan) fn build<'a>(
         }
         (None, None) => quote::quote!(0i64),
     };
-    let group = group.map(|operand| state.render(operand.sql));
     let mut sql = vec![fragment(SELECT)];
-    if let Some(parts) = &group {
-        sql.extend(parts.iter().cloned());
+    let columns = if let Some(key) = group {
+        tail.push(fragment(" GROUP BY "));
+        for part in key.sql.tokens(state) {
+            sql.push(part.clone());
+            tail.push(part);
+        }
         sql.push(fragment(COMMA));
-    }
+        2u16
+    } else {
+        1u16
+    };
     match value {
         None => sql.push(fragment(COUNT_STAR)),
         Some((name, value)) => {
             let prefix = format!("{}(", name.upper());
             sql.push(quote::quote! { #prefix });
-            sql.extend(state.render(value.sql));
+            sql.extend(value.sql.tokens(state));
             sql.push(fragment(PAREN_CLOSE));
         }
     }
-    select::from_clause(&mut sql, source, joins);
-    sql.push(fragment(WHERE));
-    sql.extend(pred);
-    let columns = match group {
-        None => 1u16,
-        Some(parts) => {
-            sql.push(fragment(" GROUP BY "));
-            sql.extend(parts);
-            2u16
-        }
-    };
     if let Some(having) = having {
-        sql.push(fragment(" HAVING "));
-        sql.extend(state.render(having));
+        tail.push(fragment(" HAVING "));
+        tail.extend(having.tokens(state));
     }
-    quals.render_into(state, &mut sql);
+    quals.render_into(state, &mut tail);
 
     Ok(emit::Plan {
-        output,
-        sql_parts: sql,
+        sql_parts: super::statement(&sql, from, &tail),
         n_result_cols: quote::quote! { #columns },
         dispatch,
         result,

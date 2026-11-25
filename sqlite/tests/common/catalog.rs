@@ -1,84 +1,56 @@
-use crate::common::plan;
+use crate::common::{self, plan};
 use cartel_sqlite::{
-    Access, Budget, Busy, Cache, Catalog, Entry, Limits, Lookaside, Memory, OpenOptions,
-    Parameters, Program, Progress, Results, Scan, TypedQuery, Work, database, runtime::Runtime,
+    Access, Catalog, Entry, Limits, Memory, OpenOptions, Results, Scan, database, runtime::Runtime,
 };
-use std::{num::NonZero, path, time};
+use std::path;
 
 pub struct Malformed<const TAIL: bool, const UTF8: bool = false>;
 
-impl<const TAIL: bool, const UTF8: bool> TypedQuery for Malformed<TAIL, UTF8> {
-    const SQL: &str = if TAIL {
-        if UTF8 {
-            UNICODE_TAIL_COMMANDS[0]
-        } else {
-            TAIL_COMMANDS[0]
-        }
-    } else {
-        PARAMETER_COMMANDS[0]
-    };
-    const PARAMETERS: usize = 0;
-    const COLUMNS: usize = 0;
-}
-
 impl<const TAIL: bool, const UTF8: bool> Catalog for Malformed<TAIL, UTF8> {
-    const STATEMENTS: &[Entry<'_>] = &[Entry::of::<Self>()];
+    const STATEMENTS: &[Entry] = &[Entry {
+        sql: if TAIL {
+            if UTF8 {
+                UNICODE_TAIL_COMMANDS[0]
+            } else {
+                TAIL_COMMANDS[0]
+            }
+        } else {
+            PARAMETER_COMMANDS[0]
+        },
+        parameters: 0,
+        columns: 0,
+    }];
 }
 
 pub struct Unauthorized<const SAVEPOINT: bool>;
 
-impl<const SAVEPOINT: bool> TypedQuery for Unauthorized<SAVEPOINT> {
-    const SQL: &str = if SAVEPOINT {
-        "SAVEPOINT \"__cartel\""
-    } else {
-        "COMMIT"
-    };
-    const PARAMETERS: usize = 0;
-    const COLUMNS: usize = 0;
-}
-
 impl<const SAVEPOINT: bool> Catalog for Unauthorized<SAVEPOINT> {
-    const STATEMENTS: &[Entry<'_>] = &[Entry::of::<Self>()];
+    const STATEMENTS: &[Entry] = &[Entry {
+        sql: if SAVEPOINT {
+            "SAVEPOINT \"__cartel\""
+        } else {
+            "COMMIT"
+        },
+        parameters: 0,
+        columns: 0,
+    }];
 }
 
-pub fn try_limits() -> Result<Limits, plan::Error> {
-    Ok(Limits {
-        parameters: Parameters {
-            items: 1,
-            bytes: 64,
-        },
-        scan: Scan {
-            rows: 4,
-            row_bytes: 4 << 10,
-        },
-        savepoints: 16,
-        program: Program::new(NonZero::new(100_000).ok_or(plan::Error::Program)?),
-        work: Work::uniform(Budget {
-            progress: Progress::new(NonZero::new(100).ok_or(plan::Error::Progress)?),
-            busy: Busy {
-                window: time::Duration::from_secs(1),
-                interval: time::Duration::from_millis(1),
-                retries: NonZero::<u32>::MIN.saturating_add(1_023),
-            },
-        }),
-    })
-}
+pub const LIMITS: Limits = Limits {
+    scan: Scan {
+        rows: 4,
+        ..common::LIMITS.scan
+    },
+    ..common::LIMITS
+};
 
-pub fn try_memory() -> Result<Memory, plan::Error> {
-    Ok(Memory {
-        sqlite_bytes: 4 << 20,
-        results: Results {
-            rows: 4,
-            bytes: 4 << 10,
-        },
-        statement_bytes: 128 << 10,
-        cache: Cache {
-            main_bytes: 1 << 20,
-            temporary_bytes: 1 << 20,
-        },
-        lookaside: Lookaside::try_new(128, 64).ok_or(plan::Error::Lookaside)?,
-    })
-}
+pub const MEMORY: Memory = Memory {
+    results: Results {
+        rows: 4,
+        ..common::MEMORY.results
+    },
+    ..common::MEMORY
+};
 
 pub fn open<'sql>(
     runtime: Runtime,

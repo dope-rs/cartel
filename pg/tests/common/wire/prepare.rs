@@ -1,4 +1,4 @@
-use cartel_pg::{protocol::value::encode::Arguments, schema, schema::groups, schema::result};
+use cartel_pg::{protocol::value::encode::Arguments, schema, schema::result};
 
 pub struct NegParams;
 
@@ -18,7 +18,7 @@ pub struct LtreeQuery;
 
 pub struct Group;
 
-struct Set;
+cartel_pg::pg_instance!(pub Set: Group);
 
 impl schema::TypedQuery for NegParams {
     type Params<'p> = ();
@@ -29,6 +29,7 @@ impl schema::TypedQuery for NegParams {
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
     const N_PARAMS: i16 = -1;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -45,6 +46,7 @@ impl schema::TypedQuery for ParamCount {
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
     const N_PARAMS: i16 = 1;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -60,7 +62,7 @@ impl schema::TypedQuery for BadFormats {
     const STATEMENT_NAME: &str = "test";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
     const PARAM_FORMAT_CODES: &[u16] = &[2];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -76,7 +78,7 @@ impl schema::TypedQuery for BadName {
     const STATEMENT_NAME: &str = "bad\0name";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -92,7 +94,7 @@ impl schema::TypedQuery for EmptyName {
     const STATEMENT_NAME: &str = "";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -108,7 +110,7 @@ impl schema::TypedQuery for ReservedName {
     const STATEMENT_NAME: &str = "__cartel_type_ltree";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -124,7 +126,7 @@ impl schema::TypedQuery for TooManyCols {
     const STATEMENT_NAME: &str = "test";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = u16::MAX;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -140,7 +142,7 @@ impl schema::TypedQuery for LtreeQuery {
     const STATEMENT_NAME: &str = "test";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 1;
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
@@ -148,31 +150,14 @@ impl schema::TypedQuery for LtreeQuery {
     }
 }
 
-const LTREE_META: schema::QueryMeta<'_> = schema::QueryMeta::fixed::<LtreeQuery>();
-
-const LTREE_QUERIES: &[schema::QueryMeta<'_>] = &[LTREE_META];
-
-pub const LTREE_GROUPS: &[&[schema::QueryMeta<'_>]] = &[LTREE_QUERIES];
-
-pub const LTREE_LEN: usize = schema::Prepare::fixed_len::<Set>();
-
-const LTREE_BYTES: schema::Wire<'_, LTREE_LEN> = schema::Prepare::fixed::<Set, LTREE_LEN>();
-
-pub const LTREE: schema::Prepare<'_> = LTREE_BYTES.prepare();
-
-const DUP_QUERIES: &[schema::QueryMeta<'_>] = &[LTREE_META, LTREE_META];
-
-pub const DUP_GROUPS: &[&[schema::QueryMeta<'_>]] = &[DUP_QUERIES];
+pub const LTREE: schema::Prepare<Set> = <Set as schema::QuerySet>::PREPARE;
 
 impl schema::QueryGroup for Group {
-    type Items = groups::Item<LtreeQuery, groups::Empty>;
-
-    const QUERIES: &[schema::QueryMeta<'_>] = LTREE_QUERIES;
+    type Items = (LtreeQuery, ());
 }
 
-impl schema::QuerySet for Set {
-    type Groups = groups::Cons<Group, groups::End>;
+pub struct Duplicates;
 
-    const QUERIES: &[&[schema::QueryMeta<'_>]] = LTREE_GROUPS;
-    const PREPARE: schema::Prepare<'_> = LTREE;
+impl schema::QueryGroup for Duplicates {
+    type Items = (LtreeQuery, (LtreeQuery, ()));
 }

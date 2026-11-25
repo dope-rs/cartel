@@ -1,7 +1,6 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use common::{assert_reclaimed, assert_retirement, engine::heap::*};
-use dope_core::driver::life::recovery::Policy;
+use common::engine::heap::*;
 use dope_test::fibers;
 
 pub mod common;
@@ -12,13 +11,12 @@ fn roundup_keeps_owner() -> Result<(), plan::Error> {
     // checks use SQLite, retaining exclusive native custody until release.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let (limits, memory) = try_settings()?;
+    let (limits, memory) = (LIMITS, MEMORY);
     let result = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_run(
         |driver, mut database| {
-            // SAFETY: this installed database retains the current thread's allocator scope.
-            // Each nonnull native allocation remains live until its one release below.
+            // SAFETY: each native allocation remains on its owning worker until released.
             let moved =
-                unsafe {
+                runtime::raw::with_allocator(&mut database, |_| unsafe {
                     for (bytes, rounded) in [(1, 16), (16, 16), (17, 48), (48, 48), (49, 112)] {
                         let pointer = libsqlite3_sys::sqlite3_malloc64(bytes);
                         assert!(!pointer.is_null(), "rounding boundary: {bytes}");
@@ -97,29 +95,25 @@ fn roundup_keeps_owner() -> Result<(), plan::Error> {
                     }
                     assert!(libsqlite3_sys::sqlite3_realloc64(original, 0).is_null());
                     moved
-                };
+                });
             let value = fibers::TEST
                 .try_run(
                     driver,
-                    database
-                        .query()
-                        .run_one::<i64, _, _>(HeapDatabase::CHECK, ()),
+                    HeapDatabase::CHECK.fetch_one::<i64>(&mut database, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!(value, 1);
             // SAFETY: these blocks remain on this worker; their original arena
             // retains its backing until both native allocations are released.
-            let absent = unsafe {
+            let absent = runtime::raw::with_allocator(&mut database, |_| unsafe {
                 let pointer = libsqlite3_sys::sqlite3_malloc64(16);
                 assert!(!pointer.is_null(), "retained allocation");
                 pointer.cast::<u8>().write_bytes(0xa5, 16);
                 pointer
-            };
+            });
             Ok([absent, moved])
         },
-        Policy::new(assert_reclaimed, assert_retirement),
-        |result| result.expect("SQLite scope"),
     );
     let [absent, other] = result.expect("rounded allocation cleanup scope")?;
     // SAFETY: installation remains active, the first Scope has ended, and this
@@ -138,12 +132,12 @@ fn roundup_keeps_owner() -> Result<(), plan::Error> {
         );
         libsqlite3_sys::sqlite3_free(grown);
     }
-    let (limits, memory) = try_settings()?;
+    let (limits, memory) = (LIMITS, MEMORY);
     let result = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_run(
         |driver, mut database| {
             // SAFETY: the live block retains its original arena on this worker,
             // while this database installs a different allocator scope.
-            unsafe {
+            runtime::raw::with_allocator(&mut database, |_| unsafe {
                 let grown = libsqlite3_sys::sqlite3_realloc64(other, 176);
                 assert!(!grown.is_null(), "growth under a different allocator scope");
                 assert_eq!(
@@ -151,21 +145,17 @@ fn roundup_keeps_owner() -> Result<(), plan::Error> {
                     &[0x5a; 16]
                 );
                 libsqlite3_sys::sqlite3_free(grown);
-            }
+            });
             let value = fibers::TEST
                 .try_run(
                     driver,
-                    database
-                        .query()
-                        .run_one::<i64, _, _>(HeapDatabase::CHECK, ()),
+                    HeapDatabase::CHECK.fetch_one::<i64>(&mut database, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!(value, 1);
             Ok(())
         },
-        Policy::new(assert_reclaimed, assert_retirement),
-        |result| result.expect("SQLite scope"),
     );
     result.expect("retained allocation cleanup scope")
 }

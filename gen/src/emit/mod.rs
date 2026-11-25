@@ -1,31 +1,27 @@
 use crate::shape;
 
 pub(crate) enum Kind<'a> {
-    One(&'a syn::Type),
-    First(&'a syn::Type),
+    Rows(shape::Terminator, &'a syn::Type),
     Aggregate(&'a syn::Type),
-    All(&'a syn::Type),
-    Stream(&'a syn::Type),
     NoRows(bool),
 }
 
-impl<'a> Kind<'a> {
-    pub(crate) fn rows(kind: shape::Terminator, row: &'a syn::Type) -> Self {
-        match kind {
-            shape::Terminator::One => Self::One(row),
-            shape::Terminator::First => Self::First(row),
-            shape::Terminator::All => Self::All(row),
-            shape::Terminator::Stream => Self::Stream(row),
-        }
-    }
-}
-
 pub(crate) struct Plan<'a> {
-    pub(crate) output: &'a syn::ReturnType,
-    pub(crate) sql_parts: Vec<proc_macro2::TokenStream>,
+    pub(crate) sql_parts: proc_macro2::TokenStream,
     pub(crate) n_result_cols: proc_macro2::TokenStream,
     pub(crate) dispatch: Kind<'a>,
     pub(crate) result: proc_macro2::TokenStream,
+}
+
+pub(crate) fn section(fragments: &[proc_macro2::TokenStream]) -> proc_macro2::TokenStream {
+    quote::quote! { &[#(#fragments),*], }
+}
+
+pub(crate) fn columns(
+    row: &impl quote::ToTokens,
+    prefix: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    quote::quote! { &<#row>::__cartel_select_cols(#prefix), }
 }
 
 pub(crate) mod token {

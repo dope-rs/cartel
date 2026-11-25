@@ -23,10 +23,7 @@ pub trait Batch: Sealed {
 
     fn iter(&self) -> Self::Iter<'_>;
     fn usage(&self) -> usage::Usage;
-    fn try_drain<E>(
-        &mut self,
-        visit: impl FnMut(protocol::Wire<'_>) -> Result<(), E>,
-    ) -> Result<(), E>;
+    fn into_owned<T: crate::schema::Project>(self) -> Result<Vec<T>, crate::Error>;
 }
 
 struct Frames<'a>(&'a [u8]);
@@ -56,21 +53,20 @@ pub struct Rows<'a, 'd> {
 impl<'a, 'd> Iterator for Rows<'a, 'd> {
     type Item = protocol::Wire<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.find_map(Some)
-    }
-
-    fn find_map<B, F: FnMut(Self::Item) -> Option<B>>(&mut self, mut find: F) -> Option<B> {
         loop {
-            if let Some(found) = self.frames.find_map(&mut find) {
-                return Some(found);
+            if let Some(row) = self.frames.next() {
+                return Some(row);
             }
             self.frames = Frames(self.groups.next()?.as_slice());
         }
     }
 }
 
-impl<'d> Batch for reply::Batch<'_, '_, '_, 'd, replies::Row<'d>> {
+impl<'port, 'd: 'port> Batch
+    for reply::Batch<'port, 'd, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>
+{
     type Iter<'rows>
         = Rows<'rows, 'd>
     where
@@ -88,10 +84,34 @@ impl<'d> Batch for reply::Batch<'_, '_, '_, 'd, replies::Row<'d>> {
         self.usage()
     }
 
-    fn try_drain<E>(
-        &mut self,
-        mut visit: impl FnMut(protocol::Wire<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.try_drain(|group| Frames(group.as_slice()).try_for_each(&mut visit))
+    fn into_owned<T: crate::schema::Project>(mut self) -> Result<Vec<T>, crate::Error> {
+        use crate::protocol::value::decode;
+        use o3::alloc::VecExt as _;
+        let mut rows = Vec::try_new(self.usage().values().get())
+            .map_err(crate::Error::Allocation)?;
+        while let Some(front) = self.front() {
+            let result = 'decode: {
+                for row in Frames(front.as_ref().as_slice()) {
+                    let mut reader = match decode::RowReader::for_row::<T>(row) {
+                        Ok(reader) => reader,
+                        Err(error) => break 'decode Err(error),
+                    };
+                    let value = match reader.project_owned::<T>() {
+                        Ok(value) => value,
+                        Err(error) => break 'decode Err(error),
+                    };
+                    // SAFETY: the completed batch's value credits bound all initialized appends.
+                    let insert = unsafe { o3::alloc::raw::Vacant::new(&mut rows) };
+                    insert.insert(value);
+                    if let Err(error) = reader.finish() {
+                        break 'decode Err(error);
+                    }
+                }
+                Ok(())
+            };
+            drop(front);
+            result?;
+        }
+        Ok(rows)
     }
 }

@@ -61,7 +61,7 @@ impl Order for Round {
             .then_some(())
     }
 
-    unsafe fn insert(&self, index: links::Index, _: impl FnOnce() -> usize) {
+    unsafe fn insert(&self, index: links::Index, _: usize) {
         unsafe { self.cycle_push(&self.head, index) };
     }
 
@@ -69,7 +69,7 @@ impl Order for Round {
         unsafe { self.cycle_unlink(&self.head, index) };
     }
 
-    unsafe fn reprioritize(&self, _: links::Index, (): (), _: impl FnOnce() -> usize) {}
+    unsafe fn reprioritize(&self, _: links::Index, (): (), _: usize) {}
 
     unsafe fn remaining(
         &self,

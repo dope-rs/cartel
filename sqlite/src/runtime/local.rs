@@ -1,6 +1,6 @@
 use crate::{
     catalogs, config, conn, database, retry,
-    runtime::{self, heap, slot},
+    runtime::{self, slot},
 };
 use dope_core::driver::storage;
 use std::{cell, marker, mem, pin};
@@ -10,12 +10,10 @@ pub struct State<'d, I: catalogs::Catalog> {
     retry: retry::raw::Configured<'d>,
     slot: cell::UnsafeCell<slot::Local<I>>,
     phase: runtime::raw::Span,
-    _retire: heap::raw::Retained,
     proof: marker::PhantomData<(cell::Cell<&'d I>, marker::PhantomPinned)>,
     value_bytes: i32,
     statement_sql_bytes: i32,
-    // The idle heap token has no destructor or backing borrow after _retire drops.
-    database: cell::UnsafeCell<Option<(database::Target<'d>, heap::raw::Local)>>,
+    database: cell::Cell<Option<database::Target<'d>>>,
 }
 
 pub(super) struct Settings {
@@ -29,8 +27,7 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         context: &mut storage::Context<'_, 'd>,
         layout: runtime::Layout<'d, I>,
     ) -> Result<Self, runtime::Error> {
-        let (memory, sqlite, collect, stmts, storage, phase) =
-            runtime::raw::Memory::new(&layout)?;
+        let (memory, sqlite, collect, stmts, storage, phase) = runtime::raw::Memory::new(&layout)?;
         let (settings, database, aside) = layout.into_parts();
         let Settings {
             config,
@@ -43,17 +40,18 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
                 .try_alarm()
                 .map_err(runtime::Error::TimerCapacity)
         })?;
-        let (slot, heap, retained) =
-            slot::Local::new(memory, sqlite, collect, stmts, storage, aside)?;
+        // SAFETY: the same Layout<I> reserved the aligned header and every
+        // statement for I above. The slot retains that allocation until retirement.
+        let stmts = unsafe { crate::api::stmt::Storage::new(stmts) };
+        let slot = slot::Local::new(memory, sqlite, collect, stmts, storage, aside);
         Ok(Self {
             retry,
             slot: cell::UnsafeCell::new(slot),
             phase,
-            _retire: retained,
             proof: marker::PhantomData,
             value_bytes: values,
             statement_sql_bytes: sql,
-            database: cell::UnsafeCell::new(Some((database, heap))),
+            database: cell::Cell::new(Some(database)),
         })
     }
 
@@ -85,8 +83,8 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
     {
         let report = report.admit()?;
         let local = self.get_ref();
-        // SAFETY: this thread-bound take invokes no callbacks and retains no field borrow.
-        let (database, heap) = unsafe { &mut *local.database.get() }
+        let database = local
+            .database
             .take()
             .ok_or(crate::open::Error::AlreadyStarted)?;
         // SAFETY: the target is consumed once and never restored, so it grants the
@@ -95,7 +93,7 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         // SAFETY: the same consumed target grants the only mutable local projection.
         // Pin preserves both owners' addresses through their returned lease.
         let slot = unsafe { &mut *local.slot.get() };
-        let lease = slot.lease(heap, retry, report)?;
+        let lease = slot.lease(retry, report);
         // SAFETY: Memory reserved this exact catalog's phase layout. The consumed
         // target grants its only initialization, and local retains the backing.
         let phase = unsafe { conn::raw::Vacant::new(&local.phase) };
@@ -107,11 +105,10 @@ const _: () = {
     let fields = mem::size_of::<retry::raw::Configured<'_>>()
         + mem::size_of::<cell::UnsafeCell<slot::Local<catalogs::Empty>>>()
         + mem::size_of::<runtime::raw::Span>()
-        + mem::size_of::<heap::raw::Retained>()
         + mem::size_of::<marker::PhantomData<(cell::Cell<&catalogs::Empty>, marker::PhantomPinned)>>(
         )
         + 2 * mem::size_of::<i32>()
-        + mem::size_of::<cell::UnsafeCell<Option<(database::Target<'_>, heap::raw::Local)>>>();
+        + mem::size_of::<cell::Cell<Option<database::Target<'_>>>>();
     let align = mem::align_of::<State<'_, catalogs::Empty>>();
     assert!(mem::size_of::<State<'_, catalogs::Empty>>() == fields.next_multiple_of(align));
 };

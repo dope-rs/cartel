@@ -1,7 +1,7 @@
 use crate::backend;
 use crate::backend::Backend as _;
 use crate::dialect::{name, param};
-use crate::emit;
+use crate::{emit, shape::Terminator};
 
 use crate::dialect::sqlite::{Backend, params};
 
@@ -34,8 +34,6 @@ impl Query {
         )?;
         names.visit_ident(&f.sig.ident);
         let source = names.fresh("source");
-        let query = names.fresh("query");
-        let catalog = names.fresh("I");
         let input = names.fresh("S");
         let row = names.lifetime("query");
         let conn = names.lifetime("connection");
@@ -48,11 +46,7 @@ impl Query {
         let n_params = captures.len();
         let n_cols = match &plan.dispatch {
             emit::Kind::NoRows(_) => quote::quote! { 0usize },
-            emit::Kind::One(t)
-            | emit::Kind::First(t)
-            | emit::Kind::Aggregate(t)
-            | emit::Kind::All(t)
-            | emit::Kind::Stream(t) => {
+            emit::Kind::Rows(_, t) | emit::Kind::Aggregate(t) => {
                 quote::quote! { <#t as ::cartel_sqlite::row::raw::Decode>::N_COLS }
             }
         };
@@ -60,28 +54,27 @@ impl Query {
         let fn_name = &f.sig.ident;
         let attrs = &f.attrs;
         let marker = Self::marker(fn_name);
-        let parts = &plan.sql_parts;
-        let sql = Backend::dialect().text(quote::quote! { &[#(#parts),*] });
+        let sql = Backend::dialect().text(&plan.sql_parts);
 
-        let mut types = quote::quote! { #catalog, #input, };
+        let mut types = quote::quote! { #input, };
         let mut arguments = quote::quote! { #( #ids: #run_tys, )* };
         let mut values = quote::quote! { #bound, };
         let mut visitor_bound = None;
         let (method, ret) = match &plan.dispatch {
-            emit::Kind::NoRows(_) => (quote::quote! { run_no_rows }, quote::quote! { () }),
-            emit::Kind::One(t) | emit::Kind::Aggregate(t) => (
-                quote::quote! { run_one::<#t, _, _> },
+            emit::Kind::NoRows(_) => (quote::quote! { execute }, quote::quote! { () }),
+            emit::Kind::Rows(Terminator::One, t) | emit::Kind::Aggregate(t) => (
+                quote::quote! { fetch_one::<#t> },
                 quote::quote! { <#t as ::cartel_sqlite::row::raw::Decode>::Borrowed<#row> },
             ),
-            emit::Kind::First(t) => (
-                quote::quote! { run_first::<#t, _, _> },
+            emit::Kind::Rows(Terminator::First, t) => (
+                quote::quote! { fetch_optional::<#t> },
                 quote::quote! { ::core::option::Option<<#t as ::cartel_sqlite::row::raw::Decode>::Borrowed<#row>> },
             ),
-            emit::Kind::All(t) => (
-                quote::quote! { run_all::<#t, _, _> },
+            emit::Kind::Rows(Terminator::All, t) => (
+                quote::quote! { fetch_all::<#t> },
                 quote::quote! { &#row [<#t as ::cartel_sqlite::row::raw::Decode>::Borrowed<#row>] },
             ),
-            emit::Kind::Stream(t) => {
+            emit::Kind::Rows(Terminator::Stream, t) => {
                 let visitor = names.fresh("Visitor");
                 let visit = names.fresh("visit");
                 let item = names.lifetime("item");
@@ -93,7 +86,7 @@ impl Query {
                         <#t as ::cartel_sqlite::row::raw::Decode>::Borrowed<#item>
                     ) -> ::core::ops::ControlFlow<()>,
                 });
-                (quote::quote! { stream::<#t, _, _> }, quote::quote! { () })
+                (quote::quote! { stream::<#t> }, quote::quote! { () })
             }
         };
 
@@ -102,9 +95,11 @@ impl Query {
             #fn_vis struct #marker;
 
             impl ::cartel_sqlite::TypedQuery for #marker {
-                const SQL: &str = #sql;
-                const PARAMETERS: usize = #n_params;
-                const COLUMNS: usize = #n_cols;
+                const ENTRY: ::cartel_sqlite::Entry = ::cartel_sqlite::Entry {
+                    sql: #sql,
+                    parameters: #n_params,
+                    columns: #n_cols,
+                };
             }
 
             #(#attrs)*
@@ -115,26 +110,19 @@ impl Query {
                 #region,
                 #types
             >(
-                #source: #input,
+                #source: &#row mut #input,
                 #arguments
             ) -> impl ::cartel_sqlite::Fiber<
                 #driver,
                 Output = ::core::result::Result<#ret, ::cartel_sqlite::Error>,
             > + use<#row, #conn, #region, #driver, #types>
             where
-                #catalog: ::cartel_sqlite::Catalog
-                    + ::cartel_sqlite::HasQuery<#marker>
+                #input: ::cartel_sqlite::QuerySource<#conn, #driver>,
+                #input::Catalog: ::cartel_sqlite::HasQuery<#marker>
                     + #row,
-                #input: ::cartel_sqlite::IntoQuery<
-                    #row,
-                    #conn,
-                    #driver,
-                    #catalog,
-                >,
                 #visitor_bound
             {
-                let #query = ::cartel_sqlite::IntoQuery::into_query(#source);
-                #query.#method(::cartel_sqlite::Statement::<#catalog, #marker>::of(), #values)
+                ::cartel_sqlite::Statement::<#input::Catalog, #marker>::of().#method(#source, #values)
             }
 
             #proof

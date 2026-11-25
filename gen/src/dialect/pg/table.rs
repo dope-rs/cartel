@@ -6,12 +6,8 @@ impl backend::TableBackend for super::PgBackend {
         spec: backend::TableSpec<'_>,
         dialect: &backend::Dialect,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        let columns = spec.columns();
-        let backend::TableSpec {
-            input,
-            table_name: table,
-            fields,
-        } = spec;
+        let input = spec.input;
+        let fields = spec.fields();
         if let Some(param) = input.generics.params.first() {
             return Err(syn::Error::new_spanned(
                 param,
@@ -51,8 +47,8 @@ impl backend::TableBackend for super::PgBackend {
                 })?;
             }
         }
-        let sql = table.quoted();
-        if fields.is_empty() {
+        let sql = spec.table_name.quoted();
+        if fields.len() == 0 {
             if batch {
                 return Err(syn::Error::new_spanned(input, "batch requires columns"));
             }
@@ -63,11 +59,12 @@ impl backend::TableBackend for super::PgBackend {
                 }
             });
         }
+        let columns = spec.columns()?;
         let emit = if batch {
             let slices = quote::format_ident!("{name}Slices");
             let vis = &input.vis;
-            let slice = fields.iter().map(|field| {
-                let (vis, name, ty) = (field.vis, field.name, field.ty);
+            let slice = fields.map(|field| {
+                let (vis, name, ty) = (&field.vis, &field.ident, &field.ty);
                 quote::quote! { #vis #name: &'data [<#ty as #rt::dsl::shape::BatchColumn>::Item<'data>] }
             });
             quote::quote! {

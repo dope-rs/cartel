@@ -43,10 +43,8 @@ impl<const N: usize> request::Bulk for Segmented<'_, N> {
         self.len
     }
 
-    fn visit(&self, mut visit: impl FnMut(&[u8])) {
-        for chunk in self.chunks {
-            visit(chunk);
-        }
+    fn chunks(&self) -> request::Chunks<'_, impl Iterator<Item = &[u8]>> {
+        request::Chunks::Many(self.chunks.iter().copied())
     }
 }
 

@@ -1,22 +1,8 @@
-use crate::{api, sys};
-use api::work;
-use std::{marker, mem, result};
-use work::{call::Call, meter};
+use crate::api::work;
+use std::{marker, mem};
 
 pub(crate) mod call;
 pub(crate) mod open;
-
-pub(super) fn limit<T>(result: result::Result<T, crate::Error>) -> result::Result<T, crate::Error> {
-    match result {
-        Err(crate::Error::Sqlite { action, code })
-            if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT =>
-        {
-            Err(crate::Error::WorkLimit { action, code })
-        }
-        Err(error) => Err(error),
-        Ok(_) => Err(crate::Error::WorkExhausted),
-    }
-}
 
 #[repr(transparent)]
 pub(crate) struct Guard<'work, R> {
@@ -35,32 +21,14 @@ impl<'work, R> Guard<'work, R> {
     pub(crate) const fn work(&self) -> &'work work::Work {
         self.work
     }
-
-    pub(crate) fn check<T>(
-        &self,
-        result: result::Result<T, crate::Error>,
-    ) -> result::Result<T, crate::Error> {
-        match self.work.meter.call_quota() {
-            meter::Quota::Available => result,
-            meter::Quota::Exhausted => limit(result),
-        }
-    }
 }
 
 impl<'work> Guard<'work, open::Open> {
-    pub(crate) fn charge<T>(
-        &self,
-        result: result::Result<T, crate::Error>,
-    ) -> result::Result<T, crate::Error> {
-        self.work.control().tick();
-        self.check(result)
-    }
-
-    pub(crate) const fn call<'connection, 'guard>(
-        &'guard self,
-        db: &'connection sys::Connection,
-    ) -> Call<'connection, 'guard, 'work> {
-        Call::new(db, self)
+    pub(crate) fn charge(&self) -> &'work work::Work {
+        // Every preparation starts a fresh native progress interval. Charge its
+        // final partial quantum against the same aggregate opening budget.
+        self.work.meter.tick();
+        self.work
     }
 }
 

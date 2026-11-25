@@ -41,7 +41,7 @@ pub trait Error: Sealed + Sized {
 /// Validated bulk strings whose iteration borrows one retained reply.
 pub trait Bulks: Sealed + Sized {
     type Bytes: Bytes;
-    type Chunks<const N: usize>: Chunks<N, Bulks = Self, Bytes = Self::Bytes>;
+    type Chunks<const N: usize>: Chunks<N, Bytes = Self::Bytes>;
     type Exact<const N: usize>: Exact<N, Bulks = Self, Bytes = Self::Bytes>;
     type Iter<'a>: Iterator<Item = &'a [u8]>
     where
@@ -77,15 +77,13 @@ pub trait Bulks: Sealed + Sized {
 /// A retained bulk array whose length is a multiple of its nonzero chunk width.
 pub trait Chunks<const N: usize>: Sealed + Sized {
     type Bytes: Bytes;
-    type Bulks: Bulks<Bytes = Self::Bytes>;
 
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
-    fn into_bulks(self) -> Self::Bulks;
     fn try_visit<E, D>(
         self,
         inspect: impl FnMut([&[u8]; N]) -> Result<(), bulks::Select<E, D, N>>,
-    ) -> Result<Self, pair::VisitError<Self::Bytes, E, D>>;
+    ) -> Result<(), pair::VisitError<Self::Bytes, E, D>>;
 }
 
 /// One retained, exactly sized group of bulk strings.
@@ -112,28 +110,17 @@ pub trait Optional: Sealed + Sized {
 }
 
 /// Validated pairs whose failures retain the selected original bytes.
-pub trait Pairs: Sealed + Sized {
-    type Bytes: Bytes;
+pub trait Pairs: Chunks<2> {
     type Iter<'a>: iter::FusedIterator<Item = (&'a [u8], &'a [u8])>
     where
         Self: 'a;
     type Rejected<E>: PairRejected<Error = E>;
 
-    fn len(&self) -> usize;
-    fn is_empty(&self) -> bool;
     fn iter(&self) -> Self::Iter<'_>;
     fn try_check<E>(
         self,
         inspect: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<Self, Self::Rejected<E>>;
-    fn try_visit<E, D>(
-        self,
-        inspect: impl FnMut(&[u8], &[u8]) -> Result<(), pair::Select<E, D>>,
-    ) -> Result<Self, pair::VisitError<Self::Bytes, E, D>>;
-    fn try_drain<E, D>(
-        self,
-        inspect: impl FnMut(&[u8], &[u8]) -> Result<(), pair::Select<E, D>>,
-    ) -> Result<(), pair::VisitError<Self::Bytes, E, D>>;
 }
 
 /// A rejected pair preserving both borrowed values and the application error.

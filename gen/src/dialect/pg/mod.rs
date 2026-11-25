@@ -1,7 +1,7 @@
 use crate::backend;
 use crate::backend::Backend as _;
 use crate::dialect::param;
-use crate::emit;
+use crate::{emit, shape::Terminator};
 use syn::visit::Visit as _;
 
 pub(crate) mod group;
@@ -58,10 +58,7 @@ impl PgBackend {
         let route_id = names.fresh("__CARTEL_ROUTE_");
         let driver = names.lifetime("__cartel_driver_");
         let input = names.lifetime("__cartel_input_");
-        let executor = quote::quote! {
-            <#caller as ::cartel_pg::api::traits::IntoQuery<#driver, #route_id>>::Query
-        };
-        let query_trait = quote::quote! { ::cartel_pg::api::traits::Query<#driver, #route_id> };
+        let query_trait = quote::quote! { ::cartel_pg::api::traits::Query };
         let client = names.fresh("__cartel_client_");
         let args = names.fresh("__cartel_arguments_");
 
@@ -75,7 +72,6 @@ impl PgBackend {
                 ),
             ));
         }
-        let count = caps.len() as i16;
         let single = params.len() == 1;
         let input_shape = |fields: proc_macro2::TokenStream| {
             if single {
@@ -120,34 +116,32 @@ impl PgBackend {
         let ids = params.iter().map(|(id, _)| id);
         let values = input_shape(quote::quote! { #(#ids),* });
 
-        let parts = &plan.sql_parts;
         let cols = &plan.n_result_cols;
-        let (row, value, run) = match &plan.dispatch {
-            emit::Kind::One(ty) => (
-                Some(ty),
-                quote::quote! { ::cartel_pg::api::results::Row<<#executor as #query_trait>::Payload, #query> },
+        let (value, run) = match &plan.dispatch {
+            emit::Kind::Rows(Terminator::One, ty) => (
+                quote::quote! { ::cartel_pg::api::results::Row<#caller::Payload, #ty> },
                 quote::quote! { run_one::<#query> },
             ),
-            emit::Kind::First(ty) | emit::Kind::Aggregate(ty) => {
+            emit::Kind::Rows(Terminator::First, _) | emit::Kind::Aggregate(_) => {
                 let scalar = matches!(plan.dispatch, emit::Kind::Aggregate(_));
                 (
-                    Some(ty),
-                    quote::quote! { ::core::option::Option<::cartel_pg::api::results::Row<<#executor as #query_trait>::Payload, #query, #scalar>> },
+                    quote::quote! { ::core::option::Option<::cartel_pg::api::results::Row<#caller::Payload, <#query as ::cartel_pg::schema::TypedQuery>::Row, #scalar>> },
                     quote::quote! { run_first::<#query, #scalar> },
                 )
             }
-            emit::Kind::All(ty) => (
-                Some(ty),
-                quote::quote! { ::cartel_pg::api::results::Collection<<#executor as #query_trait>::Batch, #query> },
-                quote::quote! { run_all::<#query> },
+            emit::Kind::Rows(Terminator::All, ty) => (
+                quote::quote! { ::cartel_pg::api::results::Collection<#caller::Batch, #ty> },
+                if params.is_empty() {
+                    quote::quote! { collect::<#query> }
+                } else {
+                    quote::quote! { run_all::<#query> }
+                },
             ),
-            emit::Kind::Stream(ty) => (
-                Some(ty),
-                quote::quote! { () },
+            emit::Kind::Rows(Terminator::Stream, ty) => (
+                quote::quote! { ::cartel_pg::api::results::Row<#caller::Payload, #ty> },
                 quote::quote! { run_stream::<#query> },
             ),
             emit::Kind::NoRows(required) => (
-                None,
                 quote::quote! { () },
                 quote::quote! { run_command::<#query, #required> },
             ),
@@ -155,36 +149,31 @@ impl PgBackend {
         let response = quote::quote! {
             ::core::result::Result<#value, ::cartel_pg::reply::Error<#driver, #route_id>>
         };
-        let ret = if matches!(plan.dispatch, emit::Kind::Stream(_)) {
-            quote::quote! { <#executor as #query_trait>::Stream<#query> }
+        let ret = if matches!(plan.dispatch, emit::Kind::Rows(Terminator::Stream, _)) {
+            quote::quote! {
+                impl ::cartel_pg::api::traits::Stream<#driver, #route_id, Item = #value> + use<#driver, #caller, #route_id>
+            }
         } else {
             quote::quote! {
                 impl ::cartel_pg::Fiber<#driver, Output = #response> + use<#driver, #caller, #route_id>
             }
         };
-        let call = quote::quote! {
-            ::cartel_pg::api::traits::Query::#run(
-                ::cartel_pg::api::traits::IntoQuery::into_query(#client), #values
-            )
-        };
-        let (row_ty, shape) = match row {
-            Some(ty) => match (&plan.dispatch, plan.output) {
-                (emit::Kind::Aggregate(_), syn::ReturnType::Type(_, declared)) => (
-                    quote::quote! { <#declared as ::core::iter::IntoIterator>::Item },
-                    quote::quote! { ::cartel_pg::schema::result::Rows<true> },
-                ),
-                _ => (
-                    quote::quote! { #ty },
-                    quote::quote! { ::cartel_pg::schema::result::Rows },
-                ),
-            },
-            None => (
+        let (row_ty, shape) = match &plan.dispatch {
+            emit::Kind::Aggregate(declared) => (
+                quote::quote! { <#declared as ::core::iter::IntoIterator>::Item },
+                quote::quote! { ::cartel_pg::schema::result::Rows<true> },
+            ),
+            emit::Kind::Rows(_, ty) => (
+                quote::quote! { #ty },
+                quote::quote! { ::cartel_pg::schema::result::Rows },
+            ),
+            emit::Kind::NoRows(_) => (
                 quote::quote! { () },
                 quote::quote! { ::cartel_pg::schema::result::Command },
             ),
         };
 
-        let text = Self::dialect().text(quote::quote! { &[#(#parts),*] });
+        let text = Self::dialect().text(&plan.sql_parts);
         let sql = quote::quote! {
             const SQL: &str = #text;
         };
@@ -210,7 +199,8 @@ impl PgBackend {
                 const STATEMENT_NAME: &str = #stmt;
                 #sql
                 const PARAM_OIDS: &[u32] = &[ #( #oids, )* ];
-                const N_PARAMS: i16 = #count;
+                const BIND: ::cartel_pg::schema::Bind<Self> =
+                    ::cartel_pg::schema::Bind::fixed::<{ ::cartel_pg::schema::Bind::<Self>::size() }>();
                 const N_RESULT_COLS: u16 = #cols;
                 const PARAM_FORMAT_CODES: &[u16] =
                     ::cartel_pg::protocol::encode::format_codes::<true>(&[#(#fmts,)*]);
@@ -232,11 +222,9 @@ impl PgBackend {
                     #( #decls, )*
                 ) -> #ret
                 where
-                    #caller: ::cartel_pg::api::traits::IntoQuery<#driver, #route_id>,
-                    #executor: #query_trait,
-                    <#executor as #query_trait>::Schema: ::cartel_pg::schema::HasGroup<Self>,
+                    #caller: #query_trait<#driver, #route_id, Schema: ::cartel_pg::schema::HasGroup<Self>>,
                 {
-                    #call
+                    #query_trait::#run(#client, #values)
                 }
             }
 

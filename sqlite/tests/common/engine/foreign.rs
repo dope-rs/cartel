@@ -1,9 +1,5 @@
-use crate::common::plan;
-use cartel_sqlite::{
-    Budget, Busy, Cache, Limits, Lookaside, Memory, OpenOptions, Parameters, Program, Progress,
-    Results, Scan, Work, database, runtime::Runtime,
-};
-use std::{num::NonZero, path, time};
+use crate::common;
+use cartel_sqlite::{Limits, Lookaside, Memory, Parameters, Results, Scan};
 
 pub const RELATIONS_COMMANDS: &[&str] = &[
     "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
@@ -33,50 +29,24 @@ cartel_sqlite::catalog! {
     }
 }
 
-pub fn try_limits() -> Result<Limits, plan::Error> {
-    Ok(Limits {
-        parameters: Parameters {
-            items: 2,
-            bytes: 64,
-        },
-        scan: Scan {
-            rows: 2,
-            row_bytes: 128,
-        },
-        savepoints: 16,
-        program: Program::new(NonZero::new(100_000).ok_or(plan::Error::Program)?),
-        work: Work::uniform(Budget {
-            progress: Progress::new(NonZero::new(100).ok_or(plan::Error::Progress)?),
-            busy: Busy {
-                window: time::Duration::from_secs(1),
-                interval: time::Duration::from_millis(1),
-                retries: NonZero::<u32>::MIN.saturating_add(1_023),
-            },
-        }),
-    })
-}
+pub const LIMITS: Limits = Limits {
+    parameters: Parameters {
+        items: 2,
+        ..common::LIMITS.parameters
+    },
+    scan: Scan {
+        rows: 2,
+        row_bytes: 128,
+    },
+    ..common::LIMITS
+};
 
-pub fn try_memory() -> Result<Memory, plan::Error> {
-    Ok(Memory {
-        sqlite_bytes: 4 << 20,
-        results: Results {
-            rows: 2,
-            bytes: 128,
-        },
-        statement_bytes: 64 << 10,
-        cache: Cache {
-            main_bytes: 1 << 20,
-            temporary_bytes: 1 << 20,
-        },
-        lookaside: Lookaside::try_new(128, 32).ok_or(plan::Error::Lookaside)?,
-    })
-}
-
-pub fn file_database<'sql>(
-    runtime: Runtime,
-    path: &path::Path,
-) -> Result<database::Target<'sql>, plan::Error> {
-    OpenOptions::new()
-        .open(runtime, path)
-        .map_err(plan::Error::Client)
-}
+pub const MEMORY: Memory = Memory {
+    results: Results {
+        rows: 2,
+        bytes: 128,
+    },
+    statement_bytes: 64 << 10,
+    lookaside: Lookaside::try_new(128, 32).expect("SQLite lookaside"),
+    ..common::MEMORY
+};

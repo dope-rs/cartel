@@ -1,9 +1,9 @@
+use crate::common::{assert_reclaimed};
 use cartel_sqlite::{
     Catalog, Connection, HasQuery, Installed, Limits, Memory, Statement, TypedQuery,
 };
 use cartel_sqlite::{database, open, runtime};
 use dope_core::driver::{
-    life::recovery,
     settings::{self, demands::slots, errors},
 };
 use dope_manifold::timing::Throughput;
@@ -12,14 +12,13 @@ use dope_runtime::{
     topology::{self, error},
 };
 use dope_test::fibers;
+use std::fmt;
 
 pub mod late;
 
 #[derive(Debug)]
 pub enum Error {
-    Program,
     Progress,
-    Lookaside,
     Runtime(runtime::Error),
     Plan(database::Error),
     Claim(errors::Claim),
@@ -112,7 +111,7 @@ pub enum Cause<'a, R> {
 type Output<'a, R> = Result<Result<R, Failure>, Cause<'a, R>>;
 
 pub struct Plan<'sql, I: Catalog> {
-    ready: topology::Prepared<runtime::Layout<'sql, I>, open::Plan<I>>,
+    ready: topology::Prepared<runtime::Layout<'sql, I>, ()>,
 }
 
 pub struct Polls<'a, R> {
@@ -168,12 +167,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self.ready.layout()
     }
 
-    pub fn try_run<F, R, Done>(
-        self,
-        op: F,
-        report: impl recovery::Observe,
-        finish: impl for<'a> FnOnce(Output<'a, Result<R, Error>>) -> Done,
-    ) -> Done
+    pub fn try_run<F, R: fmt::Debug>(self, op: F) -> Result<Result<R, Error>, Failure>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
             &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>>,
@@ -185,15 +179,15 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                 let conn = app.root_client().map_err(Error::Client)?;
                 op(app, conn)
             },
-            report,
-            finish,
+            assert_reclaimed,
+            |result| result.expect("SQLite scope"),
         )
     }
 
     pub fn try_app<F, R, Done>(
         self,
         op: F,
-        report: impl recovery::Observe,
+        report: impl FnMut(dope_core::io::Reclaimed),
         finish: impl for<'a> FnOnce(Output<'a, R>) -> Done,
     ) -> Done
     where
@@ -207,7 +201,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             move |worker| {
                 let mut cleanup = open::Completion::new();
                 let output =
-                    match worker.install_with(|open, stage| open.install(stage, &mut cleanup)) {
+                    match worker.install_with(|(), stage| stage.pinned().install(&mut cleanup)) {
                         Ok(live) => Ok(live.with_app(complete, |mut app| op(&mut app))),
                         Err(error) => Err(Failure::Install(error)),
                     };
@@ -233,33 +227,27 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         )
     }
 
-    pub fn try_install<Done>(
-        self,
-        report: impl recovery::Observe,
-        finish: impl for<'a> FnOnce(Output<'a, ()>) -> Done,
-    ) -> Done {
-        self.try_app(|_| (), report, finish)
+    pub fn try_install(self) -> Result<(), Failure> {
+        self.try_app(
+            |_| (),
+            assert_reclaimed,
+            |result| result.expect("SQLite scope"),
+        )
     }
 
-    pub fn try_count<Q: TypedQuery, Done>(
+    pub fn try_count<Q: TypedQuery>(
         self,
         stmt: Statement<I, Q>,
-        report: impl recovery::Observe,
-        finish: impl for<'a> FnOnce(Output<'a, Result<i64, Error>>) -> Done,
-    ) -> Done
+    ) -> Result<Result<i64, Error>, Failure>
     where
         I: HasQuery<Q>,
     {
-        self.try_run(
-            move |driver, mut conn| {
-                fibers::TEST
-                    .try_run(driver, conn.query().run_one::<i64, _, _>(stmt, ()))
-                    .map_err(Error::Run)?
-                    .map_err(Error::Call)
-            },
-            report,
-            finish,
-        )
+        self.try_run(move |driver, mut conn| {
+            fibers::TEST
+                .try_run(driver, stmt.fetch_one::<i64>(&mut conn, ()))
+                .map_err(Error::Run)?
+                .map_err(Error::Call)
+        })
     }
 
     fn prepare(

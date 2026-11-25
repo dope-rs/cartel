@@ -1,32 +1,33 @@
-use crate::api::exec::{Create, Policy};
-use crate::row::{modes, modes::Kind as _};
-use crate::{config, row};
-use std::{convert, ops, result};
+use crate::{api, catalogs, row};
+use api::{exec, stmt::access::Access};
+use exec::rows;
+use row::modes::{self, Kind as _};
+use std::{convert, ops};
 
-impl<'query, R: row::raw::Decode + 'query> Create<R> for modes::Input<'query> {
-    type Policy = modes::ArenaState<'query, R::Borrowed<'query>>;
-
-    fn create(self, config: &config::Config) -> result::Result<Self::Policy, crate::Error> {
-        modes::Arena::start(self, config.result_rows())
-    }
-}
-
-impl<'query, R: row::raw::Decode + 'query> Policy<R>
-    for modes::ArenaState<'query, R::Borrowed<'query>>
+impl<'query, R: row::raw::Decode + 'query, Q: catalogs::TypedQuery> exec::Mode<'query>
+    for exec::Rows<R, Q, modes::Input<'query>>
 {
+    type State = rows::Scan<modes::ArenaState<'query, R::Borrowed<'query>>>;
     type Output = &'query [R::Borrowed<'query>];
     type Break = convert::Infallible;
 
-    fn row<'row>(
-        &mut self,
-        value: R::Borrowed<'row>,
-    ) -> result::Result<ops::ControlFlow<Self::Break>, crate::Error> {
-        let retained = R::retain(value, R::Retention::from_arena(self))?;
-        self.push(retained)?;
+    fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error> {
+        let (remaining, bytes) = rows::limits(config);
+        Ok((modes::Arena::start(self.0, config.result_rows())?, remaining, bytes))
+    }
+
+    fn row<P, A: Access>(
+        active: &mut exec::Active<'_, '_, '_, P, A>,
+        (arena, remaining, bytes): &mut Self::State,
+    ) -> Result<ops::ControlFlow<Self::Break>, crate::Error> {
+        let mut reader = rows::reader::<R, _, _>(active, remaining, *bytes)?;
+        let value = R::borrow(&mut reader)?;
+        let retained = R::retain(value, R::Retention::from_arena(arena))?;
+        arena.push(retained)?;
         Ok(ops::ControlFlow::Continue(()))
     }
 
-    fn done(self) -> result::Result<Self::Output, crate::Error> {
-        Ok(self.finish())
+    fn done((arena, _, _): Self::State) -> Result<Self::Output, crate::Error> {
+        Ok(arena.finish())
     }
 }

@@ -1,4 +1,4 @@
-use crate::emit::token::{COMMA, FROM, SELECT, WHERE, fragment};
+use crate::emit::token::{COMMA, SELECT, WHERE, fragment};
 use crate::backend;
 use crate::emit;
 use crate::plan;
@@ -11,7 +11,7 @@ use syn::spanned::Spanned as _;
 
 use crate::ext::ExprExt as _;
 
-use crate::plan::read::{Qualify, filter, join_parts, project};
+use crate::plan::read::{Qualify, project};
 
 pub(in crate::plan) fn build<'a>(
     state: &mut plan::State<'_, 'a>,
@@ -21,27 +21,7 @@ pub(in crate::plan) fn build<'a>(
     term: shape::Terminator,
     quals: &qualify::State<'_>,
 ) -> syn::Result<emit::Plan<'a>> {
-    let explicit = match shape::ReturnShape::parse(state.return_type) {
-        shape::ReturnShape::Default => {
-            return Err(syn::Error::new(
-                state.return_type.span(),
-                "SELECT queries require an explicit return type",
-            ));
-        }
-        shape::ReturnShape::Explicit(explicit) => explicit,
-    };
-    let (output, row_ty, kind) = explicit.into_parts();
-    if kind != term {
-        return Err(syn::Error::new(
-            row_ty.span(),
-            format!(
-                "return type {} does not match terminator `.{}()`; expected {}",
-                kind.syntax(),
-                term.method(),
-                term.syntax(),
-            ),
-        ));
-    }
+    let row_ty = term.row(state.return_type, "SELECT queries require an explicit return type")?;
 
     let source = &selection.source;
     if !source.joins.is_empty() {
@@ -49,20 +29,22 @@ pub(in crate::plan) fn build<'a>(
     }
     let scope = pred::RowScope::for_source(source, &selection.idents)?;
 
-    let ons = join_parts(state, source)?;
-
-    let skip = selection.predicate.is_none_or(syn::Expr::is_true);
-    let where_ = if skip {
-        Vec::new()
-    } else {
-        filter::build(state, selection.predicate, &scope, false)?
-    };
+    let (from, mut sql) = super::from(state, source)?;
+    if !selection.predicate.is_none_or(syn::Expr::is_true) {
+        sql.push(fragment(WHERE));
+        sql.extend(
+            state
+                .predicate(selection.predicate, &scope, false)?
+                .tokens(state),
+        );
+    }
 
     let qual = Qualify::new(quals, Some(term), &scope, state)?;
-    let mut tail = Vec::new();
-    qual.render_into(state, &mut tail);
+    qual.render_into(state, &mut sql);
 
-    let mut sql = vec![fragment(SELECT)];
+    let projection = sql.len();
+    sql.push(fragment(SELECT));
+    let mut columns = proc_macro2::TokenStream::new();
     project::distinct(state, quals, &scope, &mut sql)?;
     let witness = backend::scope();
     let (value, cols) = if let Some(proj) = proj {
@@ -106,7 +88,7 @@ pub(in crate::plan) fn build<'a>(
             sql.push(quote::quote! { <#table>::__CARTEL_SELECT_COLS });
             quote::quote! { #witness.value::<#table>() }
         } else {
-            sql.extend(row::View::new(row_ty).select(source, state.dialect)?);
+            row::View::new(row_ty).select(source, state.dialect, &mut columns)?;
             if term == shape::Terminator::All {
                 let selected = explicit_row.unwrap_or(row_ty);
                 quote::quote! { #witness.value::<#selected>() }
@@ -117,35 +99,13 @@ pub(in crate::plan) fn build<'a>(
         };
         (value, row::View::new(row_ty).cols())
     };
-    from_clause(&mut sql, source, ons);
-    if !skip {
-        sql.push(fragment(WHERE));
-        sql.extend(where_);
-    }
-    sql.extend(tail);
+    columns.extend(from);
+    let (tail, head) = sql.split_at(projection);
 
     Ok(emit::Plan {
-        output,
-        sql_parts: sql,
+        sql_parts: super::statement(head, columns, tail),
         n_result_cols: cols,
-        dispatch: emit::Kind::rows(kind, row_ty),
+        dispatch: emit::Kind::Rows(term, row_ty),
         result: term.result(value),
     })
-}
-
-pub(in crate::plan) fn from_clause(
-    parts: &mut Vec<proc_macro2::TokenStream>,
-    source: &shape::QuerySource<'_>,
-    ons: Vec<Vec<proc_macro2::TokenStream>>,
-) {
-    parts.push(fragment(FROM));
-    parts.extend(source.render_base());
-    for (index, (j, on_parts)) in source.joins.iter().zip(ons).enumerate() {
-        parts.push(j.kind.sql_ref());
-        if !j.kind.is_lateral() {
-            parts.extend(source.render_join(index, j));
-            parts.push(fragment(" ON "));
-        }
-        parts.extend(on_parts);
-    }
 }

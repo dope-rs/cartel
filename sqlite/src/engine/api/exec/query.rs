@@ -1,6 +1,7 @@
 use crate::api::exec;
 use crate::{api, catalogs, row, runtime};
 use dope_fiber::abi;
+use row::modes::Kind as _;
 use std::{ops, result};
 
 pub struct Query<
@@ -22,76 +23,62 @@ impl<'query, 'connection: 'query, 'd: 'connection, I: catalogs::Catalog>
     ) -> Self {
         Self { start, arena }
     }
+}
 
-    #[doc(hidden)]
-    pub fn run_no_rows<Q: catalogs::TypedQuery, P: api::Bind>(
+impl<'query, 'connection: 'query, 'd: 'connection, I, Q> catalogs::Statement<I, Q>
+where
+    I: catalogs::HasQuery<Q> + 'query,
+    Q: catalogs::TypedQuery,
+{
+    pub fn execute(
         self,
-        stmt: catalogs::Statement<I, Q>,
-        params: P,
-    ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>>
-    + use<'query, 'connection, 'd, I, Q, P>
-    where
-        I: catalogs::HasQuery<Q>,
-    {
-        exec::Command::new(self.start.run(stmt, params))
+        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        params: impl api::Bind,
+    ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>> {
+        exec::Execute::new(source.borrow_query().start, self, params, exec::Command)
     }
 
-    #[doc(hidden)]
-    pub fn run_one<R: row::raw::Decode + 'query, P: api::Bind, Q: catalogs::TypedQuery>(
+    pub fn fetch_one<R: row::raw::Decode + 'query>(
         self,
-        stmt: catalogs::Statement<I, Q>,
-        params: P,
-    ) -> impl abi::Fiber<'d, Output = result::Result<R::Borrowed<'query>, crate::Error>>
-    + use<'query, 'connection, 'd, I, R, P, Q>
-    where
-        I: catalogs::HasQuery<Q>,
-    {
-        let machine = self.start.run(stmt, params);
-        let create = exec::Single::<R, _>::new(self.arena, |value: Option<_>| {
-            value.ok_or(crate::Error::QueryReturnedNoRows)
-        });
-        exec::Rows::new(machine, create)
+        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        params: impl api::Bind,
+    ) -> impl abi::Fiber<'d, Output = result::Result<R::Borrowed<'query>, crate::Error>> {
+        let query = source.borrow_query();
+        let init = R::Retention::init(row::modes::Input::new(query.arena));
+        let rows = exec::Rows::<R, Q, _>::new(exec::Single::<_, true>(init));
+        exec::Execute::new(query.start, self, params, rows)
     }
 
-    #[doc(hidden)]
-    pub fn run_first<R: row::raw::Decode + 'query, P: api::Bind, Q: catalogs::TypedQuery>(
+    pub fn fetch_optional<R: row::raw::Decode + 'query>(
         self,
-        stmt: catalogs::Statement<I, Q>,
-        params: P,
+        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        params: impl api::Bind,
     ) -> impl abi::Fiber<'d, Output = result::Result<Option<R::Borrowed<'query>>, crate::Error>>
-    + use<'query, 'connection, 'd, I, R, P, Q>
-    where
-        I: catalogs::HasQuery<Q>,
     {
-        let machine = self.start.run(stmt, params);
-        let create = exec::Single::<R, _>::new(self.arena, Ok);
-        exec::Rows::new(machine, create)
+        let query = source.borrow_query();
+        let init = R::Retention::init(row::modes::Input::new(query.arena));
+        let rows = exec::Rows::<R, Q, _>::new(exec::Single::<_, false>(init));
+        exec::Execute::new(query.start, self, params, rows)
     }
 
-    #[doc(hidden)]
-    pub fn run_all<R: row::raw::Decode + 'query, P: api::Bind, Q: catalogs::TypedQuery>(
+    pub fn fetch_all<R: row::raw::Decode + 'query>(
         self,
-        stmt: catalogs::Statement<I, Q>,
-        params: P,
+        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        params: impl api::Bind,
     ) -> impl abi::Fiber<'d, Output = result::Result<&'query [R::Borrowed<'query>], crate::Error>>
-    + use<'query, 'connection, 'd, I, R, P, Q>
-    where
-        I: catalogs::HasQuery<Q>,
     {
-        let machine = self.start.run(stmt, params);
-        exec::Rows::<I, Q, R, P, _>::new(machine, row::modes::Input::new(self.arena))
+        let query = source.borrow_query();
+        let rows = exec::Rows::<R, Q, _>::new(row::modes::Input::new(query.arena));
+        exec::Execute::new(query.start, self, params, rows)
     }
 
-    #[doc(hidden)]
-    pub fn stream<R: row::raw::Decode, P: api::Bind, Q: catalogs::TypedQuery>(
+    pub fn stream<R: row::raw::Decode>(
         self,
-        stmt: catalogs::Statement<I, Q>,
-        params: P,
+        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        params: impl api::Bind,
         visit: impl for<'row> FnMut(R::Borrowed<'row>) -> ops::ControlFlow<()>,
-    ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>>
-    where
-        I: catalogs::HasQuery<Q>,
-    {
-        exec::Rows::<I, Q, R, P, _>::new(self.start.run(stmt, params), visit)
+    ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>> {
+        let rows = exec::Rows::<R, Q, _>::new(visit);
+        exec::Execute::new(source.borrow_query().start, self, params, rows)
     }
 }

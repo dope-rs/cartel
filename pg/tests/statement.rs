@@ -1,10 +1,21 @@
 use cartel_pg::{
-    api::sql::Error,
-    api::sql::Timeout,
+    api::sql::{Error, Timeout},
+    api::traits::{Client as _, Status as _},
+    port,
     protocol::{self, Reason},
+    reply,
     schema::{self, desc},
 };
-use common::wire::{checked, prepare::*};
+use common::postgres::startup::Stream as _;
+use common::{
+    port::Queries,
+    postgres::{self, Frame, startup},
+    topology,
+    wire::{checked, prepare::*},
+};
+use dope::manifold::timing::Throughput;
+use dope_fiber::BlockOn as _;
+use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
 
 pub mod common;
@@ -53,16 +64,46 @@ fn metadata_rejects() {
 #[test]
 fn probe_is_counted() {
     assert_eq!(LTREE.statements(), 2);
-    assert_eq!(schema::Prepare::try_wire_len(LTREE_GROUPS), Ok(LTREE_LEN));
-    let wire = (schema::Prepare::try_build::<LTREE_LEN>(LTREE_GROUPS))
-        .expect("the validated ltree query must encode");
-    assert_eq!(wire.prepare().wire(), LTREE.wire());
     assert_eq!(
         LTREE.wire(),
         b"P\0\0\0-__cartel_type_ltree\0SELECT NULL::ltree\0\0\0\
           D\0\0\0\x19S__cartel_type_ltree\0\
           P\0\0\0\x14test\0SELECT 1\0\0\0D\0\0\0\nStest\0S\0\0\0\x04"
     );
+}
+
+#[test]
+fn probe_does_not_finish_preparation() {
+    TcpScript::with(
+        |socket| {
+            socket.prepare()?;
+            startup::read(socket)?;
+            socket.write_all(startup::AUTHENTICATED)?;
+            postgres::read_empty(socket, b'S')?;
+            socket.write_all(&Frame::new(b'1', &[]).encode())?;
+            socket.write_all(&Frame::new(b't', &[0, 0]).encode())?;
+            socket.write_all(&Frame::new(b'T', &checked::description(&[42])).encode())?;
+            socket.write_all(startup::IDLE)?;
+            socket.read_closed()
+        },
+        |server| {
+            let plan = port::Port::<Set>::plan(
+                Queries::try_config().expect("database configuration"),
+                Queries::try_reply().expect("port configuration"),
+            );
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut app| {
+                let client = app.root_client();
+                assert!(matches!(
+                    app.block_on(client.status().wait_ready()).expect("driver"),
+                    Err(reply::Error::Driver(cartel_pg::Error::Protocol(
+                        Reason::ReadyBeforeDescription
+                    )))
+                ));
+            });
+            server.finish().expect("peer execution").expect("peer protocol");
+        },
+    )
+    .expect("PostgreSQL peer");
 }
 
 #[test]
@@ -77,7 +118,7 @@ fn ltree_absent() {
 #[test]
 fn duplicate_name_rejects() {
     assert!(matches!(
-        schema::Prepare::try_build::<0>(DUP_GROUPS),
+        schema::groups::try_size::<(Duplicates, ())>(),
         Err(protocol::encode::Error::DuplicateStatement {
             first: protocol::encode::Position { group: 0, query: 0 },
             second: protocol::encode::Position { group: 0, query: 1 },

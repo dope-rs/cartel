@@ -1,13 +1,12 @@
 use crate::{api, api::task::lease::Target as _};
-use dope::core::driver::{route, schedule::ready::Target};
+use dope::core::driver::route;
 use dope::manifold::client::conn;
 use dope_fiber::{context, wait};
-use o3::base::cell::region;
 use std::pin;
 
-use crate::port::pool::slot;
-use crate::port::requests::Boundary;
+use crate::port::{self, pool::slot};
 use crate::protocol::runtime::{Shared, ready};
+use o3::base::cell::region;
 use ready::{Policy, storage, storage::Order};
 
 pub(crate) enum Source<'a, 'd, const ID: u8, P: Policy> {
@@ -15,31 +14,50 @@ pub(crate) enum Source<'a, 'd, const ID: u8, P: Policy> {
     Exclusive(slot::Ready<'a, 'd, ID>),
 }
 
+pub(crate) trait Grant<'a, 'd, const ID: u8, P: Policy>: Sized {
+    type Target: api::task::lease::Target<'d, ID>;
+    const TRANSACTION: bool;
+    fn select(
+        source: Source<'a, 'd, ID, P>,
+        remaining: &mut Option<storage::Remaining<'a, 'd, ID, P>>,
+        port: &port::Port<'d, impl port::Instance<Policy = P>, ID>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<(Source<'a, 'd, ID, P>, Self)>;
+
+    fn rejected(self, source: Source<'a, 'd, ID, P>) -> Source<'a, 'd, ID, P> {
+        source
+    }
+
+    fn commit(self, connection: conn::Id<'d, route::KeyTag<ID>>) -> Self::Target;
+}
+
+impl<'a, 'd, const ID: u8, P: Policy> Grant<'a, 'd, ID, P> for () {
+    type Target = conn::Id<'d, route::KeyTag<ID>>;
+    const TRANSACTION: bool = false;
+
+    fn select(
+        source: Source<'a, 'd, ID, P>,
+        _: &mut Option<storage::Remaining<'a, 'd, ID, P>>,
+        _: &port::Port<'d, impl port::Instance<Policy = P>, ID>,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<(Source<'a, 'd, ID, P>, Self)> {
+        Some((source, ()))
+    }
+
+    fn commit(self, connection: Self::Target) -> Self::Target {
+        connection
+    }
+}
+
 impl<'a, 'd, const ID: u8, P: Policy> Source<'a, 'd, ID, P> {
-    fn ready(&self) -> slot::Ready<'a, 'd, ID> {
+    pub(crate) fn ready(&self) -> slot::Ready<'a, 'd, ID> {
         match self {
             Self::Shared(listed) => slot::Ready::listed(listed),
             Self::Exclusive(ready) => ready.reborrow(),
         }
     }
 
-    pub(crate) fn connection(&self) -> conn::Id<'d, route::KeyTag<ID>> {
-        self.ready().connection()
-    }
-
-    pub(crate) fn context<'turn>(
-        self,
-        boundary: Boundary,
-        region: &'turn mut region::Token<region::Identity<'d>>,
-    ) -> ReplyContext<'turn, 'a, 'd, ID, P> {
-        ReplyContext {
-            source: self,
-            boundary,
-            region,
-        }
-    }
-
-    pub(crate) fn reprioritize(self, depth: impl FnOnce() -> usize) {
+    pub(crate) fn reprioritize(self, depth: cartel_core::reply::order::Depth) {
         if P::Order::RANKED
             && let Self::Shared(listed) = self
         {
@@ -55,43 +73,6 @@ impl<'a, 'd, const ID: u8, P: Policy> Source<'a, 'd, ID, P> {
     }
 }
 
-pub(crate) struct ReplyContext<'turn, 'a, 'd, const ID: u8, P: Policy> {
-    source: Source<'a, 'd, ID, P>,
-    boundary: Boundary,
-    region: &'turn mut region::Token<region::Identity<'d>>,
-}
-
-impl<'turn, 'a: 'turn, 'd, const ID: u8, P: Policy> ReplyContext<'turn, 'a, 'd, ID, P> {
-    pub(crate) fn reserved(
-        proof: &ready::Reservation<'a, 'd, ID, P>,
-        boundary: Boundary,
-        region: &'turn mut region::Token<region::Identity<'d>>,
-    ) -> Self {
-        Self {
-            source: Source::Exclusive(proof.ready()),
-            boundary,
-            region,
-        }
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        slot::Ready<'a, 'd, ID>,
-        Source<'a, 'd, ID, P>,
-        Boundary,
-        &'turn mut region::Token<region::Identity<'d>>,
-    ) {
-        (self.source.ready(), self.source, self.boundary, self.region)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Bind {
-    Bound,
-    Rejected,
-}
-
 impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
     pub(crate) fn try_register<'target, 'poll>(
         &'target self,
@@ -101,38 +82,13 @@ impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
         self.ready_waiters.try_register(waiter, ctx)
     }
 
-    pub(crate) fn connection(
-        &self,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-    ) -> Option<&slot::Slot<'d, ID>> {
-        self.connection_entry(id).map(|entry| entry.slot())
-    }
-
-    pub(crate) fn connection_entry(
-        &self,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-    ) -> Option<storage::Entry<'_, 'd, ID, P>> {
-        let entry = self.entry(id.index().into_usize())?;
-        entry.slot().matches(id).then_some(entry)
-    }
-
-    pub(crate) fn bind(&self, id: conn::Id<'d, route::KeyTag<ID>>, target: Target<'d>) -> Bind {
-        let Some(entry) = self.entry(id.index().into_usize()) else {
-            return Bind::Rejected;
-        };
-        match entry.slot().bind(id, target) {
-            slot::Bind::Bound => Bind::Bound,
-            slot::Bind::Occupied => Bind::Rejected,
-        }
-    }
-
     pub(crate) fn select(
         &self,
         target: &api::Target<'d, ID>,
     ) -> Result<Option<Source<'_, 'd, ID, P>>, api::Target<'d, ID>> {
         let target = *target;
         let token = target.connection();
-        let generation = target.transaction().map(|tx| tx.generation);
+        let generation = target.generation();
         let entry = self.entry(token.index().into_usize()).ok_or(target)?;
         let slot = entry.slot();
         let ready = slot.select(token, generation).ok_or(target)?;

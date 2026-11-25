@@ -1,7 +1,7 @@
 use std::{cell, mem, pin};
 
-use cartel_core::reply::layout::Position;
-use cartel_core::{deadline, memory, reply};
+use cartel_core::reply::LaneIndex;
+use cartel_core::{deadline, reply};
 use client::{plan, settings};
 use dope::{
     core::driver::{self, route, schedule::app},
@@ -9,29 +9,27 @@ use dope::{
         client::{attempt, close, conn},
         service::bindings::{self, endpoint, failures::External},
     },
-    net::link::pool::change::opening,
+    manifold::client::open as opening,
     runtime::client::Bound,
 };
 use dope_fiber::{context, wait};
-use o3::{base::cell::region, depot::queue::indexed::shared};
-use parser::{limit, storage};
+use o3::{base::cell::region, depot::{capacity::Physical, raw::Proof, queue::indexed::shared}};
+use parser::storage;
 
 use crate::{
     client,
     client::settings::init,
     protocol::{self, parser},
-    request,
-    request::encode,
 };
 
 mod failures;
 mod requests;
 pub(crate) mod schedule;
 
-pub(super) struct Activity<'b, 'd, const ID: u8> {
+pub(super) struct Activity<'d, const ID: u8> {
     dispatch: wait::Notifier<'d>,
     leases: wait::Notifier<'d>,
-    failures: region::Value<region::Identity<'d>, failures::Failures<'b, 'd, ID>>,
+    failures: region::Value<region::Identity<'d>, failures::Failures<'d, ID>>,
     terminal: cell::Cell<Option<Stop<'d, ID>>>,
 }
 
@@ -50,7 +48,7 @@ const _: () = {
     assert!(mem::size_of::<Option<Stop<'static, 17>>>() == mem::size_of::<Stop<'static, 17>>());
 };
 
-impl<'b, 'd, const ID: u8> Activity<'b, 'd, ID> {
+impl<'d, const ID: u8> Activity<'d, ID> {
     pub(super) fn try_dispatch<'target, 'poll>(
         &'target self,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
@@ -79,25 +77,6 @@ impl<'b, 'd, const ID: u8> Activity<'b, 'd, ID> {
             Stop::ParserWait(cause) => crate::Error::ParserWait(cause),
             Stop::Exhausted { key, cause } => crate::Error::ConnectionExhausted { key, cause },
         })
-    }
-
-    pub(super) fn clear_fatal(
-        &self,
-        position: Position<'b, 'd, route::KeyTag<ID>>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) {
-        let previous = region.borrow_mut(&self.failures).clear(position);
-        drop(previous);
-    }
-
-    pub(super) fn record_fatal(
-        &self,
-        position: Position<'b, 'd, route::KeyTag<ID>>,
-        err: client::Failure<'d>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) {
-        let previous = region.borrow_mut(&self.failures).record(position, err);
-        drop(previous);
     }
 
     pub(super) fn record_stop(&self, err: Stop<'d, ID>) {
@@ -130,32 +109,19 @@ impl<'b, 'd, const ID: u8> Activity<'b, 'd, ID> {
     }
 }
 
-pub(super) struct Limits {
-    pub(super) max_frame: limit::Bound<limit::Frame>,
-    pub(super) frame_values: limit::Bound<limit::Value>,
-}
-
-pub struct Port<'s, 'storage, 'b, 'c, 'd, const ID: u8 = 0> {
-    pub(super) schedule: schedule::Schedule<'s, 'storage, 'b, 'c, 'd, ID>,
-    pub(super) activity: Activity<'b, 'd, ID>,
+pub struct Port<'s, 'd, const ID: u8 = 0> {
+    pub(super) routes: schedule::Routes<'d, ID>,
+    pub(super) queue: cartel_core::queue::Arena<'d, cartel_core::frame::Buffer, ()>,
+    pub(super) activity: Activity<'d, ID>,
     pub(super) deadline: deadline::Source<'d>,
-    pub(super) limits: Limits,
-    pub(super) parser: &'s storage::Storage<'d>,
+    pub(super) codec: protocol::Codec<'s, 'd>,
     pub(super) requests: requests::Requests,
+    responses: reply::Arena<'d, parser::frame::Stored<'s, 'd>, client::Failure<'d>>,
 }
 
-impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Port<'s, 'storage, 'b, 'c, 'd, ID> {
+impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     pub(super) fn is_active(&self) -> bool {
-        self.schedule.routes.is_active()
-    }
-
-    pub(super) fn codec(&self) -> protocol::Codec<'s, 'd> {
-        protocol::Codec::new(
-            self.limits.max_frame,
-            self.limits.frame_values,
-            self.parser,
-            memory::RETENTION,
-        )
+        self.routes.is_active()
     }
 
     pub fn bind<'a, I: Unpin, const EXPECTED: i64, const COUNT: usize>(
@@ -165,11 +131,11 @@ impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Port<'s, 'storage, 'b, 'c, 'd, ID> 
         'a,
         'd,
         Self,
-        client::Logic<'s, 'd, I, EXPECTED, COUNT>,
+        init::Plan<I, EXPECTED, COUNT>,
         route::KeyTag<ID>,
         { client::CONNECTOR_CONNECTION_LIMIT },
     > {
-        bindings::Bound::bind(self, client::Logic::new(self, plan))
+        bindings::Bound::bind(self, plan)
     }
 
     pub fn bind_with<'a, F, I: Unpin, const EXPECTED: i64, const COUNT: usize>(
@@ -180,50 +146,45 @@ impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Port<'s, 'storage, 'b, 'c, 'd, ID> 
         'a,
         'd,
         Self,
-        client::Logic<'s, 'd, I, EXPECTED, COUNT>,
+        init::Plan<I, EXPECTED, COUNT>,
         route::KeyTag<ID>,
         { client::CONNECTOR_CONNECTION_LIMIT },
         External<F>,
     > {
-        bindings::Bound::bind_with(self, client::Logic::new(self, plan), failure)
+        bindings::Bound::bind_with(self, plan, failure)
     }
 
-    /// Runs the consumer while parser and reply credit storage remain alive.
-    pub fn try_with<C, R>(
+    pub fn try_new(
         config: settings::Config,
-        state: &mut C,
-        mut driver: impl for<'a> FnMut(&'a mut C) -> driver::Context<'a, 'd>,
-        run: impl for<'a, 'loan, 'e, 'f> FnOnce(Port<'a, 'loan, 'e, 'f, 'd, ID>, &mut C) -> R,
-    ) -> Result<R, plan::Error> {
-        let parser = storage::Storage::try_new(config.parser())?;
-        let proof = driver(state).region_token().proof();
-        reply::Arena::try_with(config.arena(), proof, |replies| {
-            let port = {
-                let mut driver = driver(state);
-                let capacity = config.waiters();
-                let send = wait::Notifier::new(driver.driver_ref(), capacity);
-                let lease = wait::Notifier::new(driver.driver_ref(), capacity);
-                let requests = requests::Requests::try_new(config)?;
-                let failures = failures::Failures::try_new(replies.domain())?;
-                Port {
-                    schedule: schedule::Schedule::try_new(config, driver.region_token(), replies)?,
-                    activity: Activity {
-                        dispatch: send,
-                        leases: lease,
-                        failures: driver.region_token().bind(failures),
-                        terminal: cell::Cell::new(None),
-                    },
-                    deadline: deadline::Source::new(driver.driver_ref().timer(), config.window),
-                    limits: Limits {
-                        max_frame: config.max_frame(),
-                        frame_values: config.frame_values(),
-                    },
-                    parser: &parser,
-                    requests,
-                }
-            };
-            Ok(run(port, state))
-        })?
+        parser: &'s storage::Storage<'d>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<Self, plan::Error> {
+        let proof = driver.region_token().proof();
+        let replies = reply::Storage::try_new(config.arena(), proof)?
+            .try_arena::<client::Failure<'d>, ()>()?;
+        let capacity = config.waiters();
+        let send = wait::Notifier::new(driver.driver_ref(), capacity);
+        let lease = wait::Notifier::new(driver.driver_ref(), capacity);
+        let requests = requests::Requests::try_new(config)?;
+        let failures = failures::Failures::try_new(replies.capacity())?;
+        let routes = schedule::Routes::try_new(config.connections())?;
+        let queue = cartel_core::queue::Arena::try_new(config.queue(), driver.region_token())?
+            .try_bind(replies.capacity())
+            .map_err(plan::Error::Queue)?;
+        Ok(Self {
+            routes,
+            queue,
+            activity: Activity {
+                dispatch: send,
+                leases: lease,
+                failures: driver.region_token().bind(failures),
+                terminal: cell::Cell::new(None),
+            },
+            deadline: deadline::Source::new(driver.driver_ref().timer(), config.window),
+            codec: protocol::Codec::new(config.max_frame(), config.frame_values(), parser),
+            requests,
+            responses: replies,
+        })
     }
 
     pub(super) fn fail(
@@ -232,31 +193,38 @@ impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Port<'s, 'storage, 'b, 'c, 'd, ID> 
         err: client::Failure<'d>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        if let Some(position) = self
-            .schedule
-            .fail(token, client::Failure::from(&err), region)
-        {
-            self.activity.record_fatal(position, err, region);
+        if let Some(connection) = self.withdraw(token, client::Failure::from(&err), region) {
+            self.record_fatal(connection, err, region);
             self.activity.wake_all();
         }
     }
 
-    pub(super) fn encode(
+    fn clear_fatal(
         &self,
-        frame: Result<o3::buffer::pool::Span, request::Error>,
-        encode: impl FnOnce(encode::Encoder) -> Result<encode::Complete, request::Error>,
-    ) -> Result<encode::Complete, request::Error> {
-        encode(encode::Encoder::new(frame?)).inspect_err(|_| self.activity.wake_send())
+        connection: conn::Id<'d, route::KeyTag<ID>>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) {
+        let owner = region.borrow_mut(&self.activity.failures);
+        // SAFETY: this Port admitted connection against responses; failures has that same extent.
+        let physical = unsafe { Proof::<_, Physical>::new((owner, LaneIndex::from_conn(connection.lane()))) };
+        drop(failures::Failures::clear(physical));
     }
 
-    pub(super) fn encode_sized(
+    fn record_fatal(
         &self,
-        length: encode::Length,
-        encode: impl FnOnce(&mut encode::Writer) -> Result<(), request::Error>,
-    ) -> Result<encode::Complete, request::Error> {
-        encode::Complete::encode(self.requests.sized(length)?, encode)
-            .inspect_err(|_| self.activity.wake_send())
+        connection: conn::Id<'d, route::KeyTag<ID>>,
+        failure: client::Failure<'d>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) {
+        let owner = region.borrow_mut(&self.activity.failures);
+        // SAFETY: this Port's routes returned the admitted connection before this projection.
+        let physical = unsafe { Proof::<_, Physical>::new((owner, LaneIndex::from_conn(connection.lane()))) };
+        drop(failures::Failures::record(physical, failure));
     }
+
+    
+
+    
 
     pub(super) fn discard<T>(&self, value: T) {
         drop(value);
@@ -264,14 +232,14 @@ impl<'s, 'storage, 'b, 'c, 'd, const ID: u8> Port<'s, 'storage, 'b, 'c, 'd, ID> 
     }
 }
 
-impl<'life, 's, 'storage, 'b, 'c, 'd: 'life, const ID: u8>
+impl<'life, 's, 'd: 'life, const ID: u8>
     endpoint::Provider<'life, 'd, route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>
-    for Port<'s, 'storage, 'b, 'c, 'd, ID>
+    for Port<'s, 'd, ID>
 where
     Self: 'life,
 {
     type Client<'app, B: ?Sized + 'app>
-        = client::Redis<'app, 's, 'b, 'c, 'd, B, ID>
+        = client::Redis<'app, 's, 'd, B, ID>
     where
         'life: 'app,
         'd: 'app;

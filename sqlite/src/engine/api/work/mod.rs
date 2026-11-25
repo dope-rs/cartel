@@ -1,14 +1,12 @@
-use crate::{api, config, limits, sys};
+use crate::{api, config, limits, runtime::heap, sys};
 use api::work;
 use cleanup::Pending;
 pub(crate) use depth::{Count, Depth, Permit};
 use guard::Guard;
 use health::Health;
-pub(crate) use meter::Meter;
 use std::{mem, ptr, result};
-use work::meter::{Permission, Tick};
+use work::meter::{Meter, Tick};
 
-pub(crate) mod call;
 pub(crate) mod cleanup;
 mod depth;
 pub(crate) mod guard;
@@ -17,7 +15,8 @@ mod meter;
 pub(crate) mod raw;
 
 pub(crate) struct Work {
-    meter: Meter,
+    pub(crate) heap: heap::raw::Retained,
+    pub(in crate::engine::api) meter: Meter,
     health: Health,
     pub(crate) pending: Pending,
     pub(crate) depth: Depth,
@@ -27,8 +26,9 @@ pub(crate) struct Work {
 pub(in crate::engine::api::work) struct Failed<'work>(&'work Work);
 
 impl Work {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(heap: heap::raw::Retained) -> Self {
         Self {
+            heap,
             meter: Meter::new(),
             health: Health::new(),
             pending: Pending::new(),
@@ -56,8 +56,20 @@ impl Work {
         self.pending.savepoint(depth);
     }
 
-    pub(crate) const fn control(&self) -> &Meter {
-        &self.meter
+    pub(crate) fn native<T>(&self, result: Result<T, sys::Fault>) -> Result<T, crate::Error> {
+        match result {
+            Ok(_) if !self.available() => Err(crate::Error::WorkExhausted),
+            Ok(value) => Ok(value),
+            Err(fault) => Err(fault.charged(self).error()),
+        }
+    }
+
+    pub(crate) fn output<T>(&self, value: T) -> Result<T, sys::Failure> {
+        if self.available() {
+            Ok(value)
+        } else {
+            Err(crate::Error::WorkExhausted.into())
+        }
     }
 
     pub(crate) fn begin<R>(
@@ -111,7 +123,7 @@ impl Failed<'_> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Work>() <= 11 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Work>() <= 12 * mem::size_of::<usize>());
 
 unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> std::ffi::c_int {
     let work = unsafe { &*context.cast::<work::Work>() };
@@ -148,10 +160,7 @@ unsafe extern "C" fn authorize<const SCHEMA: bool>(
                     .eq_ignore_ascii_case(b"load_extension")
         }
         libsqlite3_sys::SQLITE_TRANSACTION | libsqlite3_sys::SQLITE_SAVEPOINT => {
-            match work.meter.permission() {
-                Permission::Denied => true,
-                Permission::Granted => false,
-            }
+            work.meter.denied()
         }
         action => !(libsqlite3_sys::SQLITE_CREATE_INDEX..=libsqlite3_sys::SQLITE_RECURSIVE)
             .contains(&action),

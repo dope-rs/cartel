@@ -1,13 +1,12 @@
-use std::mem;
-
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use o3::depot::{index::Initialized, raw::Proof};
 
 use crate::{
     api::tx::control::error::Inactive,
     port,
     port::{
         Storage,
-        pool::{backend::Rejected, key, slot},
+        pool::{backend::Rejected, slot},
     },
 };
 
@@ -22,9 +21,6 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
         self.target
     }
 
-    /// Uses the key admitted for this exact live epoch, without user callbacks.
-    /// Restoring its owner discards only the known zero placeholder; retirement
-    /// still drops and zeroizes the live key immediately.
     pub(crate) fn try_current(
         self,
         pool: &Storage,
@@ -45,16 +41,15 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
             }
             Some((
                 bound,
-                slot::Lifecycle::Closing {
-                    failure,
-                    disposition: fate,
-                },
+                slot::Lifecycle::Closing { disposition: fate },
             )) => {
+                // SAFETY: the same synchronous snapshot proves this failure initialized.
+                let failure = slot::Slot::failure(unsafe { Proof::new(self.slot) });
                 return Err(Rejected::Inactive {
                     owner: self,
                     observed: Inactive::Closing {
                         target: bound.token,
-                        cause: failure.into_error(),
+                        cause: failure,
                         disposition: fate,
                     },
                 });
@@ -66,16 +61,14 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
                 observed: bound.token,
             });
         }
-        let key = self.slot.key.replace(key::Key::empty());
-        let intent = port::Backend::try_new(pool, self.target, &key);
-        mem::forget(self.slot.key.replace(key));
-        match intent {
-            Some(intent) => Ok(intent),
-            None => Err(Rejected::Capacity {
+        // SAFETY: Bound required a key. Only closing removes it, and the ready
+        // epoch still matches. Packet admission cannot reenter or retain the borrow.
+        let live = unsafe { Proof::<_, Initialized<super::Key>>::new((&*self.slot.key.get(), ())) };
+        pool.acquire(self.target, &live.into().0)
+            .ok_or_else(|| Rejected::Capacity {
                 owner: self,
                 slots: pool.capacity(),
-            }),
-        }
+            })
     }
 }
 

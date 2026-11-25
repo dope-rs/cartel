@@ -1,5 +1,5 @@
 use crate::protocol::parser::{frame, storage};
-use crate::value::source::{Chunks as _, Pairs as _, Scored as _, ScoredText as _};
+use crate::value::source::{Pairs as _, Scored as _, ScoredText as _};
 use crate::value::{self, list, list::bulks, reply, source};
 use cartel_core::reply::retain;
 use std::{iter, marker, mem, str};
@@ -9,25 +9,19 @@ pub enum VisitError<B, E, D> {
     Domain(D),
 }
 
-pub enum Select<E, D> {
-    First(E),
-    Second(E),
-    Domain(D),
-}
-
-pub struct Rejected<'s, 'arena, 'credits, 'region, E> {
+pub struct Rejected<'s, 'arena, 'region, E> {
     frame: (
         frame::Selected<'region, 2>,
-        Option<retain::Bytes<'arena, 'credits, 'region>>,
+        Option<retain::Bytes<'arena, 'region>>,
     ),
     index: usize,
     error: E,
     source: marker::PhantomData<storage::Region<'s, storage::Bulk<2>>>,
 }
 
-impl<E> source::Sealed for Rejected<'_, '_, '_, '_, E> {}
+impl<E> source::Sealed for Rejected<'_, '_, '_, E> {}
 
-impl<E> source::PairRejected for Rejected<'_, '_, '_, '_, E> {
+impl<E> source::PairRejected for Rejected<'_, '_, '_, E> {
     type Error = E;
 
     fn index(&self) -> usize {
@@ -44,28 +38,12 @@ impl<E> source::PairRejected for Rejected<'_, '_, '_, '_, E> {
     }
 }
 
-/// Validated alternating bulk strings exposed as borrowed key/value pairs.
-pub struct BulkPairs<'s, 'arena, 'credits, 'region>(
-    list::Lease<'s, 'arena, 'credits, 'region, storage::Bulk<2>>,
-);
-
-impl source::Sealed for BulkPairs<'_, '_, '_, '_> {}
-
-impl<'s, 'arena, 'credits, 'region> source::Pairs for BulkPairs<'s, 'arena, 'credits, 'region> {
-    type Bytes = value::Bytes<'arena, 'credits, 'region>;
+impl<'s, 'arena, 'region> source::Pairs for bulks::Chunks<'s, 'arena, 'region, 2> {
     type Iter<'a>
-        = Iter<'a, 's, 'arena, 'credits, 'region>
+        = Iter<'a, 's, 'arena, 'region>
     where
         Self: 'a;
-    type Rejected<E> = Rejected<'s, 'arena, 'credits, 'region, E>;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.len() == 0
-    }
+    type Rejected<E> = Rejected<'s, 'arena, 'region, E>;
 
     fn iter(&self) -> Self::Iter<'_> {
         Iter(self.0.stored.iter(), marker::PhantomData)
@@ -99,47 +77,25 @@ impl<'s, 'arena, 'credits, 'region> source::Pairs for BulkPairs<'s, 'arena, 'cre
             }))
         })
     }
-
-    fn try_visit<E, D>(
-        self,
-        mut inspect: impl FnMut(&[u8], &[u8]) -> Result<(), Select<E, D>>,
-    ) -> Result<Self, VisitError<Self::Bytes, E, D>> {
-        bulks::Chunks(self.0)
-            .try_visit(|[first, second]| {
-                inspect(first, second).map_err(|error| match error {
-                    Select::First(error) => bulks::Select::at::<0>(error),
-                    Select::Second(error) => bulks::Select::at::<1>(error),
-                    Select::Domain(error) => bulks::Select::domain(error),
-                })
-            })
-            .map(|chunks| Self(chunks.0))
-    }
-
-    fn try_drain<E, D>(
-        self,
-        mut inspect: impl FnMut(&[u8], &[u8]) -> Result<(), Select<E, D>>,
-    ) -> Result<(), VisitError<Self::Bytes, E, D>> {
-        self.try_visit(&mut inspect).map(drop)
-    }
 }
 
-impl<'s, 'arena, 'credits, 'region> BulkPairs<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> bulks::Chunks<'s, 'arena, 'region, 2> {
     pub(crate) fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         list::Lease::top(reply)?.bulks::<2, ID>().map(Self)
     }
 }
 
-pub struct Iter<'a, 's, 'arena, 'credits, 'region>(
+pub struct Iter<'a, 's, 'arena, 'region>(
     frame::Iter<'a, 's, 'region, storage::Bulk<2>>,
-    marker::PhantomData<(&'arena (), &'credits ())>,
+    marker::PhantomData<&'arena ()>,
 );
 
-impl<'a> Iterator for Iter<'a, '_, '_, '_, '_> {
+impl<'a> Iterator for Iter<'a, '_, '_, '_> {
     type Item = (&'a [u8], &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -152,13 +108,13 @@ impl<'a> Iterator for Iter<'a, '_, '_, '_, '_> {
     }
 }
 
-impl iter::FusedIterator for Iter<'_, '_, '_, '_, '_> {}
+impl iter::FusedIterator for Iter<'_, '_, '_, '_> {}
 
-impl<'a, 's, 'arena, 'credits, 'region> IntoIterator
-    for &'a BulkPairs<'s, 'arena, 'credits, 'region>
+impl<'a, 's, 'arena, 'region> IntoIterator
+    for &'a bulks::Chunks<'s, 'arena, 'region, 2>
 {
     type Item = (&'a [u8], &'a [u8]);
-    type IntoIter = Iter<'a, 's, 'arena, 'credits, 'region>;
+    type IntoIter = Iter<'a, 's, 'arena, 'region>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -166,8 +122,8 @@ impl<'a, 's, 'arena, 'credits, 'region> IntoIterator
 }
 
 /// Validated member/score replies exposed without retaining each member.
-pub struct ScoredBulks<'s, 'arena, 'credits, 'region>(
-    list::Lease<'s, 'arena, 'credits, 'region, storage::Scored>,
+pub struct ScoredBulks<'s, 'arena, 'region>(
+    list::Lease<'s, 'arena, 'region, storage::Scored>,
 );
 
 /// Invalid member text together with the unchanged scored reply owner.
@@ -177,12 +133,12 @@ pub struct TextError<S> {
     pub error: str::Utf8Error,
 }
 
-impl source::Sealed for ScoredBulks<'_, '_, '_, '_> {}
+impl source::Sealed for ScoredBulks<'_, '_, '_> {}
 
-impl<'s, 'arena, 'credits, 'region> source::Scored for ScoredBulks<'s, 'arena, 'credits, 'region> {
-    type Text = ScoredText<'s, 'arena, 'credits, 'region>;
+impl<'s, 'arena, 'region> source::Scored for ScoredBulks<'s, 'arena, 'region> {
+    type Text = ScoredText<'s, 'arena, 'region>;
     type Iter<'a>
-        = ScoredIter<'a, 's, 'arena, 'credits, 'region>
+        = ScoredIter<'a, 's, 'arena, 'region>
     where
         Self: 'a;
 
@@ -206,15 +162,15 @@ impl<'s, 'arena, 'credits, 'region> source::Scored for ScoredBulks<'s, 'arena, '
 
 /// Scored members whose UTF-8 proof retains the original immutable frame and tape.
 #[repr(transparent)]
-pub struct ScoredText<'s, 'arena, 'credits, 'region>(ScoredBulks<'s, 'arena, 'credits, 'region>);
+pub struct ScoredText<'s, 'arena, 'region>(ScoredBulks<'s, 'arena, 'region>);
 
-impl source::Sealed for ScoredText<'_, '_, '_, '_> {}
+impl source::Sealed for ScoredText<'_, '_, '_> {}
 
-impl<'s, 'arena, 'credits, 'region> source::ScoredText
-    for ScoredText<'s, 'arena, 'credits, 'region>
+impl<'s, 'arena, 'region> source::ScoredText
+    for ScoredText<'s, 'arena, 'region>
 {
     type Iter<'a>
-        = TextIter<'a, 's, 'arena, 'credits, 'region>
+        = TextIter<'a, 's, 'arena, 'region>
     where
         Self: 'a;
 
@@ -223,23 +179,23 @@ impl<'s, 'arena, 'credits, 'region> source::ScoredText
     }
 }
 
-impl<'s, 'arena, 'credits, 'region> ScoredBulks<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> ScoredBulks<'s, 'arena, 'region> {
     pub(crate) fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         list::Lease::top(reply)?.scored().map(Self)
     }
 }
 
-pub struct ScoredIter<'a, 's, 'arena, 'credits, 'region>(
+pub struct ScoredIter<'a, 's, 'arena, 'region>(
     frame::Iter<'a, 's, 'region, storage::Scored>,
-    marker::PhantomData<(&'arena (), &'credits ())>,
+    marker::PhantomData<&'arena ()>,
 );
 
-impl<'a> Iterator for ScoredIter<'a, '_, '_, '_, '_> {
+impl<'a> Iterator for ScoredIter<'a, '_, '_, '_> {
     type Item = (&'a [u8], f64);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -252,24 +208,24 @@ impl<'a> Iterator for ScoredIter<'a, '_, '_, '_, '_> {
     }
 }
 
-impl iter::FusedIterator for ScoredIter<'_, '_, '_, '_, '_> {}
+impl iter::FusedIterator for ScoredIter<'_, '_, '_, '_> {}
 
-impl<'a, 's, 'arena, 'credits, 'region> IntoIterator
-    for &'a ScoredBulks<'s, 'arena, 'credits, 'region>
+impl<'a, 's, 'arena, 'region> IntoIterator
+    for &'a ScoredBulks<'s, 'arena, 'region>
 {
     type Item = (&'a [u8], f64);
-    type IntoIter = ScoredIter<'a, 's, 'arena, 'credits, 'region>;
+    type IntoIter = ScoredIter<'a, 's, 'arena, 'region>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-pub struct TextIter<'a, 's, 'arena, 'credits, 'region>(
-    ScoredIter<'a, 's, 'arena, 'credits, 'region>,
+pub struct TextIter<'a, 's, 'arena, 'region>(
+    ScoredIter<'a, 's, 'arena, 'region>,
 );
 
-impl<'a> Iterator for TextIter<'a, '_, '_, '_, '_> {
+impl<'a> Iterator for TextIter<'a, '_, '_, '_> {
     type Item = (&'a str, f64);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -283,32 +239,32 @@ impl<'a> Iterator for TextIter<'a, '_, '_, '_, '_> {
     }
 }
 
-impl iter::FusedIterator for TextIter<'_, '_, '_, '_, '_> {}
+impl iter::FusedIterator for TextIter<'_, '_, '_, '_> {}
 
-impl<'a, 's, 'arena, 'credits, 'region> IntoIterator
-    for &'a ScoredText<'s, 'arena, 'credits, 'region>
+impl<'a, 's, 'arena, 'region> IntoIterator
+    for &'a ScoredText<'s, 'arena, 'region>
 {
     type Item = (&'a str, f64);
-    type IntoIter = TextIter<'a, 's, 'arena, 'credits, 'region>;
+    type IntoIter = TextIter<'a, 's, 'arena, 'region>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-const _: [(); 10 * mem::size_of::<usize>()] = [(); mem::size_of::<BulkPairs<'_, '_, '_, '_>>()];
+const _: [(); 10 * mem::size_of::<usize>()] = [(); mem::size_of::<bulks::Chunks<'_, '_, '_, 2>>()];
 const _: [(); 10 * mem::size_of::<usize>()] =
-    [(); mem::size_of::<Option<BulkPairs<'_, '_, '_, '_>>>()];
-const _: [(); 10 * mem::size_of::<usize>()] = [(); mem::size_of::<ScoredBulks<'_, '_, '_, '_>>()];
+    [(); mem::size_of::<Option<bulks::Chunks<'_, '_, '_, 2>>>()];
+const _: [(); 10 * mem::size_of::<usize>()] = [(); mem::size_of::<ScoredBulks<'_, '_, '_>>()];
 const _: [(); 10 * mem::size_of::<usize>()] =
-    [(); mem::size_of::<Option<ScoredBulks<'_, '_, '_, '_>>>()];
+    [(); mem::size_of::<Option<ScoredBulks<'_, '_, '_>>>()];
 const _: () = {
     assert!(
-        mem::size_of::<ScoredText<'_, '_, '_, '_>>()
-            == mem::size_of::<ScoredBulks<'_, '_, '_, '_>>()
+        mem::size_of::<ScoredText<'_, '_, '_>>()
+            == mem::size_of::<ScoredBulks<'_, '_, '_>>()
     );
     assert!(
-        mem::size_of::<Option<ScoredText<'_, '_, '_, '_>>>()
-            == mem::size_of::<ScoredText<'_, '_, '_, '_>>()
+        mem::size_of::<Option<ScoredText<'_, '_, '_>>>()
+            == mem::size_of::<ScoredText<'_, '_, '_>>()
     );
 };

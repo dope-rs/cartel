@@ -219,15 +219,7 @@ impl<'a> Region<'a, Bulk<1>> {
     }
 }
 
-impl<'a, const W: usize> Region<'a, Bulk<W>> {
-    pub(in crate::protocol::parser) fn into_bulks(self) -> Region<'a, Bulk<1>> {
-        Region {
-            tape: self.tape,
-            start: self.start.cast(),
-            len: self.start.remaining,
-        }
-    }
-
+impl<const W: usize> Region<'_, Bulk<W>> {
     pub(in crate::protocol::parser) fn bulks<const N: usize>(
         &self,
         batch: Batch<N, Bulk<W>>,
@@ -289,13 +281,13 @@ impl Region<'_, Scored> {
     }
 }
 
-pub struct CoordinateIter<'a, 's, 'arena, 'credits, 'region> {
+pub struct CoordinateIter<'a, 's, 'arena, 'region> {
     source: &'a Region<'s, Coordinate>,
     cursor: Cursor<Coordinate>,
-    credit: marker::PhantomData<(&'arena (), &'credits (), &'region ())>,
+    credit: marker::PhantomData<(&'arena (), &'region ())>,
 }
 
-impl<'a, 's> CoordinateIter<'a, 's, '_, '_, '_> {
+impl<'a, 's> CoordinateIter<'a, 's, '_, '_> {
     pub(crate) fn new(source: &'a Region<'s, Coordinate>) -> Self {
         Self {
             source,
@@ -305,7 +297,7 @@ impl<'a, 's> CoordinateIter<'a, 's, '_, '_, '_> {
     }
 }
 
-impl Iterator for CoordinateIter<'_, '_, '_, '_, '_> {
+impl Iterator for CoordinateIter<'_, '_, '_, '_> {
     type Item = Option<GeoCoord>;
 
     /// Reads only shapes and float payloads established by `Tape::coordinates`.
@@ -332,8 +324,8 @@ impl Iterator for CoordinateIter<'_, '_, '_, '_, '_> {
     }
 }
 
-impl ExactSizeIterator for CoordinateIter<'_, '_, '_, '_, '_> {}
-impl iter::FusedIterator for CoordinateIter<'_, '_, '_, '_, '_> {}
+impl ExactSizeIterator for CoordinateIter<'_, '_, '_, '_> {}
+impl iter::FusedIterator for CoordinateIter<'_, '_, '_, '_> {}
 
 const _: [(); 32] = [(); mem::size_of::<Region<'_, Raw>>()];
 const _: [(); 24] = [(); mem::size_of::<Exact<'_, 1>>()];

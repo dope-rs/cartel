@@ -110,7 +110,7 @@ pub enum Error {
 }
 
 impl Error {
-    pub(super) fn capacity(error: consume::Error) -> Self {
+    pub(in crate::protocol) fn capacity(error: consume::Error) -> Self {
         let (required, capacity) = error.into_parts();
         Self::Capacity { required, capacity }
     }

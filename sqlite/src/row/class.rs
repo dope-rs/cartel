@@ -10,12 +10,12 @@ pub enum Class {
 }
 
 impl Class {
-    pub(crate) const fn is_match(self, actual: row::raw::Kind) -> bool {
+    pub(crate) const fn is_match(self, actual: row::Kind) -> bool {
         match self {
-            Self::Integer => matches!(actual, row::raw::Kind::Integer),
-            Self::Number => matches!(actual, row::raw::Kind::Integer | row::raw::Kind::Real),
-            Self::Text => matches!(actual, row::raw::Kind::Text),
-            Self::Blob => matches!(actual, row::raw::Kind::Blob),
+            Self::Integer => matches!(actual, row::Kind::Integer),
+            Self::Number => matches!(actual, row::Kind::Integer | row::Kind::Real),
+            Self::Text => matches!(actual, row::Kind::Text),
+            Self::Blob => matches!(actual, row::Kind::Blob),
         }
     }
 }

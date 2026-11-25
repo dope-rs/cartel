@@ -1,7 +1,6 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use common::{assert_reclaimed, assert_retirement, wal::*};
-use dope_core::driver::life::recovery::Policy;
+use common::wal::*;
 use dope_runtime::{process::lifecycle, topology};
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
@@ -39,10 +38,7 @@ fn checkpoint_pages_fit_native_range(runtime: Runtime) -> Result<(), plan::Error
             .open(runtime, &path)
             .map_err(plan::Error::Client)?;
         let result =
-            plan::Plan::<common::catalog::Commands>::try_new(target, try_limits()?, try_memory()?)?
-                .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                    result.expect("SQLite scope")
-                });
+            plan::Plan::<common::catalog::Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
         if value == maximum {
             result.expect("maximum native checkpoint threshold");
         } else {
@@ -73,8 +69,8 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     let peer_read = database(runtime, &path)?;
     let peer_write = database(runtime, &path)?;
-    let limits = try_limits()?;
-    let memory = try_memory()?;
+    let limits = LIMITS;
+    let memory = MEMORY;
     let result = plan::Plan::<WalDatabase>::try_new(read_db, limits, memory)?.try_run(
         |driver, mut reader| {
             let mut tx = fibers::TEST
@@ -84,19 +80,14 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
             fibers::TEST
                 .try_run(
                     driver,
-                    tx.query()
-                        .run_no_rows(WalDatabase::INSERT_ITEM, (1_i64, ())),
+                    WalDatabase::INSERT_ITEM.execute(&mut tx, (1_i64, ())),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             let ((), uncommitted) = lifecycle::Entry(move || {
                 let result = plan::Plan::<WalDatabase>::try_new(peer_read, limits, memory)
                     .expect("WAL peer reader plan")
-                    .try_count(
-                        WalDatabase::COUNT_ITEMS,
-                        Policy::new(assert_reclaimed, assert_retirement),
-                        |result| result.expect("SQLite scope"),
-                    );
+                    .try_count(WalDatabase::COUNT_ITEMS);
                 result
                     .expect("WAL peer reader scope failed")
                     .expect("WAL peer read")
@@ -111,9 +102,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
             let before = fibers::TEST
                 .try_run(
                     driver,
-                    reader
-                        .query()
-                        .run_one::<i64, _, _>(WalDatabase::COUNT_ITEMS, ()),
+                    WalDatabase::COUNT_ITEMS.fetch_one::<i64>(&mut reader, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
@@ -122,21 +111,15 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
             lifecycle::Entry(move || {
                 let result = plan::Plan::<WalDatabase>::try_new(peer_write, limits, memory)
                     .expect("WAL peer writer plan")
-                    .try_run(
-                        |driver, mut writer| {
-                            fibers::TEST
-                                .try_run(
-                                    driver,
-                                    writer
-                                        .query()
-                                        .run_no_rows(WalDatabase::INSERT_ITEM, (1_i64, ())),
-                                )
-                                .map_err(plan::Error::Run)?
-                                .map_err(plan::Error::Call)
-                        },
-                        Policy::new(assert_reclaimed, assert_retirement),
-                        |result| result.expect("SQLite scope"),
-                    );
+                    .try_run(|driver, mut writer| {
+                        fibers::TEST
+                            .try_run(
+                                driver,
+                                WalDatabase::INSERT_ITEM.execute(&mut writer, (1_i64, ())),
+                            )
+                            .map_err(plan::Error::Run)?
+                            .map_err(plan::Error::Call)
+                    });
                 result
                     .expect("WAL peer writer scope failed")
                     .expect("WAL peer write");
@@ -146,17 +129,13 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
             let after = fibers::TEST
                 .try_run(
                     driver,
-                    reader
-                        .query()
-                        .run_one::<i64, _, _>(WalDatabase::COUNT_ITEMS, ()),
+                    WalDatabase::COUNT_ITEMS.fetch_one::<i64>(&mut reader, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!(after, 2);
             Ok(())
         },
-        Policy::new(assert_reclaimed, assert_retirement),
-        |result| result.expect("SQLite scope"),
     );
     result.expect("WAL reader scope failed")
 }

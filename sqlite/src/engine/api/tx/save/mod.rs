@@ -48,11 +48,6 @@ impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Cata
         })
     }
 
-    pub fn query(&mut self) -> exec::Query<'_, 'connection, 'd, I> {
-        let (live, state) = self.scope.parts_mut();
-        state.query_in(exec::Tx::new(live.failed))
-    }
-
     pub fn savepoint<'nested>(
         &'nested mut self,
     ) -> impl abi::Fiber<
@@ -97,6 +92,17 @@ impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Cata
     }
 }
 
+impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Catalog>
+    api::QuerySource<'connection, 'd> for Savepoint<'transaction, 'connection, 'd, I>
+{
+    type Catalog = I;
+
+    fn borrow_query(&mut self) -> exec::Query<'_, 'connection, 'd, I> {
+        let (live, state) = self.scope.parts_mut();
+        state.query_in(exec::Tx::new(live.failed))
+    }
+}
+
 impl<'scope, 'connection: 'scope, 'd: 'connection, I: catalogs::Catalog> mem::Return
     for Live<'scope, 'connection, 'd, I>
 {
@@ -129,9 +135,7 @@ impl<I: catalogs::Catalog> stmt::target::Target<I> for Open {
     ) -> result::Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error> {
         let permit = guard.work().depth.check(config.work.savepoints)?;
         Ok((
-            engine
-                .controls()
-                .bind(stmt::Control::Savepoint, params, config)?,
+            stmt::Slot::Savepoint.bind(engine.controls(), params, config)?,
             permit,
         ))
     }

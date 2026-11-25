@@ -2,6 +2,11 @@ use crate::protocol;
 use crate::protocol::parser::{self, storage};
 use crate::value::source;
 use cartel_core::reply::usage;
+use dope::{
+    core::io::transfer,
+    manifold::client::session::{codec, response},
+};
+use o3::buffer::write::consume::scope as consume;
 use o3::buffer::{self, bytes::scope, hold, hold::scope::Deferred, resident};
 use o3::mem::Rejected;
 use std::{marker, num};
@@ -10,32 +15,172 @@ mod raw;
 mod scopes;
 pub(crate) use scopes::{Nodes, Owner, Selected, Selection};
 
-/// A completed RESP frame that still borrows the receive cursor. Its parser
-/// tape is already in final pool-backed storage and transfers without copying.
-#[doc(hidden)]
-pub struct Parsed<'input, 'd, 'storage, 'g, R: buffer::Cursor> {
-    pub(super) frame: Deferred<'input, 'd, R>,
-    pub(super) nodes: storage::Tape<'storage>,
-    pub(super) lane: storage::Lane<'storage, 'g>,
+pub(crate) type End<'id> = consume::End<'id, { transfer::MAX_BYTES as u32 }>;
+
+pub(crate) enum Refusal<'id> {
+    Source(consume::Error),
+    Invalid(End<'id>, protocol::Failure),
+    Retain(End<'id>, hold::Error),
 }
 
-impl<'input, 'd, 'storage, 'g, R: buffer::Cursor> Parsed<'input, 'd, 'storage, 'g, R> {
-    pub(crate) fn into_stored(
-        self,
-        policy: hold::Policy,
-    ) -> Result<(Stored<'storage, 'd>, storage::Lane<'storage, 'g>), hold::Error>
-    where
-        R: hold::raw::Retain<'d>,
-    {
-        let frame = self.frame.bind(policy).try_into()?;
-        Ok((
+fn complete<
+    'id,
+    'input,
+    'd: 'input,
+    's,
+    'g,
+    S: buffer::Cursor + hold::raw::Retain<'d> + 'input,
+    A,
+    T,
+>(
+    state: &mut parser::Parser<'s, 'g>,
+    parsed: Result<storage::Finished<'s, 'g>, protocol::Failure>,
+    prefix: Result<(Deferred<'input, 'd, S>, End<'id>), consume::Error>,
+    keep: hold::Policy,
+    target: A,
+    frame: impl FnOnce(A, End<'id>, Stored<'s, 'd>, storage::Lane<'s, 'g>) -> T,
+    refuse: impl FnOnce(A, Refusal<'id>) -> T,
+) -> T {
+    let (prefix, end) = match prefix {
+        Ok(prefix) => prefix,
+        Err(error) => {
+            drop(parsed);
+            state.reset();
+            return refuse(target, Refusal::Source(error));
+        }
+    };
+    let storage::Finished { nodes, lane } = match parsed {
+        Ok(finished) => finished,
+        Err(error) => {
+            state.reset();
+            return refuse(target, Refusal::Invalid(end, error));
+        }
+    };
+    match prefix.bind(keep).try_into() {
+        Ok(bytes) => frame(
+            target,
+            end,
             Stored {
-                frame,
-                nodes: self.nodes,
+                frame: bytes,
+                nodes,
                 storage: marker::PhantomData,
             },
-            self.lane,
-        ))
+            lane,
+        ),
+        Err(error) => {
+            drop(nodes);
+            drop(lane);
+            refuse(target, Refusal::Retain(end, error))
+        }
+    }
+}
+
+impl<'s, 'g> protocol::Codec<'s, 'g> {
+    pub(crate) fn receive<'d, S, T, A>(
+        &self,
+        source: &mut S,
+        state: &mut parser::Parser<'s, 'g>,
+        budget: &resident::Budget<'d>,
+        limit: codec::staging::Limit,
+        target: A,
+        frame: impl for<'id> FnOnce(
+            A,
+            End<'id>,
+            Stored<'s, 'd>,
+            storage::Lane<'s, 'g>,
+        ) -> Result<codec::Parse<'id, T>, T>,
+        refuse: impl for<'id> FnOnce(A, Refusal<'id>) -> Result<codec::Parse<'id, T>, T>,
+    ) -> codec::Step<T>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+        T: response::Outcome,
+    {
+        codec::Input::commit(source, budget, limit, |input| {
+            match state.scan(input.as_slice(), self.frame, self.values) {
+                parser::Scan::Pending => Ok(input
+                    .need_more(None)
+                    .map_or(codec::Parse::CapacityExhausted, codec::Parse::More)),
+                parser::Scan::Blocked => Ok(codec::Parse::Blocked),
+                parser::Scan::RetainCapacity => Ok(codec::Parse::CapacityExhausted),
+                parser::Scan::End(count, parsed) => complete(
+                    state,
+                    parsed,
+                    input.try_prefix(0, count),
+                    cartel_core::memory::RETENTION,
+                    target,
+                    frame,
+                    refuse,
+                ),
+            }
+        })
+    }
+
+    pub fn decoder<S>(&self, source: S) -> Decoder<'s, 'g, S> {
+        Decoder {
+            source,
+            state: parser::Parser::new(self.store),
+            frame: self.frame,
+            values: self.values,
+        }
+    }
+}
+
+/// One incremental RESP input. Appends preserve the previously scanned prefix.
+pub struct Decoder<'s, 'g, S> {
+    source: S,
+    state: parser::Parser<'s, 'g>,
+    frame: parser::limit::Bound<parser::limit::Frame>,
+    values: parser::limit::Bound<parser::limit::Value>,
+}
+
+impl<'s, 'g, S> Decoder<'s, 'g, S> {
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    pub fn append(&mut self, bytes: &[u8]) -> Result<(), S::Error>
+    where
+        S: buffer::raw::Source + buffer::write::Sink,
+    {
+        self.source.write_slice(bytes)
+    }
+
+    pub fn finish(&mut self) -> Option<protocol::Failure>
+    where
+        S: AsRef<[u8]>,
+    {
+        self.state.eof(self.source.as_ref().len(), self.frame)
+    }
+
+    pub fn read<'d>(
+        &mut self,
+        budget: &resident::Budget<'d>,
+        keep: hold::Policy,
+    ) -> Result<protocol::Decoded<'s, 'd, 'g>, consume::Error>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        use protocol::Decoded;
+        hold::scope::Input::consume(&mut self.source, budget, |input| {
+            match self.state.scan(input.as_slice(), self.frame, self.values) {
+                parser::Scan::Pending => (None, Ok(Decoded::More)),
+                parser::Scan::Blocked => (None, Ok(Decoded::Blocked)),
+                parser::Scan::RetainCapacity => (None, Ok(Decoded::Capacity)),
+                parser::Scan::End(count, parsed) => complete(
+                    &mut self.state,
+                    parsed,
+                    input.try_prefix(0, count),
+                    keep,
+                    (),
+                    |(), end, frame, lane| (Some(end), Ok(Decoded::Frame(frame, lane))),
+                    |(), error| match error {
+                        Refusal::Source(error) => (None, Err(error)),
+                        Refusal::Invalid(end, error) => (Some(end), Ok(Decoded::Rejected(error))),
+                        Refusal::Retain(end, error) => (Some(end), Ok(Decoded::Retain(error))),
+                    },
+                ),
+            }
+        })
     }
 }
 
@@ -108,16 +253,6 @@ impl<'s, 'd> Stored<'s, 'd, storage::Region<'s, storage::Bulk<1>>> {
                 nodes,
                 storage: self.storage,
             })),
-        }
-    }
-}
-
-impl<'s, 'd, const W: usize> Stored<'s, 'd, storage::Region<'s, storage::Bulk<W>>> {
-    pub(crate) fn into_bulks(self) -> Stored<'s, 'd, storage::Region<'s, storage::Bulk<1>>> {
-        Stored {
-            frame: self.frame,
-            nodes: self.nodes.into_bulks(),
-            storage: self.storage,
         }
     }
 }

@@ -8,6 +8,8 @@ use crate::{
 use o3::alloc;
 use std::{mem, ptr};
 
+pub use conn::raw::with_allocator;
+
 #[repr(C, align(64))]
 struct Unit {
     bytes: [mem::MaybeUninit<u8>; Span::ALIGNMENT],
@@ -139,7 +141,7 @@ impl Setup {
 impl Memory {
     pub(in crate::runtime) fn new<I: catalogs::Catalog>(
         layout: &runtime::Layout<'_, I>,
-    ) -> Result<(Self, heap::raw::Span, Span, Span, Span, Span), runtime::Error> {
+    ) -> Result<(Self, heap::raw::Span, Span, ptr::NonNull<usize>, Span, Span), runtime::Error> {
         // Layout's private constructor retains Memory::admit's exact partition proof.
         let (sqlite, collect_bytes, statement_bytes, lookaside_bytes) = layout.dimensions();
         let phase = conn::raw::Vacant::<'_, '_, I>::LAYOUT;
@@ -155,7 +157,7 @@ impl Memory {
         let base = unsafe { ptr::NonNull::new_unchecked(memory.as_mut_ptr().cast()) };
         let start = Span::new(base, prefix, collect - prefix).base();
         let collect = Span::new(base, collect, collect_bytes);
-        let stmts = Span::new(base, stmts, aside - stmts);
+        let stmts = Span::new(base, stmts, aside - stmts).base().cast();
         let aside = Span::new(base, aside, bytes - aside);
         let phase = Span::new(base, 0, phase.size());
         // SAFETY: start and Layout describe the checked SQLite partition in this allocation.
@@ -178,10 +180,6 @@ impl Span {
         // SAFETY: Memory bounds every partition start by its checked total allocation size.
         let base = unsafe { ptr::NonNull::new_unchecked(base.as_ptr().add(start)) };
         Self { base, bytes }
-    }
-
-    pub(crate) const fn into_parts(self) -> (ptr::NonNull<u8>, usize) {
-        (self.base, self.bytes)
     }
 
     pub(crate) const fn as_mut_ptr(&mut self) -> *mut u8 {

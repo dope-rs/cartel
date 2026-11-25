@@ -3,11 +3,9 @@ use cartel_sqlite::{
     runtime::{self, Runtime},
 };
 use common::{
-    assert_reclaimed, assert_retirement,
-    engine::layout::{COMMANDS, LayoutDatabase, try_limits, try_memory},
+    engine::layout::{COMMANDS, LIMITS, LayoutDatabase, MEMORY},
     plan,
 };
-use dope_core::driver::life::recovery::Policy;
 use dope_test::fibers;
 use std::num::NonZero;
 
@@ -23,9 +21,9 @@ fn control_budget_preserves_transaction() -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?
         .commands(COMMANDS)
         .map_err(plan::Error::Client)?;
-    let mut limits = try_limits()?;
+    let mut limits = LIMITS;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
-    plan::Plan::<LayoutDatabase>::try_new(database, limits, try_memory()?)?.try_run(
+    plan::Plan::<LayoutDatabase>::try_new(database, limits, MEMORY)?.try_run(
         |driver, mut conn| {
             fibers::TEST
                 .try_run(
@@ -68,8 +66,7 @@ fn control_budget_preserves_transaction() -> Result<(), plan::Error> {
                             }
                         }
                         assert_eq!(
-                            conn.query()
-                                .run_one::<i64, _, _>(LayoutDatabase::SELECT_ITEM, ())
+                            LayoutDatabase::SELECT_ITEM.fetch_one::<i64>(&mut conn, ())
                                 .await?,
                             1
                         );
@@ -79,8 +76,7 @@ fn control_budget_preserves_transaction() -> Result<(), plan::Error> {
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)
         },
-        Policy::new(assert_reclaimed, assert_retirement),
-        |result| result.expect("transaction control cleanup"),
+
     )
     .expect("transaction control installation")
 }

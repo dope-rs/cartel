@@ -1,35 +1,32 @@
-use crate::{api, config, row};
-use api::exec::{Create, Policy};
-use std::{ops, result};
+use crate::{api, catalogs, row};
+use api::{exec, stmt::access::Access};
+use exec::rows;
+use std::ops;
 
-impl<R, V> Create<R> for V
+impl<'query, R, Q, V> exec::Mode<'query> for exec::Rows<R, Q, V>
 where
     R: row::raw::Decode,
+    Q: catalogs::TypedQuery,
     V: for<'row> FnMut(R::Borrowed<'row>) -> ops::ControlFlow<()>,
 {
-    type Policy = Self;
-
-    fn create(self, _config: &config::Config) -> result::Result<Self::Policy, crate::Error> {
-        Ok(self)
-    }
-}
-
-impl<R, V> Policy<R> for V
-where
-    R: row::raw::Decode,
-    V: for<'row> FnMut(R::Borrowed<'row>) -> ops::ControlFlow<()>,
-{
+    type State = rows::Scan<V>;
     type Output = ();
     type Break = ();
 
-    fn row<'row>(
-        &mut self,
-        value: R::Borrowed<'row>,
-    ) -> result::Result<ops::ControlFlow<Self::Break>, crate::Error> {
-        Ok(self(value))
+    fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error> {
+        let (remaining, bytes) = rows::limits(config);
+        Ok((self.0, remaining, bytes))
     }
 
-    fn done(self) -> result::Result<Self::Output, crate::Error> {
+    fn row<P, A: Access>(
+        active: &mut exec::Active<'_, '_, '_, P, A>,
+        (visit, remaining, bytes): &mut Self::State,
+    ) -> Result<ops::ControlFlow<()>, crate::Error> {
+        let mut reader = rows::reader::<R, _, _>(active, remaining, *bytes)?;
+        Ok(visit(R::borrow(&mut reader)?))
+    }
+
+    fn done(_: Self::State) -> Result<(), crate::Error> {
         Ok(())
     }
 }

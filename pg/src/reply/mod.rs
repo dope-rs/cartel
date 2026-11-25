@@ -2,13 +2,11 @@ use crate::api;
 use cartel_core::reply::{LaneIndex, layout, recv::attach};
 use dope::{
     core::driver::route::KeyTag,
-    manifold::client::{attempt, conn},
-    net::link::pool::change::opening,
+    manifold::client::{attempt, conn, open},
 };
 use dope_fiber::wait;
 use o3::{depot::capacity, mem::credit::fair};
 
-pub(crate) use code::Class;
 pub use code::Code;
 pub use context::Context;
 pub use notice::Notice;
@@ -157,7 +155,7 @@ pub enum Open<'d, const ID: u8> {
     },
     Exhaustion {
         key: attempt::Id<'d, KeyTag<ID>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
     },
 }
 

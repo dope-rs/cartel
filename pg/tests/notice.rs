@@ -53,7 +53,7 @@ fn retains_fields_and_pid() {
                 let plan = port::Port::<Queries>::plan(login, limits);
                 topology::run(plan, server.addr(), (1, 1_024), Throughput, |mut runtime| {
                     let client: api::Client<
-                        api::Context<'_, '_, '_, '_, '_, '_, '_, _, _>,
+                        api::Context<'_, '_, '_, _, _>,
                     > = runtime.root_client();
 
                     assert!(

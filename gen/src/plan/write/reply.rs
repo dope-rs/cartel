@@ -13,43 +13,45 @@ pub(in crate::plan) enum Op {
     Delete,
 }
 
-pub(in crate::plan) struct Output<'a> {
-    output: &'a syn::ReturnType,
-    cols: proc_macro2::TokenStream,
-    dispatch: emit::Kind<'a>,
+pub(in crate::plan) enum Output<'a> {
+    Command(bool),
+    Rows(shape::Terminator, &'a syn::Type),
 }
 
 pub(in crate::plan) fn build<'a>(
     state: &plan::State<'_, '_>,
     mut sql: Vec<proc_macro2::TokenStream>,
-    table: &syn::Path,
-    prefix: proc_macro2::TokenStream,
+    source: &shape::QuerySource<'_>,
     output: Output<'a>,
 ) -> emit::Plan<'a> {
-    if !matches!(output.dispatch, emit::Kind::NoRows(_)) {
-        sql.push(fragment(" RETURNING "));
-        let columns = match state.dialect.kind {
-            backend::Kind::Pg => {
-                let ty = syn::parse_quote!(#table);
-                state.dialect.columns(&ty, prefix)
+    let table = &source.primary_path;
+    let mut columns = None;
+    let (dispatch, n_result_cols, result) = match output {
+        Output::Rows(kind, row) => {
+            sql.push(fragment(" RETURNING "));
+            match state.dialect.kind {
+                backend::Kind::Pg => columns = Some(emit::columns(table, source.qualifier(0))),
+                backend::Kind::Sqlite => sql.push(quote::quote! { <#table>::__CARTEL_SELECT_COLS }),
             }
-            backend::Kind::Sqlite => quote::quote! { <#table>::__CARTEL_SELECT_COLS },
-        };
-        sql.push(columns);
-    }
-    let witness = backend::scope();
-    let value = quote::quote! { #witness.value::<#table>() };
-    let result = match output.dispatch {
-        emit::Kind::One(_) => value,
-        emit::Kind::First(_) => shape::Terminator::First.result(value),
-        emit::Kind::All(_) => shape::Terminator::All.result(value),
-        _ => quote::quote!(()),
+            let witness = backend::scope();
+            (
+                emit::Kind::Rows(kind, row),
+                row::View::new(row).cols(),
+                kind.result(quote::quote! { #witness.value::<#table>() }),
+            )
+        }
+        Output::Command(required) => (
+            emit::Kind::NoRows(required),
+            quote::quote!(0u16),
+            quote::quote!(()),
+        ),
     };
+    let mut sql_parts = emit::section(&sql);
+    sql_parts.extend(columns);
     emit::Plan {
-        output: output.output,
-        sql_parts: sql,
-        n_result_cols: output.cols,
-        dispatch: output.dispatch,
+        sql_parts,
+        n_result_cols,
+        dispatch,
         result,
     }
 }
@@ -82,10 +84,15 @@ pub(in crate::plan) fn validate<'a>(
         Op::Update => "UPDATE",
         Op::Delete => "DELETE",
     };
-    let output = shape::ReturnShape::parse(state.return_type);
+    let ty = match state.return_type {
+        syn::ReturnType::Default => None,
+        syn::ReturnType::Type(_, ty) => Some(ty.as_ref()),
+    };
     Ok(match ret.expected() {
         None => {
-            if !output.is_unit() {
+            if let Some(ty) = ty
+                && !matches!(ty, syn::Type::Tuple(unit) if unit.elems.is_empty())
+            {
                 return Err(syn::Error::new(
                     state.return_type.span(),
                     format!(
@@ -93,14 +100,10 @@ pub(in crate::plan) fn validate<'a>(
                     ),
                 ));
             }
-            Output {
-                output: state.return_type,
-                cols: quote::quote! { 0u16 },
-                dispatch: emit::Kind::NoRows(required),
-            }
+            Output::Command(required)
         }
         Some(kind) => {
-            let shape::ReturnShape::Explicit(explicit) = output else {
+            let Some(ty) = ty else {
                 return Err(syn::Error::new(
                     state.return_type.span(),
                     format!(
@@ -110,10 +113,10 @@ pub(in crate::plan) fn validate<'a>(
                     ),
                 ));
             };
-            let actual = explicit.kind();
+            let (actual, row) = shape::Terminator::from_type(ty);
             if actual != kind {
                 return Err(syn::Error::new(
-                    explicit.row().span(),
+                    row.span(),
                     format!(
                         "return type {} does not match `.returning_{}()`; expected {}",
                         actual.syntax(),
@@ -122,12 +125,7 @@ pub(in crate::plan) fn validate<'a>(
                     ),
                 ));
             }
-            let (output, row, kind) = explicit.into_parts();
-            Output {
-                output,
-                cols: row::View::new(row).cols(),
-                dispatch: emit::Kind::rows(kind, row),
-            }
+            Output::Rows(kind, row)
         }
     })
 }

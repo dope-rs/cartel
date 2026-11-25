@@ -12,10 +12,6 @@ use std::result;
 use work::cleanup::Status;
 
 impl<'local, 'd: 'local, I: catalogs::Catalog> State<'local, 'd, I> {
-    pub(crate) fn query(&mut self) -> exec::Query<'_, 'local, 'd, I> {
-        self.query_in(exec::Tx::NONE)
-    }
-
     pub(crate) fn progress(&self) -> schedule::Progress<'d> {
         match self.pending() {
             Status::Idle => schedule::Progress::Quiescent,
@@ -38,7 +34,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> State<'local, 'd, I> {
     > + use<'database, 'local, 'd, I> {
         dope_fiber::fiber!('d => async move {
             self.control(
-                stmt::Control::Begin,
+                stmt::control::BEGIN,
                 exec::Tx::NONE,
             )
             .await?;

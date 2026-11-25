@@ -33,7 +33,6 @@ pub type Config = Configuration<ready::RoundRobin>;
 #[derive(Clone)]
 pub struct Configuration<P: ready::Policy> {
     connections: side::Capacity,
-    inflight: usize,
     admission_waiters: usize,
     request_frame_bytes: usize,
     response_items: usize,
@@ -41,19 +40,20 @@ pub struct Configuration<P: ready::Policy> {
         bounded::NonZeroU32<{ FRAME_HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
     pub(super) operation_window: Positive,
     memory_bound: Memory,
-    runtime: Runtime<P>,
+    layouts: Layouts<P>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Runtime<P: ready::Policy> {
-    request_pool: pool::Layout,
-    control_pool: pool::Layout,
-    request_queue: fair::Plan,
-    response_arena: layout::Layout,
-    retention_headroom: usize,
-    ready: plan::Plan<P>,
-    notifications: NonZero<u32>,
-    groups: Option<groups::Layout>,
+#[derive(Clone)]
+pub(super) struct Layouts<P: ready::Policy> {
+    pub(super) inflight: layout::Entries,
+    pub(super) request_pool: pool::Layout,
+    pub(super) control_pool: pool::Layout,
+    pub(super) request_queue: fair::Plan,
+    pub(super) response_arena: layout::Layout,
+    pub(super) retention_headroom: usize,
+    pub(super) ready: plan::Plan<P>,
+    pub(super) notifications: NonZero<u32>,
+    pub(super) groups: Option<groups::Layout>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,9 +199,10 @@ impl<P: ready::Policy> Configuration<P> {
         if notice == 0 {
             return Err(Error::NotificationBytesZero);
         }
+        let inflight = layout::Entries::new(inflight);
         let capacity = layout::Capacity::new(
             layout::Lanes::new(conns),
-            layout::Entries::new(inflight),
+            inflight,
             layout::Data::new(items),
             usage::Bytes::new(bytes),
             usage::Values::new(items),
@@ -268,7 +269,6 @@ impl<P: ready::Policy> Configuration<P> {
         let total = total.try_add(wire).map_err(Error::ResidentDiagnostic)?;
         Ok(Self {
             connections: sides,
-            inflight,
             admission_waiters: waiters,
             request_frame_bytes: frame,
             response_items: items,
@@ -284,7 +284,8 @@ impl<P: ready::Policy> Configuration<P> {
                 diagnostic_bytes: wire,
                 total_bytes: total,
             },
-            runtime: Runtime {
+            layouts: Layouts {
+                inflight,
                 request_pool: pool,
                 control_pool: control,
                 request_queue: queue,
@@ -300,10 +301,10 @@ impl<P: ready::Policy> Configuration<P> {
     pub const fn capacities(&self) -> Capacities {
         Capacities {
             connections: self.connections.primary().entries().get(),
-            inflight: self.inflight,
+            inflight: self.layouts.inflight.get(),
             admission_waiters: self.admission_waiters,
             requests: Request {
-                frames: self.runtime.request_pool.slots() as usize,
+                frames: self.layouts.request_pool.slots() as usize,
                 frame_bytes: self.request_frame_bytes,
             },
             responses: Response {
@@ -312,7 +313,7 @@ impl<P: ready::Policy> Configuration<P> {
                 frame_bytes: self.response_wire.into_usize(),
             },
             notifications: Notification {
-                items: self.runtime.notifications.get() as usize,
+                items: self.layouts.notifications.get() as usize,
                 bytes: self.memory_bound.notification_bytes,
             },
         }
@@ -323,7 +324,7 @@ impl<P: ready::Policy> Configuration<P> {
     /// the checked total, preserving every previously validated base limit.
     pub fn with_groups(mut self, limits: Groups) -> Result<Self, Error> {
         let layout = groups::Layout::try_new(limits)?;
-        let limit = self.runtime.response_arena.limit();
+        let limit = self.layouts.response_arena.limit();
         if limits.records.get() > limit.values().get() {
             return Err(Error::GroupRecordsCapacity {
                 requested: limits.records,
@@ -336,7 +337,7 @@ impl<P: ready::Policy> Configuration<P> {
                 available: limit.bytes().get(),
             });
         }
-        let prior = match self.runtime.groups {
+        let prior = match self.layouts.groups {
             Some(layout) => layout.allocated(),
             None => 0,
         };
@@ -347,12 +348,12 @@ impl<P: ready::Policy> Configuration<P> {
         let bytes = self.memory_bound.diagnostic_bytes - prior + layout.allocated();
         self.memory_bound.diagnostic_bytes = bytes;
         self.memory_bound.total_bytes = total;
-        self.runtime.groups = Some(layout);
+        self.layouts.groups = Some(layout);
         Ok(self)
     }
 
     pub const fn groups(&self) -> Option<Groups> {
-        match self.runtime.groups {
+        match self.layouts.groups {
             Some(layout) => Some(layout.limits()),
             None => None,
         }
@@ -366,18 +367,6 @@ impl<P: ready::Policy> Configuration<P> {
         self.response_wire.get()
     }
 
-    pub(crate) const fn ready_layout(&self) -> plan::Plan<P> {
-        self.runtime.ready
-    }
-
-    pub(crate) const fn notice_limit(&self) -> NonZero<u32> {
-        self.runtime.notifications
-    }
-
-    pub(crate) const fn retention_headroom(&self) -> usize {
-        self.runtime.retention_headroom
-    }
-
     /// Maximum connector sockets reserved by this port: one session and one
     /// bounded cancellation socket for every logical connection.
     pub const fn socket_limit(&self) -> usize {
@@ -388,29 +377,8 @@ impl<P: ready::Policy> Configuration<P> {
         self.connections
     }
 
-    pub(super) const fn runtime(&self) -> &Runtime<P> {
-        &self.runtime
-    }
-}
-
-impl<P: ready::Policy> Runtime<P> {
-    pub(crate) const fn groups(&self) -> Option<groups::Layout> {
-        self.groups
-    }
-    pub(super) const fn request_pool(&self) -> pool::Layout {
-        self.request_pool
-    }
-
-    pub(super) const fn control_pool(&self) -> pool::Layout {
-        self.control_pool
-    }
-
-    pub(super) const fn queue(&self) -> fair::Plan {
-        self.request_queue
-    }
-
-    pub(super) const fn arena(&self) -> layout::Layout {
-        self.response_arena
+    pub(super) const fn layouts(&self) -> &Layouts<P> {
+        &self.layouts
     }
 }
 

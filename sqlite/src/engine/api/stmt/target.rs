@@ -31,25 +31,8 @@ where
         _: &guard::Guard<'_, call::Call>,
     ) -> result::Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error> {
         Ok((
-            stmt::Bound::new(engine.lease(self), params, config, Q::PARAMETERS)?,
+            stmt::Bound::new(engine.lease(self), params, config, Q::ENTRY.parameters)?,
             access::Plain,
-        ))
-    }
-}
-
-impl<I: catalogs::Catalog> Target<I> for stmt::Control {
-    type Access = access::Control;
-
-    fn bind<'query, 'connection, P: api::Bind>(
-        self,
-        engine: &'query mut stmt::Engine<'connection, I>,
-        params: P,
-        config: &config::Config,
-        _: &guard::Guard<'_, call::Call>,
-    ) -> result::Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error> {
-        Ok((
-            engine.controls().bind(self, params, config)?,
-            access::Control::new(self.retry()),
         ))
     }
 }

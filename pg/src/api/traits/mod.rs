@@ -8,42 +8,18 @@ use results::{group, source};
 use schema::result;
 use std::ops::Deref;
 
-pub mod copy;
 pub(crate) mod sealed;
 
 use sealed::Sealed;
 
 /// One exact runtime-issued client, with its storage details carried by its type.
 pub trait Client<'d, const ID: u8 = 0>: Notify<'d, ID> {
-    type Transaction: Transaction<
-            'd,
-            ID,
-            Schema = Self::Schema,
-            Payload = Self::Payload,
-            Diagnostics = Self::Diagnostics,
-            CopyChunk = Self::Chunk,
-        >;
-
-    fn transaction(self) -> impl Begin<'d, ID, Guard = Self::Transaction>;
+    fn transaction(self) -> impl Begin<'d, Self, ID>;
     fn status(self) -> impl Status<'d, ID>;
 }
 
-pub trait IntoQuery<'d, const ID: u8 = 0>: Sized {
-    type Query;
-
-    fn into_query(self) -> Self::Query;
-}
-
-impl<'a, 'd, T: Connection<'d, ID>, const ID: u8> IntoQuery<'d, ID> for &'a T {
-    type Query = T::Query<'a>;
-
-    fn into_query(self) -> Self::Query {
-        self.query()
-    }
-}
-
 /// A query view whose result owners retain the admitted storage and route.
-pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> {
+pub trait Query<'d, const ID: u8 = 0>: Sealed + Sized {
     type Acquired: Query<
             'd,
             ID,
@@ -57,18 +33,14 @@ pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> 
     where
         Self: Copy;
     type Schema: schema::QuerySet + 'd;
-    type Payload: source::Payload;
-    type Chunk: AsRef<[u8]> + Deref<Target = [u8]>;
+    type Payload: source::Payload + AsRef<[u8]> + Deref<Target = [u8]>;
     type Batch: source::Batch;
     type Diagnostics: group::Diagnostics;
-    type Stream<Q>: Stream<'d, Q, ID, Payload = Self::Payload>
-    where
-        Q: schema::TypedQuery<Result = result::Rows>;
 
     fn run_one<Q>(
         self,
         params: Q::Params<'_>,
-    ) -> impl Fiber<'d, Output = Result<results::Row<Self::Payload, Q>, Error<'d, ID>>>
+    ) -> impl Fiber<'d, Output = Result<results::Row<Self::Payload, Q::Row>, Error<'d, ID>>>
     + use<'d, Self, Q, ID>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
@@ -82,7 +54,13 @@ pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> 
         params: [Q::Params<'_>; N],
     ) -> impl Fiber<
         'd,
-        Output = results::GroupResult<'d, results::Row<Self::Payload, Q>, Self::Diagnostics, N, ID>,
+        Output = results::GroupResult<
+            'd,
+            results::Row<Self::Payload, Q::Row>,
+            Self::Diagnostics,
+            N,
+            ID,
+        >,
     > + use<'d, Self, Q, ID, N>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
@@ -91,7 +69,7 @@ pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> 
     fn run_first<Q, const SCALAR: bool>(
         self,
         params: Q::Params<'_>,
-    ) -> impl Fiber<'d, Output = results::FirstResult<'d, Self::Payload, Q, ID, SCALAR>>
+    ) -> impl Fiber<'d, Output = results::FirstResult<'d, Self::Payload, Q::Row, ID, SCALAR>>
     + use<'d, Self, Q, ID, SCALAR>
     where
         Q: schema::TypedQuery<Result = result::Rows<SCALAR>>,
@@ -100,8 +78,17 @@ pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> 
     fn run_all<Q>(
         self,
         params: Q::Params<'_>,
-    ) -> impl Fiber<'d, Output = Result<results::Collection<Self::Batch, Q>, Error<'d, ID>>>
+    ) -> impl Fiber<'d, Output = Result<results::Collection<Self::Batch, Q::Row>, Error<'d, ID>>>
     + use<'d, Self, Q, ID>
+    where
+        Q: schema::TypedQuery<Result = result::Rows>,
+        Self::Schema: schema::HasGroup<Q::Group>;
+
+    fn collect<'p, Q>(
+        self,
+        params: Q::Params<'p>,
+    ) -> impl Fiber<'d, Output = Result<results::Collection<Self::Batch, Q::Row>, Error<'d, ID>>>
+    + use<'p, 'd, Self, Q, ID>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         Self::Schema: schema::HasGroup<Q::Group>;
@@ -114,7 +101,10 @@ pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> 
         Q: schema::TypedQuery<Row = (), Result = result::Command>,
         Self::Schema: schema::HasGroup<Q::Group>;
 
-    fn run_stream<Q>(self, params: Q::Params<'_>) -> Self::Stream<Q>
+    fn run_stream<Q>(
+        self,
+        params: Q::Params<'_>,
+    ) -> impl Stream<'d, ID, Item = results::Row<Self::Payload, Q::Row>> + use<'d, Self, Q, ID>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         Self::Schema: schema::HasGroup<Q::Group>;
@@ -134,24 +124,30 @@ pub trait Query<'d, const ID: u8 = 0>: Sealed + IntoQuery<'d, ID, Query = Self> 
         data: &[u8],
     ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'d, Self, ID>;
 
-    fn copy_stream(self, sql: &str) -> impl copy::Sink<'d, ID> + use<'d, Self, ID>;
-    fn copy_out(
-        self,
-        sql: &str,
-    ) -> impl copy::Stream<'d, ID, Chunk = Self::Chunk> + use<'d, Self, ID>;
+    fn copy_stream(self, sql: &str) -> impl Sink<'d, ID> + use<'d, Self, ID>;
+    fn copy_out(self, sql: &str) -> impl Stream<'d, ID, Item = Self::Payload> + use<'d, Self, ID>;
 }
 
-/// Streaming rows retain their payload independently of the next-row borrow.
-pub trait Stream<'d, Q: schema::TypedQuery, const ID: u8 = 0>: Sealed {
-    type Payload: source::Payload;
+/// One COPY IN operation; each write borrows its sink and input together.
+pub trait Sink<'d, const ID: u8 = 0>: Sealed + Sized {
+    fn write<'write>(
+        &'write mut self,
+        chunk: &'write [u8],
+    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + 'write;
 
-    fn next_row(
-        &mut self,
-    ) -> impl Fiber<'d, Output = Result<Option<results::Row<Self::Payload, Q>>, Error<'d, ID>>> + '_;
+    fn cancel(self);
+    fn finish(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>>;
 }
 
-pub trait Begin<'d, const ID: u8 = 0>: Sealed + Sized {
-    type Guard: Transaction<'d, ID>;
+/// A row or COPY stream. Each item retains its storage beyond the next call.
+pub trait Stream<'d, const ID: u8 = 0>: Sealed {
+    type Item;
+
+    fn next(&mut self) -> impl Fiber<'d, Output = Result<Option<Self::Item>, Error<'d, ID>>> + '_;
+}
+
+pub trait Begin<'d, Q: Query<'d, ID>, const ID: u8 = 0>: Sealed + Sized {
+    type Guard: Transaction<'d, ID, Schema = Q::Schema, Payload = Q::Payload, Diagnostics = Q::Diagnostics>;
 
     fn isolation(self, level: tx::Isolation) -> Self;
     fn read_only(self) -> Self;
@@ -165,14 +161,12 @@ pub trait Connection<'d, const ID: u8 = 0>: Sealed {
     type Schema: schema::QuerySet + 'd;
     type Payload: source::Payload;
     type Diagnostics: group::Diagnostics;
-    type CopyChunk: AsRef<[u8]> + Deref<Target = [u8]>;
     type Query<'query>: Notify<
             'd,
             ID,
             Schema = Self::Schema,
             Payload = Self::Payload,
             Diagnostics = Self::Diagnostics,
-            Chunk = Self::CopyChunk,
         >
     where
         Self: 'query;
@@ -188,7 +182,6 @@ pub trait Transaction<'d, const ID: u8 = 0>: Connection<'d, ID> + Sized {
             Schema = Self::Schema,
             Payload = Self::Payload,
             Diagnostics = Self::Diagnostics,
-            CopyChunk = Self::CopyChunk,
         >
     where
         Self: 'tx;
@@ -214,7 +207,6 @@ pub trait Savepoint<'d, const ID: u8 = 0>: Connection<'d, ID> + Sized {
             Schema = Self::Schema,
             Payload = Self::Payload,
             Diagnostics = Self::Diagnostics,
-            CopyChunk = Self::CopyChunk,
         >
     where
         Self: 'parent;
@@ -230,20 +222,24 @@ pub trait Savepoint<'d, const ID: u8 = 0>: Connection<'d, ID> + Sized {
 
 /// Notifications and listener admission on one exact client or listener view.
 pub trait Notify<'d, const ID: u8 = 0>: Query<'d, ID> + Copy {
-    type Listener: Listener<
-            'd,
-            ID,
-            Schema = Self::Schema,
-            Payload = Self::Payload,
-            Diagnostics = Self::Diagnostics,
-        >;
-
     fn dropped(self) -> u64;
     fn next(self) -> impl Fiber<'d, Output = Result<reply::Notice<'d>, reply::Error<'d, ID>>>;
     fn listen(
         self,
         channel: crate::Identifier,
-    ) -> impl Fiber<'d, Output = Result<Self::Listener, reply::Error<'d, ID>>>;
+    ) -> impl Fiber<
+        'd,
+        Output = Result<
+            impl Listener<
+                'd,
+                ID,
+                Schema = Self::Schema,
+                Payload = Self::Payload,
+                Diagnostics = Self::Diagnostics,
+            >,
+            reply::Error<'d, ID>,
+        >,
+    >;
 }
 
 /// A listener whose operation views keep its connection lease borrowed.

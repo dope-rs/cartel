@@ -1,5 +1,4 @@
 use cartel_pg::api::traits::{Client as _, Query as _, Status as _};
-use dope::core::driver::life::recovery;
 pub mod fixtures;
 pub mod limits;
 use std::{marker, mem::MaybeUninit, net::SocketAddr, num::NonZero, time::Duration};
@@ -19,7 +18,8 @@ use dope::{
         service::bindings,
         timing::Throughput,
     },
-    net::{tcp::Tcp, wire::Identity},
+    net::tcp::Tcp,
+    manifold::network::wire::Identity,
     runtime::executor::{drive, session},
 };
 use dope_fiber::{BlockOn as _, abi::Ready};
@@ -41,19 +41,15 @@ pub enum Error {
     Reclaim(Result<Vec<Reclaimed>, reclaim::Error>),
 }
 
-type Handle<'app, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I> = api::Client<
+type Handle<'app, 'port, 'd, I> = api::Client<
     api::Context<
         'app,
-        'dg,
-        'dr,
-        'ds,
-        'b,
-        'c,
+        'port,
         'd,
         bindings::Bound<
-            's,
+            'port,
             'd,
-            port::Port<'s, 'dg, 'dr, 'ds, 'b, 'c, 'd, I>,
+            port::Port<'d, I>,
             logic::Session,
             KeyTag<0>,
             { u32::MAX as usize },
@@ -62,17 +58,19 @@ type Handle<'app, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I> = api::Client<
     >,
 >;
 
-pub struct Harness<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I: schema::QuerySet + 'd>
-{
-    pub runtime: session::App<'app, 'life, 'd, Host<'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I>>,
-    client: Handle<'app, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I>,
+pub struct Harness<
+    'app, 'life: 'app, 'port: 'life, 'w: 'life, 'd: 'port + 'w,
+    I: schema::QuerySet + 'd,
+> {
+    pub runtime: session::App<'app, 'life, 'd, Host<'port, 'w, 'd, I>>,
+    client: Handle<'app, 'port, 'd, I>,
     schema: String,
 }
 
-impl<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I: schema::QuerySet + 'd>
-    Harness<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I>
+impl<'app, 'life: 'app, 'port: 'life, 'w: 'life, 'd: 'port + 'w, I: schema::QuerySet + 'd>
+    Harness<'app, 'life, 'port, 'w, 'd, I>
 {
-    pub fn client(&self) -> Handle<'app, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I> {
+    pub fn client(&self) -> Handle<'app, 'port, 'd, I> {
         self.client
     }
 
@@ -140,8 +138,8 @@ impl<I> Session<I> {
 impl<I: schema::QuerySet + 'static> Session<I> {
     pub fn try_run(
         self,
-        f: impl for<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd> FnOnce(
-            &mut Harness<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, I>,
+        f: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
+            &mut Harness<'app, 'life, 'port, 'w, 'd, I>,
         ) -> Step,
     ) -> Result<(), Error> {
         let settings = self.limits.try_config()?;
@@ -154,14 +152,31 @@ impl<I: schema::QuerySet + 'static> Session<I> {
             Duration::from_secs(512),
         )
         .map_err(Error::Prepare)?;
-        let mut reports = Reports::<_>::new(prepared.layout(), [Id::fixed::<0>()]);
+        let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
         let mut done = session::Completion::new();
         let mut output = MaybeUninit::uninit();
         let slot = slot::Vacant::new(&mut output);
-        prepared.with_local(
-            |worker| {
-                worker.lend(|node, stage| {
-                    node.install(stage, |host, stage| {
+        dope_test::scope::Driver::new(prepared.0).run(
+            (), dope_test::scope::Run::new(|_, mut stage| {
+                let node = prepared.1;
+                {
+                    let cartel_pg::port::Node { settings, set, plan } = node;
+                    let (port, logic, ingress) = settings.prepare(&mut stage.driver())
+                        .map_err(dope::manifold::BuildError::Factory)?;
+                    let port = std::pin::pin!(port);
+                    let port = port.as_ref().get_ref();
+                    let pg_bound = dope::manifold::service::bindings::Bound::bind(port, logic);
+                    let pg_setup = dope::manifold::client::session::Setup::new(pg_bound, ingress);
+                    let mode = dope::manifold::client::side::Enabled::new(port.cancellations());
+                    let wire = dope::manifold::network::wire::domain::Local::new(Identity);
+                    let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
+                    let pool = plan.bind(wire, hash)
+                        .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
+                            pg_setup, mode, set, &mut stage.driver(),
+                        )
+                        .map_err(dope::manifold::BuildError::Create)?;
+                    let host = dope::manifold::app::Host::new(pool);
+                    Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
                         stage.with_quiesce(&mut done, host, GUARD, |mut runtime| {
                             let client = runtime.root_client();
                             slot.insert(
@@ -174,11 +189,11 @@ impl<I: schema::QuerySet + 'static> Session<I> {
                             )
                         })
                     })
-                })
-            },
-            recovery::Policy::new(|event| reports.push(event), crate::common::recover),
+                }
+            }),
+            |event| reports.push(event),
             |outcome| {
-                let view = outcome.as_ref().map_err(|error| error.kind());
+                let view = outcome.as_ref().map_err(|error| error.cause());
                 assert!(
                     matches!(view, Ok(Ok(Ok(steps))) if matches!(**steps, (Ok(()), Ok(())))),
                     "PostgreSQL runtime: {view:?}",

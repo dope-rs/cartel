@@ -24,8 +24,7 @@ pub fn partial_pool(listener: TcpListener) -> Result<(), Error> {
     second.try_start(None)?;
     drop(listener);
     drop(second);
-    reply(&first)?;
-    Ok(())
+    first.recover()
 }
 
 pub fn stalled_partial(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
@@ -45,15 +44,8 @@ pub fn stalled_partial(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error
     socket.read_closed()?;
     let mut socket = listener.accept()?;
     socket.try_start(None)?;
-    reply(&socket)?;
+    socket.recover()?;
     socket.read_closed()
-}
-
-fn reply(socket: &peer::Stream<'_>) -> Result<(), Error> {
-    read_empty(socket, b'S')?;
-    socket.write_all(&Frame::new(b'C', b"SELECT 1\0").encode())?;
-    socket.write_all(&Frame::new(b'Z', b"I").encode())?;
-    Ok(())
 }
 
 pub fn unsolicited_partial(mut socket: peer::Stream<'_>) -> Result<(), Error> {

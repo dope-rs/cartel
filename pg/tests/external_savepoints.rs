@@ -62,7 +62,7 @@ fn drop_rolls_back() {
                     .begin()
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&tx, 1, "drop-rollback".into())
+                Write::rename(tx.query(), 1, "drop-rollback".into())
                     .await
                     .try_own()?;
             }
@@ -95,7 +95,7 @@ fn isolation() {
                     .map_err(own::Error::Query)?;
                 ::core::assert_eq!(
                     rt.runtime
-                        .block_on(Lookup::by_id(&tx, 1))
+                        .block_on(Lookup::by_id(tx.query(), 1))
                         .expect("runtime drive")
                         .try_own()?
                         .id,
@@ -120,7 +120,7 @@ fn isolation() {
                 .map_err(own::Error::Query)?;
             ::core::assert_eq!(
                 rt.runtime
-                    .block_on(Aggregate::count_all(&tx))
+                    .block_on(Aggregate::count_all(tx.query()))
                     .expect("runtime drive")
                     .try_own()?,
                 5
@@ -151,7 +151,7 @@ fn timeout() {
                 .await
                 .map_err(own::Error::Query)?;
             ::core::assert_eq!(
-                Aggregate::count_all(&tx)
+                Aggregate::count_all(tx.query())
                     .await
                     .try_own()?,
                 5
@@ -175,7 +175,7 @@ fn savepoint_end() {
                     .begin()
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&tx, 1, "lvl-0".into())
+                Write::rename(tx.query(), 1, "lvl-0".into())
                     .await
                     .try_own()?;
 
@@ -183,12 +183,12 @@ fn savepoint_end() {
                     .savepoint(Identifier::try_from(&mut String::from("a\"quoted")).expect("identifier storage"))
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&sp, 1, "lvl-1".into())
+                Write::rename(sp.query(), 1, "lvl-1".into())
                     .await
                     .try_own()?;
                 sp.release().await.map_err(own::Error::Query)?;
                 ::core::assert_eq!(
-                    Lookup::by_id(&tx, 1)
+                    Lookup::by_id(tx.query(), 1)
                         .await
                         .try_own()?
                         .name,
@@ -199,11 +199,11 @@ fn savepoint_end() {
                     .savepoint(Identifier::try_from(&mut String::from("b\"quoted")).expect("identifier storage"))
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&sp2, 1, "lvl-2".into())
+                Write::rename(sp2.query(), 1, "lvl-2".into())
                     .await
                     .try_own()?;
                 ::core::assert_eq!(
-                    Lookup::by_id(&sp2, 1)
+                    Lookup::by_id(sp2.query(), 1)
                         .await
                         .try_own()?
                         .name,
@@ -211,7 +211,7 @@ fn savepoint_end() {
                 );
                 sp2.rollback().await.map_err(own::Error::Query)?;
                 ::core::assert_eq!(
-                    Lookup::by_id(&tx, 1)
+                    Lookup::by_id(tx.query(), 1)
                         .await
                         .try_own()?
                         .name,
@@ -222,19 +222,19 @@ fn savepoint_end() {
                     .savepoint(Identifier::try_from(&mut String::from("aa")).expect("identifier storage"))
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&sp_a, 1, "lvl-3a".into())
+                Write::rename(sp_a.query(), 1, "lvl-3a".into())
                     .await
                     .try_own()?;
                 let sp_b = sp_a
                     .savepoint(Identifier::try_from(&mut String::from("bb\"quoted")).expect("identifier storage"))
                     .await
                     .map_err(own::Error::Query)?;
-                Write::rename(&sp_b, 1, "lvl-3b".into())
+                Write::rename(sp_b.query(), 1, "lvl-3b".into())
                     .await
                     .try_own()?;
                 sp_b.rollback().await.map_err(own::Error::Query)?;
                 ::core::assert_eq!(
-                    Lookup::by_id(&sp_a, 1)
+                    Lookup::by_id(sp_a.query(), 1)
                         .await
                         .try_own()?
                         .name,

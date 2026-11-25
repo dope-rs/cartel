@@ -2,7 +2,6 @@ use cartel_pg::api::traits::Connection as _;
 use cartel_pg::api::traits::{
     Begin as _, Client as _, Notify as _, Query as _, Status as _, Transaction as _,
 };
-use dope::core::driver::life::recovery;
 use std::{
     net::{SocketAddr, TcpListener},
     num::NonZero,
@@ -17,7 +16,8 @@ use common::{port::*, topology};
 use dope::{
     core::driver::{route::Id, schedule::LIMIT},
     manifold::{app::env::Bundle, client::attempt::ConnectFault, timing::Throughput},
-    net::{link::event, tcp::Tcp, wire::Identity},
+    net::{link::event, tcp::Tcp},
+    manifold::network::wire::Identity,
     runtime::executor::session::Completion,
 };
 use dope_fiber::{
@@ -30,7 +30,6 @@ use dope_test::{
     harness::{
         GUARD,
         peer::AcceptScript,
-        scenario::run::{Entry, Task as _},
     },
     reclaim::Reports,
 };
@@ -46,8 +45,8 @@ pub mod common;
 fn failed_reconnect_preserves_healthy_connection() {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
-    let ((), peer) = Entry(move || postgres::retire::partial_pool(listener))
-        .with(|| {
+    let ((), peer) = dope::core::platform::thread::raw::scope(move || postgres::retire::partial_pool(listener), dope::runtime::process::STACK, |join| {
+        let result = (|| {
             let mut capacity = Queries::try_reply()
                 .expect("PostgreSQL capacity")
                 .capacities();
@@ -106,7 +105,9 @@ fn failed_reconnect_preserves_healthy_connection() {
                     }))) if errno.is_refused()
                 ));
             });
-        })
+        })();
+        (result, join.finish())
+    })
         .expect("PostgreSQL peer start and join");
     peer.expect("partial pool");
 }
@@ -202,9 +203,10 @@ fn asynchronous_partial_resumes_pinned_request() {
             io::socket,
         },
         manifold::{app::receive, network::listener, service},
-        net::wire::domain,
-        runtime::topology::lending::Stage,
+        manifold::network::wire::domain,
     };
+    use dope::core::driver::{life::{creation::Attempt, domain as generation}, settings::claim};
+    use dope::runtime::executor::{self, Build as _};
     use dope_fiber::net::server;
     use postgres::{retire, startup};
 
@@ -214,136 +216,136 @@ fn asynchronous_partial_resumes_pinned_request() {
         service::Revision::new(1),
         service::Endpoint::new(addr, addr),
     );
-    let (_, node) = port::Port::<Queries>::plan(
+    let node = port::Port::<Queries>::plan(
         Queries::try_config().expect("database config"),
         Queries::try_reply().expect("PostgreSQL capacity"),
     )
     .assemble::<Env>(snapshot, Duration::from_millis(1), Duration::from_secs(1))
-    .expect("PostgreSQL plan")
-    .into_parts();
+    .expect("PostgreSQL plan");
     let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<1>(), Identity);
     let layout =
         listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<1>());
-    let prepared = dope::runtime::topology::Plan::new((), (node, layout))
-        .for_install::<Throughput>()
-        .expect("PostgreSQL topology");
-    let mut reports = Reports::new(prepared.layout(), [Id::fixed::<0>(), Id::fixed::<1>()]);
+    let layout = claim::Needs::from_tree(&(&node, &layout))
+        .and_then(|needs| needs.resolve::<Throughput>()).expect("topology");
+    let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut report = Completion::new();
-    prepared.with_local(
-        |worker| {
-            worker.lend(|(node, _), stage| {
-                node.install(stage, |host, stage| {
-                    let hash = stage.hash_state(listener::Domain::DEFAULT);
-                    let port = peer
-                        .try_build(stage.driver().storage)
-                        .expect("peer storage");
-                    server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
-                        &port,
-                        server::Config {
-                            direct_flights: 0.into(),
-                            bind: addr,
-                            backlog: socket::Backlog::fixed::<1>(),
-                            stream: Default::default(),
-                            transport: Default::default(),
-                            egress: Default::default(),
-                            bound,
-                            wire: domain::Local::new(Identity),
-                        },
-                        |cause| cause.eliminate(),
-                        hash,
-                        stage,
-                        Stage::driver,
-                        |listener, stage| {
-                            let peer = listener.handle();
-                            stage.with_quiesce(
-                                &mut report,
-                                topology::App::new(host, listener),
-                                GUARD,
-                                |mut runtime| {
-                                    let client = runtime.client(topology::App::connector);
-                                    let mut io = fibers::TEST
-                                        .try_run(&mut runtime, dope_fiber::fiber!('_ => async move {
-                                            let mut io = peer.accept().await.ok().expect("peer connection");
-                                            startup::request(&mut io, true).await;
-                                            assert!(io.write_all(startup::AUTHENTICATED).await.is_ok());
-                                            startup::request(&mut io, false).await;
-                                            assert!(io.write_all(startup::IDLE).await.is_ok());
-                                            io
-                                        }))
-                                        .expect("startup driver");
-                                    let peer = &mut io;
-                                    let exchange = dope_fiber::fiber!('_ => async move {
-                                        startup::request(peer, false).await;
-                                        assert!(peer.write_all(retire::ASYNCHRONOUS_PARTIAL[0].0).await.is_ok());
-                                    });
-                                    let (tx, ()) = fibers::TEST
-                                        .try_run(&mut runtime, Join::new(client.transaction().begin(), exchange))
-                                        .expect("begin driver");
-                                    let tx = tx.ok().expect("transaction");
-                                    for (index, (_, tail)) in
-                                        retire::ASYNCHRONOUS_PARTIAL.into_iter().enumerate()
-                                    {
-                                        fibers::TEST
-                                            .try_pause(&mut runtime, Duration::from_millis(20))
-                                            .expect("process asynchronous prefix");
-                                        let mut command =
-                                            pin!(Task::new(tx.query().command("SELECT 1")));
-                                        assert!(matches!(
-                                            runtime
-                                                .block_on(fibers::TEST.poll_once(command.as_mut())),
-                                            Ok(None)
-                                        ));
-                                        assert!(matches!(
-                                            fibers::TEST.try_run(&mut runtime, io.write_all(tail)),
-                                            Ok(Ok(()))
-                                        ));
-                                        let response = retire::ASYNCHRONOUS_PARTIAL
-                                            .get(index + 1)
-                                            .map_or(retire::TRANSACTION_SELECT, |(prefix, _)| {
-                                                *prefix
-                                            });
-                                        let peer = &mut io;
-                                        let exchange = dope_fiber::fiber!('_ => async move {
-                                            startup::request(peer, false).await;
-                                            assert!(peer.write_all(response).await.is_ok());
-                                        });
-                                        let (result, ()) = fibers::TEST
-                                            .try_run(&mut runtime, Join::new(command.as_mut(), exchange))
-                                            .expect("pinned SELECT driver");
-                                        assert!(matches!(
-                                            result,
-                                            Ok(())
-                                        ));
-                                    }
-                                    let notice = runtime
-                                        .block_on(client.next())
-                                        .expect("notification driver")
-                                        .ok()
-                                        .expect("asynchronous notification");
-                                    assert_eq!(
-                                        (notice.pid(), notice.channel(), notice.payload()),
-                                        (7, "partial", "ready")
-                                    );
-                                    let peer = &mut io;
-                                    let exchange = dope_fiber::fiber!('_ => async move {
-                                        startup::request(peer, false).await;
-                                        assert!(peer.write_all(retire::COMMITTED).await.is_ok());
-                                    });
-                                    let (result, ()) = fibers::TEST
-                                        .try_run(&mut runtime, Join::new(tx.commit(), exchange))
-                                        .expect("commit driver");
-                                    assert!(matches!(result, Ok(())));
-                                },
-                            )
-                        },
-                    )
-                    .expect("install peer")
-                })
-            })
-        },
-        recovery::Policy::new(|event| reports.push(event), common::recover),
-        |result| assert!(matches!(result, Ok(Ok(Ok(())))), "PostgreSQL scope"),
-    );
+    let mut attempt = Attempt::new();
+    let source = ().try_build(&mut attempt, layout).expect("driver");
+    let mut teardown = generation::Teardown::default();
+    executor::enter(
+        source, &mut teardown, (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let port::Node { settings, set, plan } = node;
+            let (root, protocol, ingress) = settings.prepare(&mut session.driver())
+                .expect("PostgreSQL port");
+            let root = std::pin::pin!(root);
+            let root = root.as_ref().get_ref();
+            let pg_bound = dope::manifold::service::bindings::Bound::bind(root, protocol);
+            let pg_setup = dope::manifold::client::session::Setup::new(pg_bound, ingress);
+            let mode = dope::manifold::client::side::Enabled::new(root.cancellations());
+            let wire = dope::manifold::network::wire::domain::Local::new(Identity);
+            let hash = dope::runtime::random::HashState::new(
+                &mut session.driver(), dope::manifold::service::health::Domain::for_id(0),
+            );
+            let pool = plan.bind(wire, hash)
+                .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Env, 16>(
+                    pg_setup, mode, set, &mut session.driver(),
+                ).expect("PostgreSQL connector");
+            let host = dope::manifold::app::Host::new(pool);
+            let hash = dope::runtime::random::HashState::new(&mut session.driver(), listener::Domain::DEFAULT);
+            let port = peer.try_build(session.driver().storage).expect("peer storage");
+            let watch = listener::Watch::new();
+            let listener = server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
+                &port,
+                server::Config {
+                    direct_flights: 0.into(), bind: addr,
+                    backlog: socket::Backlog::fixed::<1>(),
+                    stream: Default::default(), transport: Default::default(), egress: Default::default(),
+                    bound, wire: domain::Local::new(Identity),
+                },
+                |cause| cause.eliminate(), hash, &watch, &mut session.driver(),
+            ).expect("install peer");
+            let peer = listener.handle();
+            session.with_quiesce(
+                &mut report, topology::App::new(host, listener), GUARD, |mut runtime| {
+                    let client = runtime.client(topology::App::connector);
+                    let mut io = fibers::TEST
+                        .try_run(&mut runtime, dope_fiber::fiber!('_ => async move {
+                            let mut io = peer.accept().await.ok().expect("peer connection");
+                            startup::request(&mut io, true).await;
+                            assert!(io.write_all(startup::AUTHENTICATED).await.is_ok());
+                            startup::request(&mut io, false).await;
+                            assert!(io.write_all(startup::IDLE).await.is_ok());
+                            io
+                        }))
+                        .expect("startup driver");
+                    let peer = &mut io;
+                    let exchange = dope_fiber::fiber!('_ => async move {
+                        startup::request(peer, false).await;
+                        assert!(peer.write_all(retire::ASYNCHRONOUS_PARTIAL[0].0).await.is_ok());
+                    });
+                    let (tx, ()) = fibers::TEST
+                        .try_run(&mut runtime, Join::new(client.transaction().begin(), exchange))
+                        .expect("begin driver");
+                    let tx = tx.ok().expect("transaction");
+                    for (index, (_, tail)) in
+                        retire::ASYNCHRONOUS_PARTIAL.into_iter().enumerate()
+                    {
+                        fibers::TEST
+                            .try_pause(&mut runtime, Duration::from_millis(20))
+                            .expect("process asynchronous prefix");
+                        let mut command =
+                            pin!(Task::new(tx.query().command("SELECT 1")));
+                        assert!(matches!(
+                            runtime
+                                .block_on(fibers::TEST.poll_once(command.as_mut())),
+                            Ok(None)
+                        ));
+                        assert!(matches!(
+                            fibers::TEST.try_run(&mut runtime, io.write_all(tail)),
+                            Ok(Ok(()))
+                        ));
+                        let response = retire::ASYNCHRONOUS_PARTIAL
+                            .get(index + 1)
+                            .map_or(retire::TRANSACTION_SELECT, |(prefix, _)| {
+                                *prefix
+                            });
+                        let peer = &mut io;
+                        let exchange = dope_fiber::fiber!('_ => async move {
+                            startup::request(peer, false).await;
+                            assert!(peer.write_all(response).await.is_ok());
+                        });
+                        let (result, ()) = fibers::TEST
+                            .try_run(&mut runtime, Join::new(command.as_mut(), exchange))
+                            .expect("pinned SELECT driver");
+                        assert!(matches!(
+                            result,
+                            Ok(())
+                        ));
+                    }
+                    let notice = runtime
+                        .block_on(client.next())
+                        .expect("notification driver")
+                        .ok()
+                        .expect("asynchronous notification");
+                    assert_eq!(
+                        (notice.pid(), notice.channel(), notice.payload()),
+                        (7, "partial", "ready")
+                    );
+                    let peer = &mut io;
+                    let exchange = dope_fiber::fiber!('_ => async move {
+                        startup::request(peer, false).await;
+                        assert!(peer.write_all(retire::COMMITTED).await.is_ok());
+                    });
+                    let (result, ()) = fibers::TEST
+                        .try_run(&mut runtime, Join::new(tx.commit(), exchange))
+                        .expect("commit driver");
+                    assert!(matches!(result, Ok(())));
+                },
+            ).expect("application session");
+        }),
+        |event| reports.push(event),
+    ).as_ref().map_err(|error| error.cause()).expect("executor completion");
     assert!(
         matches!(reports.events(), Ok(events) if events.is_empty()),
         "unexpected reclamation"
@@ -498,75 +500,136 @@ fn pending_ready_settles() {
 
 #[test]
 fn late_error_keeps_batch() {
-    AcceptScript::with(
-        |listener| listener.reply_settle(),
-        |server| {
-            let addr = server.addr();
-            let config = Queries::try_cancel().expect("pipeline config");
-            {
-                let plan = port::Port::<Queries>::plan(
-                    Queries::try_config().expect("database config"),
-                    config,
-                );
-                topology::run(plan, addr, (1, 1_024), Throughput, |mut runtime| {
-                    let client: api::Client<
-                        api::Context<'_, '_, '_, '_, '_, '_, '_, _, _>,
-                    > = runtime.root_client();
-                    assert!(
-                        matches!(
-                            runtime.block_on(client.status().wait_ready()),
-                            Ok(Ok(()))
-                        ),
-                        "PostgreSQL connection ready"
-                    );
-                    let mut first = pin!(Task::new(client.command("SELECT 1")));
-                    assert!(
-                        matches!(
-                            runtime
-                                .block_on(fibers::TEST.poll_once(first.as_mut())),
-                            Ok(None)
-                        ),
-                        "first command admitted"
-                    );
-                    let marker = runtime
-                        .block_on(client.next())
-                        .expect("notification runtime")
-                        .ok()
-                        .expect("CommandComplete marker");
-                    assert_eq!(marker.channel(), "settlement");
-                    assert!(
-                        matches!(
-                            runtime
-                                .block_on(fibers::TEST.poll_once(first.as_mut())),
-                            Ok(None)
-                        ),
-                        "CommandComplete remains pending before ReadyForQuery"
-                    );
-                    let (first, second) = runtime
-                        .block_on(Join::new(
-                            first.as_mut(),
-                            client.command("SELECT 2"),
-                        ))
-                        .expect("pipeline runtime");
-                    assert!(
-                        matches!(
-                            first,
-                            Err(reply::Error::Server(error))
-                                if error.fields().code().as_str() == "23505"
-                                    && error.fields().message() == "late sync"
-                        ),
-                        "the first command retains its late Sync error"
-                    );
-                    assert!(matches!(second, Ok(())), "second batch completes");
-                });
-            }
-            server
-                .finish()
-                .expect("server")
-                .expect("late Sync error peer");
-        },
-    )
+    use cartel_core::reply::usage::{Capacity, Resource};
+    use common::wire::checked::MixedRow;
+
+    AcceptScript::with(postgres::accept::late_collect, |server| {
+        let plan = port::Port::<Database>::plan(
+            Queries::try_config().expect("database config"),
+            Queries::try_reply().expect("two reply values"),
+        );
+        topology::run(plan, server.addr(), (1, 1_024), Throughput, |mut runtime| {
+            let client = runtime.root_client();
+            assert!(matches!(runtime.block_on(client.status().wait_ready()), Ok(Ok(()))));
+            let query = runtime
+                .block_on(client.acquire())
+                .expect("frame driver")
+                .ok()
+                .expect("request frame");
+            let mut first = pin!(Task::new(MixedRow::all_rows(query)));
+            let mut second = pin!(Task::new(client.command("SELECT 2")));
+            let exchange = dope_fiber::fiber!('_ => async move {
+                assert!(fibers::TEST.poll_once(first.as_mut()).await.is_none());
+                let marker = client.next().await.ok().expect("CommandComplete marker");
+                assert_eq!(marker.channel(), "settlement");
+                assert!(fibers::TEST.poll_once(first.as_mut()).await.is_none());
+
+                assert!(fibers::TEST.poll_once(second.as_mut()).await.is_none());
+                let Err(reply::Error::Server(error)) = first.as_mut().await else {
+                    panic!("expected a server error before ReadyForQuery");
+                };
+                let fields = error.fields();
+                assert_eq!((fields.code().as_str(), fields.message()), ("23505", "late sync"));
+                drop(error);
+
+                let (second, full) = Join::new(second.as_mut(), MixedRow::all_rows(client)).await;
+                second.ok().expect("independent command");
+                let Err(reply::Error::Driver(cartel_pg::Error::ReplyCapacity(Capacity::Limit {
+                    resource: Resource::Values, current, added, limit,
+                }))) = full else {
+                    panic!("expected a full collected reply");
+                };
+                assert_eq!((current.get(), added.get(), limit.get()), (2, 1, 2));
+                let row = client.run_one::<TextQuery>(()).await.ok().expect("replacement query");
+                assert_eq!(row.decode().expect("replacement row").name, "replacement");
+            });
+            runtime.block_on(exchange).expect("late error driver");
+        });
+        server.finish().expect("server").expect("late Sync error peer");
+    })
     .expect("late Sync peer spawn");
+}
+
+#[test]
+fn completed_all_survives_reconnect() {
+    AcceptScript::with(postgres::accept::completed_all_reconnect, |server| {
+        let mut caps = Database::config().expect("PostgreSQL capacity").capacities();
+        caps.inflight = 2;
+        caps.requests.frames = 2;
+        caps.responses.items = 2;
+        caps.responses.bytes = 128;
+        caps.responses.frame_bytes = 128;
+        let plan = port::Port::<Database>::plan(
+            Queries::try_config().expect("database config"),
+            config::Config::new(caps).expect("two retained values"),
+        );
+        topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut runtime| {
+            let client = runtime.root_client();
+            runtime
+                .block_on(client.status().wait_ready())
+                .expect("ready driver")
+                .ok()
+                .expect("ready PostgreSQL");
+            let mut original = pin!(Task::new(client.run_all::<TextQuery>(())));
+            assert!(
+                runtime
+                    .block_on(fibers::TEST.poll_once(original.as_mut()))
+                    .expect("original admission")
+                    .is_none()
+            );
+            let notice = runtime
+                .block_on(client.next())
+                .expect("notification driver")
+                .ok()
+                .expect("replacement notification");
+            assert_eq!(
+                (notice.pid(), notice.channel(), notice.payload()),
+                (2, "replacement", "ready")
+            );
+            runtime
+                .block_on(client.command("SELECT 1"))
+                .expect("replacement driver")
+                .ok()
+                .expect("replacement command");
+
+            let rows = runtime
+                .block_on(original.as_mut())
+                .expect("original driver")
+                .ok()
+                .expect("completed original batch");
+            assert_eq!(rows.len().get(), 2);
+            for (row, expected) in rows
+                .iter()
+                .zip([(3, "retained-first"), (7, "retained-second")])
+            {
+                let row = row.expect("retained row");
+                assert_eq!((row.lease, row.name), expected);
+            }
+            drop(rows);
+
+            let (rows, command) = runtime
+                .block_on(Join::new(
+                    client.run_all::<TextQuery>(()),
+                    client.command("SELECT 1"),
+                ))
+                .expect("reused capacity driver");
+            command.ok().expect("second entry reused");
+            let rows = rows.ok().expect("reply capacity returned");
+            assert_eq!(rows.len().get(), 2);
+            for (row, expected) in rows
+                .iter()
+                .zip([(11, "replacement-first"), (13, "replacement-second")])
+            {
+                let row = row.expect("replacement row");
+                assert_eq!((row.lease, row.name), expected);
+            }
+        });
+        server
+            .finish()
+            .expect("peer lifecycle")
+            .expect("replacement peer");
+    })
+    .expect("replacement peer startup");
 }
 
 #[test]
@@ -606,7 +669,7 @@ fn response_reconnects() {
                         config,
                     );
                     topology::run(plan, addr, (1, 1_024), Throughput, |mut runtime| {
-                        let client: api::Client<api::Context<'_, '_, '_, '_, '_, '_, '_, _, _>> =
+                        let client: api::Client<api::Context<'_, '_, '_, _, _>> =
                             runtime.root_client();
                         assert!(
                             matches!(runtime.block_on(client.status().wait_ready()), Ok(Ok(()))),

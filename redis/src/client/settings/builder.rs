@@ -266,7 +266,6 @@ impl Builder {
         use o3::depot::capacity::Count;
         let owners = Count::try_from(owners).map_err(Error::Owners)?;
         let input = retain.ingress(owners);
-        let held = retain.pending();
         let used = input.try_resident(conns, limit).map_err(Error::Retention)?;
         let tape = parse
             .checked_mul(storage::Storage::NODE_SIZE)
@@ -297,7 +296,6 @@ impl Builder {
                 response_bytes: bytes,
                 response_resident_bytes: admit,
                 ingress: input,
-                pending_bytes: held,
                 resident_bytes: used,
                 parse_tape_bytes: tape,
                 total_bytes: total,

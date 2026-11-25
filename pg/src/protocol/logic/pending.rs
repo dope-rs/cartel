@@ -1,17 +1,17 @@
-use crate::port::Instance;
-use cartel_core::reply::{order, usage};
+use cartel_core::reply::{order::Front, usage};
 use dope::{
     core::driver::route::KeyTag,
-    manifold::client::session::{response, response::work, turns},
+    manifold::client::session::{response, response::work},
 };
 
 use crate::{
-    port::{self, CONNECTOR_CONNECTION_LIMIT, replies, requests},
+    port::{self, CONNECTOR_CONNECTION_LIMIT, Instance, replies},
     protocol::{
         Reason,
-        logic::{Owner, Session, State, drain, turn::Turn},
-        runtime::tx::poll,
+        logic::{Context, Owner, Session, drain},
+        runtime::{ready, tx::poll},
     },
+    reply::server::Diagnostic,
 };
 
 /// Linear response continuation moved into the connector connection slot.
@@ -19,121 +19,137 @@ use crate::{
 pub struct Pending<'d>(Kind<'d>);
 
 enum Kind<'d> {
-    Row(replies::Pending<'d>),
+    Reply(Result<replies::Row<'d>, Diagnostic<'d>>),
     Ready(poll::Status),
 }
 
 impl<'d> Pending<'d> {
-    pub(super) const fn row(pending: replies::Pending<'d>) -> Self {
-        Self(Kind::Row(pending))
+    pub(super) const fn reply(reply: Result<replies::Row<'d>, Diagnostic<'d>>) -> Self {
+        Self(Kind::Reply(reply))
     }
 
-    pub(super) const fn ready(pending: poll::Status) -> Self {
-        Self(Kind::Ready(pending))
+    pub(super) const fn ready(status: poll::Status) -> Self {
+        Self(Kind::Ready(status))
     }
 
-    fn settle_row<'life, I: Instance, const ID: u8>(
-        port: &'life port::Port<'life, '_, '_, '_, '_, '_, 'd, I, ID>,
-        pending: replies::Pending<'d>,
-        ctx: &mut turns::Context<
-            '_,
-            '_,
-            'd,
-            State<'life, 'd, I, ID>,
-            requests::Frame<'d>,
-            KeyTag<ID>,
-        >,
+    fn retry<'life, I: Instance, const ID: u8>(
+        port: &'life port::Port<'d, I, ID>,
+        ctx: &mut Context<'_, 'd, I, ID>,
+        reply: Result<replies::Row<'d>, Diagnostic<'d>>,
     ) -> response::Settlement<Self> {
         let Some(entry) = ctx.state.entry() else {
-            Turn::new(port, ctx).fail(crate::Error::Protocol(Reason::RowUnknown));
+            port.fail(ctx, crate::Error::Protocol(Reason::RowUnknown));
             return response::Settlement::Ready;
         };
+        // SAFETY: this continuation and connection state belong to the same native Port.
+        let entry = ready::Entry::from_source(unsafe {
+            o3::depot::raw::Proof::new((&port.shared, entry))
+        });
         let mut queue = replies::Lane::new(port, ctx.conn_id, entry, ctx.region());
-        match pending {
-            replies::Pending::Row(row) => match queue.try_push(row) {
-                Ok(()) => response::Settlement::Ready,
+        let lane = queue.lane;
+        let selected = queue.ordered();
+        match reply {
+            Ok(row) => match selected.try_push(row) {
+                Ok(())
+                | Err(usage::InsertError::Front {
+                    front: Front::Detached,
+                    ..
+                }) => {}
                 Err(usage::InsertError::Backpressure { value, .. }) => {
-                    response::Settlement::Blocked(Self::row(replies::Pending::Row(value)))
+                    return response::Settlement::Blocked(Self::reply(Ok(value)));
                 }
                 Err(usage::InsertError::Capacity { cause, .. }) => {
-                    Turn::new(port, ctx).fail(crate::Error::ReplyCapacity(cause));
-                    response::Settlement::Ready
+                    port.fail(ctx, crate::Error::ReplyCapacity(cause));
                 }
-                Err(usage::InsertError::Front {
-                    front: order::Front::Detached,
-                    ..
-                }) => response::Settlement::Ready,
                 Err(usage::InsertError::Front { front, .. }) => {
-                    Turn::new(port, ctx).fail(crate::Error::ReplyFront(front));
-                    response::Settlement::Ready
+                    port.fail(ctx, crate::Error::ReplyFront(front));
                 }
             },
-            replies::Pending::Failure(failed) => match queue.try_fail(failed) {
-                Ok(()) => response::Settlement::Ready,
-                Err(usage::InsertError::Backpressure { value, .. }) => {
-                    response::Settlement::Blocked(Self::row(replies::Pending::Failure(value)))
-                }
-                Err(usage::InsertError::Capacity { cause, .. }) => {
-                    Turn::new(port, ctx).fail(crate::Error::ReplyCapacity(cause));
-                    response::Settlement::Ready
-                }
-                Err(usage::InsertError::Front {
-                    front: order::Front::Detached,
-                    ..
-                }) => {
-                    queue.complete();
-                    response::Settlement::Ready
-                }
-                Err(usage::InsertError::Front { front, .. }) => {
-                    Turn::new(port, ctx).fail(crate::Error::ReplyFront(front));
-                    response::Settlement::Ready
-                }
+            Err(diagnostic) => match selected.try_failure() {
+                Ok(slot) => match Self::try_publish(entry, lane, slot, diagnostic) {
+                    Ok(Some(pending)) => return response::Settlement::Blocked(pending),
+                    Ok(None) => {}
+                    Err(error) => port.fail(ctx, error),
+                },
+                Err(Front::Detached) => queue.complete(),
+                Err(front) => port.fail(ctx, crate::Error::ReplyFront(front)),
             },
         }
+        response::Settlement::Ready
     }
 }
 
-impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: Instance, const ID: u8>
+impl<'life, 'd: 'life, I: Instance, const ID: u8>
     response::Action<
         'life,
         'd,
-        port::Port<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>,
+        port::Port<'d, I, ID>,
         Session,
         KeyTag<ID>,
         CONNECTOR_CONNECTION_LIMIT,
     > for Pending<'d>
 {
-    fn settle<'e, A: work::Admission>(
+    fn settle<A: work::Admission>(
         item: response::Item<Self>,
-        owner: &mut Owner<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>,
+        owner: &mut Owner<'life, 'd, I, ID>,
         work: &mut A,
-        ctx: &mut turns::Context<
-            '_,
-            'e,
-            'd,
-            State<'life, 'd, I, ID>,
-            requests::Frame<'d>,
-            KeyTag<ID>,
-        >,
+        ctx: &mut Context<'_, 'd, I, ID>,
     ) -> response::Settlement<Self> {
         let port = owner.root();
         match item.into_inner().0 {
-            Kind::Row(pending) => {
-                match work.admit_with(pending, |pending| Self::settle_row(port, pending, ctx)) {
-                    work::Capacity::Available(settled) => settled,
-                    work::Capacity::Exhausted(pending) => {
-                        response::Settlement::Yield(Self::row(pending))
-                    }
+            Kind::Ready(status) => match drain::try_settle(port, ctx, status, work) {
+                Ok(true) => response::Settlement::Ready,
+                Ok(false) => {
+                    response::Settlement::Yield(Self::ready(status))
                 }
-            }
-            Kind::Ready(pending) => match Turn::new(port, ctx).try_settle(pending, work) {
-                Ok(drain::Progress::Complete) => response::Settlement::Ready,
-                Ok(drain::Progress::Blocked) => response::Settlement::Yield(Self::ready(pending)),
                 Err(error) => {
-                    Turn::new(port, ctx).fail(error);
+                    port.fail(ctx, error);
                     response::Settlement::Ready
                 }
             },
+            Kind::Reply(reply) => match work.admit() {
+                true => Self::retry(port, ctx, reply),
+                false => response::Settlement::Yield(Self::reply(reply)),
+            },
+        }
+    }
+}
+
+mod raw {
+    use cartel_core::reply::Failure;
+
+    use super::{Diagnostic, Pending, ready, replies, usage};
+
+    impl<'d> Pending<'d> {
+        pub(in crate::protocol::logic) fn try_publish<'port, P: ready::Policy, const ID: u8>(
+            mut entry: ready::Entry<'_, 'd, ID, P>,
+            lane: replies::Orders<'port, 'd>,
+            slot: Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
+            diagnostic: Diagnostic<'d>,
+        ) -> Result<Option<Self>, crate::Error> {
+            let amount = usage::Footprint::footprint(&diagnostic);
+            // SAFETY: this Open entry retains the original lane. Server uses
+            // the exact same diagnostic footprint as this admission.
+            let (lease, order, end, signal) = match unsafe { slot.try_reserve(amount) } {
+                Ok(admitted) => admitted,
+                Err(usage::Acquire::Backpressure(_)) => {
+                    return Ok(Some(Self::reply(Err(diagnostic))));
+                }
+                Err(usage::Acquire::Capacity(cause)) => {
+                    return Err(crate::Error::ReplyCapacity(cause));
+                }
+            };
+            // SAFETY: the value has exactly the footprint held by this lease.
+            unsafe { end.fail(replies::ReplyFailure::Server(diagnostic), *lease.item()) };
+            let _ = lease.into_parts();
+            order.cancel_entry();
+            let (depth, tag) = order.take();
+            if let Some(tag) = tag {
+                replies::groups::Access::release_tag(tag, lane);
+            }
+            signal.notify();
+            entry.reindex(depth);
+            Ok(None)
         }
     }
 }

@@ -11,29 +11,29 @@ pub struct Rejected<B, E> {
 }
 
 /// A validated bulk-string array retaining one frame and one parser-tape lease.
-pub struct Array<'s, 'arena, 'credits, 'region>(
-    pub(super) list::Lease<'s, 'arena, 'credits, 'region, storage::Bulk<1>>,
+pub struct Array<'s, 'arena, 'region>(
+    pub(super) list::Lease<'s, 'arena, 'region, storage::Bulk<1>>,
 );
 
-impl source::Sealed for Array<'_, '_, '_, '_> {}
+impl source::Sealed for Array<'_, '_, '_> {}
 
-impl<'s, 'arena, 'credits, 'region> Array<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> Array<'s, 'arena, 'region> {
     pub(super) fn try_new<const ID: u8>(
-        lease: list::Lease<'s, 'arena, 'credits, 'region, storage::Raw>,
+        lease: list::Lease<'s, 'arena, 'region, storage::Raw>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         lease.bulks::<1, ID>().map(Self)
     }
 }
 
-impl<'s, 'arena, 'credits, 'region> source::Bulks for Array<'s, 'arena, 'credits, 'region> {
-    type Bytes = value::Bytes<'arena, 'credits, 'region>;
-    type Chunks<const N: usize> = Chunks<'s, 'arena, 'credits, 'region, N>;
-    type Exact<const N: usize> = Exact<'s, 'arena, 'credits, 'region, N>;
+impl<'s, 'arena, 'region> source::Bulks for Array<'s, 'arena, 'region> {
+    type Bytes = value::Bytes<'arena, 'region>;
+    type Chunks<const N: usize> = Chunks<'s, 'arena, 'region, N>;
+    type Exact<const N: usize> = Exact<'s, 'arena, 'region, N>;
     type Iter<'a>
-        = ArrayIter<'a, 's, 'arena, 'credits, 'region>
+        = ArrayIter<'a, 's, 'arena, 'region>
     where
         Self: 'a;
 
@@ -122,23 +122,23 @@ impl<'s, 'arena, 'credits, 'region> source::Bulks for Array<'s, 'arena, 'credits
     }
 }
 
-impl<'s, 'arena, 'credits, 'region> Array<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> Array<'s, 'arena, 'region> {
     pub fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         Self::try_new(list::Lease::top(reply)?)
     }
 }
 
-pub struct ArrayIter<'a, 's, 'arena, 'credits, 'region>(
+pub struct ArrayIter<'a, 's, 'arena, 'region>(
     frame::Iter<'a, 's, 'region, storage::Bulk<1>>,
-    marker::PhantomData<(&'arena (), &'credits ())>,
+    marker::PhantomData<&'arena ()>,
 );
 
-impl<'a> Iterator for ArrayIter<'a, '_, '_, '_, '_> {
+impl<'a> Iterator for ArrayIter<'a, '_, '_, '_> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -151,11 +151,11 @@ impl<'a> Iterator for ArrayIter<'a, '_, '_, '_, '_> {
     }
 }
 
-impl iter::FusedIterator for ArrayIter<'_, '_, '_, '_, '_> {}
+impl iter::FusedIterator for ArrayIter<'_, '_, '_, '_> {}
 
-impl<'a, 's, 'arena, 'credits, 'region> IntoIterator for &'a Array<'s, 'arena, 'credits, 'region> {
+impl<'a, 's, 'arena, 'region> IntoIterator for &'a Array<'s, 'arena, 'region> {
     type Item = &'a [u8];
-    type IntoIter = ArrayIter<'a, 's, 'arena, 'credits, 'region>;
+    type IntoIter = ArrayIter<'a, 's, 'arena, 'region>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -163,14 +163,14 @@ impl<'a, 's, 'arena, 'credits, 'region> IntoIterator for &'a Array<'s, 'arena, '
 }
 
 /// A validated bulk-string array whose members may be nil.
-pub struct Optional<'s, 'arena, 'credits, 'region>(
-    list::Lease<'s, 'arena, 'credits, 'region, storage::Maybe>,
+pub struct Optional<'s, 'arena, 'region>(
+    list::Lease<'s, 'arena, 'region, storage::Maybe>,
 );
 
-impl source::Sealed for Optional<'_, '_, '_, '_> {}
+impl source::Sealed for Optional<'_, '_, '_> {}
 
-impl<'s, 'arena, 'credits, 'region> source::Optional for Optional<'s, 'arena, 'credits, 'region> {
-    type Bytes = value::Bytes<'arena, 'credits, 'region>;
+impl<'s, 'arena, 'region> source::Optional for Optional<'s, 'arena, 'region> {
+    type Bytes = value::Bytes<'arena, 'region>;
 
     fn len(&self) -> usize {
         self.0.len()
@@ -195,31 +195,31 @@ impl<'s, 'arena, 'credits, 'region> source::Optional for Optional<'s, 'arena, 'c
     }
 }
 
-impl<'s, 'arena, 'credits, 'region> Optional<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> Optional<'s, 'arena, 'region> {
     pub(crate) fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         list::Lease::top(reply)?.optional().map(Self)
     }
 }
 
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Array<'_, '_, '_, '_>>()];
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Option<Array<'_, '_, '_, '_>>>()];
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Optional<'_, '_, '_, '_>>()];
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Option<Optional<'_, '_, '_, '_>>>()];
+const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Array<'_, '_, '_>>()];
+const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Option<Array<'_, '_, '_>>>()];
+const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Optional<'_, '_, '_>>()];
+const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Option<Optional<'_, '_, '_>>>()];
 
 /// A validated array grouped into nonempty, fixed-width chunks.
-pub struct Chunks<'s, 'arena, 'credits, 'region, const N: usize>(
-    pub(super) list::Lease<'s, 'arena, 'credits, 'region, storage::Bulk<N>>,
+pub struct Chunks<'s, 'arena, 'region, const N: usize>(
+    pub(super) list::Lease<'s, 'arena, 'region, storage::Bulk<N>>,
 );
 
 /// A validated array carrying its exact cardinality and original reply owners.
-pub struct Exact<'s, 'arena, 'credits, 'region, const N: usize> {
+pub struct Exact<'s, 'arena, 'region, const N: usize> {
     stored: frame::Stored<'s, 'region, storage::Exact<'s, N>>,
-    keep: retain::Held<'arena, 'credits, 'region>,
+    keep: retain::Held<'arena, 'region>,
 }
 
 #[derive(Debug)]
@@ -243,12 +243,12 @@ impl<E, D, const N: usize> Select<E, D, N> {
         Self(Selection::Domain(error))
     }
 
-    fn into_failure<'id, 'arena, 'credits, 'region>(
+    fn into_failure<'id, 'arena, 'region>(
         self,
         frame: frame::Owner<'id, 'region>,
-        keep: retain::Held<'arena, 'credits, 'region>,
+        keep: retain::Held<'arena, 'region>,
         mut spans: [frame::Selection<'id>; N],
-    ) -> pair::VisitError<value::Bytes<'arena, 'credits, 'region>, E, D> {
+    ) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
         match self.0 {
             Selection::Value { index, error } => {
                 let span = *index.get_mut(&mut spans);
@@ -262,13 +262,12 @@ impl<E, D, const N: usize> Select<E, D, N> {
     }
 }
 
-impl<const N: usize> source::Sealed for Chunks<'_, '_, '_, '_, N> {}
+impl<const N: usize> source::Sealed for Chunks<'_, '_, '_, N> {}
 
-impl<'s, 'arena, 'credits, 'region, const N: usize> source::Chunks<N>
-    for Chunks<'s, 'arena, 'credits, 'region, N>
+impl<'s, 'arena, 'region, const N: usize> source::Chunks<N>
+    for Chunks<'s, 'arena, 'region, N>
 {
-    type Bytes = value::Bytes<'arena, 'credits, 'region>;
-    type Bulks = Array<'s, 'arena, 'credits, 'region>;
+    type Bytes = value::Bytes<'arena, 'region>;
 
     fn len(&self) -> usize {
         self.0.len()
@@ -278,18 +277,10 @@ impl<'s, 'arena, 'credits, 'region, const N: usize> source::Chunks<N>
         self.0.len() == 0
     }
 
-    fn into_bulks(self) -> Self::Bulks {
-        let list::Lease { stored, keep } = self.0;
-        Array(list::Lease {
-            stored: stored.into_bulks(),
-            keep,
-        })
-    }
-
     fn try_visit<E, D>(
         self,
         mut inspect: impl FnMut([&[u8]; N]) -> Result<(), Select<E, D, N>>,
-    ) -> Result<Self, pair::VisitError<Self::Bytes, E, D>> {
+    ) -> Result<(), pair::VisitError<Self::Bytes, E, D>> {
         let list::Lease { stored, keep } = self.0;
         stored.with(|frame, nodes| {
             let mut cursor = nodes.cursor();
@@ -302,21 +293,20 @@ impl<'s, 'arena, 'credits, 'region, const N: usize> source::Chunks<N>
                     return Err(error.into_failure(frame, keep, spans));
                 }
             }
-            Ok(Self(list::Lease {
-                stored: frame.store(nodes),
-                keep,
-            }))
+            drop(inspect);
+            drop(frame);
+            Ok(())
         })
     }
 }
 
-impl<const N: usize> source::Sealed for Exact<'_, '_, '_, '_, N> {}
+impl<const N: usize> source::Sealed for Exact<'_, '_, '_, N> {}
 
-impl<'s, 'arena, 'credits, 'region, const N: usize> source::Exact<N>
-    for Exact<'s, 'arena, 'credits, 'region, N>
+impl<'s, 'arena, 'region, const N: usize> source::Exact<N>
+    for Exact<'s, 'arena, 'region, N>
 {
-    type Bytes = value::Bytes<'arena, 'credits, 'region>;
-    type Bulks = Array<'s, 'arena, 'credits, 'region>;
+    type Bytes = value::Bytes<'arena, 'region>;
+    type Bulks = Array<'s, 'arena, 'region>;
 
     fn as_array(&self) -> [&[u8]; N] {
         self.stored.array()
@@ -345,9 +335,9 @@ impl<'s, 'arena, 'credits, 'region, const N: usize> source::Exact<N>
 }
 
 const _: () = {
-    assert!(size_of::<Chunks<'_, '_, '_, '_, 2>>() == size_of::<Array<'_, '_, '_, '_>>());
+    assert!(size_of::<Chunks<'_, '_, '_, 2>>() == size_of::<Array<'_, '_, '_>>());
     assert!(
-        size_of::<Exact<'_, '_, '_, '_, 2>>() + size_of::<usize>()
-            == size_of::<Array<'_, '_, '_, '_>>()
+        size_of::<Exact<'_, '_, '_, 2>>() + size_of::<usize>()
+            == size_of::<Array<'_, '_, '_>>()
     );
 };

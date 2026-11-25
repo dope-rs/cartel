@@ -130,8 +130,7 @@ impl<'mark, 'local, 'life, 'd: 'local + 'life, Q: executor::Startup>
             let mut tx = conn.transaction().await?;
             fibers::Yield::new().await;
             let seen = cell::Cell::new(false);
-            let scan = tx.query()
-                .stream::<i64, _, _>(IntegrationDatabase::ROWS_OVER_LIMIT, (), |_| {
+            let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut tx, (), |_| {
                     seen.set(true);
                     ops::ControlFlow::Continue(())
                 });

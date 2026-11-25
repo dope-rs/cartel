@@ -1,5 +1,5 @@
-use crate::emit::token::{COMMA_TIGHT, fragment};
 use crate::backend;
+use crate::emit;
 use crate::shape;
 use std::iter;
 use syn::spanned::Spanned as _;
@@ -27,7 +27,8 @@ impl<'a> View<'a> {
         &self,
         source: &shape::QuerySource<'_>,
         dialect: &backend::Dialect,
-    ) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+        sql: &mut proc_macro2::TokenStream,
+    ) -> syn::Result<()> {
         let rows: Vec<_> = match self.0 {
             syn::Type::Tuple(tuple) => tuple.elems.iter().collect(),
             row => vec![row],
@@ -41,7 +42,6 @@ impl<'a> View<'a> {
                 .iter()
                 .zip(&sources)
                 .all(|(row, path)| matches(row, path));
-        let mut sql = Vec::new();
         for (position, row) in rows.iter().enumerate() {
             let prefix = if ordered {
                 source.qualifier(position)
@@ -64,11 +64,11 @@ impl<'a> View<'a> {
                 }
             };
             if position > 0 {
-                sql.push(fragment(COMMA_TIGHT));
+                sql.extend(quote::quote! { &[","], });
             }
-            sql.push(dialect.columns(row, prefix));
+            sql.extend(emit::columns(row, prefix));
         }
-        Ok(sql)
+        Ok(())
     }
 
     fn physical(
@@ -88,7 +88,7 @@ impl<'a> View<'a> {
             let mut found = false;
             let mut index = 0usize;
             while index < SOURCES.len() {
-                if #rt::sql::raw::Parts::new(&[table]).matches(SOURCES[index].0) {
+                if #rt::sql::eq(table, SOURCES[index].0) {
                     ::core::assert!(!found,
                         "implicit row projection is ambiguous; use `.select(...)`");
                     selected = SOURCES[index].1;

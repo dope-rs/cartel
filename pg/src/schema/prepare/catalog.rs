@@ -1,81 +1,71 @@
 use std::marker::PhantomData;
 
-use crate::schema::{self, desc, groups};
+use crate::{
+    protocol::Reason,
+    schema::{self, desc, groups::List, result},
+};
 
-/// The immutable preparation metadata matched to this exact query set.
-pub(crate) struct Catalog<I>(PhantomData<fn(I) -> I>);
-
-/// An admitted position in `I::PREPARE`, retained across protocol transitions.
 pub(crate) struct Cursor<I> {
-    group: u32,
-    query: u32,
+    index: u32,
+    registry: desc::Registry,
     catalog: PhantomData<fn(I) -> I>,
 }
 
-impl<I> Copy for Cursor<I> {}
-
-impl<I> Clone for Cursor<I> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<I: schema::QuerySet> Catalog<I> {
-    pub(crate) fn try_new() -> Result<Self, crate::Error> {
-        if !<I::Groups as groups::List>::matches(I::PREPARE.groups) {
-            return Err(crate::Error::QueryMetadata);
-        }
-        Ok(Self(PhantomData))
-    }
-
-    pub(crate) fn first(self) -> schema::Step<I> {
-        Self::at(0, 0)
-    }
-
-    fn at(mut group: u32, mut query: u32) -> schema::Step<I> {
-        let groups = I::PREPARE.groups;
-        while (group as usize) < groups.len() {
-            if groups[group as usize].get(query as usize).is_some() {
-                return schema::Step::Query(Cursor {
-                    group,
-                    query,
-                    catalog: PhantomData,
-                });
-            }
-            group += 1;
-            query = 0;
-        }
-        schema::Step::Complete
-    }
-}
-
 impl<I: schema::QuerySet> Cursor<I> {
-    pub(crate) fn metadata(self) -> schema::QueryMeta<'static> {
-        // SAFETY: only this catalog module constructs Cursor<I>, after selecting
-        // this position from the same immutable I::PREPARE metadata. The invariant
-        // type identity prevents exchanging it for another query set's catalog.
-        unsafe {
-            *I::PREPARE
-                .groups
-                .get_unchecked(self.group as usize)
-                .get_unchecked(self.query as usize)
+    pub(crate) fn first() -> Option<Self> {
+        (!I::PREPARE.replies.is_empty()).then_some(Self {
+            index: 0,
+            registry: desc::Registry::default(),
+            catalog: PhantomData,
+        })
+    }
+
+    fn metadata(&self) -> &'static super::Reply {
+        // SAFETY: first and advance admit only positions in this immutable catalog.
+        unsafe { I::PREPARE.replies.get_unchecked(self.index as usize) }
+    }
+
+    fn query_types(&self) -> Option<desc::Registry> {
+        if I::PREPARE.flags & desc::DYNAMIC_LTREE == 0 {
+            return Some(desc::Registry::default());
         }
+        // The probe precedes query zero and supplies this connection's OID.
+        self.registry.ltree.map(|_| self.registry)
     }
 
-    pub(crate) fn next(self) -> schema::Step<I> {
-        Catalog::<I>::at(self.group, self.query + 1)
-    }
-
-    pub(crate) fn validate(
-        self,
-        payload: &[u8],
-        registry: desc::Registry,
-    ) -> Result<(), crate::Error> {
-        let input = desc::Input {
-            payload,
-            registry,
+    pub(crate) fn parameters(&self, payload: &[u8]) -> Result<(), crate::Error> {
+        let expected = if self.query_types().is_some() {
+            self.metadata().param_oids
+        } else {
+            &[]
         };
-        <I::Groups as groups::List>::validate(self.group, self.query, input)
+        desc::Types::parameters(payload, expected)
+    }
+
+    #[inline(always)]
+    pub(crate) fn advance(
+        &mut self,
+        payload: &[u8],
+        has_row_description: bool,
+    ) -> Result<bool, crate::Error> {
+        let Some(registry) = self.query_types() else {
+            if !has_row_description {
+                return Err(crate::Error::Protocol(Reason::LtreeMissing));
+            }
+            self.registry.ltree = Some(desc::Types::ltree_oid(payload)?);
+            return Ok(true);
+        };
+        if has_row_description {
+            I::Groups::validate(self.index, payload, registry)?;
+        } else if matches!(self.metadata().result, result::Kind::Rows) || !payload.is_empty() {
+            return Err(crate::Error::Protocol(Reason::NoDataMismatch));
+        }
+        let next = self.index + 1;
+        if next as usize == I::PREPARE.replies.len() {
+            return Ok(false);
+        }
+        self.index = next;
+        Ok(true)
     }
 }
 

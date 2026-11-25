@@ -1,8 +1,7 @@
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Error, Progress, open};
-use common::catalog::{Stable, open, try_limits, try_memory};
-use common::{assert_reclaimed, assert_retirement, database, plan};
-use dope_core::driver::life::recovery::Policy;
+use common::catalog::{LIMITS, MEMORY, Stable, open};
+use common::{database, plan};
 use dope_runtime::topology;
 use dope_test::harness::support::file::Directory;
 use std::{num::NonZero, path::Path};
@@ -24,24 +23,18 @@ fn statistics_exhaust_open() -> Result<(), plan::Error> {
     // exclusively owned by their originating worker.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let mut limits = try_limits()?;
+    let mut limits = LIMITS;
     limits.work.open.progress = Progress::new(NonZero::<u64>::MIN);
-    let result = plan::Plan::<Stable>::try_new(open(runtime, &path)?, limits, try_memory()?)?
-        .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-            result.expect("SQLite scope")
-        });
+    let result =
+        plan::Plan::<Stable>::try_new(open(runtime, &path)?, limits, MEMORY)?.try_install();
     assert!(matches!(
         result,
         Err(plan::Failure::Install(topology::InstallError::Install(
             open::Error::Step(Error::WorkExhausted)
         )))
     ));
-    let count = plan::Plan::try_new(open(runtime, &path)?, try_limits()?, try_memory()?)?
-        .try_count(
-            Stable::COUNT,
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
-        )
+    let count = plan::Plan::try_new(open(runtime, &path)?, LIMITS, MEMORY)?
+        .try_count(Stable::COUNT)
         .expect("statistics database reopens")?;
     assert_eq!(count, 1);
     Ok(())

@@ -1,9 +1,4 @@
-use crate::port::Disposition;
-use crate::port::{
-    config,
-    pool::{access, slot},
-    replies,
-};
+use crate::port::{Disposition, config};
 use crate::protocol::scram;
 use dope::core::driver::{self, route};
 use dope::manifold::client::{close, conn};
@@ -20,7 +15,6 @@ mod waiters;
 
 pub(crate) struct Shared<'d, const ID: u8, P: ready::Policy> {
     pub(crate) database: crate::Config,
-    pub(crate) config: config::Configuration<P>,
     index: ready::Index<'d, ID, P>,
     next: cell::Cell<waiters::Step>,
     ready_waiters: wait::Notifier<'d>,
@@ -34,25 +28,28 @@ pub(crate) struct Shared<'d, const ID: u8, P: ready::Policy> {
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     pub(crate) fn try_new(
         db: crate::Config,
-        config: config::Configuration<P>,
+        config: &config::Configuration<P>,
         driver: driver::Reference<'d>,
         proof: region::Identity<'d>,
     ) -> Result<Self, alloc::Error> {
         let caps = config.capacities();
         let cap = config.side().primary();
         let wait = wait::Capacity::new(caps.admission_waiters);
-        let ready = config.ready_layout();
-        let items = config.notice_limit();
-        let bytes = caps.notifications.bytes;
+        let layouts = config.layouts();
         Ok(Self {
             database: db,
-            config,
-            index: ready::Index::try_new(ready)?,
+            index: ready::Index::try_new(layouts.ready)?,
             next: cell::Cell::new(waiters::Step::Retire),
             ready_waiters: wait::Notifier::new(driver, wait),
             frame_waiters: wait::Notifier::new(driver, wait),
             transactions: waiters::Table::try_new(driver, cap)?,
-            notifications: notify::Queue::try_new(driver, items, bytes, wait, proof)?,
+            notifications: notify::Queue::try_new(
+                driver,
+                layouts.notifications,
+                caps.notifications.bytes,
+                wait,
+                proof,
+            )?,
             signals: states::Signals {
                 cause: cell::Cell::new(None),
                 // Each admission waiter retains one distinct request-pool frame.
@@ -62,23 +59,6 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         })
     }
 
-    pub(crate) fn transaction(&self) -> tx::Access<'_, 'd, ID, P> {
-        tx::Access { shared: self }
-    }
-
-    pub(crate) fn waiters(&self) -> waiters::Set<'_, 'd, ID> {
-        waiters::Set::new(
-            &self.next,
-            &self.ready_waiters,
-            &self.transactions,
-            &self.notifications.waiters,
-            &self.signals.egress,
-            &self.frame_waiters,
-        )
-    }
-}
-
-impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     /// Operations can use prepared peers while another connection is opening.
     pub(crate) fn failure(&self) -> Option<crate::reply::Error<'d, ID>> {
         match self.signals.failure() {
@@ -93,7 +73,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
 
     pub(crate) fn fail(&self, error: crate::Error) {
         self.signals.record_fatal(error);
-        self.waiters().wake_all();
+        self.wake_all();
     }
 
     pub(crate) fn wake_ready(&self) {
@@ -104,47 +84,16 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     pub(crate) fn try_close(
         &self,
         conn: conn::Id<'d, route::KeyTag<ID>>,
-        mut cause: replies::Failure,
+        cause: &mut crate::Error,
         mode: Disposition,
-    ) -> Option<replies::Failure> {
+    ) -> Option<driver::schedule::ready::Target<'d>> {
         self.entry(conn.index().into_usize())?
-            .close(conn, &mut cause, mode)?;
-        Some(cause)
+            .close(conn, cause, mode)
     }
 
-    pub(crate) fn wake_close(
-        &self,
-        conn: conn::Id<'d, route::KeyTag<ID>>,
-        mut cause: replies::Failure,
-        mode: Disposition,
-    ) -> replies::Failure {
-        let Some(entry) = self.entry(conn.index().into_usize()) else {
-            return cause;
-        };
-        let slot = entry.slot();
-        if entry.close(conn, &mut cause, mode).is_some() {
-            slot.wake();
+    pub(crate) fn reconnect(&self, conn: conn::Id<'d, route::KeyTag<ID>>, mut cause: crate::Error) {
+        if let Some(wake) = self.try_close(conn, &mut cause, Disposition::Reconnect) {
+            wake.wake();
         }
-        cause
-    }
-
-    fn apply_close(&self, state: slot::Closed<'d, ID>) {
-        match state {
-            slot::Closed::Reserved(tx) | slot::Closed::Held(tx) | slot::Closed::Finalizing(tx) => {
-                self.wake_tx(tx);
-            }
-            slot::Closed::Handshaking | slot::Closed::Shared | slot::Closed::Draining => {
-                self.wake_ready();
-            }
-            slot::Closed::Closing => {}
-        }
-    }
-
-    fn wake_tx(&self, target: access::Transaction<'d, ID>) {
-        if let Err(cause) = self.transactions.wake(target) {
-            self.signals
-                .record_fatal(crate::Error::TransactionSlot(cause));
-        }
-        self.wake_ready();
     }
 }

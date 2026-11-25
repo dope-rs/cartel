@@ -3,81 +3,75 @@ use cartel_redis::{
     protocol, protocol::parser::capacity, protocol::parser::storage::Storage, value,
 };
 use common::{
-    protocol::config, protocol::new_codec, protocol::parse_chunk, protocol::with_reply,
-    protocol::with_state,
+    protocol::config, protocol::new_codec, protocol::try_with_budget, protocol::with_reply,
 };
-use o3::buffer::storage::Shared;
-use std::cell::Cell;
+use dope::manifold::client::session::codec::{
+    Codec as _,
+    staging::{Buffered, Policy},
+};
+use o3::buffer::{hold, resident::staging};
 
 pub mod common;
 
 #[test]
 fn resumes_nested() {
     let bytes = b"*4\r\n+OK\r\n-ERR fixture\r\n$3\r\n\r\n\0\r\n:7\r\n";
-    let parts = ((1..bytes.len())
-        .map(|end| Shared::try_copy(&bytes[..end]))
-        .collect::<Result<Vec<_>, _>>())
-    .expect("fragment allocations");
-    let frame = (Shared::try_copy(bytes)).expect("test operation must succeed");
     let capacity = (capacity::Capacity::try_new(1, 8, 8)).expect("test operation must succeed");
     let store = (Storage::try_new(capacity)).expect("test operation must succeed");
     let limits = config(128, 8).expect("valid codec limits");
     let codec = new_codec(limits, &store);
-    let emitted = Cell::new(false);
-    with_state(&codec, |mut state| {
-        for part in &parts {
-            let (rest, step) = parse_chunk(&codec, &mut state, part, |_| emitted.set(true))
-                .expect("protocol fixture");
-            assert!(!step.has_consumed(), "a partial reply must not commit");
-            assert_eq!(rest.as_slice(), part.as_slice());
-            assert!(!emitted.get(), "a partial reply must not decode");
-        }
-        let (rest, step) = parse_chunk(&codec, &mut state, &frame, |decoded| {
-            emitted.set(true);
-            let frame = match decoded {
-                Ok(protocol::Decoded::Frame(frame, _)) => Some(frame),
-                _ => None,
+    let plan = Buffered::plan(codec.staging()).expect("staging plan");
+    let layout = staging::Layout::new(1, plan, 1, 0).expect("staging layout");
+    try_with_budget(layout.resident().get(), |budget| {
+        let pool = staging::Pool::try_new(&budget, layout).expect("staging pool");
+        let mut decoder = codec.decoder(staging::Buf::try_from(&pool).expect("staging buffer"));
+        for (index, byte) in bytes.iter().enumerate() {
+            decoder.append(std::slice::from_ref(byte)).expect("append");
+            if index + 1 != bytes.len() {
+                assert!(matches!(
+                    decoder.read(&budget, hold::Policy::share()),
+                    Ok(protocol::Decoded::More)
+                ));
+                assert_eq!(decoder.source().as_slice(), &bytes[..=index]);
             }
-            .expect("complete reply must decode");
-            assert_eq!(frame.value_count().get(), 5);
-            let mut partial = frame.reader();
-            assert!(matches!(
-                partial.next_event(),
-                Some(value::Event::Array { len: 4 })
-            ));
-            assert!(matches!(
-                partial.finish(),
-                Err(protocol::Error::Values { remaining: rest }) if rest.get() == 4
-            ));
-            let mut reader = frame.reader();
-            assert!(matches!(
-                reader.next_event(),
-                Some(value::Event::Array { len: 4 })
-            ));
-            assert!(matches!(reader.next_event(), Some(value::Event::Ok)));
-            assert!(matches!(
-                reader.next_event(),
-                Some(value::Event::Error(b"ERR fixture"))
-            ));
-            assert!(matches!(
-                reader.next_event(),
-                Some(value::Event::Bulk(value)) if value == b"\r\n\0"
-            ));
-            assert!(matches!(
-                reader.next_event(),
-                Some(value::Event::Integer(7))
-            ));
-            assert!(reader.finish().is_ok(), "all reply values consumed");
-        })
-        .expect("protocol fixture");
-        assert!(emitted.get(), "complete reply must decode");
-        assert!(step.has_consumed(), "complete reply must commit its input");
-        assert!(
-            rest.is_empty(),
-            "complete reply must consume its exact extent"
-        );
+        }
+        let Ok(protocol::Decoded::Frame(frame, _lane)) =
+            decoder.read(&budget, hold::Policy::share())
+        else {
+            panic!("complete reply")
+        };
+        assert_eq!(frame.value_count().get(), 5);
+        let mut partial = frame.reader();
+        assert!(matches!(
+            partial.next_event(),
+            Some(value::Event::Array { len: 4 })
+        ));
+        assert!(matches!(
+            partial.finish(),
+            Err(protocol::Error::Values { remaining: rest }) if rest.get() == 4
+        ));
+        let mut reader = frame.reader();
+        assert!(matches!(
+            reader.next_event(),
+            Some(value::Event::Array { len: 4 })
+        ));
+        assert!(matches!(reader.next_event(), Some(value::Event::Ok)));
+        assert!(matches!(
+            reader.next_event(),
+            Some(value::Event::Error(b"ERR fixture"))
+        ));
+        assert!(matches!(
+            reader.next_event(),
+            Some(value::Event::Bulk(value)) if value == b"\r\n\0"
+        ));
+        assert!(matches!(
+            reader.next_event(),
+            Some(value::Event::Integer(7))
+        ));
+        assert!(reader.finish().is_ok(), "all reply values consumed");
+        assert!(decoder.source().is_empty());
     })
-    .expect("protocol fixture");
+    .expect("budget");
 }
 
 #[test]

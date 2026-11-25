@@ -19,6 +19,6 @@ fn assignments(
         }
         let column = format!("{} = ", assign.column.quoted());
         sql.push(quote::quote! { #column });
-        state.render_into(assign.value, sql);
+        sql.extend(assign.value.tokens(state));
     }
 }

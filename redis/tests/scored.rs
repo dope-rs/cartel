@@ -12,7 +12,7 @@ use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
 use value::source::{self, ScoredText as _};
 
-type Failure<'b, 'c, 'd> = reply::Failure<cartel_redis::Error<'d>, value::Bytes<'b, 'c, 'd>>;
+type Failure<'b, 'd> = reply::Failure<cartel_redis::Error<'d>, value::Bytes<'b, 'd>>;
 
 pub mod common;
 
@@ -39,7 +39,7 @@ fn exercise(case: Scored) {
                         Ok(Ok(()))
                     ));
                     let result = runtime
-                        .block_on(redis.sorted_sets().rev_range(b"board", 0, -1))
+                        .block_on(redis.zrevrange(b"board", 0, -1))
                         .expect("drive scored reply");
                     check(case, result);
                 });
@@ -88,7 +88,7 @@ fn check_text<S: source::Scored, E: source::Error>(result: Result<S, E>) {
     assert_eq!(member.as_ptr(), before);
 }
 
-fn check_odd(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_odd(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
     assert!(matches!(
         result,
         Err(value::reply::Failure::Decode(
@@ -100,7 +100,7 @@ fn check_odd(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
     ));
 }
 
-fn check_member(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_member(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
     let error = result.err().expect("status member was accepted");
     assert!(
         matches!(&error,
@@ -113,7 +113,7 @@ fn check_member(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>
     );
 }
 
-fn check_score(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_score(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
     let error = result.err().expect("invalid score was accepted");
     assert_eq!(source::Error::kind(&error), reply::Kind::Number);
     assert!(
@@ -134,7 +134,7 @@ fn check_score(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>)
     );
 }
 
-fn check_score_encoding(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_score_encoding(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
     assert!(matches!(
         result,
         Err(reply::Failure::Number(reply::Number::Float {
@@ -176,7 +176,7 @@ fn invalid_text_keeps_owner() {
 
 fn check<'s, 'b, 'c, 'd>(
     case: Scored,
-    result: Result<ScoredBulks<'s, 'b, 'c, 'd>, Failure<'b, 'c, 'd>>,
+    result: Result<ScoredBulks<'s, 'b, 'c, 'd>, Failure<'b, 'd>>,
 ) {
     match case {
         Scored::Valid => check_valid(result),

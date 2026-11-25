@@ -2,7 +2,7 @@ use dope_test::harness::{GUARD, peer};
 
 use crate::common::{
     postgres::{
-        Error, Frame,
+        Error, Frame, SELECT_ONE_IDLE,
         group::COMMAND_ERROR,
         read_empty,
         startup::{self, Stream as _},
@@ -11,7 +11,7 @@ use crate::common::{
 };
 
 pub const DETACHED_RESPONSES: [&[u8]; 2] = [
-    b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I",
+    &SELECT_ONE_IDLE,
     b"D\0\0\0\x0b\0\x01\0\0\0\x011E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0Z\0\0\0\x05I",
 ];
 
@@ -104,13 +104,7 @@ pub fn unfinished(listener: &mut peer::TcpAcceptor<'_>, rejected: bool) -> Resul
     socket.try_start(None)?;
     socket.read_wait(Some(GUARD))?;
     read_empty(&socket, b'S')?;
-    socket.write_all(
-        &[
-            Frame::new(b'C', b"SELECT 1\0").encode(),
-            Frame::new(b'Z', b"I").encode(),
-        ]
-        .concat(),
-    )?;
+    socket.write_all(&SELECT_ONE_IDLE)?;
     socket.read_closed()
 }
 
@@ -157,13 +151,7 @@ pub fn ended(
     socket.read_wait(Some(GUARD))?;
     for _ in 0..2 {
         read_empty(&socket, b'S')?;
-        socket.write_all(
-            &[
-                Frame::new(b'C', b"SELECT 1\0").encode(),
-                Frame::new(b'Z', b"I").encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(&SELECT_ONE_IDLE)?;
     }
     socket.read_closed()
 }

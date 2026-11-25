@@ -1,27 +1,26 @@
+use crate::runtime::slot;
 pub(crate) use crate::sys::Step;
 use crate::{
     api::{self, stmt},
     catalogs, config, sys,
 };
 use api::{exec, work};
-pub(crate) use controls::Controls;
+use dope_core::driver::schedule::clock;
+use dope_runtime::executor::{boot, root};
 use guard::open;
-pub(crate) use progress::Progress;
-use std::{marker, mem, ptr, result};
+use std::{marker, mem, ptr, result, task};
 use stmt::access::{Access, Authority};
 use work::guard;
 
 pub(crate) mod access;
 mod binder;
 mod bound;
-mod control;
-mod controls;
-mod progress;
+pub(crate) mod control;
 mod storage;
 pub(crate) use binder::Binder;
 pub(crate) use bound::Bound;
-pub(crate) use control::Control;
-pub(crate) use storage::Storage;
+pub(crate) use control::{Controls, Slot};
+pub(crate) use storage::{Retirement, Storage};
 pub(crate) mod target;
 
 pub(crate) enum Inventory {
@@ -30,7 +29,7 @@ pub(crate) enum Inventory {
 }
 
 pub(crate) struct Engine<'connection, I: catalogs::Catalog> {
-    slots: &'connection mut [Slot<'connection>],
+    statements: Retirement<'connection>,
     connection: &'connection crate::sys::Connection,
     marker: marker::PhantomData<I>,
 }
@@ -40,14 +39,14 @@ impl<'connection, I: catalogs::Catalog> Engine<'connection, I> {
         self.connection.transaction()
     }
 
-    pub(crate) fn controls(&mut self) -> Controls<'_, 'connection> {
-        Controls::new(self)
+    pub(crate) fn controls(&mut self) -> &mut Controls<'connection> {
+        // SAFETY: Engine retains the complete catalog; its first slots are
+        // exactly the fixed control programs in control::SQL order.
+        unsafe { &mut *self.statements.entries().cast::<Controls<'connection>>() }
     }
 
-    pub(crate) fn retire(mut self) -> Retirement<'connection> {
-        Retirement {
-            slots: mem::take(&mut self.slots),
-        }
+    pub(crate) fn retire(self) -> Retirement<'connection> {
+        self.statements
     }
 
     fn lease<Q: catalogs::TypedQuery>(
@@ -61,190 +60,223 @@ impl<'connection, I: catalogs::Catalog> Engine<'connection, I> {
         let index = config::CONTROL_STATEMENT_ITEMS + slot;
         // SAFETY: admission binds this key to I, and this completed owner retains
         // every initialized control and catalog slot until consuming retirement.
-        unsafe {
-            self.slots
-                .get_unchecked_mut(index)
-                .as_mut_slice()
-                .get_unchecked_mut(0)
-        }
+        unsafe { &mut *self.statements.entries().add(index) }
     }
 }
 
 pub(crate) struct Prepare<'connection, I: catalogs::Catalog> {
-    slots: &'connection mut [Slot<'connection>],
-    live: usize,
+    statements: Retirement<'connection>,
     connection: &'connection crate::sys::Connection,
     capacity: config::Capacity,
     used: usize,
     marker: marker::PhantomData<I>,
 }
 
-impl<'connection, I: catalogs::Catalog> Prepare<'connection, I> {
+pub(crate) enum Catalog<'connection, I: catalogs::Catalog, T> {
+    Prepare(Prepare<'connection, I>),
+    Commit(Engine<'connection, I>, T),
+    Failing(Retirement<'connection>, crate::Error),
+}
+
+impl<'connection, I: catalogs::Catalog, T: Copy + Into<crate::open::schema::Transaction>>
+    Catalog<'connection, I, T>
+{
     /// # Safety
     /// The sole opening admission retains this database and its fresh, empty
     /// catalog storage together until every prepared statement is released.
     pub(crate) unsafe fn new(
         db: &'connection crate::sys::Connection,
         storage: &'connection mut Storage<I>,
+        work: &'connection work::Work,
         bytes: config::Capacity,
     ) -> Self {
-        Self {
-            slots: storage.slots(),
-            live: 0,
+        Self::Prepare(Prepare {
+            statements: Retirement::new(storage, work),
             connection: db,
             capacity: bytes,
             used: 0,
             marker: marker::PhantomData,
+        })
+    }
+
+    pub(crate) fn failed(self, error: crate::Error) -> Self {
+        match self {
+            Self::Prepare(prepare) => Self::Failing(prepare.statements, error),
+            Self::Commit(engine, _) => Self::Failing(engine.retire(), error),
+            prior @ Self::Failing(..) => prior,
         }
     }
 
-    pub(crate) fn advance(
-        mut self,
-        guard: &guard::Guard<'connection, open::Open>,
-    ) -> result::Result<Progress<Self, Engine<'connection, I>>, (Self, crate::Error)> {
-        match self.insert(guard) {
-            Ok(true) => {
-                let slots = mem::take(&mut self.slots);
-                self.live = 0;
-                Ok(Progress::Ready(Engine {
-                    slots,
-                    connection: self.connection,
-                    marker: marker::PhantomData,
-                }))
+    pub(crate) fn poll<'d: 'connection, S: crate::open::schema::Setup<Transaction = T>>(
+        self,
+        owner: &mut slot::Owner<'connection, 'd, I>,
+        budget: root::Budget<'_, 'd>,
+        now: clock::Moment<'d>,
+    ) -> boot::Poll<Self, Result<Engine<'connection, I>, crate::Error>> {
+        let (mut statements, error) = 'failed: {
+            let (mut engine, transaction) = 'complete: {
+                match self {
+                    Self::Prepare(mut prepare) => loop {
+                        match prepare.insert(&owner.guard) {
+                            Ok(true) => {
+                                let engine = Engine {
+                                    statements: prepare.statements,
+                                    connection: prepare.connection,
+                                    marker: marker::PhantomData,
+                                };
+                                let Some(transaction) = S::TRANSACTION else {
+                                    return boot::Poll::Ready(Ok(engine));
+                                };
+                                if budget.try_continue().is_none() {
+                                    return boot::Poll::Pending(Self::Commit(engine, transaction));
+                                }
+                                break 'complete (engine, transaction);
+                            }
+                            Ok(false) => {}
+                            Err(sys::Failure::Native(fault)) if fault.is_busy() => {
+                                match slot::defer(
+                                    fault,
+                                    owner.retry(),
+                                    now,
+                                    budget.target().into(),
+                                ) {
+                                    task::Poll::Ready(Ok(())) => {}
+                                    task::Poll::Pending => {
+                                        return boot::Poll::Pending(Self::Prepare(prepare));
+                                    }
+                                    task::Poll::Ready(Err(error)) => {
+                                        break 'failed (prepare.statements, error);
+                                    }
+                                }
+                            }
+                            Err(failure) => break 'failed (prepare.statements, failure.finish()),
+                        }
+                        if budget.try_continue().is_none() {
+                            return boot::Poll::Pending(Self::Prepare(prepare));
+                        }
+                    },
+                    Self::Commit(engine, transaction) => (engine, transaction),
+                    Self::Failing(statements, error) => break 'failed (statements, error),
+                }
+            };
+            loop {
+                let fault = match owner.commit(&mut engine, transaction.into()) {
+                    Ok(()) => return boot::Poll::Ready(Ok(engine)),
+                    Err(sys::Failure::Native(fault)) if fault.is_busy() => fault,
+                    Err(failure) => break 'failed (engine.retire(), failure.finish()),
+                };
+                match slot::defer(fault, owner.retry(), now, budget.target().into()) {
+                    task::Poll::Ready(Ok(())) if budget.try_continue().is_some() => {}
+                    task::Poll::Ready(Err(error)) => break 'failed (engine.retire(), error),
+                    task::Poll::Pending | task::Poll::Ready(Ok(())) => {
+                        return boot::Poll::Pending(Self::Commit(engine, transaction));
+                    }
+                }
             }
-            Ok(false) => Ok(Progress::Pending(self)),
-            Err(error) => Err((self, error)),
+        };
+        while let Inventory::Populated = statements.retire_one() {
+            if budget.try_continue().is_none() {
+                return boot::Poll::Pending(Self::Failing(statements, error));
+            }
         }
+        // The empty prefix has already finished its native finalization.
+        mem::forget(statements);
+        boot::Poll::Ready(Err(error))
     }
+}
 
+impl<'connection, I: catalogs::Catalog> Prepare<'connection, I> {
     fn insert(
         &mut self,
         guard: &guard::Guard<'connection, open::Open>,
-    ) -> result::Result<bool, crate::Error> {
-        let index = self.live;
-        let call = guard.call(self.connection);
-        let prepare = |sql, params, columns| {
-            call.check(
-                Prepared::new::<{ libsqlite3_sys::SQLITE_PREPARE_PERSISTENT }>(
-                    call.inner(),
-                    guard.work(),
-                    sql,
-                    params,
-                    columns,
-                ),
-            )
-        };
+    ) -> result::Result<bool, sys::Failure> {
+        let index = self.statements.len();
         // Native authorization runs during preparation; transaction authority
         // belongs only to these fixed controls, never to catalog SQL.
-        let stmt = if let Some(control) = Control::ALL.get(index) {
-            guard
-                .work()
-                .control()
-                .run(|| prepare(control.sql(), 0, 0))?
+        let stmt = if let Some(sql) = control::SQL.get(index) {
+            let _grant = guard.work().meter.grant();
+            self.persistent(guard, sql, 0, 0)?
         } else {
             // SAFETY: the branded storage has exactly the controls and I's entries;
             // this preparation still owns its next vacant position.
-            let meta = unsafe { I::STATEMENTS.get_unchecked(index - Control::ALL.len()) };
-            prepare(meta.sql(), meta.parameters(), meta.columns())?
+            let meta = unsafe { I::STATEMENTS.get_unchecked(index - control::SQL.len()) };
+            self.persistent(guard, meta.sql, meta.parameters, meta.columns)?
         };
-        let bytes = stmt.bytes();
+        let bytes = stmt.prepared.bytes();
         let required = self.used + bytes;
         let limit = self.capacity.get();
         if required > limit {
             return Err(crate::Error::StatementBytes {
                 required,
                 available: limit,
-            });
+            }
+            .into());
         }
         // SAFETY: pending preparation retains its bounded initialized prefix and
         // the next empty slot; completion consumes it before another insertion.
-        let slot = unsafe { self.slots.get_unchecked_mut(index) };
-        *slot = Some(stmt);
+        unsafe { self.statements.insert(index, stmt) };
         self.used = required;
-        self.live = index + 1;
-        Ok(self.live == self.slots.len())
+        Ok(index + 1 == control::SQL.len() + I::STATEMENTS.len())
     }
 
-    pub(crate) fn retire(&mut self) -> Retirement<'connection> {
-        let slots = mem::take(&mut self.slots);
-        let live = mem::take(&mut self.live);
-        // SAFETY: this owner alone initialized that prefix before transferring it.
-        Retirement {
-            slots: unsafe { slots.get_unchecked_mut(..live) },
-        }
-    }
-}
-
-/// Consumed catalog ownership; no statement can be queried after this transition.
-pub(crate) struct Retirement<'connection> {
-    slots: &'connection mut [Slot<'connection>],
-}
-
-pub(super) type Slot<'connection> = Option<Prepared<'connection>>;
-
-impl<I: catalogs::Catalog> Drop for Engine<'_, I> {
-    fn drop(&mut self) {
-        Retirement {
-            slots: mem::take(&mut self.slots),
-        }
-        .retire_all();
-    }
-}
-
-impl<I: catalogs::Catalog> Drop for Prepare<'_, I> {
-    fn drop(&mut self) {
-        drop(self.retire());
-    }
-}
-
-impl Retirement<'_> {
-    pub(crate) fn retire_one(&mut self) -> Inventory {
-        if let Some((slot, rest)) = mem::take(&mut self.slots).split_last_mut() {
-            self.slots = rest;
-            *slot = None;
-        }
-        self.inventory()
-    }
-
-    pub(crate) fn retire_all(&mut self) {
-        for slot in mem::take(&mut self.slots).iter_mut().rev() {
-            *slot = None;
-        }
-    }
-
-    pub(crate) const fn inventory(&self) -> Inventory {
-        if self.slots.is_empty() {
-            Inventory::Empty
-        } else {
-            Inventory::Populated
-        }
-    }
-}
-
-impl Drop for Retirement<'_> {
-    fn drop(&mut self) {
-        self.retire_all();
+    fn persistent(
+        &self,
+        guard: &guard::Guard<'connection, open::Open>,
+        sql: &str,
+        params: usize,
+        columns: usize,
+    ) -> result::Result<Temporary<'connection>, sys::Failure> {
+        let prepared = Prepared::new::<{ libsqlite3_sys::SQLITE_PREPARE_PERSISTENT }>(
+            self.connection,
+            guard.work(),
+            sql,
+            params,
+            columns,
+        );
+        let work = guard.charge();
+        work.output(prepared.map_err(|error| error.charged(work))?)
     }
 }
 
 pub(crate) fn bytes(items: usize) -> Option<usize> {
-    let bytes = items.checked_mul(mem::size_of::<Slot<'_>>())?;
-    let rounded = bytes.checked_add(storage::ALIGNMENT - 1)?;
-    Some((rounded / storage::ALIGNMENT) * storage::ALIGNMENT)
+    let slots = items.checked_mul(mem::size_of::<Prepared<'_>>())?;
+    slots
+        .checked_add(mem::size_of::<usize>())?
+        .checked_next_multiple_of(crate::runtime::raw::Span::ALIGNMENT)
 }
 
 const _: () = {
     let word = mem::size_of::<usize>();
     assert!(mem::size_of::<Engine<'static, catalogs::Empty>>() == 3 * word);
-    assert!(mem::size_of::<Prepare<'static, catalogs::Empty>>() == 6 * word);
+    assert!(mem::size_of::<Prepare<'static, catalogs::Empty>>() == 5 * word);
     assert!(mem::size_of::<Retirement<'static>>() == 2 * word);
-    assert!(mem::size_of::<Slot<'static>>() == 3 * word);
-    assert!(mem::size_of::<Prepared<'static>>() == 3 * word);
+    assert!(mem::align_of::<Prepared<'static>>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<Prepared<'static>>() == word + 2 * mem::size_of::<u32>());
 };
+
+pub(crate) struct Temporary<'connection> {
+    pub(crate) prepared: Prepared<'connection>,
+    work: &'connection work::Work,
+}
+
+impl Temporary<'_> {
+    pub(crate) fn finish(self) -> result::Result<(), crate::Error> {
+        let owned = mem::ManuallyDrop::new(self);
+        match sys::finalize(owned.prepared.statement) {
+            Some(fault) => Err(fault.into_error()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        retire(self.prepared.statement, self.work);
+    }
+}
 
 pub(crate) struct Prepared<'connection> {
     statement: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
-    work: &'connection work::Work,
     parameters: u32,
     columns: u32,
     connection: marker::PhantomData<&'connection crate::sys::Connection>,
@@ -260,46 +292,37 @@ impl<'connection> Prepared<'connection> {
         unsafe { sys::statement_tx(self.statement) }
     }
 
-    pub(in crate::engine::api) const fn work(&self) -> &'connection work::Work {
-        self.work
-    }
-
     pub(crate) fn new<const FLAGS: u32>(
         db: &'connection crate::sys::Connection,
         work: &'connection work::Work,
         sql: &str,
         params: usize,
         columns: usize,
-    ) -> result::Result<Self, crate::Error> {
+    ) -> result::Result<Temporary<'connection>, sys::Failure> {
         let sql = crate::sys::Sql::new(sql)?;
-        sql.prepare(db, FLAGS, Err, |stmt, tail| {
-            let mut prepared = Self {
+        let (stmt, tail) = sql.prepare(db, FLAGS)?;
+        let mut pending = Temporary {
+            prepared: Self {
                 statement: stmt,
-                work,
                 parameters: 0,
                 columns: 0,
                 connection: marker::PhantomData,
-            };
-            tail.check()?;
-            // SAFETY: this prepared owner retains the live statement and database.
-            prepared.parameters = unsafe { sys::statement_parameters(stmt, params) }?;
-            prepared.columns = unsafe { sys::statement_columns(stmt) };
-            if columns != usize::MAX && prepared.columns as usize != columns {
-                return Err(crate::Error::ColumnCount {
-                    expected: columns,
-                    actual: prepared.columns as usize,
-                });
+            },
+            work,
+        };
+        tail.check()?;
+        let prepared = &mut pending.prepared;
+        // SAFETY: this prepared owner retains the live statement and database.
+        prepared.parameters = unsafe { sys::statement_parameters(stmt, params) }?;
+        prepared.columns = unsafe { sys::statement_columns(stmt) };
+        if columns != usize::MAX && prepared.columns as usize != columns {
+            return Err(crate::Error::ColumnCount {
+                expected: columns,
+                actual: prepared.columns as usize,
             }
-            Ok(prepared)
-        })
-    }
-
-    pub(crate) fn finish(self) -> result::Result<(), crate::Error> {
-        let stmt = mem::ManuallyDrop::new(self);
-        match sys::finalize(stmt.statement) {
-            Some(fault) => Err(fault.into_error()),
-            None => Ok(()),
+            .into());
         }
+        Ok(pending)
     }
 
     /// Samples only fresh persistent preparations, before binding or stepping.
@@ -328,21 +351,22 @@ impl<'connection> Prepared<'connection> {
         unsafe { sys::statement_columns(self.statement) as usize }
     }
 
+    #[inline(always)]
     pub(crate) fn step<A: Access>(
         &mut self,
         access: &A,
         txn: exec::Tx<'_>,
-    ) -> result::Result<Step, crate::Error> {
+        work: &work::Work,
+    ) -> Result<Step, sys::Fault> {
         let code = unsafe { libsqlite3_sys::sqlite3_step(self.statement.as_ptr()) };
-        match code {
-            libsqlite3_sys::SQLITE_ROW => Ok(Step::Row),
-            libsqlite3_sys::SQLITE_DONE => Ok(Step::Done),
-            code => {
+        match sys::step_result(code) {
+            Ok(step) => Ok(step),
+            Err(code) => {
                 // SAFETY: this owner retains the failed statement and connection.
                 // The admitted native build repeats this step failure on reset;
                 // its built-in cleanup cannot replace it with a new error.
                 unsafe { libsqlite3_sys::sqlite3_reset(self.statement.as_ptr()) };
-                Err(txn.error(self, access, sys::Action::Step, code))
+                Err(txn.failure(self, work, access, sys::Action::Step, code))
             }
         }
     }
@@ -351,15 +375,20 @@ impl<'connection> Prepared<'connection> {
         &mut self,
         access: &A,
         txn: exec::Tx<'_>,
-    ) -> result::Result<(), crate::Error> {
+        work: &work::Work,
+    ) -> Result<(), sys::Fault> {
         let code = unsafe { libsqlite3_sys::sqlite3_reset(self.statement.as_ptr()) };
-        if matches!(A::AUTHORIZATION, Authority::Plain) {
-            self.clear();
-        }
+        self.clear_for(access);
         if code == libsqlite3_sys::SQLITE_OK {
             Ok(())
         } else {
-            Err(txn.error(self, access, sys::Action::Reset, code))
+            Err(txn.failure(self, work, access, sys::Action::Reset, sys::Code::new(code)))
+        }
+    }
+
+    pub(in crate::engine::api) fn clear_for<A: Access>(&mut self, _: &A) {
+        if matches!(A::AUTHORIZATION, Authority::Plain) {
+            self.clear();
         }
     }
 
@@ -370,10 +399,8 @@ impl<'connection> Prepared<'connection> {
     }
 }
 
-impl Drop for Prepared<'_> {
-    fn drop(&mut self) {
-        if let Some(fault) = sys::finalize(self.statement) {
-            self.work.finalized(fault);
-        }
+fn retire(statement: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, work: &work::Work) {
+    if let Some(fault) = sys::finalize(statement) {
+        work.finalized(fault);
     }
 }

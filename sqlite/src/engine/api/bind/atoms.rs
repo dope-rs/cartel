@@ -9,21 +9,10 @@ pub(super) trait Value {
     ) -> result::Result<(), crate::Error>;
 }
 
-trait Integer: Copy {
-    fn widen(self) -> i64;
-}
+trait Integer: Copy + Into<i64> {}
 
-impl Integer for i32 {
-    fn widen(self) -> i64 {
-        i64::from(self)
-    }
-}
-
-impl Integer for i64 {
-    fn widen(self) -> i64 {
-        self
-    }
-}
+impl Integer for i32 {}
+impl Integer for i64 {}
 
 impl<T: Value> Value for Option<T> {
     fn bind<'value>(
@@ -44,7 +33,7 @@ impl<T: Integer> Value for T {
         binder: &mut stmt::Binder<'_, 'value>,
         index: i32,
     ) -> result::Result<(), crate::Error> {
-        binder.bind_integer(index, (*self).widen())
+        binder.bind_integer(index, (*self).into())
     }
 }
 

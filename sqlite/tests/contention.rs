@@ -1,8 +1,7 @@
-use crate::common::{assert_reclaimed, assert_retirement, plan};
+use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, Work};
 use common::engine::contend::*;
-use dope_core::driver::life::recovery::Policy;
 use dope_core::driver::settings::demands::slots::Slots;
 use dope_fiber::abi;
 use dope_test::fibers;
@@ -24,7 +23,7 @@ fn contention() -> Result<(), plan::Error> {
 }
 
 fn timer_matches_delay(runtime: Runtime) -> Result<(), plan::Error> {
-    let (mut limits, memory) = try_settings()?;
+    let (mut limits, memory) = (LIMITS, MEMORY);
     let mut budget = limits.work.call;
     budget.busy.interval = Duration::ZERO;
     limits.work = Work::uniform(budget);
@@ -34,7 +33,7 @@ fn timer_matches_delay(runtime: Runtime) -> Result<(), plan::Error> {
     let ready = plan::Plan::<ContentionDatabase>::try_with(db, limits, memory, Slots::ZERO)?;
     assert!(ready.layout().schedule().timers() == Slots::ZERO);
 
-    let (mut limits, memory) = try_settings()?;
+    let (mut limits, memory) = (LIMITS, MEMORY);
     limits.work.open.busy.interval = Duration::ZERO;
     let db = OpenOptions::new()
         .open_memory(runtime)
@@ -56,18 +55,16 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?
         .commands(COMMANDS)
         .map_err(plan::Error::Client)?;
-    let (limits, memory) = try_settings()?;
+    let (limits, memory) = (LIMITS, MEMORY);
     let result =
         plan::Plan::<ContentionDatabase>::try_with(db, limits, memory, Slots::fixed::<2>())?
             .try_run(
-                |driver, mut db| {
-                    let mut blocker = Blocker::try_new(&db, &path).map_err(plan::Error::Client)?;
+                |driver, mut db| runtime::raw::with_allocator(&mut db, |db| {
+                    let mut blocker = Blocker::try_new(db, &path).map_err(plan::Error::Client)?;
                     blocker.commit().map_err(plan::Error::Call)?;
                     blocker.read().map_err(plan::Error::Call)?;
                     let mut rows = 0;
-                    let query = db.query().stream::<i64, _, _>(
-                        ContentionDatabase::INSERT_RETURNING,
-                        (2_i64, ()),
+                    let query = ContentionDatabase::INSERT_RETURNING.stream::<i64>(db, (2_i64, ()),
                         |_| {
                             rows += 1;
                             std::ops::ControlFlow::Continue(())
@@ -78,15 +75,13 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     assert!(matches!(result, Ok(Err(Error::Busy { action: Action::Step, code })) if code.primary() == 5));
                     blocker.commit().map_err(plan::Error::Call)?;
                     fibers::TEST
-                        .try_run(driver, db.query().run_no_rows(ContentionDatabase::INSERT_ITEM, (2_i64, ())))
+                        .try_run(driver, ContentionDatabase::INSERT_ITEM.execute(db, (2_i64, ())))
                         .map_err(plan::Error::Run)?
                         .map_err(plan::Error::Call)?;
 
                     let mut locked = None;
                     let probe = LockOnDrop { peer: &mut blocker, result: &mut locked };
-                    let write = db.query().stream::<i64, _, _>(
-                        ContentionDatabase::INSERT_RETURNING,
-                        (5_i64, ()),
+                    let write = ContentionDatabase::INSERT_RETURNING.stream::<i64>(db, (5_i64, ()),
                         move |id| {
                             assert_eq!(id, 5);
                             assert!(probe.pending());
@@ -103,8 +98,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                         .map_err(plan::Error::Call)?;
                     let result = fibers::TEST.try_run(
                         driver,
-                        tx.query()
-                            .run_no_rows(ContentionDatabase::INSERT_ITEM, (4_i64, ())),
+                        ContentionDatabase::INSERT_ITEM.execute(&mut tx, (4_i64, ())),
                     );
                     assert!(matches!(
                         result,
@@ -113,8 +107,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     ));
                     let result = fibers::TEST.try_run(
                         driver,
-                        tx.query()
-                            .run_one::<i64, _, _>(ContentionDatabase::COUNT_ITEMS, ()),
+                        ContentionDatabase::COUNT_ITEMS.fetch_one::<i64>(&mut tx, ()),
                     );
                     assert!(matches!(
                         result,
@@ -130,16 +123,13 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     let count = fibers::TEST
                         .try_run(
                             driver,
-                            db.query()
-                                .run_one::<i64, _, _>(ContentionDatabase::COUNT_ITEMS, ()),
+                            ContentionDatabase::COUNT_ITEMS.fetch_one::<i64>(db, ()),
                         )
                         .map_err(plan::Error::Run)?
                         .map_err(plan::Error::Call)?;
                     assert_eq!(count, 4);
                     Ok(())
-                },
-                Policy::new(assert_reclaimed, assert_retirement),
-                |result| result.expect("SQLite scope"),
+                }),
             );
     result.expect("contending SQLite scope failed")
 }
@@ -156,27 +146,24 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?
         .commands(COMMANDS)
         .map_err(plan::Error::Client)?;
-    let (mut limits, memory) = try_settings()?;
+    let (mut limits, memory) = (LIMITS, MEMORY);
     let mut budget = limits.work.call;
     budget.busy.interval = Duration::ZERO;
     limits.work = Work::uniform(budget);
     let result =
         plan::Plan::<ContentionDatabase>::try_with(db, limits, memory, Slots::fixed::<1>())?
-            .try_run(
-                |driver, mut db| {
+            .try_run(|driver, mut db| {
+                runtime::raw::with_allocator(&mut db, |db| {
                     fibers::TEST
                         .try_run(
                             driver,
-                            db.query()
-                                .run_no_rows(ContentionDatabase::INSERT_ITEM, (0_i64, ())),
+                            ContentionDatabase::INSERT_ITEM.execute(db, (0_i64, ())),
                         )
                         .map_err(plan::Error::Run)?
                         .map_err(plan::Error::Call)?;
-                    let mut blocker = Blocker::try_new(&db, &path).map_err(plan::Error::Client)?;
-                    let mut task = abi::Task::new(
-                        db.query()
-                            .run_no_rows(ContentionDatabase::INSERT_ITEM, (99_i64, ())),
-                    );
+                    let mut blocker = Blocker::try_new(db, &path).map_err(plan::Error::Client)?;
+                    let mut task =
+                        abi::Task::new(ContentionDatabase::INSERT_ITEM.execute(db, (99_i64, ())));
                     assert!(
                         fibers::TEST
                             .try_run(driver, fibers::TEST.poll_once(Pin::new(&mut task)))
@@ -185,10 +172,8 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                     );
                     drop(task);
 
-                    let mut query = abi::Task::new(
-                        db.query()
-                            .run_no_rows(ContentionDatabase::INSERT_ITEM, (2_i64, ())),
-                    );
+                    let mut query =
+                        abi::Task::new(ContentionDatabase::INSERT_ITEM.execute(db, (2_i64, ())));
                     assert!(
                         fibers::TEST
                             .try_run(driver, fibers::TEST.poll_once(Pin::new(&mut query)))
@@ -204,16 +189,13 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                     let count = fibers::TEST
                         .try_run(
                             driver,
-                            db.query()
-                                .run_one::<i64, _, _>(ContentionDatabase::COUNT_ITEMS, ()),
+                            ContentionDatabase::COUNT_ITEMS.fetch_one::<i64>(db, ()),
                         )
                         .map_err(plan::Error::Run)?
                         .map_err(plan::Error::Call)?;
                     assert_eq!(count, 3);
                     Ok(())
-                },
-                Policy::new(assert_reclaimed, assert_retirement),
-                |result| result.expect("SQLite scope"),
-            );
+                })
+            });
     result.expect("contending SQLite scope failed")
 }

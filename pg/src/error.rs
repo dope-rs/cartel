@@ -5,15 +5,17 @@ use crate::{
 };
 use cartel_core::{
     deadline::Elapsed,
-    queue,
     reply::{self, layout, order, recv::attach, usage},
 };
 use dope::core::Errno;
-use dope::core::driver::route;
+use dope::core::driver::{result::SubmitCause, route};
 use dope::{
     core::driver::schedule::clock::timer,
-    manifold::client::{close, conn, deadline},
-    net::link::egress::{self, load, reserve::exact},
+    manifold::{
+        client::{close, conn, deadline},
+        network::connection::egress::reserve::exact,
+    },
+    net::link::egress::{self, load},
 };
 use o3::base::num::bounded;
 use o3::buffer::write::consume::scope;
@@ -21,7 +23,7 @@ use o3::depot::queue::indexed::shared;
 use o3::{
     alloc,
     buffer::{hold, storage, write::consume},
-    mem::rc,
+    mem::{credit::fair, rc},
 };
 use std::{mem::size_of, num};
 
@@ -52,7 +54,6 @@ pub enum Error {
     },
     Scram(scram::Error),
     ScramSlot(shared::Bounds),
-    TransactionSlot(shared::Bounds),
     Protocol(Reason),
     NotificationDropOverflow,
     DescriptionLtreeOidZero,
@@ -166,7 +167,7 @@ pub enum Error {
     },
     RequestQueue {
         queued: usize,
-        cause: queue::Rejection,
+        cause: fair::Cause<usize>,
     },
     Request(encode::Error),
     ReplyCapacity(usage::Capacity),
@@ -190,7 +191,66 @@ pub enum Error {
     },
 }
 
+pub(crate) fn resource_failure() -> close::Reason {
+    close::Reason::Local(close::LocalOrigin::ResourceFailure)
+}
+
+fn submit_cause(failure: &conn::Transmit) -> Option<SubmitCause> {
+    match failure {
+        conn::Transmit::Rejected(error) => Some(error.into_error().cause()),
+        conn::Transmit::Io(_) | conn::Transmit::Invalid(_) => None,
+    }
+}
+
+impl port::Disposition {
+    pub(crate) fn transmit(failure: &conn::Transmit) -> Self {
+        match submit_cause(failure) {
+            Some(SubmitCause::IdentityExhausted) => Self::Permanent,
+            Some(SubmitCause::Full) | None => Self::Reconnect,
+        }
+    }
+}
+
 impl Error {
+    pub(crate) fn close_reason(self) -> close::Reason {
+        match self {
+            Self::Connection(reason) => reason,
+            Self::Receive(_) => close::Reason::Transport,
+            Self::Transmit(failure) => match submit_cause(&failure) {
+                Some(SubmitCause::Full) => close::Reason::Capacity(close::Capacity::Transport),
+                Some(SubmitCause::IdentityExhausted) => {
+                    close::Reason::Capacity(close::Capacity::IdentityExhausted)
+                }
+                None => close::Reason::Transport,
+            },
+            Self::Closed => close::Reason::Local(close::LocalOrigin::ApiRequest),
+            Self::Timeout(kind) => close::Reason::Timeout(kind),
+            Self::Protocol(_)
+            | Self::Auth(_)
+            | Self::UnsupportedAuthMethod(_)
+            | Self::ServerFirst(_)
+            | Self::ServerFirstBase64(_)
+            | Self::ServerFinal(_)
+            | Self::ServerFinalBase64(_)
+            | Self::ScramIterations { .. }
+            | Self::Scram(_)
+            | Self::UnexpectedStartupMessage(_)
+            | Self::UnexpectedSaslMessage(_)
+            | Self::UnexpectedEagerPrepareMessage(_)
+            | Self::UnexpectedReadyMessage(_)
+            | Self::ReplyFront(_) => close::Reason::Protocol,
+            Self::CopyFinishWithoutStart
+            | Self::CopyFinishDuringPipeline { .. }
+            | Self::ReplyCapacity(_)
+            | Self::GroupDiagnosticRecords { .. }
+            | Self::GroupDiagnosticBytes(_) => {
+                close::Reason::Capacity(close::Capacity::IngressRetention)
+            }
+            Self::Skipped => close::Reason::Local(close::LocalOrigin::Superseded),
+            _ => resource_failure(),
+        }
+    }
+
     #[inline]
     pub(crate) fn try_copy(bytes: &[u8]) -> Result<Vec<u8>, Self> {
         let owned: Box<[u8]> =
@@ -201,6 +261,12 @@ impl Error {
     #[inline]
     pub(crate) fn try_string(value: &str) -> Result<String, Self> {
         alloc::StrExt::try_to_owned(value).map_err(|error| Self::Allocation(error.into()))
+    }
+}
+
+impl From<encode::Error> for Error {
+    fn from(error: encode::Error) -> Self {
+        Self::Request(error)
     }
 }
 

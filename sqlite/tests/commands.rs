@@ -1,8 +1,7 @@
-use crate::common::{assert_reclaimed, assert_retirement, plan};
+use crate::common::{assert_reclaimed, plan};
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, open};
 use common::catalog::*;
-use dope_core::driver::life::recovery::Policy;
 use dope_runtime::topology;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
@@ -39,12 +38,9 @@ fn plan_keeps_file_absent(runtime: Runtime) -> Result<(), plan::Error> {
     let target = open(runtime, &path)?
         .commands(SEED_COMMANDS)
         .map_err(plan::Error::Client)?;
-    let plan = plan::Plan::<Seed>::try_new(target, try_limits()?, try_memory()?)?;
+    let plan = plan::Plan::<Seed>::try_new(target, LIMITS, MEMORY)?;
     assert!(!path.exists());
-    plan.try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-        result.expect("SQLite scope")
-    })
-    .expect("SQLite installation succeeds");
+    plan.try_install().expect("SQLite installation succeeds");
     assert!(path.exists());
     Ok(())
 }
@@ -61,27 +57,23 @@ fn commands_before_queries(runtime: Runtime) -> Result<(), plan::Error> {
     let target = open(runtime, &path)?
         .commands(&commands)
         .map_err(plan::Error::Client)?;
-    plan::Plan::<Staged>::try_new(target, try_limits()?, try_memory()?)?
-        .try_run(
-            |driver, mut conn| {
-                let count = fibers::TEST
-                    .try_run(driver, conn.query().run_one::<i64, _, _>(Staged::COUNT, ()))
-                    .map_err(plan::Error::Run)?
-                    .map_err(plan::Error::Call)?;
-                let sum = fibers::TEST
-                    .try_run(driver, conn.query().run_one::<i64, _, _>(Staged::SUM, ()))
-                    .map_err(plan::Error::Run)?
-                    .map_err(plan::Error::Call)?;
-                let max = fibers::TEST
-                    .try_run(driver, conn.query().run_one::<i64, _, _>(Staged::MAX, ()))
-                    .map_err(plan::Error::Run)?
-                    .map_err(plan::Error::Call)?;
-                assert_eq!((count, sum, max), (2, 5, 3));
-                Ok(())
-            },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
-        )
+    plan::Plan::<Staged>::try_new(target, LIMITS, MEMORY)?
+        .try_run(|driver, mut conn| {
+            let count = fibers::TEST
+                .try_run(driver, Staged::COUNT.fetch_one::<i64>(&mut conn, ()))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            let sum = fibers::TEST
+                .try_run(driver, Staged::SUM.fetch_one::<i64>(&mut conn, ()))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            let max = fibers::TEST
+                .try_run(driver, Staged::MAX.fetch_one::<i64>(&mut conn, ()))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert_eq!((count, sum, max), (2, 5, 3));
+            Ok(())
+        })
         .expect("SQLite installation succeeds")?;
     Ok(())
 }
@@ -113,21 +105,15 @@ fn failed_command_releases(runtime: Runtime) -> Result<(), plan::Error> {
             .commands(commands)
             .map_err(plan::Error::Client)?;
         assert!(matches!(
-            plan::Plan::<Commands>::try_new(target, try_limits()?, try_memory()?)?
-                .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                    result.expect("SQLite scope")
-                },),
+            plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
+                .try_install(),
             Err(plan::Failure::Install(topology::InstallError::Install(
                 open::Error::Step(Error::Sqlite { action, code })
             ))) if action == expected && code.get() == native
         ));
         assert_eq!(
-            plan::Plan::try_new(open(runtime, &path)?, try_limits()?, try_memory()?)?
-                .try_count(
-                    Stable::COUNT,
-                    Policy::new(assert_reclaimed, assert_retirement),
-                    |result| result.expect("SQLite scope"),
-                )
+            plan::Plan::try_new(open(runtime, &path)?, LIMITS, MEMORY)?
+                .try_count(Stable::COUNT)
                 .expect("SQLite count scope")?,
             count
         );
@@ -149,10 +135,8 @@ fn sql_errors_keep_offsets(runtime: Runtime) -> Result<(), plan::Error> {
             .commands(commands)
             .map_err(plan::Error::Client)?;
         assert!(matches!(
-            plan::Plan::<Commands>::try_new(target, try_limits()?, try_memory()?)?
-                .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                    result.expect("SQLite scope")
-                },),
+            plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
+                .try_install(),
             Err(plan::Failure::Install(topology::InstallError::Install(
                 open::Error::Step(Error::StatementTail { offset })
             ))) if offset == expected
@@ -163,24 +147,23 @@ fn sql_errors_keep_offsets(runtime: Runtime) -> Result<(), plan::Error> {
             .open_memory(runtime)
             .map_err(plan::Error::Client)?;
         let mut reports = 0;
-        let report = Policy::new(
-            |event| {
+        let report = |event| {
                 assert_reclaimed(event);
                 reports += 1;
-            },
-            assert_retirement,
-        );
+            };
         let result = match expected {
-            Some(14) => {
-                plan::Plan::<Malformed<true, true>>::try_new(target, try_limits()?, try_memory()?)?
-                    .try_install(report, |result| result.expect("SQLite scope"))
-            }
-            Some(_) => {
-                plan::Plan::<Malformed<true>>::try_new(target, try_limits()?, try_memory()?)?
-                    .try_install(report, |result| result.expect("SQLite scope"))
-            }
-            None => plan::Plan::<Malformed<false>>::try_new(target, try_limits()?, try_memory()?)?
-                .try_install(report, |result| result.expect("SQLite scope")),
+            Some(14) => plan::Plan::<Malformed<true, true>>::try_new(target, LIMITS, MEMORY)?
+                .try_app(|_| (), report, |result| result.expect("SQLite scope")),
+            Some(_) => plan::Plan::<Malformed<true>>::try_new(target, LIMITS, MEMORY)?.try_app(
+                |_| (),
+                report,
+                |result| result.expect("SQLite scope"),
+            ),
+            None => plan::Plan::<Malformed<false>>::try_new(target, LIMITS, MEMORY)?.try_app(
+                |_| (),
+                report,
+                |result| result.expect("SQLite scope"),
+            ),
         };
         assert!(match (expected, result) {
             (
@@ -233,10 +216,7 @@ fn require_statement(runtime: Runtime) -> Result<(), plan::Error> {
         .commands(EMPTY_COMMANDS)
         .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Commands>::try_new(target, try_limits()?, try_memory()?)?
-            .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                result.expect("SQLite scope")
-            },),
+        plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
         Err(plan::Failure::Install(topology::InstallError::Install(
             open::Error::Step(Error::StatementMissing { bytes: 3 })
         )))
@@ -254,10 +234,7 @@ fn reject_parameters(runtime: Runtime) -> Result<(), plan::Error> {
         .commands(PARAMETER_COMMANDS)
         .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Commands>::try_new(target, try_limits()?, try_memory()?)?
-            .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                result.expect("SQLite scope")
-            },),
+        plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
         Err(plan::Failure::Install(topology::InstallError::Install(
             open::Error::Step(Error::ParameterCount {
                 expected: 0,
@@ -278,10 +255,7 @@ fn reject_result_columns(runtime: Runtime) -> Result<(), plan::Error> {
         .commands(ROW_COMMANDS)
         .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Commands>::try_new(target, try_limits()?, try_memory()?)?
-            .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-                result.expect("SQLite scope")
-            },),
+        plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
         Err(plan::Failure::Install(topology::InstallError::Install(
             open::Error::Step(Error::ColumnCount {
                 expected: 0,
@@ -303,10 +277,7 @@ fn preserve_authorization(runtime: Runtime) -> Result<(), plan::Error> {
             .commands(commands)
             .map_err(plan::Error::Client)?;
         assert!(matches!(
-            plan::Plan::<Commands>::try_new(target, try_limits()?, try_memory()?)?.try_install(
-                Policy::new(assert_reclaimed, assert_retirement),
-                |result| result.expect("SQLite scope"),
-            ),
+            plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
             Err(plan::Failure::Install(
                 topology::InstallError::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code }))
             )) if code.primary() == libsqlite3_sys::SQLITE_AUTH
@@ -321,22 +292,18 @@ fn catalog_preserves_authorization(runtime: Runtime) -> Result<(), plan::Error> 
             cartel_sqlite::OpenOptions::new()
                 .open_memory(runtime)
                 .map_err(plan::Error::Client)?,
-            try_limits()?,
-            try_memory()?,
+            LIMITS,
+            MEMORY,
         )?
-        .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-            result.expect("SQLite scope")
-        }),
+        .try_install(),
         plan::Plan::<Unauthorized<true>>::try_new(
             cartel_sqlite::OpenOptions::new()
                 .open_memory(runtime)
                 .map_err(plan::Error::Client)?,
-            try_limits()?,
-            try_memory()?,
+            LIMITS,
+            MEMORY,
         )?
-        .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-            result.expect("SQLite scope")
-        }),
+        .try_install(),
     ] {
         assert!(matches!(
             result,

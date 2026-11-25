@@ -1,78 +1,252 @@
-use crate::client::{self, conn};
-use cartel_core::deadline;
+use crate::{api, client::{self, conn}};
+use cartel_core::deadline::{self, Start as _};
 use dope::core::driver::schedule::clock::timer;
 use dope_fiber::{abi, context, wait};
-use std::{mem, pin, task};
+use o3::buffer::pool;
+use std::{borrow::Borrow, mem::ManuallyDrop, pin::Pin, ptr, task::Poll};
 
-const _: () = assert!(
-    mem::size_of::<Result<deadline::Guard<'static>, timer::Exhausted>>()
-        == mem::size_of::<Option<deadline::Guard<'static>>>()
-);
+#[repr(u8)]
+enum Phase {
+    Empty = 0,
+    Waiting = Active::Waiting as u8,
+    Failed = Active::Failed as u8,
+}
 
-#[pin_project::pin_project]
-pub(in crate::client) struct Acquire<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> {
-    redis: client::Redis<'app, 's, 'b, 'c, 'd, B, ID>,
-    #[pin]
-    deadline: Result<deadline::Guard<'d>, timer::Exhausted>,
+#[repr(u8)]
+enum Active {
+    Waiting = 1,
+    Failed = 2,
+}
+
+union Clock<'d> {
+    alarm: ManuallyDrop<timer::Alarm<'d>>,
+    failed: timer::Exhausted,
+}
+
+#[pin_project::pin_project(PinnedDrop)]
+pub(in crate::client) struct Acquire<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
+    redis: client::Redis<'app, 's, 'd, B, ID>,
+    phase: Phase,
+    clock: Clock<'d>,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> Acquire<'app, 's, 'b, 'c, 'd, B, ID> {
-    pub(in crate::client) fn new(redis: client::Redis<'app, 's, 'b, 'c, 'd, B, ID>) -> Self {
-        Self {
-            redis,
-            deadline: redis.port.deadline.guard(),
-            waiter: wait::Waiter::new(),
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Acquire<'app, 's, 'd, B, ID> {
+    pub(in crate::client) fn new(redis: client::Redis<'app, 's, 'd, B, ID>) -> Self {
+        match redis.port.deadline.reserve() {
+            Ok(alarm) => Self {
+                redis,
+                phase: Phase::Waiting,
+                clock: Clock { alarm: ManuallyDrop::new(alarm) },
+                waiter: wait::Waiter::new(),
+            },
+            Err(cause) => Self {
+                redis,
+                phase: Phase::Failed,
+                clock: Clock { failed: cause },
+                waiter: wait::Waiter::new(),
+            },
         }
     }
 }
 
-impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
-    for Acquire<'app, 's, 'b, 'c, 'd, B, ID>
-{
-    type Output = Result<conn::Connection<'app, 's, 'b, 'c, 'd, B, ID>, crate::Error<'d, ID>>;
+#[pin_project::pinned_drop]
+impl<B: ?Sized, const ID: u8> PinnedDrop for Acquire<'_, '_, '_, B, ID> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if let Phase::Waiting = this.phase {
+            // SAFETY: this phase owns the initialized Alarm; the waiter drops afterward.
+            unsafe { ManuallyDrop::drop(&mut this.clock.alarm) };
+        }
+    }
+}
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut ctx) = call.into_parts();
-        let mut this = this.project();
-        let mut guard = match this.deadline.as_mut().get_mut() {
-            Ok(guard) => pin::Pin::new(guard),
-            Err(error) => {
-                return task::Poll::Ready(Err(crate::Error::Deadline(*error)));
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
+    for Acquire<'app, 's, 'd, B, ID>
+{
+    type Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>;
+
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, mut cx) = call.into_parts();
+        let this = this.project();
+        let redis = *this.redis;
+        let waiter = this.waiter.as_ref();
+        // SAFETY: this call belongs to the unfinished task; Ready ends that authority.
+        let active = unsafe { ptr::read(ptr::from_ref(&*this.phase).cast::<Active>()) };
+        match active {
+            Active::Failed => {
+                let cause = unsafe { this.clock.failed };
+                *this.phase = Phase::Empty;
+                return Poll::Ready(Err(crate::Error::Deadline(cause)));
+            }
+            Active::Waiting => {}
+        }
+        if deadline::poll(
+            unsafe { &this.clock.alarm },
+            Some(&redis.port.deadline.window),
+            cx.as_mut(),
+        ).is_ready() {
+            *this.phase = Phase::Empty;
+            unsafe { ManuallyDrop::drop(&mut this.clock.alarm) };
+            waiter.unregister();
+            return Poll::Ready(Err(deadline::Elapsed::new(deadline::RequestPhase::Lease).into()));
+        }
+        let result = if let Some(permit) = redis.port.try_lease(redis, cx.as_mut().region_token()) {
+            Ok(conn::Connection { lease: permit })
+        } else if !redis.port.is_active()
+            && let Some(cause) = redis.port.activity.fatal_cause(cx.as_mut().region_token())
+        {
+            Err(cause)
+        } else {
+            match redis.port.activity.try_lease(waiter, cx.as_ref()) {
+                Ok(()) => return Poll::Pending,
+                Err(error) => Err(crate::Error::Wait(error)),
             }
         };
-        if guard.as_mut().poll_expired(ctx.as_mut()).is_ready() {
-            let due = deadline::Elapsed::new(deadline::RequestPhase::Lease);
-            this.waiter.as_ref().unregister();
-            return task::Poll::Ready(Err(due.into()));
+        waiter.unregister();
+        *this.phase = Phase::Empty;
+        unsafe { ManuallyDrop::drop(&mut this.clock.alarm) };
+        Poll::Ready(result)
+    }
+}
+
+#[pin_project::pin_project(PinnedDrop)]
+pub(in crate::client) struct Frame<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
+    redis: client::Redis<'app, 's, 'd, B, ID>,
+    pool: &'app pool::Pool,
+    phase: Phase,
+    clock: Clock<'d>,
+    #[pin]
+    waiter: ManuallyDrop<wait::Waiter<'app, 'd>>,
+}
+
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Frame<'app, 's, 'd, B, ID> {
+    pub(in crate::client) fn new(
+        redis: client::Redis<'app, 's, 'd, B, ID>,
+        pool: &'app pool::Pool,
+    ) -> Self {
+        match redis.port.deadline.reserve() {
+            Ok(alarm) => Self {
+                redis,
+                pool,
+                phase: Phase::Waiting,
+                clock: Clock { alarm: ManuallyDrop::new(alarm) },
+                waiter: ManuallyDrop::new(wait::Waiter::new()),
+            },
+            Err(cause) => Self {
+                redis,
+                pool,
+                phase: Phase::Failed,
+                clock: Clock { failed: cause },
+                waiter: ManuallyDrop::new(wait::Waiter::new()),
+            },
         }
+    }
+}
+
+#[pin_project::pinned_drop]
+impl<B: ?Sized, const ID: u8> PinnedDrop for Frame<'_, '_, '_, B, ID> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        // SAFETY: this destroys the pinned waiter in place once; its field has no automatic Drop.
+        unsafe { ManuallyDrop::drop(this.waiter.get_unchecked_mut()) };
+        if let Phase::Waiting = this.phase {
+            unsafe { ManuallyDrop::drop(&mut this.clock.alarm) };
+        }
+    }
+}
+
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
+    for Frame<'app, 's, 'd, B, ID>
+{
+    type Output = Result<api::Acquired<'d, client::Redis<'app, 's, 'd, B, ID>>, crate::Error<'d, ID>>;
+
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, mut cx) = call.into_parts();
+        let this = this.project();
         let redis = *this.redis;
-        if let Some(permit) = redis
-            .port
-            .schedule
-            .try_lease(redis, ctx.as_mut().region_token())
-        {
-            this.waiter.as_ref().unregister();
-            guard.as_mut().complete();
-            return task::Poll::Ready(Ok(conn::Connection { lease: permit }));
+        // SAFETY: the pinned ManuallyDrop field retains its initialized waiter at this address.
+        let waiter = unsafe { this.waiter.as_ref().map_unchecked(|waiter| &**waiter) };
+        let active = unsafe { ptr::read(ptr::from_ref(&*this.phase).cast::<Active>()) };
+        match active {
+            Active::Failed => {
+                let cause = unsafe { this.clock.failed };
+                *this.phase = Phase::Empty;
+                waiter.unregister();
+                return Poll::Ready(Err(crate::Error::Deadline(cause)));
+            }
+            Active::Waiting => {}
         }
-        if !redis.port.is_active()
-            && let Some(cause) = redis.port.activity.fatal_cause(ctx.as_mut().region_token())
-        {
-            this.waiter.as_ref().unregister();
-            guard.as_mut().complete();
-            return task::Poll::Ready(Err(cause));
+        let alarm = unsafe { ManuallyDrop::take(&mut this.clock.alarm) };
+        *this.phase = Phase::Empty;
+        let wake = cx.as_ref().completion();
+        let now = cx.as_mut().driver().driver_ref().clock().now();
+        let Some(alarm) = alarm.pending_after(redis.port.deadline.window.borrow(), now, wake) else {
+            waiter.unregister();
+            return Poll::Ready(Err(deadline::Elapsed::new(deadline::RequestPhase::Admission).into()));
+        };
+        if let Some(frame) = this.pool.acquire() {
+            let acquired = api::Acquired {
+                frame: o3::mem::Lease::open(redis, frame),
+                deadline: alarm,
+            };
+            waiter.unregister();
+            return Poll::Ready(Ok(acquired));
         }
-        if let Err(error) = redis
-            .port
-            .activity
-            .try_lease(this.waiter.as_ref(), ctx.as_ref())
+        let cause = if !redis.port.is_active()
+            && let Some(cause) = redis.port.activity.fatal_cause(cx.as_mut().region_token())
         {
-            this.waiter.as_ref().unregister();
-            guard.as_mut().complete();
-            return task::Poll::Ready(Err(crate::Error::Wait(error)));
-        }
-        task::Poll::Pending
+            cause
+        } else {
+            match redis.port.activity.try_dispatch(waiter, cx.as_ref()) {
+                Ok(()) => {
+                    this.clock.alarm = ManuallyDrop::new(alarm.into());
+                    *this.phase = Phase::Waiting;
+                    return Poll::Pending;
+                }
+                Err(error) => crate::Error::Wait(error),
+            }
+        };
+        drop(alarm);
+        waiter.unregister();
+        Poll::Ready(Err(cause))
+    }
+}
+
+#[pin_project::pin_project]
+pub(in crate::client) struct Ready<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
+    redis: client::Redis<'app, 's, 'd, B, ID>,
+    #[pin]
+    waiter: wait::Waiter<'app, 'd>,
+}
+
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Ready<'app, 's, 'd, B, ID> {
+    pub(in crate::client) const fn new(redis: client::Redis<'app, 's, 'd, B, ID>) -> Self {
+        Self { redis, waiter: wait::Waiter::new() }
+    }
+}
+
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
+    for Ready<'app, 's, 'd, B, ID>
+{
+    type Output = Result<(), crate::Error<'d, ID>>;
+
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, mut cx) = call.into_parts();
+        let this = this.project();
+        let waiter = this.waiter.as_ref();
+        let result = if this.redis.port.is_active() {
+            Ok(())
+        } else if let Some(cause) = this.redis.port.activity.fatal_cause(cx.as_mut().region_token()) {
+            Err(cause)
+        } else {
+            match this.redis.port.activity.try_dispatch(waiter, cx.as_ref()) {
+                Ok(()) => return Poll::Pending,
+                Err(error) => Err(crate::Error::Wait(error)),
+            }
+        };
+        waiter.unregister();
+        Poll::Ready(result)
     }
 }

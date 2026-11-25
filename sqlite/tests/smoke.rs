@@ -1,8 +1,7 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Error, open};
-use common::{assert_reclaimed, assert_retirement, engine::smoke::*};
-use dope_core::driver::life::recovery::Policy;
+use common::{assert_reclaimed, engine::smoke::*};
 use dope_manifold::timing::Throughput;
 use dope_test::fibers;
 
@@ -21,15 +20,8 @@ fn smoke_contracts() -> Result<(), plan::Error> {
 }
 
 fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
-    let limits = try_limits()?;
-    let memory = try_memory()?;
-    let (unused, second) = database(runtime)?
-        .plan::<SmokeDatabase>(limits, memory)
-        .map_err(plan::Error::Plan)?
-        .into_parts();
-    drop(unused);
     database(runtime)?
-        .plan::<SmokeDatabase>(limits, memory)
+        .plan::<SmokeDatabase>(LIMITS, MEMORY)
         .map_err(plan::Error::Plan)?
         .for_profile::<Throughput>()
         .map_err(plan::Error::Claim)?
@@ -37,9 +29,10 @@ fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
             |worker| {
                 let mut cleanup = open::Completion::new();
                 assert!(matches!(
-                    worker.install_with(|first, stage| {
-                        drop(first.install(stage, &mut cleanup));
-                        second.install(stage, &mut cleanup)
+                    worker.install_with(|(), stage| {
+                        let state = stage.pinned();
+                        drop(state.install(&mut cleanup));
+                        state.install(&mut cleanup)
                     }),
                     Err(dope_runtime::topology::InstallError::Install(
                         cartel_sqlite::open::Error::AlreadyStarted
@@ -47,7 +40,7 @@ fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
                 assert!(cleanup.take().is_ok(), "unpolled open cleanup");
             },
-            Policy::new(assert_reclaimed, assert_retirement),
+            assert_reclaimed,
             |outcome| {
                 outcome
                     .as_ref()
@@ -59,73 +52,66 @@ fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn exclusive_reusable_lease(runtime: Runtime) -> Result<(), plan::Error> {
-    let result =
-        plan::Plan::<SmokeDatabase>::try_new(database(runtime)?, try_limits()?, try_memory()?)?
-            .try_app(
-                |driver| {
-                    {
-                        let mut first =
-                            driver.client(|ready| ready).map_err(plan::Error::Client)?;
-                        let user = fibers::TEST
-                            .try_run(driver, user_by_id(&mut first, 1))
-                            .map_err(plan::Error::Run)?
-                            .map_err(plan::Error::Call)?;
-                        assert_eq!(user.name, "alice");
-                        let occupied = driver.client(|ready| ready);
-                        assert!(matches!(occupied, Err(Error::LocalConnectionBorrowed)));
-                    }
+    let result = plan::Plan::<SmokeDatabase>::try_new(database(runtime)?, LIMITS, MEMORY)?.try_app(
+        |driver| {
+            {
+                let mut first = driver.client(|ready| ready).map_err(plan::Error::Client)?;
+                let user = fibers::TEST
+                    .try_run(driver, user_by_id(&mut first, 1))
+                    .map_err(plan::Error::Run)?
+                    .map_err(plan::Error::Call)?;
+                assert_eq!(user.name, "alice");
+                let occupied = driver.client(|ready| ready);
+                assert!(matches!(occupied, Err(Error::LocalConnectionBorrowed)));
+            }
 
-                    let mut next = driver.client(|ready| ready).map_err(plan::Error::Client)?;
-                    let user = fibers::TEST
-                        .try_run(driver, user_by_id(&mut next, 2))
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)?;
-                    assert_eq!(user.name, "bob");
-                    Ok(())
-                },
-                Policy::new(assert_reclaimed, assert_retirement),
-                |result| result.expect("SQLite scope"),
-            );
+            let mut next = driver.client(|ready| ready).map_err(plan::Error::Client)?;
+            let user = fibers::TEST
+                .try_run(driver, user_by_id(&mut next, 2))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert_eq!(user.name, "bob");
+            Ok(())
+        },
+        assert_reclaimed,
+        |result| result.expect("SQLite scope"),
+    );
     result.expect("SQLite application scope failed")
 }
 
 fn round_trip(runtime: Runtime) -> Result<(), plan::Error> {
-    let result =
-        plan::Plan::<SmokeDatabase>::try_new(database(runtime)?, try_limits()?, try_memory()?)?
-            .try_run(
-                |driver, mut conn| {
-                    let user = fibers::TEST
-                        .try_run(driver, user_by_id(&mut conn, 1))
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)?;
-                    assert_eq!(user.id, 1);
-                    assert_eq!(user.name, "alice");
+    let result = plan::Plan::<SmokeDatabase>::try_new(database(runtime)?, LIMITS, MEMORY)?.try_run(
+        |driver, mut conn| {
+            let user = fibers::TEST
+                .try_run(driver, user_by_id(&mut conn, 1))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert_eq!(user.id, 1);
+            assert_eq!(user.name, "alice");
 
-                    let names = fibers::TEST
-                        .try_run(driver, user_names(&mut conn, 1))
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)?;
-                    assert_eq!(names, &["alice", "bob"]);
+            let names = fibers::TEST
+                .try_run(driver, user_names(&mut conn, 1))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert_eq!(names, &["alice", "bob"]);
 
-                    let missing = fibers::TEST
-                        .try_run(driver, maybe_user(&mut conn, 99))
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)?;
-                    assert!(missing.is_none());
+            let missing = fibers::TEST
+                .try_run(driver, maybe_user(&mut conn, 99))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert!(missing.is_none());
 
-                    fibers::TEST
-                        .try_run(driver, rename(&mut conn, 2, "carol"))
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)?;
-                    let user = fibers::TEST
-                        .try_run(driver, user_by_id(&mut conn, 2))
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)?;
-                    assert_eq!(user.name, "carol");
-                    Ok(())
-                },
-                Policy::new(assert_reclaimed, assert_retirement),
-                |result| result.expect("SQLite scope"),
-            );
+            fibers::TEST
+                .try_run(driver, rename(&mut conn, 2, "carol"))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            let user = fibers::TEST
+                .try_run(driver, user_by_id(&mut conn, 2))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert_eq!(user.name, "carol");
+            Ok(())
+        },
+    );
     result.expect("SQLite connection scope failed")
 }

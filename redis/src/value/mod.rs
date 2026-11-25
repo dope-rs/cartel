@@ -16,15 +16,15 @@ mod wire;
 pub use bytes::Bytes;
 
 /// One validated RESP reply retaining exactly one frame and parser tape.
-pub struct Reply<'s, 'arena, 'credits, 'region> {
+pub struct Reply<'s, 'arena, 'region> {
     stored: frame::Stored<'s, 'region>,
-    keep: retain::Held<'arena, 'credits, 'region>,
+    keep: retain::Held<'arena, 'region>,
 }
 
-impl<'s, 'arena, 'credits, 'region> Reply<'s, 'arena, 'credits, 'region> {
+impl<'s, 'arena, 'region> Reply<'s, 'arena, 'region> {
     pub(crate) fn new(
         scanned: frame::Stored<'s, 'region>,
-        keep: retain::Held<'arena, 'credits, 'region>,
+        keep: retain::Held<'arena, 'region>,
     ) -> Self {
         Self {
             stored: scanned,
@@ -36,7 +36,7 @@ impl<'s, 'arena, 'credits, 'region> Reply<'s, 'arena, 'credits, 'region> {
         self,
     ) -> (
         frame::Stored<'s, 'region>,
-        retain::Held<'arena, 'credits, 'region>,
+        retain::Held<'arena, 'region>,
     ) {
         (self.stored, self.keep)
     }
@@ -45,10 +45,10 @@ impl<'s, 'arena, 'credits, 'region> Reply<'s, 'arena, 'credits, 'region> {
         self,
     ) -> Result<
         (
-            Bytes<'arena, 'credits, 'region>,
-            Bytes<'arena, 'credits, 'region>,
+            Bytes<'arena, 'region>,
+            Bytes<'arena, 'region>,
         ),
-        reply::Failure<Error<'region, ID>, Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<Error<'region, ID>, Bytes<'arena, 'region>>,
     > {
         wire::Wire::with(self, |wire| {
             let array = match wire.nodes.array(wire.nodes.root()) {
@@ -95,9 +95,9 @@ impl<'s, 'arena, 'credits, 'region> Reply<'s, 'arena, 'credits, 'region> {
     }
 }
 
-impl source::Sealed for Reply<'_, '_, '_, '_> {}
+impl source::Sealed for Reply<'_, '_, '_> {}
 
-impl source::Reply for Reply<'_, '_, '_, '_> {
+impl source::Reply for Reply<'_, '_, '_> {
     fn reader(&self) -> impl source::Reader<'_> {
         self.stored.reader()
     }
@@ -116,23 +116,23 @@ pub enum Event<'a> {
 }
 
 const _: () = assert!(
-    mem::size_of::<Reply<'static, 'static, 'static, 'static>>() == 8 * mem::size_of::<usize>()
+    mem::size_of::<Reply<'static, 'static, 'static>>() == 8 * mem::size_of::<usize>()
 );
 
-impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> Storage
-    for client::Redis<'app, 's, 'b, 'c, 'd, B, ID>
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Storage
+    for client::Redis<'app, 's, 'd, B, ID>
 {
     type DriverError = Error<'d, ID>;
-    type Bytes = Bytes<'b, 'c, 'd>;
+    type Bytes = Bytes<'app, 'd>;
     type Error = reply::Failure<Error<'d, ID>, Self::Bytes>;
-    type Bulks = bulks::Array<'s, 'b, 'c, 'd>;
-    type Optional = bulks::Optional<'s, 'b, 'c, 'd>;
-    type Pairs = pair::BulkPairs<'s, 'b, 'c, 'd>;
-    type Scan = list::Scan<'s, 'b, 'c, 'd>;
-    type Reply = Reply<'s, 'b, 'c, 'd>;
-    type Text = pair::ScoredText<'s, 'b, 'c, 'd>;
-    type Scored = pair::ScoredBulks<'s, 'b, 'c, 'd>;
-    type Coordinates = coords::Coordinates<'s, 'b, 'c, 'd>;
+    type Bulks = bulks::Array<'s, 'app, 'd>;
+    type Optional = bulks::Optional<'s, 'app, 'd>;
+    type Pairs = bulks::Chunks<'s, 'app, 'd, 2>;
+    type Scan = list::Scan<'s, 'app, 'd>;
+    type Reply = Reply<'s, 'app, 'd>;
+    type Text = pair::ScoredText<'s, 'app, 'd>;
+    type Scored = pair::ScoredBulks<'s, 'app, 'd>;
+    type Coordinates = coords::Coordinates<'s, 'app, 'd>;
 
     fn unit(reply: Self::Reply) -> Result<(), Self::Error> {
         wire::Wire::discard(reply).map_err(reply::Failure::Server)
@@ -194,7 +194,7 @@ impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8> Storage
     }
 
     fn pairs(reply: Self::Reply) -> Result<Self::Pairs, Self::Error> {
-        pair::BulkPairs::try_decode::<ID>(reply)
+        bulks::Chunks::<2>::try_decode::<ID>(reply)
     }
 
     fn scan(reply: Self::Reply) -> Result<Self::Scan, Self::Error> {

@@ -2,7 +2,7 @@ use crate::{
     protocol::encode,
     schema::{desc, sealed},
 };
-use o3::buffer::write::Sink as _;
+use o3::buffer::write::{Sink as _, SpareExt as _, edit::Edit};
 
 fn wire_length(value: usize) -> Result<i32, encode::Error> {
     const MAXIMUM: usize = i32::MAX as usize;
@@ -57,7 +57,7 @@ pub(crate) use arguments::Sealed as WriteArguments;
 
 mod arguments {
     use super::{Param, encode};
-    use crate::schema::TypedQuery;
+    use crate::schema::{self, TypedQuery};
 
     pub trait Sealed {
         const COUNT: usize;
@@ -84,11 +84,7 @@ mod arguments {
                 actual: P::OID,
             });
         }
-        let expected = match Q::PARAM_FORMAT_CODES {
-            [] => 0,
-            [format] => *format,
-            formats => formats[index],
-        };
+        let expected = schema::format_at(Q::PARAM_FORMAT_CODES, index);
         if expected != P::FORMAT {
             return Err(encode::Error::ParameterEncoding {
                 index,
@@ -329,8 +325,12 @@ impl<T: Element> Param for [T] {
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
         let count = count32(self.len())?;
-        out.patch::<false, _>(|out| {
-            out.write_words(&[
+        let mut edit = Edit::try_new(out.0.spare(), &[0; 4])
+            .map_err(encode::Error::capacity)?;
+        let (prefix, spare) = edit.parts();
+        let mut values = encode::Writer(spare);
+        let result = (|| {
+            values.write_words(&[
                 1i32.to_be_bytes(),
                 0i32.to_be_bytes(),
                 T::OID.to_be_bytes(),
@@ -338,9 +338,12 @@ impl<T: Element> Param for [T] {
                 1i32.to_be_bytes(),
             ])?;
             for value in self {
-                value.payload(out)?;
+                value.payload(&mut values)?;
             }
             Ok(())
-        })
+        })();
+        values.complete::<0, _>(prefix, result)?;
+        edit.commit();
+        Ok(())
     }
 }

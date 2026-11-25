@@ -43,11 +43,11 @@ impl<'id> Fault<'id> {
         }
     }
 
-    pub(in crate::value) fn into_reply<'arena, 'credits, 'region, const ID: u8>(
+    pub(in crate::value) fn into_reply<'arena, 'region, const ID: u8>(
         self,
         frame: frame::Owner<'id, 'region>,
-        keep: retain::Held<'arena, 'credits, 'region>,
-    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>> {
+        keep: retain::Held<'arena, 'region>,
+    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         let (bytes, _) = keep.into_parts();
         match self {
             Self::NegativeInteger(value) => reply::Decode::NegativeInteger(value).into(),

@@ -13,16 +13,14 @@ pub mod result;
 #[doc(hidden)]
 pub mod groups;
 mod prepare;
-mod wire;
 
-#[doc(hidden)]
-pub use prepare::Prepare;
-pub(crate) use prepare::catalog::{Catalog, Cursor};
+pub(crate) use prepare::catalog::Cursor;
+pub(crate) use project::Description;
 pub use project::Project;
 pub(crate) use row::sealed;
 pub use row::{Field, Row};
 #[doc(hidden)]
-pub use wire::Wire;
+pub use {crate::protocol::encode::bind::Bind, prepare::Prepare};
 
 const LTREE_PROBE_NAME: &str = "__cartel_type_ltree";
 
@@ -31,7 +29,6 @@ pub struct QueryMeta<'a> {
     pub(crate) name: &'a str,
     pub(crate) sql: &'a str,
     pub(crate) param_oids: &'a [u32],
-    pub(crate) result_columns: u16,
     pub(crate) result: result::Kind,
     pub(crate) dynamic_types: u8,
 }
@@ -60,9 +57,8 @@ impl QueryMeta<'_> {
             name: Q::STATEMENT_NAME,
             sql: Q::SQL,
             param_oids: Q::PARAM_OIDS,
-            result_columns: Q::N_RESULT_COLS,
             result,
-            dynamic_types: <Q::Row as Row>::Description::DYNAMIC_TYPES,
+            dynamic_types: Description::<Q::Row>::DYNAMIC_TYPES,
         })
     }
 
@@ -70,7 +66,7 @@ impl QueryMeta<'_> {
         const {
             match Self::check::<Q>() {
                 Err(error) => Err(error),
-                Ok(()) => <Q::Row as Row>::Description::FORMATS
+                Ok(()) => Description::<Q::Row>::FORMATS
                     .validate(Q::RESULT_FORMAT_CODES, Q::N_RESULT_COLS),
             }
         }?;
@@ -90,7 +86,7 @@ impl QueryMeta<'_> {
         if Q::STATEMENT_NAME.is_empty() {
             return Err(Error::StatementNameEmpty);
         }
-        if crate::sql::raw::Parts::new(&[Q::STATEMENT_NAME]).matches(LTREE_PROBE_NAME) {
+        if crate::sql::eq(Q::STATEMENT_NAME, LTREE_PROBE_NAME) {
             return Err(Error::StatementNameReserved);
         }
         if let Some(position) = nul(Q::STATEMENT_NAME) {
@@ -126,7 +122,7 @@ impl QueryMeta<'_> {
     }
 
     const fn check_codes(formats: &[u16], expected: usize, kind: FormatKind) -> Result<(), Error> {
-        if !is_format_count(formats.len(), expected) {
+        if formats.len() > 1 && formats.len() != expected {
             return Err(match kind {
                 FormatKind::Parameter => Error::ParameterFormatCount {
                     actual: formats.len(),
@@ -151,15 +147,6 @@ impl QueryMeta<'_> {
         }
         Ok(())
     }
-
-    pub(crate) fn matches<Q: TypedQuery>(self) -> bool {
-        self.name == Q::STATEMENT_NAME
-            && self.sql == Q::SQL
-            && self.param_oids == Q::PARAM_OIDS
-            && self.result_columns == Q::N_RESULT_COLS
-            && self.result == <Q::Result as result::Shape>::KIND
-            && self.dynamic_types == <Q::Row as Row>::Description::DYNAMIC_TYPES
-    }
 }
 
 /// The parameter count and format relation checked for this exact query type.
@@ -174,8 +161,12 @@ enum FormatKind {
     Result,
 }
 
-const fn is_format_count(actual: usize, values: usize) -> bool {
-    actual <= 1 || actual == values
+pub(crate) const fn format_at(codes: &[u16], index: usize) -> u16 {
+    match codes {
+        [] => 0,
+        [code] => *code,
+        _ => codes[index],
+    }
 }
 
 const fn nul(value: &str) -> Option<usize> {
@@ -192,14 +183,15 @@ const fn nul(value: &str) -> Option<usize> {
 
 pub trait TypedQuery: Any {
     type Params<'p>;
-    type Row: Row;
+    type Row: Project;
     type Result: result::Shape;
     type Group: QueryGroup;
 
     const STATEMENT_NAME: &str;
     const SQL: &str;
     const PARAM_OIDS: &[u32];
-    const N_PARAMS: i16;
+    const N_PARAMS: i16 = Self::PARAM_OIDS.len() as i16;
+    const BIND: Bind<Self>;
     const N_RESULT_COLS: u16;
 
     const PARAM_FORMAT_CODES: &[u16] = &[1];
@@ -211,34 +203,17 @@ pub trait TypedQuery: Any {
 pub trait QueryGroup {
     #[doc(hidden)]
     type Items: groups::Items;
-
-    const QUERIES: &[QueryMeta<'_>];
 }
 
 pub trait HasGroup<G: QueryGroup> {}
 
-pub trait QuerySet {
+pub trait QuerySet: Sized {
     #[doc(hidden)]
     type Groups: groups::List;
 
-    const QUERIES: &[&[QueryMeta<'_>]] = &[];
-
-    const PREPARE: Prepare<'_>;
+    const PREPARE: Prepare<Self>;
 }
 
 pub(crate) fn contains<I: QuerySet, Q: TypedQuery>() -> bool {
     <I::Groups as groups::List>::contains::<Q>()
-}
-
-pub(crate) enum Step<I> {
-    Query(Cursor<I>),
-    Complete,
-}
-
-impl<I> Copy for Step<I> {}
-
-impl<I> Clone for Step<I> {
-    fn clone(&self) -> Self {
-        *self
-    }
 }

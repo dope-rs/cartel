@@ -1,7 +1,7 @@
 use crate::{
     api::stmt::{
         self,
-        access::{Access, Authority, Retry},
+        access::{Access, Authority},
     },
     sys,
 };
@@ -23,7 +23,7 @@ impl<'transaction> Tx<'transaction> {
             return Ok(());
         };
         match failed.get() {
-            Some(fault) => Err(fault.transaction()),
+            Some(fault) => Err(fault.error()),
             None => Ok(()),
         }
     }
@@ -32,47 +32,54 @@ impl<'transaction> Tx<'transaction> {
         if let Some(fault) = self.0.and_then(cell::Cell::get)
             && fault.is_aborted()
         {
-            return Err(fault.transaction());
+            return Err(fault.error());
         }
         Ok(())
     }
 
     /// Retains native failures and the rollback owed by an invalid control scope.
-    pub(crate) fn error<A: Access>(
+    pub(crate) fn failure<A: Access>(
         self,
         stmt: &stmt::Prepared<'_>,
-        access: &A,
+        work: &crate::api::work::Work,
+        _: &A,
         action: sys::Action,
-        code: i32,
-    ) -> crate::Error {
-        let code = sys::Code::new(code);
+        code: sys::Code,
+    ) -> sys::Fault {
         let fault = sys::Fault::new(action, code);
-        let busy = code.primary() == libsqlite3_sys::SQLITE_BUSY;
-        let control = matches!(A::AUTHORIZATION, Authority::Control);
-        if self.0.is_none() && !busy && !control {
-            return fault.error();
+        let busy = fault.is_busy();
+        let control = !matches!(A::AUTHORIZATION, Authority::Plain);
+        let commit = matches!(A::AUTHORIZATION, Authority::Commit);
+        if self.0.is_none() && ((!busy && !control) || (busy && commit)) {
+            return fault;
         }
-        let native = stmt.transaction();
-        let abort = match native {
-            sys::Tx::Idle => true,
-            sys::Tx::Active if control && !busy => {
-                stmt.work().pending.transaction();
-                true
+        let step = action == sys::Action::Step;
+        match (stmt.transaction(), busy) {
+            (sys::Tx::Active, true) if commit => {
+                if step && let Some(first) = self.0.and_then(cell::Cell::get) {
+                    return first;
+                }
+                return fault;
             }
-            sys::Tx::Active => false,
-        };
+            (sys::Tx::Active, true) => {
+                let failure = fault.transaction();
+                if let Some(state) = self.0 {
+                    state.set(Some(failure));
+                }
+                return failure;
+            }
+            (sys::Tx::Active, false) if control => work.pending.transaction(),
+            (sys::Tx::Active, _) => return fault,
+            (sys::Tx::Idle, _) => {}
+        }
         if let Some(state) = self.0 {
-            if abort {
-                state.set(Some(fault.abort()));
-            } else if busy && matches!(access.retry(), Retry::Denied) {
-                state.set(Some(fault));
+            let aborted = fault.abort();
+            state.set(Some(aborted));
+            if busy && step {
+                return aborted;
             }
         }
-        if busy {
-            access.busy(fault, native)
-        } else {
-            fault.error()
-        }
+        fault
     }
 }
 

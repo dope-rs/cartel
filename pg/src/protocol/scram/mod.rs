@@ -2,9 +2,8 @@ use crate::protocol::{Length, Offset, Reason, Wire, encode};
 use crate::scram::Base64;
 use base64::Engine as _;
 use base64::engine::general_purpose;
-use dope::core::{Backend, dope_sys::thread::Thread as _, driver::route};
-use dope::manifold::client::conn;
-use o3::buffer::bytes::bounded;
+use dope::core::{Backend, dope_sys::thread::Thread as _};
+use o3::{buffer::bytes::bounded, depot::queue::links};
 use o3::buffer::write::Sink as _;
 use sha2::block_api::compress256;
 use std::mem;
@@ -115,26 +114,20 @@ enum State {
     Complete,
 }
 
-pub(super) struct Scram<'a, 'd, const ID: u8> {
-    pub(super) ticket: kdf::Ticket<'a, 'd, ID>,
+pub(super) struct Scram {
+    pub(super) slot: links::Index,
     state: State,
 }
 
-impl<'a, 'd, const ID: u8> Scram<'a, 'd, ID> {
-    pub(super) fn new(
-        runtime: &'a Runtime<'d, ID>,
-        owner: conn::Id<'d, route::KeyTag<ID>>,
-        send: impl FnOnce(&[u8; CLIENT_NONCE_BYTES]) -> Result<(), crate::Error>,
-    ) -> Result<Self, crate::Error> {
-        let ticket = runtime.try_entry(owner).map_err(crate::Error::ScramSlot)?;
+impl Scram {
+    pub(super) fn nonce() -> Result<[u8; CLIENT_NONCE_BYTES], crate::Error> {
         let mut bytes = mem::MaybeUninit::uninit();
         let raw = Backend::entropy::<18>(&mut bytes).map_err(crate::Error::Random)?;
-        let nonce = encode_nonce(raw);
-        send(&nonce)?;
-        Ok(Self {
-            ticket,
-            state: State::AwaitServerFirst(nonce),
-        })
+        Ok(encode_nonce(raw))
+    }
+
+    pub(super) fn new(slot: links::Index, nonce: [u8; CLIENT_NONCE_BYTES]) -> Self {
+        Self { slot, state: State::AwaitServerFirst(nonce) }
     }
 
     pub(super) fn begin(&mut self, password: &[u8], bytes: Wire<'_>) -> Result<(), crate::Error> {
@@ -171,20 +164,16 @@ impl<'a, 'd, const ID: u8> Scram<'a, 'd, ID> {
         let mut first = Sha256::new(64);
         let mut outer = Zeroizing::new(IV);
         hmac(password, &mut first.state, &mut outer);
-        decode_base64(salt, |decoded| first.update(decoded))?;
+        decode_base64(salt, &mut first)?;
         let iterations = kdf::try_iterations(count)?;
-        self.state = State::Deriving(Deriving {
-            server_first: parsed.try_retain()?,
-            key: kdf::KdfKey {
-                first: Secret32::new([0; 32]),
-                iterations,
-            },
-        });
-        let State::Deriving(state) = &mut self.state else {
-            unreachable!("scram")
+        let server_first = parsed.try_retain()?;
+        let mut key = kdf::KdfKey {
+            first: Secret32::new([0; 32]),
+            iterations,
         };
         first.update(&1u32.to_be_bytes());
-        first.hmac(&outer, &mut state.key.first);
+        first.hmac(&outer, &mut key.first);
+        self.state = State::Deriving(Deriving { server_first, key });
         Ok(())
     }
 
@@ -287,7 +276,7 @@ impl Deriving {
     }
 }
 
-fn decode_base64(encoded: Wire<'_>, mut write: impl FnMut(&[u8])) -> Result<(), crate::Error> {
+fn decode_base64(encoded: Wire<'_>, hash: &mut Sha256) -> Result<(), crate::Error> {
     let mut chunks = (0u32..).zip(encoded.as_slice().chunks(4)).peekable();
     while let Some((index, chunk)) = chunks.next() {
         if chunks.peek().is_some()
@@ -314,7 +303,7 @@ fn decode_base64(encoded: Wire<'_>, mut write: impl FnMut(&[u8])) -> Result<(), 
                 *offset += (index * 4) as usize;
                 crate::Error::ServerFirstBase64(error)
             })?;
-        write(&decoded[..len]);
+        hash.update(&decoded[..len]);
     }
     Ok(())
 }

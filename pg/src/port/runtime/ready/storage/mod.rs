@@ -58,14 +58,9 @@ pub trait Order: Sized {
     fn pick(&self) -> Option<(links::Index, Self::Rank)>;
     // The index and rank are retained by the caller's exclusive eligibility transition.
     unsafe fn rank(&self, index: links::Index) -> Option<Self::Rank>;
-    unsafe fn insert(&self, index: links::Index, depth: impl FnOnce() -> usize);
+    unsafe fn insert(&self, index: links::Index, depth: usize);
     unsafe fn remove(&self, index: links::Index, rank: Self::Rank);
-    unsafe fn reprioritize(
-        &self,
-        index: links::Index,
-        rank: Self::Rank,
-        depth: impl FnOnce() -> usize,
-    );
+    unsafe fn reprioritize(&self, index: links::Index, rank: Self::Rank, depth: usize);
     unsafe fn remaining(
         &self,
         index: links::Index,

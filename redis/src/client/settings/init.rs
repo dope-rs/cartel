@@ -33,22 +33,10 @@ pub enum Step {
     Eval,
 }
 
-pub(crate) enum Command<'a, I> {
+pub(crate) enum Command<'a> {
     Authenticate(&'a Auth),
     Select(u32),
     Name(&'a [u8]),
-    Eval(&'a I),
-}
-
-impl<I> Command<'_, I> {
-    pub(crate) const fn step(&self) -> Step {
-        match self {
-            Self::Authenticate(_) => Step::Authenticate,
-            Self::Select(_) => Step::Select,
-            Self::Name(_) => Step::SetClientName,
-            Self::Eval(_) => Step::Eval,
-        }
-    }
 }
 
 /// State replayed on every physical Redis connection before pool admission.
@@ -125,28 +113,25 @@ impl<I: Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT>
         self.client_name.as_ref().map(AsRef::as_ref)
     }
 
-    pub(crate) fn first(&self) -> Option<Command<'_, I>> {
+    pub(crate) fn invocation(&self) -> Option<&I> {
+        self.eval.first()
+    }
+
+    pub(crate) fn first(&self) -> Option<Command<'_>> {
         self.auth
             .as_ref()
             .map(Command::Authenticate)
             .or_else(|| self.next(Step::Authenticate))
     }
 
-    fn after_select(&self) -> Option<Command<'_, I>> {
-        self.client_name()
-            .map(Command::Name)
-            .or_else(|| self.eval.first().map(Command::Eval))
-    }
-
-    pub(crate) fn next(&self, step: Step) -> Option<Command<'_, I>> {
+    pub(crate) fn next(&self, step: Step) -> Option<Command<'_>> {
         match step {
             Step::Authenticate => match self.database {
                 Some(database) => Some(Command::Select(database)),
-                None => self.after_select(),
+                None => self.client_name().map(Command::Name),
             },
-            Step::Select => self.after_select(),
-            Step::SetClientName => self.eval.first().map(Command::Eval),
-            Step::Eval => None,
+            Step::Select => self.client_name().map(Command::Name),
+            Step::SetClientName | Step::Eval => None,
         }
     }
 }

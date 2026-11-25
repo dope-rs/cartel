@@ -2,15 +2,13 @@ use crate::port::Instance;
 use crate::{api, port::replies, reply, reply::Error, schema};
 use dope_fiber::{abi, wait};
 use schema::result;
-use std::marker;
 
-use api::tx::control;
+use api::tx::Guard;
 use api::{request, results, task, traits};
 use cartel_core::reply::Batch;
 use reply::group;
-use results::copy::{Chunk, Sink, Stream};
-use task::lease;
-use traits::{copy, sealed::Sealed};
+use task::stream::Stream;
+use traits::sealed::Sealed;
 
 mod status;
 
@@ -36,103 +34,49 @@ impl<C, R> Query<C, R> {
 
 impl<C, R, S> Sealed for Query<C, R, S> {}
 
-impl<'d, C, R, S, const ID: u8> traits::IntoQuery<'d, ID> for Query<C, R, S> {
-    type Query = Self;
-
-    fn into_query(self) -> Self {
-        self
-    }
-}
-
 impl<
     'app,
-    'g,
-    'r,
-    's,
-    'b,
-    'c,
-    'd: 'app,
+    'port: 'app,
+    'd: 'port,
     B: ?Sized,
     I: Instance<Queries: 'd> + 'd,
     const ID: u8,
     R,
     S,
-> traits::Query<'d, ID> for Query<api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>, R, S>
+> traits::Query<'d, ID> for Query<api::Context<'app, 'port, 'd, B, I, ID>, R, S>
 where
     R: Copy + Into<Option<api::Target<'d, ID>>>,
     S: request::Input<'d>,
 {
     type Acquired =
-        Query<api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>, R, request::Acquired<'d>>;
+        Query<api::Context<'app, 'port, 'd, B, I, ID>, R, request::Acquired<'d>>;
 
     fn acquire(self) -> impl abi::Fiber<'d, Output = Result<Self::Acquired, Error<'d, ID>>>
     where
         Self: Copy,
     {
-        use cartel_core::deadline;
-        use dope_fiber::task::done::Wait;
-        use std::{pin::Pin, task::Poll};
-
-        let Self { client, target, .. } = self;
-        let mut deadline = client.port.lifecycle.deadline.guard();
-        Wait::new(move |mut cx, waiter| {
-            let guard = match &mut deadline {
-                Ok(guard) => guard,
-                Err(error) => return Poll::Ready(Err(crate::Error::Deadline(*error).into())),
-            };
-            if Pin::new(&mut *guard).poll_expired(cx.as_mut()).is_ready() {
-                return Poll::Ready(Err(crate::Error::RequestTimeout(deadline::Elapsed::new(
-                    deadline::RequestPhase::Admission,
-                ))
-                .into()));
-            }
-            let cause = if let Err(error) = api::check_open(client) {
-                error
-            } else if let Some(frame) = client.port.requests.acquire() {
-                return Poll::Ready(Ok(Query {
-                    client,
-                    target,
-                    input: request::Acquired {
-                        frame,
-                        deadline: guard.take(),
-                    },
-                }));
-            } else {
-                match client
-                    .port
-                    .shared
-                    .frame_waiters
-                    .try_register(waiter, cx.as_ref())
-                {
-                    Ok(()) => return Poll::Pending,
-                    Err(error) => Error::Wait(error),
-                }
-            };
-            guard.complete();
-            Poll::Ready(Err(cause))
-        })
+        task::raw::Acquire::new(self.client, self.target)
     }
 
     type Schema = I::Queries;
-    type Payload = replies::Payload<'b, 'c, 'd>;
-    type Chunk = Chunk<'b, 'c, 'd>;
-    type Batch = Batch<'app, 'b, 'c, 'd, replies::Row<'d>>;
-    type Diagnostics = group::Ledger<'r, 's>;
-    type Stream<Q>
-        = results::RunStream<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, R>
-    where
-        Q: schema::TypedQuery<Result = result::Rows>;
+    type Payload = replies::Payload<'port, 'd>;
+    type Batch = Batch<'port, 'd, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>;
+    type Diagnostics = group::Ledger<'port>;
 
     fn run_one<Q>(
         self,
         params: Q::Params<'_>,
-    ) -> impl abi::Fiber<'d, Output = Result<results::Row<Self::Payload, Q>, Error<'d, ID>>>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, R, S>
+    ) -> impl abi::Fiber<'d, Output = Result<results::Row<Self::Payload, Q::Row>, Error<'d, ID>>>
+    + use<'app, 'port, 'd, B, I, Q, ID, R, S>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
     {
-        self.typed::<Q, api::ExtractFirst<_, ID>, _>(params, results::Row::<_, Q>::required)
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::typed::<Q, I, true, ID>(self.client.port, params, frame);
+        task::raw::Eager::<B, I, R, api::ExtractFirst<Result<_, Error<'d, ID>>>, (), false, ID>::new(
+            self.client, self.target, next, clock,
+        )
     }
 
     fn run_group<Q, const N: usize>(
@@ -140,75 +84,123 @@ where
         params: [Q::Params<'_>; N],
     ) -> impl abi::Fiber<
         'd,
-        Output = results::GroupResult<'d, results::Row<Self::Payload, Q>, Self::Diagnostics, N, ID>,
-    > + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, N, R, S>
+        Output = results::GroupResult<
+            'd,
+            results::Row<Self::Payload, Q::Row>,
+            Self::Diagnostics,
+            N,
+            ID,
+        >,
+    > + use<'app, 'port, 'd, B, I, Q, ID, N, R, S>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
     {
-        let (client, target, frame, clock) = self.into_parts();
-        let next = api::Pending::group::<Q, I, ID, N>(client.port, params, frame);
-        task::group::Group::new(client, target, next, clock(client.port.lifecycle.deadline))
+        let Self {
+            client,
+            target,
+            input,
+        } = self;
+        let (frame, clock) = input.into_parts(client.port.deadline);
+        let next = request::group::<Q, I, ID, N>(client.port, params, frame);
+        task::group::Group::new(client, target, next, clock)
     }
 
     fn run_first<Q, const SCALAR: bool>(
         self,
         params: Q::Params<'_>,
-    ) -> impl abi::Fiber<'d, Output = results::FirstResult<'d, Self::Payload, Q, ID, SCALAR>>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, R, S, SCALAR>
+    ) -> impl abi::Fiber<'d, Output = results::FirstResult<'d, Self::Payload, Q::Row, ID, SCALAR>>
+    + use<'app, 'port, 'd, B, I, Q, ID, R, S, SCALAR>
     where
         Q: schema::TypedQuery<Result = result::Rows<SCALAR>>,
         I::Queries: schema::HasGroup<Q::Group>,
     {
-        self.typed::<Q, api::ExtractFirst<_, ID>, _>(params, results::Row::<_, Q, SCALAR>::optional)
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::typed::<Q, I, true, ID>(self.client.port, params, frame);
+        task::raw::Eager::<B, I, R, api::ExtractFirst<Result<_, Error<'d, ID>>>, (), false, ID>::new(
+            self.client, self.target, next, clock,
+        )
     }
 
     fn run_all<Q>(
         self,
         params: Q::Params<'_>,
-    ) -> impl abi::Fiber<'d, Output = Result<results::Collection<Self::Batch, Q>, Error<'d, ID>>>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, R, S>
+    ) -> impl abi::Fiber<
+        'd,
+        Output = Result<results::Collection<Self::Batch, Q::Row>, Error<'d, ID>>,
+    > + use<'app, 'port, 'd, B, I, Q, ID, R, S>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
     {
-        self.typed::<Q, api::ExtractAll<Q, ID>, _>(params, ())
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::typed::<Q, I, true, ID>(self.client.port, params, frame);
+        task::raw::Eager::<B, I, R, api::ExtractAll<Q::Row, ID>, (), false, ID>::new(
+            self.client, self.target, next, clock,
+        )
+    }
+
+    fn collect<'p, Q>(
+        self,
+        params: Q::Params<'p>,
+    ) -> impl abi::Fiber<
+        'd,
+        Output = Result<results::Collection<Self::Batch, Q::Row>, Error<'d, ID>>,
+    > + use<'p, 'app, 'port, 'd, B, I, Q, ID, R, S>
+    where
+        Q: schema::TypedQuery<Result = result::Rows>,
+        I::Queries: schema::HasGroup<Q::Group>,
+    {
+        self.input.collect::<B, I, Q, R, ID>(self.client, self.target, params)
     }
 
     fn run_command<Q, const REQUIRED: bool>(
         self,
         params: Q::Params<'_>,
     ) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, R, S, REQUIRED>
+    + use<'app, 'port, 'd, B, I, Q, ID, R, S, REQUIRED>
     where
         Q: schema::TypedQuery<Row = (), Result = result::Command>,
         I::Queries: schema::HasGroup<Q::Group>,
     {
-        self.typed::<Q, api::ExtractUnit<ID, REQUIRED>, _>(params, ())
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::typed::<Q, I, true, ID>(self.client.port, params, frame);
+        task::raw::Eager::<B, I, R, api::ExtractUnit<ID, REQUIRED>, (), false, ID>::new(
+            self.client, self.target, next, clock,
+        )
     }
 
-    fn run_stream<Q>(self, params: Q::Params<'_>) -> Self::Stream<Q>
+    fn run_stream<Q>(
+        self,
+        params: Q::Params<'_>,
+    ) -> impl traits::Stream<'d, ID, Item = results::Row<Self::Payload, Q::Row>>
+    + use<'app, 'port, 'd, B, I, Q, ID, R, S>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
     {
-        let (client, target, frame, clock) = self.into_parts();
-        let next = api::Pending::typed::<Q, I, api::ExtractOne<ID>, ID>(client.port, params, frame);
-        results::RunStream {
-            state: task::stream::Stream::new(
-                task::Core::new(client, target, (), next),
-                clock(client.port.lifecycle.deadline),
-            ),
-            marker: marker::PhantomData,
-        }
+        let Self {
+            client,
+            target,
+            input,
+        } = self;
+        let (frame, clock) = input.into_parts(client.port.deadline);
+        let next = request::typed::<Q, I, false, ID>(client.port, params, frame);
+        Stream::<B, I, R, results::Row<Self::Payload, Q::Row>, ID, false, true>::new(
+            client, target, next, clock,
+        )
     }
 
     fn command(
         self,
         sql: &str,
     ) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID, R, S> {
-        self.raw(request::Request::raw(sql))
+    + use<'app, 'port, 'd, B, I, ID, R, S> {
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::Request::raw(sql).encode(self.client.port, frame);
+        task::raw::Eager::<B, I, R, api::ExtractUnit<ID>, (), false, ID>::new(
+            self.client, self.target, next, clock,
+        )
     }
 
     fn copy_in(
@@ -216,44 +208,45 @@ where
         sql: &str,
         data: &[u8],
     ) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID, R, S> {
-        self.raw(request::Request::raw_extra(
-            sql,
-            request::Extra::CopyIn { data },
-        ))
+    + use<'app, 'port, 'd, B, I, ID, R, S> {
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::Request::raw_extra(sql, request::Extra::CopyIn { data })
+            .encode(self.client.port, frame);
+        task::raw::Eager::<B, I, R, api::ExtractUnit<ID>, (), false, ID>::new(
+            self.client, self.target, next, clock,
+        )
     }
 
     fn copy_stream(
         self,
         sql: &str,
-    ) -> impl copy::Sink<'d, ID> + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID, R, S> {
-        let (dispatched, budget) = self.raw_core::<api::ExtractUnit<ID>, lease::Recover>(
-            request::Request::raw_extra(sql, request::Extra::CopyInOpen),
-        );
-        Sink {
-            dispatched,
-            budget: budget.into(),
-        }
+    ) -> impl traits::Sink<'d, ID> + use<'app, 'port, 'd, B, I, ID, R, S> {
+        let req = request::Request::raw_extra(sql, request::Extra::CopyInOpen);
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = req.encode(self.client.port, frame);
+        Stream::<B, I, R, (), ID, true, false>::new(
+            self.client, self.target, next, clock,
+        )
     }
 
     fn copy_out(
         self,
         sql: &str,
-    ) -> impl copy::Stream<'d, ID, Chunk = Self::Chunk>
-    + use<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID, R, S> {
-        let (core, clock) =
-            self.raw_core::<api::ExtractOne<ID>, lease::Detached>(request::Request::raw(sql));
-        Stream::new(task::stream::Stream::new(core, clock))
+    ) -> impl traits::Stream<'d, ID, Item = Self::Payload>
+    + use<'app, 'port, 'd, B, I, ID, R, S> {
+        let (frame, clock) = self.input.into_parts(self.client.port.deadline);
+        let next = request::Request::raw(sql).encode(self.client.port, frame);
+        Stream::<B, I, R, Self::Payload, ID, false, false>::new(
+            self.client, self.target, next, clock,
+        )
     }
 }
 
-impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8, R>
-    traits::Notify<'d, ID> for Query<api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>, R>
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8, R>
+    traits::Notify<'d, ID> for Query<api::Context<'app, 'port, 'd, B, I, ID>, R>
 where
     R: Copy + Into<Option<api::Target<'d, ID>>>,
 {
-    type Listener = control::ListenGuard<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>;
-
     fn dropped(self) -> u64 {
         self.client.port.shared.notifications.dropped()
     }
@@ -268,19 +261,31 @@ where
     fn listen(
         self,
         channel: crate::Identifier,
-    ) -> impl abi::Fiber<'d, Output = Result<Self::Listener, reply::Error<'d, ID>>> {
+    ) -> impl abi::Fiber<
+        'd,
+        Output = Result<
+            impl traits::Listener<
+                'd,
+                ID,
+                Schema = Self::Schema,
+                Payload = Self::Payload,
+                Diagnostics = Self::Diagnostics,
+            >,
+            reply::Error<'d, ID>,
+        >,
+    > {
         let target = self.target;
-        let opening = self.stateful(request::Request::listen(&channel));
+        let next = request::Quoted::Listen.request(&channel).encode(self.client.port, ());
+        let opening = task::raw::Eager::<B, I, R, api::ExtractUnit<ID>, (), true, ID>::new(
+            self.client, target, next, self.client.port.deadline,
+        );
         dope_fiber::fiber!('d => async move {
             let lease = opening.await?;
             let target = match target.into() {
                 Some(target) => target,
                 None => api::Target::new(lease.target()),
             };
-            Ok(control::ListenGuard::from_parts(
-                lease.retarget(target)?,
-                channel,
-            ))
+            Ok(Guard::named(lease.retarget(target)?, channel))
         })
     }
 }

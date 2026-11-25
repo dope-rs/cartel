@@ -199,15 +199,15 @@ impl<S: Storage> Decode<S> for Kind {
     }
 }
 
-impl<'app, 's, 'b, 'c, 'd: 'app, B: ?Sized, const ID: u8>
-    Decode<client::Redis<'app, 's, 'b, 'c, 'd, B, ID>>
-    for (value::Bytes<'b, 'c, 'd>, value::Bytes<'b, 'c, 'd>)
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8>
+    Decode<client::Redis<'app, 's, 'd, B, ID>>
+    for (value::Bytes<'app, 'd>, value::Bytes<'app, 'd>)
 {
     type Output = Self;
 
     fn decode(
-        reply: value::Reply<'s, 'b, 'c, 'd>,
-    ) -> Result<Self, reply::Failure<Error<'d, ID>, value::Bytes<'b, 'c, 'd>>> {
+        reply: value::Reply<'s, 'app, 'd>,
+    ) -> Result<Self, reply::Failure<Error<'d, ID>, value::Bytes<'app, 'd>>> {
         reply.try_pair::<ID>()
     }
 }

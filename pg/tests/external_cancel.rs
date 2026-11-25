@@ -5,17 +5,18 @@ use crate::{
 };
 use cartel_pg::api::traits::Connection as _;
 use cartel_pg::api::traits::{
-    Begin as _, Client as _, Status as _, Query as _, Transaction as _,
+    Begin as _, Client as _, Query as _, Status as _, Transaction as _,
 };
 use cartel_pg::api::tx::control::error::Kind;
 use cartel_pg::port;
 use common::env::{self, Env};
 use common::external::{Observer, own};
-use common::{external::runtime::limits::Limits, port::Queries, recover};
+use common::{external::runtime::limits::Limits};
 use dope::{
-    core::driver::{life::recovery, route::Id},
+    core::driver::{ route::Id},
     manifold::{app::env::Bundle, service, timing::Throughput},
-    net::{tcp::Tcp, wire::Identity},
+    net::tcp::Tcp,
+    manifold::network::wire::Identity,
     runtime::{client::Pair, executor::session::Completion, topology},
 };
 use dope_fiber::BlockOn as _;
@@ -38,7 +39,7 @@ fn quarantines_transaction() {
             .expect("tx begins");
         assert!(
             matches!(
-                rt.runtime.block_on(Write::rename(&tx, 1, "outer".into()))?,
+                rt.runtime.block_on(Write::rename(tx.query(), 1, "outer".into()))?,
                 Ok(())
             ),
             "outer update succeeds"
@@ -54,7 +55,7 @@ fn quarantines_transaction() {
             assert!(
                 matches!(
                     rt.runtime
-                        .block_on(Write::rename(&point, 1, "inner".into()))?,
+                        .block_on(Write::rename(point.query(), 1, "inner".into()))?,
                     Ok(())
                 ),
                 "inner update succeeds"
@@ -77,7 +78,12 @@ fn quarantines_transaction() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn bounded_cancel_slots() {
-    let input = Env::try_load(env::NAMES.map(var_os)).expect("PostgreSQL environment");
+    let mut inputs = env::NAMES.map(var_os);
+    let input = Env::try_load(inputs.clone()).expect("main PostgreSQL environment");
+    if let Some(database) = var_os("PG_OBSERVER_DATABASE") {
+        inputs[5] = Some(database);
+    }
+    let monitoring = Env::try_load(inputs).expect("observer PostgreSQL environment");
     for reused in [false, true] {
         let address = input.address();
         let settings = Limits::new(NonZero::<usize>::MIN)
@@ -89,7 +95,7 @@ fn bounded_cancel_slots() {
                 service::Endpoint::new(address, address),
             )
         };
-        let (_, main) = port::Port::<Queries>::plan(
+        let (_, main) = port::Port::<Observer>::plan(
             input.try_config().expect("PostgreSQL config"),
             settings.clone(),
         )
@@ -101,7 +107,7 @@ fn bounded_cancel_slots() {
         .expect("main plan")
         .into_parts();
         let (_, observer) = port::Port::<Observer, 1>::plan(
-            input.try_config().expect("PostgreSQL config"),
+            monitoring.try_config().expect("PostgreSQL config"),
             settings,
         )
         .assemble::<Bundle<Tcp, Identity, Throughput>>(
@@ -150,8 +156,11 @@ fn bounded_cancel_slots() {
                                         let query = tx.query().command("SELECT pg_sleep(30)");
                                         let pid = token.pid();
                                         let request = &token;
+                                        let (main_db, observer_db) = (input.database(), monitoring.database());
                                         let cancel = dope_fiber::fiber!('_ => async move {
-                                            let observed = Observer::observe(observer, pid).await;
+                                            let observed = Observer::observe(
+                                                observer, pid, main_db, observer_db,
+                                            ).await;
                                             if reused {
                                                 assert!(
                                                     matches!(request.cancel().await, Ok(())),
@@ -201,7 +210,7 @@ fn bounded_cancel_slots() {
                         })
                     })
                 },
-                recovery::Policy::new(|event| reports.push(event), recover),
+                |event| reports.push(event),
                 |outcome| outcome.map_err(common::entry_error).expect("application entry"),
             )
             .expect("main install")

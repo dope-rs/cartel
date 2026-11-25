@@ -7,6 +7,25 @@ pub enum Formats {
 }
 
 impl Formats {
+    pub(crate) const fn write(&self, codes: &mut [u16], mut at: usize) -> usize {
+        match self {
+            Self::Value(code) => {
+                if at < codes.len() {
+                    codes[at] = *code;
+                }
+                at + 1
+            }
+            Self::Row(fields) => {
+                let mut i = 0;
+                while i < fields.len() {
+                    at = fields[i].write(codes, at);
+                    i += 1;
+                }
+                at
+            }
+        }
+    }
+
     pub(crate) const fn validate(&self, values: &[u16], columns: u16) -> Result<(), Error> {
         let mut cursor = Cursor {
             values,
@@ -55,11 +74,7 @@ impl Cursor<'_> {
                 actual: index + 1,
             });
         }
-        let actual = match self.values {
-            [] => 0,
-            [format] => *format,
-            values => values[index],
-        };
+        let actual = crate::schema::format_at(self.values, index);
         if actual != expected {
             return Err(Error::ResultEncoding {
                 index,

@@ -1,8 +1,7 @@
-use crate::common::{assert_reclaimed, assert_retirement, plan};
+use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Error, OpenOptions, Statement};
+use cartel_sqlite::{Error, OpenOptions};
 use common::engine::capacity::*;
-use dope_core::driver::life::recovery::Policy;
 use dope_test::fibers;
 
 pub mod common;
@@ -39,8 +38,6 @@ fn collect_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
                         ));
                         Ok(())
                     },
-                    Policy::new(assert_reclaimed, assert_retirement),
-                    |result| result.expect("SQLite scope"),
                 )
             },
             Ok(Ok(()))
@@ -69,8 +66,6 @@ fn collect_text_storage(runtime: Runtime) -> Result<(), plan::Error> {
                         ));
                         Ok(())
                     },
-                    Policy::new(assert_reclaimed, assert_retirement),
-                    |result| result.expect("SQLite scope"),
                 )
             },
             Ok(Ok(()))
@@ -98,8 +93,6 @@ fn scan_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
                         ));
                         Ok(())
                     },
-                    Policy::new(assert_reclaimed, assert_retirement),
-                    |result| result.expect("SQLite scope"),
                 )
             },
             Ok(Ok(()))
@@ -122,9 +115,8 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                             fibers::TEST
                                 .try_run(
                                     driver,
-                                    database
-                                        .query()
-                                        .run_no_rows(CapacityDatabase::INSERT_ENTRY, (0_i64, ()),),
+                                    CapacityDatabase::INSERT_ENTRY
+                                        .execute(&mut database, (0_i64, ()),),
                                 )
                                 .map_err(plan::Error::Run)?,
                             Err(Error::ParameterCount {
@@ -136,10 +128,8 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                             fibers::TEST
                                 .try_run(
                                     driver,
-                                    database.query().run_no_rows(
-                                        CapacityDatabase::INSERT_ENTRY,
-                                        (0_i64, ("unused", (0_i64, ()))),
-                                    ),
+                                    CapacityDatabase::INSERT_ENTRY
+                                        .execute(&mut database, (0_i64, ("unused", (0_i64, ()))),),
                                 )
                                 .map_err(plan::Error::Run)?,
                             Err(Error::ParameterItems {
@@ -159,8 +149,6 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                         ));
                         Ok(())
                     },
-                    Policy::new(assert_reclaimed, assert_retirement),
-                    |result| result.expect("SQLite scope"),
                 )
             },
             Ok(Ok(()))
@@ -171,45 +159,36 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
         .open_memory(runtime)
         .map_err(plan::Error::Client)?;
     plan::Plan::<NativeParams>::try_new(target, limits, memory)?
-        .try_run(
-            |driver, mut database| {
-                let stmt = Statement::<NativeParams, NativeParams>::of();
-                assert!(matches!(
-                    fibers::TEST
-                        .try_run(driver, database.query().run_one::<i64, _, _>(stmt, ()))
-                        .map_err(plan::Error::Run)?,
-                    Err(Error::ParameterCount {
-                        expected: 1,
-                        actual: 0
-                    })
-                ));
-                assert!(matches!(
-                    fibers::TEST
-                        .try_run(
-                            driver,
-                            database
-                                .query()
-                                .run_one::<i64, _, _>(stmt, (1_i64, (2_i64, (3_i64, ())))),
-                        )
-                        .map_err(plan::Error::Run)?,
-                    Err(Error::ParameterItems {
-                        required: 3,
-                        available: 2
-                    })
-                ));
-                let value = fibers::TEST
+        .try_run(|driver, mut database| {
+            let stmt = NativeParams::VALUE;
+            assert!(matches!(
+                fibers::TEST
+                    .try_run(driver, stmt.fetch_one::<i64>(&mut database, ()))
+                    .map_err(plan::Error::Run)?,
+                Err(Error::ParameterCount {
+                    expected: 1,
+                    actual: 0
+                })
+            ));
+            assert!(matches!(
+                fibers::TEST
                     .try_run(
                         driver,
-                        database.query().run_one::<i64, _, _>(stmt, (7_i64, ())),
+                        stmt.fetch_one::<i64>(&mut database, (1_i64, (2_i64, (3_i64, ())))),
                     )
-                    .map_err(plan::Error::Run)?
-                    .map_err(plan::Error::Call)?;
-                assert_eq!(value, 7);
-                Ok(())
-            },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
-        )
+                    .map_err(plan::Error::Run)?,
+                Err(Error::ParameterItems {
+                    required: 3,
+                    available: 2
+                })
+            ));
+            let value = fibers::TEST
+                .try_run(driver, stmt.fetch_one::<i64>(&mut database, (7_i64, ())))
+                .map_err(plan::Error::Run)?
+                .map_err(plan::Error::Call)?;
+            assert_eq!(value, 7);
+            Ok(())
+        })
         .expect("SQLite capacity scope failed")?;
     Ok(())
 }

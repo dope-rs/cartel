@@ -2,14 +2,14 @@ use cartel_redis::{
     Error,
     value::{self, reply},
 };
-use common::{Attempts, recover};
+use common::{Attempts};
 use dope::{
     core::driver::{
-        life::{creation::Attempt, recovery::Policy},
+        life::{creation::Attempt},
         settings,
     },
     manifold::timing::Throughput,
-    net::link::pool::change::opening,
+    manifold::client::open as opening,
     runtime::executor::Executor,
 };
 use dope_test::alloc::Tracker;
@@ -45,7 +45,7 @@ fn preserves_attempt() {
                 };
                 let ((), counts) = Tracker::usage(|| {
                     let error = Error::ConnectionExhausted { key, cause };
-                    let error: reply::Failure<cartel_redis::Error<'_, 17>, value::Bytes<'_, '_, '_>> = error.into();
+                    let error: reply::Failure<cartel_redis::Error<'_, 17>, value::Bytes<'_, '_>> = error.into();
                     assert!(matches!(
                         error,
                         reply::Failure::Control(Error::ConnectionExhausted { key: actual, .. })
@@ -54,7 +54,7 @@ fn preserves_attempt() {
                 });
                 assert_eq!(counts, (0, 0));
             },
-            Policy::new(|report| events.push(report), recover),
+            |report| events.push(report),
         ).is_ok()
         });
     assert!(

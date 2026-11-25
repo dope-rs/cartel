@@ -13,15 +13,16 @@ pub use error::Error;
 
 pub use cartel_core::deadline::RequestPhase;
 
-use cartel_core::{deadline::Elapsed, queue, reply::recv::attach};
+use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::core::{Errno, driver::route};
 use dope::manifold::client::{attempt, close, conn, deadline};
 use dope::manifold::service::bindings::endpoint;
-use dope::net::link::{
-    egress::{self, reserve::exact},
-    pool::change::opening,
+use dope::manifold::{
+    client::open as opening,
+    network::connection::egress::reserve::exact,
 };
+use dope::net::link::egress;
 use dope_fiber::{
     reply::{order, usage},
     wait,
@@ -30,25 +31,18 @@ use o3::{
     alloc,
     buffer::{hold, write::consume, write::consume::scope},
     depot::queue::indexed::shared,
-    mem::rc,
+    mem::{credit::fair, rc},
 };
 use protocol::parser::limit;
 
-type Owner<'r, 's, 'd, P, const ID: u8, I, const EXPECTED: i64, const COUNT: usize> =
-    endpoint::State<
-        'r,
-        'd,
-        P,
-        client::Logic<'s, 'd, I, EXPECTED, COUNT>,
-        route::KeyTag<ID>,
-        { client::CONNECTOR_CONNECTION_LIMIT },
-    >;
+type Owner<'r, 'd, P, L, const ID: u8> =
+    endpoint::State<'r, 'd, P, L, route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Block {
     Inactive,
     Pool,
-    Queue(queue::Rejection),
+    Queue(fair::Cause<usize>),
 }
 
 /// Borrows an exact failure without moving its response or wake capabilities.

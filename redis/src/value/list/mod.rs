@@ -11,17 +11,17 @@ mod scan;
 
 pub use scan::Scan;
 
-struct Lease<'s, 'arena, 'credits, 'region, K> {
+struct Lease<'s, 'arena, 'region, K> {
     stored: frame::Stored<'s, 'region, storage::Region<'s, K>>,
-    keep: retain::Held<'arena, 'credits, 'region>,
+    keep: retain::Held<'arena, 'region>,
 }
 
-impl<'s, 'arena, 'credits, 'region> Lease<'s, 'arena, 'credits, 'region, storage::Raw> {
+impl<'s, 'arena, 'region> Lease<'s, 'arena, 'region, storage::Raw> {
     fn top<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         let (stored, keep) = reply.into_parts();
         stored.with(|frame, nodes| {
@@ -41,10 +41,10 @@ impl<'s, 'arena, 'credits, 'region> Lease<'s, 'arena, 'credits, 'region, storage
     }
 
     fn scan<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<
         (u64, Self),
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         let (stored, keep) = reply.into_parts();
         stored.with(|frame, nodes| {
@@ -99,8 +99,8 @@ impl<'s, 'arena, 'credits, 'region> Lease<'s, 'arena, 'credits, 'region, storage
     fn bulks<const W: usize, const ID: u8>(
         self,
     ) -> Result<
-        Lease<'s, 'arena, 'credits, 'region, storage::Bulk<W>>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        Lease<'s, 'arena, 'region, storage::Bulk<W>>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         let Self { stored, keep } = self;
         stored.with(|frame, nodes| {
@@ -125,8 +125,8 @@ impl<'s, 'arena, 'credits, 'region> Lease<'s, 'arena, 'credits, 'region, storage
     fn optional<const ID: u8>(
         self,
     ) -> Result<
-        Lease<'s, 'arena, 'credits, 'region, storage::Maybe>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        Lease<'s, 'arena, 'region, storage::Maybe>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         let Self { stored, keep } = self;
         stored.with(|frame, nodes| {
@@ -147,8 +147,8 @@ impl<'s, 'arena, 'credits, 'region> Lease<'s, 'arena, 'credits, 'region, storage
     fn scored<const ID: u8>(
         self,
     ) -> Result<
-        Lease<'s, 'arena, 'credits, 'region, storage::Scored>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'credits, 'region>>,
+        Lease<'s, 'arena, 'region, storage::Scored>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     > {
         let Self { stored, keep } = self;
         stored.with(|frame, nodes| {
@@ -175,11 +175,11 @@ impl<'s, 'arena, 'credits, 'region> Lease<'s, 'arena, 'credits, 'region, storage
     }
 }
 
-impl<K> Lease<'_, '_, '_, '_, K> {
+impl<K> Lease<'_, '_, '_, K> {
     fn len(&self) -> usize {
         self.stored.len()
     }
 }
 
 const _: [(); 10 * mem::size_of::<usize>()] =
-    [(); mem::size_of::<Lease<'_, '_, '_, '_, storage::Bulk<1>>>()];
+    [(); mem::size_of::<Lease<'_, '_, '_, storage::Bulk<1>>>()];

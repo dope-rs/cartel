@@ -1,128 +1,160 @@
 //! Admission-owned diagnostic storage for explicitly synchronized groups.
 
-use std::{cell::Cell, mem::MaybeUninit, num::NonZero, slice};
-
-use cartel_core::reply::{retain, usage};
+use std::{mem::MaybeUninit, num::NonZero, slice};
+use cartel_core::reply::usage;
 use o3::{
-    alloc::{self, array},
+    alloc::array,
+    base::cell::region,
     buffer::{self, pool},
     depot::{
         arena::pool::{Shared, Unique, recycle, shared},
         capacity,
     },
 };
-
 use crate::{
     api::results::group::Position,
     port::config::{Error, Groups},
     reply::{self, group},
 };
 
-pub(crate) struct Active<'r, 's> {
-    records: Unique<'r, group::Records<'s>>,
+pub(crate) struct Access<'d> {
+    bytes: pool::Pool,
+    owners: shared::Store<State<'d>>,
+    records: recycle::Store<group::Records>,
+    _backing: array::Block<MaybeUninit<group::Record>, NonZero<usize>>,
+    region: region::Identity<'d, 1>,
+    limits: (NonZero<usize>, NonZero<usize>),
+}
+
+struct Active {
+    records: std::ptr::NonNull<o3::depot::arena::pool::Entry<group::Records>>,
     bytes: pool::Span,
 }
 
-pub(crate) struct State<'r, 's, 'b, 'c, 'd> {
+pub(crate) struct Collector {
     limits: (NonZero<usize>, NonZero<usize>),
-    active: Cell<Option<Active<'r, 's>>>,
-    reservation: Cell<Option<retain::Reservation<'b, 'c, 'd>>>,
+    active: Option<Active>,
 }
 
-type Header<'r, 's, 'b, 'c, 'd> = shared::Header<State<'r, 's, 'b, 'c, 'd>>;
-pub(crate) type Owner<'g, 'r, 's, 'b, 'c, 'd> = Shared<'g, State<'r, 's, 'b, 'c, 'd>>;
+pub(crate) type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
+pub(crate) type Owner<'a, 'd> = Shared<'a, State<'d>>;
 
-/// The sole admission authority for a newly initialized, unpublished collector.
-pub(crate) struct Draft<'g, 'r, 's, 'b, 'c, 'd> {
-    owner: Unique<'g, shared::Resident<State<'r, 's, 'b, 'c, 'd>>, (), shared::Initialized>,
-}
-
-pub(crate) struct Access<'g, 'r, 's, 'b, 'c, 'd> {
-    bytes: pool::Pool,
-    records: &'r recycle::Header<group::Records<'s>>,
-    owners: &'g Header<'r, 's, 'b, 'c, 'd>,
-    limits: (NonZero<usize>, NonZero<usize>),
-}
-
-impl<'g, 'r, 's, 'b, 'c, 'd> Access<'g, 'r, 's, 'b, 'c, 'd> {
-    pub(crate) const fn new(
-        bytes: pool::Pool,
-        records: &'r recycle::Header<group::Records<'s>>,
-        owners: &'g Header<'r, 's, 'b, 'c, 'd>,
-        limits: Groups,
-    ) -> Self {
-        Self {
-            bytes,
-            records,
-            owners,
-            limits: (limits.records, limits.bytes),
-        }
-    }
-
-    pub(crate) fn prepare(&self) -> Result<Draft<'g, 'r, 's, 'b, 'c, 'd>, crate::Error> {
-        let owner = self
-            .owners
-            .vacancy()
-            .ok_or(crate::Error::GroupOwnerCapacity)?;
-        let mut records = self
-            .records
-            .take()
-            .ok_or(crate::Error::GroupRecordCapacity)?;
-        let bytes = self
-            .bytes
-            .acquire()
-            .ok_or(crate::Error::GroupBytesCapacity)?;
-        records.get_mut().get_mut().clear();
-        let active = Cell::new(Some(Active { records, bytes }));
-        Ok(Draft {
-            owner: owner.reserve().begin(State {
-                limits: self.limits,
-                active,
-                reservation: Cell::new(None),
-            }),
+impl<'d> Access<'d> {
+    pub(crate) fn try_new(
+        layout: Layout,
+        region: region::Identity<'d, 1>,
+    ) -> Result<Self, crate::port::Build> {
+        let mut backing = layout.records.try_allocate(())
+            .map_err(crate::port::Build::GroupRecords)?;
+        let records = backing.as_mut_ptr();
+        let width = layout.limits.records.get();
+        let records = recycle::Store::try_from_fn(layout.groups, |index| {
+            let chunk = unsafe {
+                slice::from_raw_parts_mut(records.add(index as usize * width), width)
+            };
+            unsafe { group::Records::new(std::ptr::NonNull::from(chunk)) }
+        }).map_err(crate::port::Build::GroupRecordPool)?;
+        let owners = shared::Store::try_new(layout.groups)
+            .map_err(crate::port::Build::GroupOwners)?;
+        let bytes = pool::Pool::try_from(layout.bytes)
+            .map_err(crate::port::Build::GroupBytes)?;
+        Ok(Self {
+            bytes, owners, records, _backing: backing, region,
+            limits: (layout.limits.records, layout.limits.bytes),
         })
     }
+
+    pub(crate) fn prepare(
+        &self,
+    ) -> Result<Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>, crate::Error> {
+        let owner = self.owners.vacancies().vacancy()
+            .ok_or(crate::Error::GroupOwnerCapacity)?;
+        let mut records = self.records.vacancies().take()
+            .ok_or(crate::Error::GroupRecordCapacity)?;
+        let bytes = self.bytes.acquire()
+            .ok_or(crate::Error::GroupBytesCapacity)?;
+        records.get_mut().get_mut().clear();
+        Ok(owner.reserve().begin(self.region.bind(Collector {
+            limits: self.limits,
+            active: Some(Active { records: records.into_raw(), bytes }),
+        })))
+    }
 }
 
-impl<'g, 'r, 's, 'b, 'c, 'd> Draft<'g, 'r, 's, 'b, 'c, 'd> {
+impl Drop for Active {
+    fn drop(&mut self) {
+        unsafe { drop(Unique::from_raw(self.records)) };
+    }
+}
+
+impl Collector {
     pub(crate) fn usage(&self) -> usage::Usage {
-        let (records, bytes) = self.owner.limits;
         usage::Usage::new(
-            usage::Bytes::new(bytes.get()),
-            usage::Values::new(records.get()),
+            usage::Bytes::new(self.limits.1.get()),
+            usage::Values::new(self.limits.0.get()),
         )
     }
 
-    pub(crate) fn admit(
-        self,
-        permit: retain::Reservation<'b, 'c, 'd>,
-    ) -> (Owner<'g, 'r, 's, 'b, 'c, 'd>, Owner<'g, 'r, 's, 'b, 'c, 'd>) {
-        // This exclusive draft was initialized with None and is consumed here.
-        std::mem::forget(self.owner.reservation.replace(Some(permit)));
-        self.owner.freeze_pair()
-    }
-}
-
-impl<'r, 's, 'b, 'c, 'd> State<'r, 's, 'b, 'c, 'd> {
-    pub(crate) fn record<R: buffer::Cursor>(
-        &self,
+    pub(crate) fn record<'d, R: buffer::Cursor>(
+        &mut self,
         position: Position,
         plan: reply::Plan<'_, 'd, R>,
     ) -> Result<(), crate::Error> {
-        let Some(mut active) = self.active.take() else {
+        let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        let result = active.record(position, plan, self.limits.0);
-        self.active.set(Some(active));
-        result
+        let Active { records, bytes } = active;
+        // SAFETY: this active collector exclusively owns the admitted record entry.
+        let records = unsafe {
+            o3::depot::arena::pool::Entry::value_ptr(*records).as_mut()
+        };
+        let Some(record) = records.vacancy() else {
+            return Err(crate::Error::GroupDiagnosticRecords {
+                capacity: self.limits.0,
+            });
+        };
+        let start = bytes.len() as u32;
+        bytes
+            .try_append(plan.as_slice())
+            .map_err(crate::Error::GroupDiagnosticBytes)?
+            .commit();
+        record.commit(group::Record {
+            position,
+            start,
+            end: bytes.len() as u32,
+        });
+        Ok(())
     }
 
-    pub(crate) fn snapshot(&self) -> group::Ledger<'r, 's> {
-        let Some(active) = self.active.take() else {
+    pub(crate) fn resolve(&mut self, position: Position) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        // SAFETY: this active collector exclusively owns the admitted record entry.
+        unsafe {
+            o3::depot::arena::pool::Entry::value_ptr(active.records).as_mut()
+        }
+        .resolve(position)
+    }
+}
+
+impl<'d> Access<'d> {
+    pub(crate) fn snapshot<'a>(
+        token: &mut region::Token<region::Identity<'d, 1>>,
+        owner: &Owner<'a, 'd>,
+        lane: super::Orders<'a, 'd>,
+    ) -> group::Ledger<'a> {
+        let collector = token.borrow_mut(owner);
+        let Some(active) = collector.active.take() else {
             return group::Ledger::empty();
         };
-        let Active { records, bytes } = active;
-        drop(self.reservation.take());
+        let usage = collector.usage();
+        let active = std::mem::ManuallyDrop::new(active);
+        // SAFETY: the observer's original Access loan keeps the same record store live; active is consumed once.
+        let records = unsafe { Unique::from_raw(active.records) };
+        let bytes = unsafe { std::ptr::read(&active.bytes) };
+        // SAFETY: taking active consumes this group's unchanged reservation on this original lane.
+        unsafe { lane.release_reserved(usage) };
         if records.get().get_ref().len() == 0 {
             return group::Ledger::empty();
         }
@@ -134,43 +166,22 @@ impl<'r, 's, 'b, 'c, 'd> State<'r, 's, 'b, 'c, 'd> {
         }
     }
 
-    pub(crate) fn resolve(&self, position: Position) -> bool {
-        // SAFETY: no active borrow escapes this thread-bound owner. Resolution
-        // only mutates its records and invokes no user code or drop.
-        let active = unsafe { &mut *self.active.as_ptr() };
-        active
-            .as_mut()
-            .is_some_and(|active| active.records.get_mut().get_mut().resolve(position))
-    }
-}
-
-impl Active<'_, '_> {
-    fn record<'d, R: buffer::Cursor>(
-        &mut self,
-        position: Position,
-        plan: reply::Plan<'_, 'd, R>,
-        capacity: NonZero<usize>,
-    ) -> Result<(), crate::Error> {
-        let records = self.records.get_mut().get_mut();
-        let Some(record) = records.vacancy() else {
-            return Err(crate::Error::GroupDiagnosticRecords { capacity });
+    pub(crate) fn release<'a>(
+        owner: Owner<'a, 'd>,
+        lane: super::Orders<'a, 'd>,
+    ) {
+        let Some(mut owner) = owner.into_unique() else {
+            return;
         };
-        // Span retains both initialized lengths as u32 in its owned lease.
-        let start = self.bytes.len() as u32;
-        let append = self
-            .bytes
-            .try_append(plan.as_slice())
-            .map_err(crate::Error::GroupDiagnosticBytes)?;
-        append.commit();
-        record.commit(group::Record {
-            position,
-            start,
-            end: self.bytes.len() as u32,
-        });
-        Ok(())
+        let collector = owner.get_mut();
+        if let Some(active) = collector.active.take() {
+            let usage = collector.usage();
+            drop(active);
+            // SAFETY: last-edge active owns this group's sole unchanged reservation.
+            unsafe { lane.release_reserved(usage) };
+        }
     }
 }
-
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
     limits: Groups,
@@ -179,55 +190,14 @@ pub(crate) struct Layout {
     bytes: pool::Layout,
 }
 
-/// The exact admitted group partition and its original uninitialized backing.
-pub(crate) struct Backing {
-    layout: Layout,
-    records: array::Block<MaybeUninit<group::Record>, NonZero<usize>>,
-}
-
-impl Backing {
-    pub(crate) fn pool(
-        &mut self,
-    ) -> Result<(recycle::Store<group::Records<'_>>, &Layout), alloc::Error> {
-        let records = self.records.as_mut_ptr();
-        let width = self.layout.limits.records.get();
-        let pool = recycle::Store::try_from_fn(self.layout.groups, |index| {
-            // SAFETY: this backing was allocated from its own checked
-            // groups * width plan. The pool constructor invokes each admitted
-            // index exactly once, so these complete chunks are disjoint and
-            // retain the exclusive borrow of the original backing.
-            let chunk = unsafe {
-                let offset = index as usize * width;
-                slice::from_raw_parts_mut(records.add(offset), width)
-            };
-            group::Records::new(chunk)
-        })?;
-        Ok((pool, &self.layout))
-    }
-}
 
 impl Layout {
     pub(crate) const fn limits(self) -> Groups {
         self.limits
     }
 
-    pub(crate) const fn groups(self) -> capacity::Count {
-        self.groups
-    }
-
-    pub(crate) const fn bytes(self) -> pool::Layout {
-        self.bytes
-    }
-
     pub(crate) const fn allocated(self) -> usize {
         self.bytes.bytes()
-    }
-
-    pub(crate) fn try_records(self) -> Result<Backing, alloc::Exhausted> {
-        Ok(Backing {
-            layout: self,
-            records: self.records.try_allocate(())?,
-        })
     }
 
     pub(crate) fn try_new(limits: Groups) -> Result<Self, Error> {

@@ -7,134 +7,95 @@ use cartel_core::reply::usage;
 use dope_fiber::abi;
 use dope_fiber::context;
 use dope_fiber::wait;
-use std::{convert::identity, marker, task::Poll};
+use std::{marker, task::Poll};
 
-use crate::api::{
-    task,
-    traits::{self, sealed::Sealed},
-};
-use task::stream;
-
-pub mod copy;
 pub mod group;
 pub mod source;
 
 use group::{Diagnostics, Outcome, Position, Sync};
 
-#[inline(always)]
-fn read<'row, Q: schema::TypedQuery, T, E>(
-    bytes: crate::protocol::Wire<'row>,
-    project: impl FnOnce(<Q::Row as schema::Row>::View<'row>) -> T,
-    mut reject: impl FnMut(crate::Error) -> E,
-) -> Result<T, E> {
-    let mut reader = decode::RowReader::new(bytes, Q::N_RESULT_COLS).map_err(&mut reject)?;
-    let row = <Q::Row as schema::Row>::decode(&mut reader).map_err(&mut reject)?;
-    reader.finish().map_err(reject)?;
-    Ok(project(row))
+pub(super) trait First<P>: Sized {
+    fn from_first(payload: Option<P>) -> Result<Self, crate::Error>;
 }
 
-pub(in crate::api) type FirstResult<'d, P, Q, const ID: u8, const SCALAR: bool = false> =
-    Result<Option<Row<P, Q, SCALAR>>, Error<'d, ID>>;
+pub(in crate::api) type FirstResult<'d, P, T, const ID: u8, const SCALAR: bool = false> =
+    Result<Option<Row<P, T, SCALAR>>, Error<'d, ID>>;
 
 pub(in crate::api) type GroupResult<'d, T, D, const N: usize, const ID: u8> =
     Result<[T; N], GroupFailure<'d, T, D, N, ID>>;
 
 /// One row retaining its original immutable payload and reply credits.
-pub struct Row<P, Q, const SCALAR: bool = false>
-where
-    Q: schema::TypedQuery,
-{
+pub struct Row<P, T, const SCALAR: bool = false> {
     payload: P,
-    marker: marker::PhantomData<Q>,
+    marker: marker::PhantomData<fn() -> T>,
 }
 
 /// Owns immutable retained rows whose complete static field description was validated.
 #[repr(transparent)]
 pub struct Validated<T>(T);
 
-impl<P: source::Payload, Q, const SCALAR: bool> Row<P, Q, SCALAR>
-where
-    Q: schema::TypedQuery<Result = schema::result::Rows<SCALAR>>,
-{
-    pub(crate) fn new(data: P) -> Self {
+impl<P, T, const SCALAR: bool> From<P> for Row<P, T, SCALAR> {
+    fn from(data: P) -> Self {
         Self {
             payload: data,
             marker: marker::PhantomData,
         }
     }
+}
 
-    pub(in crate::api) fn optional<E>(data: Result<Option<P>, E>) -> Result<Option<Self>, E> {
-        Ok(data?.map(Self::new))
+impl<P, T, const SCALAR: bool> First<P> for Option<Row<P, T, SCALAR>> {
+    fn from_first(payload: Option<P>) -> Result<Self, crate::Error> {
+        Ok(payload.map(Row::from))
     }
 }
 
-impl<P: source::Payload, Q> Row<P, Q>
-where
-    Q: schema::TypedQuery,
-{
-    pub(in crate::api) fn required<E: From<crate::Error>>(
-        data: Result<Option<P>, E>,
-    ) -> Result<Self, E>
-    where
-        Q: schema::TypedQuery<Result = schema::result::Rows>,
-    {
-        Ok(Self::new(data?.ok_or(crate::Error::NotFound)?))
-    }
-
-    pub fn decode(&self) -> Result<<Q::Row as schema::Row>::View<'_>, crate::Error> {
-        read::<Q, _, _>(self.payload.wire(), identity, identity)
-    }
-
-    pub fn into_owned(self) -> Result<Q::Row, crate::Error> {
-        let mut reader = decode::RowReader::new(self.payload.wire(), Q::N_RESULT_COLS)?;
-        let row = <Q::Row as schema::Row>::decode_owned(&mut reader)?;
-        reader.finish()?;
-        Ok(row)
+impl<P, T> First<P> for Row<P, T> {
+    fn from_first(payload: Option<P>) -> Result<Self, crate::Error> {
+        payload.map(Self::from).ok_or(crate::Error::NotFound)
     }
 }
 
-impl<P: source::Payload, Q> Row<P, Q, true>
-where
-    Q: schema::TypedQuery<Result = schema::result::Rows<true>>,
-{
-    pub fn decode(&self) -> Result<Option<<Q::Row as schema::Row>::View<'_>>, crate::Error> {
-        decode::RowReader::nullable(self.payload.wire(), <Q::Row as schema::Row>::decode)
+impl<P: source::Payload, T: schema::Project> Row<P, T> {
+    pub fn decode(&self) -> Result<T::View<'_>, crate::Error> {
+        decode::RowReader::for_row::<T>(self.payload.wire())?.view::<T>()
     }
 
-    pub fn into_owned(self) -> Result<Option<Q::Row>, crate::Error> {
-        decode::RowReader::nullable(self.payload.wire(), <Q::Row as schema::Row>::decode_owned)
+    pub fn into_owned(self) -> Result<T, crate::Error> {
+        decode::RowReader::for_row::<T>(self.payload.wire())?.into_owned::<T>()
     }
 }
 
-impl<P: source::Payload, Q, const SCALAR: bool> Row<P, Q, SCALAR>
-where
-    Q: schema::TypedQuery,
-{
+impl<P: source::Payload, T: schema::Project> Row<P, T, true> {
+    pub fn decode(&self) -> Result<Option<T::View<'_>>, crate::Error> {
+        decode::RowReader::nullable(self.payload.wire())?
+            .map(decode::RowReader::view::<T>)
+            .transpose()
+    }
+
+    pub fn into_owned(self) -> Result<Option<T>, crate::Error> {
+        decode::RowReader::nullable(self.payload.wire())?
+            .map(decode::RowReader::into_owned::<T>)
+            .transpose()
+    }
+}
+
+impl<P: source::Payload, T: schema::Project, const SCALAR: bool> Row<P, T, SCALAR> {
     pub fn validate(self) -> Result<Validated<Self>, crate::Error>
     where
-        Q::Row: schema::Project,
-        <Q::Row as schema::Project>::Fields: checked::Fields,
+        T::Fields: checked::Fields,
     {
-        checked::validate::<<Q::Row as schema::Project>::Fields>(
-            self.payload.wire(),
-            Q::N_RESULT_COLS,
-        )?;
+        checked::validate::<T>(self.payload.wire())?;
         Ok(Validated(self))
     }
 }
 
-impl<P: source::Payload, Q, const SCALAR: bool> Validated<Row<P, Q, SCALAR>>
+impl<P: source::Payload, T, const SCALAR: bool> Validated<Row<P, T, SCALAR>>
 where
-    Q: schema::TypedQuery,
-    Q::Row: schema::Project,
-    <Q::Row as schema::Project>::Fields: checked::Fields,
+    T: schema::Project<Fields: checked::Fields>,
 {
-    pub fn view<'row>(&'row self) -> <Q::Row as schema::Row>::View<'row> {
+    pub fn view<'row>(&'row self) -> T::View<'row> {
         // SAFETY: this owner keeps the exact validated immutable payload retained.
-        let fields = unsafe {
-            checked::read::<<Q::Row as schema::Project>::Fields>(self.0.payload.as_slice())
-        };
-        <Q::Row as schema::Project>::project(fields)
+        unsafe { checked::read::<T>(self.0.payload.as_slice()) }
     }
 
     pub fn payload_len(&self) -> usage::Bytes {
@@ -143,35 +104,16 @@ where
 }
 
 /// Completed rows retaining their original batch and retirement owner.
-pub struct Collection<B, Q>
-where
-    Q: schema::TypedQuery,
-{
+pub struct Collection<B, T> {
     batch: B,
-    marker: marker::PhantomData<Q>,
+    marker: marker::PhantomData<fn() -> T>,
 }
 
-impl<B: source::Batch, Q> Collection<B, Q>
-where
-    Q: schema::TypedQuery,
-{
-    pub fn iter<'rows>(
-        &'rows self,
-    ) -> impl Iterator<Item = Result<<Q::Row as schema::Row>::View<'rows>, crate::Error>> {
+impl<B: source::Batch, T: schema::Project> Collection<B, T> {
+    pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = Result<T::View<'rows>, crate::Error>> {
         self.batch
             .iter()
-            .map(|wire| read::<Q, _, _>(wire, identity, identity))
-    }
-
-    pub fn visit<'rows>(
-        &'rows self,
-        mut visit: impl FnMut(<Q::Row as schema::Row>::View<'rows>),
-    ) -> Result<(), crate::Error> {
-        let mut result = Ok(());
-        let _ = self.batch.iter().find_map(|wire| {
-            read::<Q, _, _>(wire, &mut visit, |error| result = Err(error)).err()
-        });
-        result
+            .map(|wire| decode::RowReader::for_row::<T>(wire)?.view::<T>())
     }
 
     pub fn usage(&self) -> usage::Usage {
@@ -189,45 +131,35 @@ where
         }
     }
 
-    pub fn into_owned(mut self) -> Result<Vec<Q::Row>, crate::Error> {
-        use o3::alloc::VecExt as _;
-        use schema::Row as _;
-        let mut rows = Vec::try_new(self.len().get()).map_err(crate::Error::Allocation)?;
-        self.batch.try_drain(|row| {
-            let mut reader = decode::RowReader::new(row, Q::N_RESULT_COLS)?;
-            let value = Q::Row::decode_owned(&mut reader)?;
-            // SAFETY: Collection owns only a completed PG batch. Its value credits
-            // count every admitted frame once and its immutable runs drain in order.
-            let insert = unsafe { o3::alloc::raw::VecExt::vacancy(&mut rows) };
-            insert(value);
-            reader.finish()
-        })?;
-        Ok(rows)
+    pub fn into_owned(self) -> Result<Vec<T>, crate::Error> {
+        self.batch.into_owned()
     }
 
     pub fn validate(self) -> Result<Validated<Self>, crate::Error>
     where
-        Q::Row: schema::Project,
-        <Q::Row as schema::Project>::Fields: checked::Fields,
+        T::Fields: checked::Fields,
     {
         for row in self.batch.iter() {
-            checked::validate::<<Q::Row as schema::Project>::Fields>(row, Q::N_RESULT_COLS)?;
+            checked::validate::<T>(row)?;
         }
         Ok(Validated(self))
     }
 }
 
-impl<B: source::Batch, Q> Validated<Collection<B, Q>>
+impl<B: source::Batch, T> Validated<Collection<B, T>>
 where
-    Q: schema::TypedQuery,
-    Q::Row: schema::Project,
-    <Q::Row as schema::Project>::Fields: checked::Fields,
+    T: schema::Project<Fields: checked::Fields>,
 {
-    pub fn iter<'rows>(&'rows self) -> Iter<'rows, B, Q> {
-        Iter {
-            rows: self.0.batch.iter(),
-            marker: marker::PhantomData,
-        }
+    pub fn iter<'rows>(
+        &'rows self,
+    ) -> std::iter::Map<
+        B::Iter<'rows>,
+        impl FnMut(crate::protocol::Wire<'rows>) -> T::View<'rows> + Copy,
+    > {
+        self.0.batch.iter().map(|row| {
+            // SAFETY: the iterator borrows only the validated owner's immutable batch.
+            unsafe { checked::read::<T>(row.as_slice()) }
+        })
     }
 
     pub fn len(&self) -> usage::Values {
@@ -239,97 +171,18 @@ where
     }
 }
 
-pub struct Iter<'rows, B: source::Batch + 'rows, Q: schema::TypedQuery> {
-    rows: B::Iter<'rows>,
-    marker: marker::PhantomData<Q>,
-}
-
-impl<'rows, B: source::Batch + 'rows, Q> Iterator for Iter<'rows, B, Q>
-where
-    Q: schema::TypedQuery,
-    Q::Row: schema::Project,
-    <Q::Row as schema::Project>::Fields: checked::Fields,
-{
-    type Item = <Q::Row as schema::Row>::View<'rows>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let row = self.rows.next()?;
-        // SAFETY: the iterator borrows only the validated owner's immutable batch.
-        let fields =
-            unsafe { checked::read::<<Q::Row as schema::Project>::Fields>(row.as_slice()) };
-        Some(<Q::Row as schema::Project>::project(fields))
-    }
-}
-
-pub struct RunStream<
-    'app,
-    'g,
-    'r,
-    's,
-    'b,
-    'c,
-    'd: 'app,
-    B: ?Sized,
-    I,
-    Q,
-    const ID: u8 = 0,
-    R = api::Pooled,
-> where
-    I: Instance<Queries: 'd> + 'd,
-    Q: schema::TypedQuery,
-{
-    pub(super) state: stream::Stream<
-        'app,
-        'g,
-        'r,
-        's,
-        'b,
-        'c,
-        'd,
-        B,
-        I,
-        api::ExtractOne<ID>,
-        ID,
-        R,
-        marker::PhantomData<api::ExtractOne<ID>>,
-    >,
-    pub(super) marker: marker::PhantomData<Q>,
-}
-
-impl<B: ?Sized, I: Instance, Q: schema::TypedQuery, const ID: u8, R> Sealed
-    for RunStream<'_, '_, '_, '_, '_, '_, '_, B, I, Q, ID, R>
-{
-}
-
-impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I, Q, const ID: u8, R> traits::Stream<'d, Q, ID>
-    for RunStream<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, Q, ID, R>
-where
-    I: Instance<Queries: 'd> + 'd,
-    R: Copy + Into<Option<api::Target<'d, ID>>>,
-    Q: schema::TypedQuery<Result = schema::result::Rows>,
-{
-    type Payload = replies::Payload<'b, 'c, 'd>;
-
-    fn next_row(
-        &mut self,
-    ) -> impl abi::Fiber<'d, Output = Result<Option<Row<Self::Payload, Q>>, Error<'d, ID>>> + '_
-    {
-        self.state.next(Row::<_, Q>::optional)
-    }
-}
-
 #[pin_project::pin_project]
-pub struct Next<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I, const ID: u8 = 0>
+pub struct Next<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>
 where
     I: Instance<Queries: 'd> + 'd,
 {
-    pub(super) client: api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>,
+    pub(super) client: api::Context<'app, 'port, 'd, B, I, ID>,
     #[pin]
     pub(super) waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    abi::Fiber<'d> for Next<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
+    abi::Fiber<'d> for Next<'app, 'port, 'd, B, I, ID>
 {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {

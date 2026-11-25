@@ -41,46 +41,6 @@ pub(super) enum Method {
     Compare(cmp::Cmp),
 }
 
-impl Method {
-    fn new(method: &syn::Ident) -> Option<Self> {
-        if method == "in_" {
-            Some(Self::In)
-        } else if method == "not_in" {
-            Some(Self::NotIn)
-        } else if method == "fts_match" {
-            Some(Self::Fts)
-        } else if method == "like" {
-            Some(Self::Compare(cmp::Cmp::Like))
-        } else if method == "ilike" {
-            Some(Self::Compare(cmp::Cmp::ILike))
-        } else if method == "not_like" {
-            Some(Self::Compare(cmp::Cmp::NotLike))
-        } else if method == "not_ilike" {
-            Some(Self::Compare(cmp::Cmp::NotILike))
-        } else if method == "glob" {
-            Some(Self::Compare(cmp::Cmp::Glob))
-        } else if method == "pg_contains" {
-            Some(Self::Compare(cmp::Cmp::Contains))
-        } else if method == "pg_overlaps" {
-            Some(Self::Compare(cmp::Cmp::Overlaps))
-        } else if method == "regex_match" {
-            Some(Self::Compare(cmp::Cmp::RegexMatch))
-        } else if method == "regex_imatch" {
-            Some(Self::Compare(cmp::Cmp::RegexIMatch))
-        } else if method == "not_regex_match" {
-            Some(Self::Compare(cmp::Cmp::NotRegexMatch))
-        } else if method == "not_regex_imatch" {
-            Some(Self::Compare(cmp::Cmp::NotRegexIMatch))
-        } else if method == "descendant_of" {
-            Some(Self::Compare(cmp::Cmp::LtreeDescOf))
-        } else if method == "ancestor_of" {
-            Some(Self::Compare(cmp::Cmp::LtreeAncOf))
-        } else {
-            None
-        }
-    }
-}
-
 pub(super) enum Null<'a> {
     Present(&'a syn::ExprMethodCall),
     Absent(&'a syn::ExprMethodCall),
@@ -211,16 +171,28 @@ impl<'a> Input<'a> {
             return Self::Block(syntax);
         }
         if let syn::Expr::MethodCall(syntax) = expr {
-            if syntax.method == "is_some" {
-                return Self::Null(Null::Present(syntax));
-            }
-            if syntax.method == "is_none" {
-                return Self::Null(Null::Absent(syntax));
-            }
-            return match Method::new(&syntax.method) {
-                Some(kind) => Self::Method { syntax, kind },
-                None => Self::UnsupportedMethod(syntax),
+            let kind = match syntax.method.to_string().as_str() {
+                "is_some" => return Self::Null(Null::Present(syntax)),
+                "is_none" => return Self::Null(Null::Absent(syntax)),
+                "in_" => Method::In,
+                "not_in" => Method::NotIn,
+                "fts_match" => Method::Fts,
+                "like" => Method::Compare(cmp::Cmp::Like),
+                "ilike" => Method::Compare(cmp::Cmp::ILike),
+                "not_like" => Method::Compare(cmp::Cmp::NotLike),
+                "not_ilike" => Method::Compare(cmp::Cmp::NotILike),
+                "glob" => Method::Compare(cmp::Cmp::Glob),
+                "pg_contains" => Method::Compare(cmp::Cmp::Contains),
+                "pg_overlaps" => Method::Compare(cmp::Cmp::Overlaps),
+                "regex_match" => Method::Compare(cmp::Cmp::RegexMatch),
+                "regex_imatch" => Method::Compare(cmp::Cmp::RegexIMatch),
+                "not_regex_match" => Method::Compare(cmp::Cmp::NotRegexMatch),
+                "not_regex_imatch" => Method::Compare(cmp::Cmp::NotRegexIMatch),
+                "descendant_of" => Method::Compare(cmp::Cmp::LtreeDescOf),
+                "ancestor_of" => Method::Compare(cmp::Cmp::LtreeAncOf),
+                _ => return Self::UnsupportedMethod(syntax),
             };
+            return Self::Method { syntax, kind };
         }
         Self::Unsupported(expr)
     }

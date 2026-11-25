@@ -39,7 +39,7 @@ impl Requests {
         Ok(pool)
     }
 
-    pub(super) fn sized(
+    pub(crate) fn sized(
         &self,
         length: encode::Length,
     ) -> Result<pool::Limit<pool::Span, Sensitivity>, request::Error> {

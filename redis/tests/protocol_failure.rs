@@ -3,66 +3,48 @@ use cartel_redis::{
     value, value::source::Reader as _,
 };
 use common::{
-    protocol::config, protocol::new_codec, protocol::parse_chunk, protocol::staging_limit,
-    protocol::try_with_budget, protocol::with_reply, protocol::with_state, rejected,
+    protocol::config, protocol::new_codec, protocol::try_with_budget, protocol::with_reply,
+    rejected,
 };
-use dope::manifold::client::session::codec::Stateful as _;
-use dope::manifold::client::session::{codec, response};
 use o3::buffer::{hold, resident, storage::Shared, storage::range, write::consume::scope};
-use std::cell::Cell;
 
 pub mod common;
 
 #[test]
 fn source_reuse() {
     let bytes = b"$10\r\nabcdefghij\r\n";
-    let expected = scope::Error::Range(range::Error::new(0..bytes.len(), bytes.len()));
-    let mut input = rejected::Cursor::new(Shared::try_copy(bytes).expect("first input"));
-    let next = Shared::try_copy(b"$1\r\nx\r\n").expect("second input");
+    let next = b"$1\r\nx\r\n";
+    let both = [bytes.as_slice(), next.as_slice()].concat();
+    let expected = scope::Error::Range(range::Error::new(0..bytes.len(), both.len()));
+    let input = rejected::Cursor::new(Shared::try_copy(&both).expect("input"));
     let store =
         Storage::try_new(capacity::Capacity::try_new(1, 1, 0).expect("capacity")).expect("storage");
     let codec = new_codec(config(32, 1).expect("limits"), &store);
-    try_with_budget(|budget| {
-        let mut state = codec.state(budget);
-        let limit = staging_limit(&codec).expect("staging");
-        let emitted = Cell::new(false);
-        let step: codec::Step<response::Direct> =
-            codec.decode(&mut input, &mut state, &budget, limit, |decoded| {
-                emitted.set(true);
-                assert_eq!(decoded.err(), Some(expected));
-            });
-        assert!(emitted.get());
-        assert!(!step.has_consumed());
-        assert_eq!(input.as_ref(), bytes);
-        let step: codec::Step<response::Direct> =
-            codec.decode(&mut input, &mut state, &budget, limit, |decoded| {
-                assert!(matches!(
-                    decoded,
-                    Ok(protocol::Decoded::Retain(hold::Error::Resident(resident::AllocError::Budget(error))))
-                         if error.into_parts() == (bytes.len().try_into().expect("nonempty"), 0)
-                ));
-            });
-        assert!(step.has_consumed());
-        assert!(input.as_ref().is_empty());
-        let (rest, step) = parse_chunk(&codec, &mut state, &next, |decoded| {
-            let frame = match decoded {
-                Ok(protocol::Decoded::Frame(frame, _)) => Some(frame),
-                _ => None,
-            }
-            .expect("second frame");
-            assert_eq!(frame.value_count().get(), 1);
-            let mut reader = frame.reader();
-            assert!(matches!(
-                reader.next_event(),
-                Some(value::Event::Bulk(b"x"))
-            ));
-            assert!(reader.finish().is_ok());
-        })
-        .expect("second decode");
-        assert!(step.has_consumed());
-        assert!(rest.is_empty());
+    let mut decoder = codec.decoder(input);
+    try_with_budget(0, |budget| {
+        assert_eq!(decoder.read(&budget, hold::Policy::share()).err(), Some(expected));
+        assert_eq!(decoder.source().as_ref(), both);
+        assert!(matches!(decoder.read(&budget, hold::Policy::share()),
+            Ok(protocol::Decoded::Retain(hold::Error::Resident(resident::AllocError::Budget(error))))
+            if error.into_parts() == (bytes.len().try_into().expect("nonempty"), 0)));
+        assert_eq!(decoder.source().as_ref(), next);
+    }).expect("first budget");
+    try_with_budget(next.len(), |budget| {
+        let Ok(protocol::Decoded::Frame(frame, _lane)) =
+            decoder.read(&budget, hold::Policy::share())
+        else {
+            panic!("second frame")
+        };
+        assert_eq!(frame.value_count().get(), 1);
+        let mut reader = frame.reader();
+        assert!(matches!(
+            reader.next_event(),
+            Some(value::Event::Bulk(b"x"))
+        ));
+        assert!(reader.finish().is_ok());
+        assert!(decoder.source().as_ref().is_empty());
     })
-    .expect("budget");
+    .expect("second budget");
 }
 
 #[test]
@@ -256,21 +238,13 @@ fn retains_truncated_facts() {
     let store = (Storage::try_new(capacity)).expect("test operation must succeed");
     let limits = config(128, 8).expect("valid codec limits");
     let codec = new_codec(limits, &store);
-    let emitted = Cell::new(false);
-    with_state(&codec, |mut state| {
-        let (rest, step) = parse_chunk(&codec, &mut state, &frame, |_| emitted.set(true))
-            .expect("protocol fixture");
-        assert!(!step.has_consumed(), "a truncated bulk must not commit");
-        assert_eq!(rest.as_slice(), bytes);
-        assert!(!emitted.get(), "a truncated bulk must not decode");
-        assert!(matches!(
-            codec.finish(frame.len(), &mut state),
-            Some(protocol::Failure::Invalid(protocol::Error::Truncated(
-                protocol::Truncated::Bulk { actual, required }
-            ))) if actual.get() == 5 && required.get() == 9
-        ));
-    })
-    .expect("protocol fixture");
+    let mut decoder = codec.decoder(frame);
+    try_with_budget(0, |budget| {
+        assert!(matches!(decoder.read(&budget, hold::Policy::share()), Ok(protocol::Decoded::More)));
+        assert_eq!(decoder.source().as_slice(), bytes);
+        assert!(matches!(decoder.finish(), Some(protocol::Failure::Invalid(protocol::Error::Truncated(
+            protocol::Truncated::Bulk { actual, required }))) if actual.get() == 5 && required.get() == 9));
+    }).expect("budget");
 }
 
 #[test]
@@ -278,18 +252,16 @@ fn rejects_unparsed_eof() {
     let capacity = capacity::Capacity::try_new(1, 1, 1).expect("parser capacity");
     let store = Storage::try_new(capacity).expect("parser storage");
     let codec = new_codec(config(4, 1).expect("codec limits"), &store);
-    with_state(&codec, |mut state| {
-        for bytes in [b":1\r\n".as_slice(), b":12\r\n".as_slice()] {
-            assert!(match (bytes.len(), codec.finish(bytes.len(), &mut state)) {
-                (4, Some(protocol::Failure::Invalid(protocol::Error::Unparsed { actual }))) =>
-                    actual.get() == 4,
-                (5, Some(protocol::Failure::FrameCapacity(error))) =>
-                    error.required().get() == 5 && error.capacity().get() == 4,
-                _ => false,
-            });
-        }
-    })
-    .expect("protocol fixture");
+    for bytes in [b":1\r\n".as_slice(), b":12\r\n".as_slice()] {
+        let mut decoder = codec.decoder(Shared::try_copy(bytes).expect("input"));
+        assert!(match (bytes.len(), decoder.finish()) {
+            (4, Some(protocol::Failure::Invalid(protocol::Error::Unparsed { actual }))) =>
+                actual.get() == 4,
+            (5, Some(protocol::Failure::FrameCapacity(error))) =>
+                error.required().get() == 5 && error.capacity().get() == 4,
+            _ => false,
+        });
+    }
 }
 
 #[test]
@@ -300,19 +272,12 @@ fn eof_depth() {
     )
     .expect("storage");
     let codec = new_codec(config(512, parser::MAX_DEPTH + 1).expect("limits"), &store);
-    with_state(&codec, |mut state| {
-        let emitted = Cell::new(false);
-        let (_, step) =
-            parse_chunk(&codec, &mut state, &input, |_| emitted.set(true)).expect("decode");
-        assert!(!step.has_consumed());
-        assert!(!emitted.get());
-        assert!(matches!(
-            codec.finish(input.len(), &mut state),
-            Some(protocol::Failure::Invalid(protocol::Error::Truncated(
-                protocol::Truncated::Value { offset, depth, remaining }
-            ))) if offset.get() as usize == input.len()
-                && depth.get() as usize == parser::MAX_DEPTH && remaining.get() == 1
-        ));
-    })
-    .expect("state");
+    let len = input.len();
+    let mut decoder = codec.decoder(input);
+    try_with_budget(0, |budget| {
+        assert!(matches!(decoder.read(&budget, hold::Policy::share()), Ok(protocol::Decoded::More)));
+        assert!(matches!(decoder.finish(), Some(protocol::Failure::Invalid(protocol::Error::Truncated(
+            protocol::Truncated::Value { offset, depth, remaining })))
+            if offset.get() as usize == len && depth.get() as usize == parser::MAX_DEPTH && remaining.get() == 1));
+    }).expect("budget");
 }

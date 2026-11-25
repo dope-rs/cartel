@@ -44,7 +44,7 @@ fn probe_step_by_step() {
         );
         topology::run(plan, input.address(), (500, 512_000), Throughput, |mut runtime| {
             let client: api::Client<
-                api::Context<'_, '_, '_, '_, '_, '_, '_, _, _>,
+                api::Context<'_, '_, '_, _, _>,
             > = runtime.root_client();
 
             assert!(

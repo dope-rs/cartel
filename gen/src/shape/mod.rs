@@ -129,19 +129,23 @@ impl QuerySource<'_> {
     }
 
     pub(super) fn qualifier(&self, index: usize) -> proc_macro2::TokenStream {
-        let alias = format!("q{}_{index}", self.alias_depth);
+        self.alias("", index)
+    }
+
+    fn alias(&self, prefix: &str, index: usize) -> proc_macro2::TokenStream {
+        let alias = format!("{prefix}q{}_{index}", self.alias_depth);
         quote::quote! { #alias }
     }
 
-    pub(super) fn declaration(
+    fn declaration(
         &self,
         relation: proc_macro2::TokenStream,
         index: usize,
-    ) -> [proc_macro2::TokenStream; 3] {
-        [relation, quote::quote! { " AS " }, self.qualifier(index)]
+    ) -> [proc_macro2::TokenStream; 2] {
+        [relation, self.alias(" AS ", index)]
     }
 
-    pub(super) fn render_base(&self) -> [proc_macro2::TokenStream; 3] {
+    pub(super) fn render_base(&self) -> [proc_macro2::TokenStream; 2] {
         let relation = match &self.primary_alias {
             Some(alias) => {
                 let name = crate::ext::unraw(&alias.to_string()).quoted();
@@ -159,7 +163,7 @@ impl QuerySource<'_> {
         &self,
         index: usize,
         join: &join::Join<'_>,
-    ) -> [proc_macro2::TokenStream; 3] {
+    ) -> [proc_macro2::TokenStream; 2] {
         let path = join.path;
         self.declaration(quote::quote! { <#path>::__CARTEL_TABLE }, index + 1)
     }
@@ -346,80 +350,55 @@ impl Terminator {
             Self::Stream => "Stream<T>",
         }
     }
-}
-pub(super) struct Explicit<'a> {
-    output: &'a syn::ReturnType,
-    ty: &'a syn::Type,
-    row: &'a syn::Type,
-    kind: Terminator,
-}
 
-impl<'a> Explicit<'a> {
-    pub(super) fn kind(&self) -> Terminator {
-        self.kind
-    }
-
-    pub(super) fn row(&self) -> &syn::Type {
-        self.row
-    }
-
-    pub(super) fn is_unit(&self) -> bool {
-        if let syn::Type::Tuple(tuple) = self.ty {
-            tuple.elems.is_empty()
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn scalar(&mut self) {
-        self.row = self.ty;
-    }
-
-    pub(super) fn into_parts(self) -> (&'a syn::ReturnType, &'a syn::Type, Terminator) {
-        (self.output, self.row, self.kind)
-    }
-}
-
-pub(super) enum ReturnShape<'a> {
-    Default,
-    Explicit(Explicit<'a>),
-}
-
-impl<'a> ReturnShape<'a> {
-    pub(super) fn parse(output: &'a syn::ReturnType) -> Self {
-        let syn::ReturnType::Type(_, ty) = output else {
-            return Self::Default;
-        };
-        let (row, kind) = if let syn::Type::Path(path) = ty.as_ref()
+    pub(super) fn from_type(ty: &syn::Type) -> (Self, &syn::Type) {
+        if let syn::Type::Path(path) = ty
             && path.qself.is_none()
             && let Some(seg) = path.path.segments.last()
-            && (seg.ident == "Option" || seg.ident == "Vec" || seg.ident == "Stream")
             && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
             && args.args.len() == 1
             && let syn::GenericArgument::Type(inner) = &args.args[0]
         {
             if seg.ident == "Option" {
-                (inner, Terminator::First)
-            } else if seg.ident == "Vec" {
-                (inner, Terminator::All)
-            } else {
-                (inner, Terminator::Stream)
+                return (Self::First, inner);
             }
-        } else {
-            (ty.as_ref(), Terminator::One)
-        };
-        Self::Explicit(Explicit {
-            output,
-            ty,
-            row,
-            kind,
-        })
+            if seg.ident == "Vec" {
+                return (Self::All, inner);
+            }
+            if seg.ident == "Stream" {
+                return (Self::Stream, inner);
+            }
+        }
+        (Self::One, ty)
     }
 
-    pub(super) fn is_unit(&self) -> bool {
-        match self {
-            Self::Default => true,
-            Self::Explicit(explicit) => explicit.is_unit(),
+    pub(super) fn row<'a>(
+        self,
+        output: &'a syn::ReturnType,
+        missing: &str,
+    ) -> syn::Result<&'a syn::Type> {
+        let (actual, row) = Self::from_type(explicit(output, missing)?);
+        if actual != self {
+            return Err(syn::Error::new(
+                row.span(),
+                format!(
+                    "return type {} does not match terminator `.{}()`; expected {}",
+                    actual.syntax(),
+                    self.method(),
+                    self.syntax(),
+                ),
+            ));
         }
+        Ok(row)
+    }
+}
+
+pub(super) fn explicit<'a>(
+    output: &'a syn::ReturnType,
+    missing: &str,
+) -> syn::Result<&'a syn::Type> {
+    match output {
+        syn::ReturnType::Type(_, ty) => Ok(ty),
+        syn::ReturnType::Default => Err(syn::Error::new(output.span(), missing)),
     }
 }

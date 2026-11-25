@@ -1,4 +1,4 @@
-use cartel_pg::{port::config, reply, schema, schema::groups};
+use cartel_pg::{port::config, reply};
 use dope_fiber::wait;
 use std::num::NonZero;
 
@@ -26,17 +26,7 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
     }
 }
 
-pub struct Queries;
-
-impl schema::QuerySet for Queries {
-    type Groups = groups::End;
-
-    const PREPARE: schema::Prepare<'_> = {
-        const LEN: usize = schema::Prepare::fixed_len::<Queries>();
-        static WIRE: schema::Wire<'_, LEN> = schema::Prepare::fixed::<Queries, LEN>();
-        WIRE.prepare()
-    };
-}
+cartel_pg::pg_instance!(pub Queries:);
 
 impl Queries {
     pub fn try_config() -> Result<cartel_pg::Config, cartel_pg::ConfigError> {

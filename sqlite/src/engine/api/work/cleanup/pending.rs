@@ -22,7 +22,7 @@ const FAILED: State = State(usize::MAX);
 const TAG: usize = 1;
 
 #[repr(transparent)]
-pub(in crate::engine::api::work) struct Cleanup(num::NonZero<usize>);
+pub(in crate::engine::api) struct Cleanup(num::NonZero<usize>);
 
 impl Pending {
     pub(crate) const fn new() -> Self {
@@ -107,14 +107,14 @@ impl Pending {
 }
 
 impl Cleanup {
-    pub(in crate::engine::api::work) fn control(&self) -> stmt::Control {
+    pub(in crate::engine::api) fn control(&self) -> stmt::Slot {
         let state = State(self.0.get());
         if state == TX {
-            stmt::Control::Rollback
+            stmt::Slot::Rollback
         } else if state.0 & TAG == 0 {
-            stmt::Control::RollbackTo
+            stmt::Slot::RollbackTo
         } else {
-            stmt::Control::Release
+            stmt::Slot::Release
         }
     }
 }

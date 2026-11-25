@@ -7,31 +7,10 @@ pub use decode::Decode;
 pub use reader::Reader;
 pub(crate) use retainer::Retainer;
 
+use super::Kind;
 use crate::sys;
 use o3::base::num::bounded::NonZeroU32;
 use std::{ptr, slice};
-
-#[repr(u8)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-pub(crate) enum Kind {
-    Integer = 1,
-    Real = 2,
-    Text = 3,
-    Blob = 4,
-    Null = 5,
-}
-
-impl Kind {
-    pub(crate) const fn into_public(self) -> super::Kind {
-        match self {
-            Self::Integer => super::Kind::Integer,
-            Self::Real => super::Kind::Real,
-            Self::Text => super::Kind::Text,
-            Self::Blob => super::Kind::Blob,
-            Self::Null => super::Kind::Null,
-        }
-    }
-}
 
 unsafe extern "C" {
     fn sqlite3_column_type(
@@ -45,13 +24,8 @@ unsafe extern "C" {
 /// The audited libsqlite3-sys 0.38.1 producer returns only 1..=5 through its native i32 ABI.
 pub(crate) unsafe fn kind(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, column: i32) -> Kind {
     let raw = unsafe { sqlite3_column_type(stmt.as_ptr(), column) };
-    match raw.get() {
-        1 => Kind::Integer,
-        2 => Kind::Real,
-        3 => Kind::Text,
-        4 => Kind::Blob,
-        _ => Kind::Null,
-    }
+    // SAFETY: libsqlite3-sys 0.39.1's SQLite 3.54.1 returns exactly Kind's u8 discriminants 1..=5.
+    unsafe { std::mem::transmute::<u8, Kind>(raw.get() as u8) }
 }
 
 /// # Safety

@@ -2,12 +2,13 @@ use std::num;
 
 use super::Lifecycle;
 use crate::{
-    port::{Disposition, pool::slot, replies},
+    port::{Disposition, pool::slot},
     protocol::runtime::{ready, tx::poll},
 };
 use cartel_core::reply::order::Depth;
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
-use o3::depot;
+use o3::{base::cell::region, depot};
+use ready::storage::Order as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -28,12 +29,6 @@ impl Sequence {
 #[repr(transparent)]
 pub(crate) struct Generation(num::NonZero<u64>);
 
-impl Generation {
-    const fn sequence(self) -> Sequence {
-        Sequence(self.0.get())
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Transaction<'d, const ID: u8> {
     pub(crate) conn: conn::Id<'d, KeyTag<ID>>,
@@ -47,8 +42,18 @@ pub(crate) struct Reservation<'a, 'd, const ID: u8> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    Shared,
+    Reserved,
+    Held,
+    Finalizing,
+    Draining,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum State {
-    Shared(Sequence),
+    Shared,
     Reserved(Generation),
     Held(Generation),
     Finalizing(Generation),
@@ -72,27 +77,25 @@ impl<'d, const ID: u8> Finalization<'d, ID> {
 
 impl<'a, 'd, const ID: u8> Reservation<'a, 'd, ID> {
     pub(crate) fn commit(self) -> Transaction<'d, ID> {
-        self.slot.set_access(State::Reserved(self.id.generation));
+        // SAFETY: the selected Shared slot has no outstanding value borrow.
+        unsafe { (*self.slot.value.get()).generation = self.id.generation };
+        self.slot.set_access(Kind::Reserved);
         self.id
     }
 
-    pub(crate) fn reserve<P: ready::Policy>(listed: &ready::Listed<'a, 'd, ID, P>) -> Option<Self> {
+    pub(crate) fn reserve<P: ready::Policy>(
+        listed: &ready::Listed<'a, 'd, ID, P>,
+    ) -> Result<Self, conn::Id<'d, KeyTag<ID>>> {
         let slot = listed.slot();
-        let Some((
-            bound,
-            Lifecycle::Ready {
-                access: State::Shared(seq),
-                ..
-            },
-        )) = slot.snapshot()
-        else {
-            unreachable!("listed");
-        };
+        // SAFETY: Listed is issued only by this owner's Shared ready index.
+        // No callback or suspension occurs before admission commits or rejects it.
+        let seq = unsafe { (*slot.value.get()).sequence };
+        let bound = slot::Slot::bound(unsafe { depot::raw::Proof::new(slot) });
         let Some(next) = seq.next() else {
-            slot.set_access(State::Draining);
-            return None;
+            slot.set_access(Kind::Draining);
+            return Err(bound.token);
         };
-        Some(Self {
+        Ok(Self {
             slot,
             id: Transaction {
                 conn: bound.token,
@@ -104,8 +107,9 @@ impl<'a, 'd, const ID: u8> Reservation<'a, 'd, ID> {
 
 impl<'d, const ID: u8> slot::Slot<'d, ID> {
     pub(crate) fn access(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<State> {
-        match self.snapshot() {
-            Some((bound, Lifecycle::Ready { access, .. })) if bound.token == token => Some(access),
+        self.current(token)?;
+        match self.phase.get() {
+            Some(Lifecycle::Ready { access, .. }) => Some(self.access_value(access)),
             _ => None,
         }
     }
@@ -113,7 +117,7 @@ impl<'d, const ID: u8> slot::Slot<'d, ID> {
     pub(crate) fn finalize(&self, id: Transaction<'d, ID>) -> Finalization<'d, ID> {
         match self.access(id.conn) {
             Some(State::Held(generation)) if generation == id.generation => {
-                self.set_access(State::Finalizing(generation));
+                self.set_access(Kind::Finalizing);
                 Finalization::Pending(id)
             }
             Some(_) => Finalization::Reusable(id),
@@ -123,7 +127,12 @@ impl<'d, const ID: u8> slot::Slot<'d, ID> {
 }
 
 impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
-    pub(crate) fn set_receiving(&mut self, receiving: bool, depth: impl FnOnce() -> Depth) {
+    pub(crate) fn set_receiving(
+        &mut self,
+        receiving: bool,
+        orders: crate::port::replies::Orders<'_, 'd>,
+        token: &region::Token<region::Identity<'d>>,
+    ) {
         let slot = self.slot();
         let Some(Lifecycle::Ready {
             access,
@@ -146,8 +155,12 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
             }
             return;
         }
-        if matches!(access, State::Shared(_)) {
-            entry.insert(|| depth().get() + slot.barriers());
+        if matches!(access, Kind::Shared) {
+            entry.insert(if P::Order::RANKED {
+                orders.depth(token).get() + slot.barriers()
+            } else {
+                0
+            });
         }
         self.core.wake_ready();
     }
@@ -155,11 +168,11 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
     pub(crate) fn reindex(&mut self, depth: Depth) {
         match self.slot().phase.get() {
             Some(Lifecycle::Ready {
-                access: State::Shared(_),
+                access: Kind::Shared,
                 ..
             }) => self.reprioritize(depth),
             Some(Lifecycle::Ready {
-                access: State::Draining,
+                access: Kind::Draining,
                 ..
             }) => self.drain(depth),
             _ => {}
@@ -169,7 +182,7 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
     #[cold]
     fn drain(&mut self, depth: Depth) {
         let slot = self.slot();
-        if depth.get() != 0 || slot.barriers() != 0 {
+        if depth.get() != 0 || !slot.settled() {
             return;
         }
         // SAFETY: both private callers retain this exact Ready/Draining binding.
@@ -178,15 +191,8 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
             core: self.core,
             index: self.index,
         };
-        if entry
-            .close(
-                id,
-                &mut replies::Failure::from_error(crate::Error::Closed),
-                Disposition::Reconnect,
-            )
-            .is_some()
-        {
-            slot.wake();
+        if let Some(wake) = entry.close(id, &mut crate::Error::Closed, Disposition::Reconnect) {
+            wake.wake();
         }
     }
 
@@ -197,13 +203,13 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
     ) -> Option<poll::Readiness> {
         let slot = self.slot();
         let (access, receiving) = match slot.phase.get() {
-            Some(Lifecycle::Ready { access, receiving }) => (access, receiving),
+            Some(Lifecycle::Ready { access, receiving }) => (slot.access_value(access), receiving),
             Some(Lifecycle::Closing { .. }) => return Some(poll::Readiness::Ready),
             None | Some(Lifecycle::Handshaking) => return None,
         };
         slot.try_settle()?;
         let generation = match (access, status) {
-            (State::Shared(_), _) => {
+            (State::Shared, _) => {
                 self.reprioritize(depth);
                 return Some(poll::Readiness::Ready);
             }
@@ -212,7 +218,7 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
                 return Some(poll::Readiness::Ready);
             }
             (State::Reserved(generation), poll::Status::Transaction) => {
-                slot.set_access(State::Held(generation));
+                slot.set_access(Kind::Held);
                 generation
             }
             (State::Reserved(generation) | State::Held(generation), _) => generation,
@@ -220,20 +226,26 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
                 return Some(poll::Readiness::Pending);
             }
             (State::Finalizing(generation), poll::Status::Idle) => {
-                slot.set_access(State::Shared(generation.sequence()));
+                // Sequence and Generation are transparent u64 representations.
+                // The committed nonzero generation is the next Shared sequence.
+                slot.set_access(Kind::Shared);
                 if !receiving {
                     Self {
                         core: self.core,
                         index: self.index,
                     }
-                    .insert(|| depth.get() + slot.barriers());
+                    .insert(if P::Order::RANKED {
+                        depth.get() + slot.barriers()
+                    } else {
+                        0
+                    });
                 }
                 generation
             }
         };
         // SAFETY: only the retained Ready transaction branches reach this wake.
         let conn = slot::Slot::bound(unsafe { depot::raw::Proof::new(slot) }).token;
-        self.core.wake_tx(Transaction { conn, generation });
+        self.wake_tx(conn, generation);
         Some(poll::Readiness::Ready)
     }
 }

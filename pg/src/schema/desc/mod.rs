@@ -13,14 +13,6 @@ pub use registry::Registry;
 pub(crate) const DYNAMIC_LTREE: u8 = 1;
 
 #[doc(hidden)]
-pub struct Input<'a> {
-    pub payload: &'a [u8],
-    pub registry: Registry,
-}
-
-const _: () = assert!(mem::size_of::<Input<'_>>() <= 5 * mem::size_of::<usize>());
-
-#[doc(hidden)]
 pub enum Target {
     Exact(u32),
     String,
@@ -73,12 +65,13 @@ impl<'a> Types<'a> {
                 expected: self.expected,
             });
         }
-        let Some(name_end) = self.bytes.iter().position(|byte| *byte == 0) else {
+        let mut bytes = self.bytes.iter();
+        if !bytes.any(|byte| *byte == 0) {
             return Err(crate::Error::DescriptionFieldName {
                 actual: self.bytes.len(),
             });
-        };
-        let metadata = &self.bytes[name_end + 1..];
+        }
+        let metadata = bytes.as_slice();
         let [
             _,
             _,
@@ -113,33 +106,6 @@ impl<'a> Types<'a> {
         self.bytes = tail;
         self.index += 1;
         Ok(oid)
-    }
-
-    fn match_type(&mut self, expected: Target) -> Result<(), crate::Error> {
-        let actual = self.next_oid()?;
-        match expected {
-            Target::Exact(expected) if actual == expected => Ok(()),
-            Target::Exact(expected) => Err(crate::Error::DescriptionOid { actual, expected }),
-            Target::String if matches!(actual, NAME | TEXT | BPCHAR | VARCHAR) => Ok(()),
-            Target::String => Err(crate::Error::DescriptionStringOid { actual }),
-            Target::StringArray
-                if matches!(
-                    actual,
-                    NAME_ARRAY | TEXT_ARRAY | BPCHAR_ARRAY | VARCHAR_ARRAY
-                ) =>
-            {
-                Ok(())
-            }
-            Target::StringArray => Err(crate::Error::DescriptionStringArrayOid { actual }),
-            Target::Ltree => match self.registry.ltree() {
-                Some(expected) if expected.get() == actual => Ok(()),
-                Some(expected) => Err(crate::Error::DescriptionLtreeOid {
-                    actual,
-                    expected: expected.get(),
-                }),
-                None => Err(crate::Error::Protocol(Reason::LtreeMissing)),
-            },
-        }
     }
 
     pub(crate) fn finish(self) -> Result<(), crate::Error> {
@@ -192,7 +158,30 @@ impl<T: schema::Field> Validate for T {
     const FORMAT: u16 = T::FORMAT;
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error> {
-        types.match_type(T::TARGET)
+        let actual = types.next_oid()?;
+        match T::TARGET {
+            Target::Exact(expected) if actual == expected => Ok(()),
+            Target::Exact(expected) => Err(crate::Error::DescriptionOid { actual, expected }),
+            Target::String if matches!(actual, NAME | TEXT | BPCHAR | VARCHAR) => Ok(()),
+            Target::String => Err(crate::Error::DescriptionStringOid { actual }),
+            Target::StringArray
+                if matches!(
+                    actual,
+                    NAME_ARRAY | TEXT_ARRAY | BPCHAR_ARRAY | VARCHAR_ARRAY
+                ) =>
+            {
+                Ok(())
+            }
+            Target::StringArray => Err(crate::Error::DescriptionStringArrayOid { actual }),
+            Target::Ltree => match types.registry.ltree {
+                Some(expected) if expected.get() == actual => Ok(()),
+                Some(expected) => Err(crate::Error::DescriptionLtreeOid {
+                    actual,
+                    expected: expected.get(),
+                }),
+                None => Err(crate::Error::Protocol(Reason::LtreeMissing)),
+            },
+        }
     }
 }
 
@@ -256,7 +245,7 @@ impl Types<'_> {
             return Err(crate::Error::DescriptionUnexpectedRows);
         }
         let mut types = Types::new(payload, Q::N_RESULT_COLS, registry)?;
-        <Q::Row as schema::Row>::Description::validate(&mut types)?;
+        schema::Description::<Q::Row>::validate(&mut types)?;
         types.finish()
     }
 }

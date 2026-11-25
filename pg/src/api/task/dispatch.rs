@@ -1,168 +1,9 @@
-use crate::port::Instance;
-use std::{mem, pin::Pin, task::Poll};
+use std::{pin::Pin, task::Poll};
 
 use cartel_core::deadline;
 use dope::core::driver::schedule::clock::{self, timer};
-use dope_fiber::{context, wait};
+use dope_fiber::context;
 use o3::base::time::Positive;
-
-use crate::{api, port::requests, reply::Error};
-
-use crate::api::task::{State, lease};
-
-impl<
-    'app,
-    'g,
-    'r,
-    's,
-    'b,
-    'c,
-    'd: 'app,
-    B: ?Sized,
-    I: Instance<Queries: 'd> + 'd,
-    const ID: u8,
-    R: Copy + Into<Option<api::Target<'d, ID>>>,
-    S,
-    M: Copy + Into<requests::Boundary>,
-    A: lease::Target<'d, ID>,
-    P: lease::Policy,
-    H,
->
-    State<
-        api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>,
-        R,
-        api::Pending<'d, S, M>,
-        lease::Lease<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, A, P, ID>,
-        H,
-    >
-{
-    pub(super) fn poll_with<'this, 'target, O>(
-        &'this mut self,
-        mut cx: Pin<&mut context::Context<'_, 'd>>,
-        waiter: Pin<&wait::Waiter<'target, 'd>>,
-        ready: impl FnOnce(&'this mut H) -> O,
-        mut prepare: impl FnMut(
-            &'this mut Self,
-            api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>,
-            requests::ReplyContext<'_, 'app, 'd, ID, I::Policy>,
-        ) -> Result<
-            O,
-            (
-                requests::Rejection,
-                requests::Source<'app, 'd, ID, I::Policy>,
-                &'this mut Self,
-            ),
-        >,
-    ) -> Poll<Result<O, Error<'d, ID>>>
-    where
-        'app: 'target,
-        'd: 'target,
-    {
-        match self {
-            State::Admitted(_, item) => Poll::Ready(Ok(ready(item))),
-            this => {
-                let (client, target, request) = match &*this {
-                    State::Connecting {
-                        client,
-                        target,
-                        request,
-                    } => (*client, (*target).into(), request),
-                    State::Admitted(..) => unreachable!("admitted"),
-                    State::Failed(_) | State::Done => {
-                        return Poll::Ready(Err(this.take_error().unwrap_or(crate::Error::Closed).into()));
-                    }
-                };
-                client
-                    .port
-                    .maintain(cx.as_ref().work(), cx.as_mut().region_token());
-                let unpinned = target.is_none();
-                let boundary = request.boundary.into();
-                let mut this = this;
-                let error = 'failed: {
-                    if let Err(error) = api::check_open(client) {
-                        break 'failed error;
-                    }
-                    let ready = &client.port.shared;
-                    let mut selected = match target.as_ref() {
-                        Some(target) => match ready.select(target) {
-                            Ok(source) => source,
-                            Err(target) => break 'failed Error::Pinned(target),
-                        },
-                        None => ready.pick().map(requests::Source::Shared),
-                    };
-                    let mut candidates = None;
-                    let mut pressure = None;
-                    while let Some(source) = selected {
-                        let listed = match source {
-                            requests::Source::Shared(listed)
-                                if unpinned
-                                    && matches!(boundary, requests::Boundary::Group)
-                                    && !listed.slot().is_synced() =>
-                            {
-                                listed
-                            }
-                            source => {
-                                let (error, source, next) = match prepare(
-                                    this,
-                                    client,
-                                    source.context(boundary, cx.as_mut().region_token()),
-                                ) {
-                                    Ok(output) => {
-                                        waiter.unregister();
-                                        return Poll::Ready(Ok(output));
-                                    }
-                                    Err(failure) => failure,
-                                };
-                                this = next;
-                                let cause = match error {
-                                    requests::Rejection::Pressure(cause) => cause,
-                                    requests::Rejection::Failed(error) => {
-                                        drop(mem::replace(this, State::Done));
-                                        waiter.unregister();
-                                        return Poll::Ready(Err(error.into()));
-                                    }
-                                };
-                                pressure = Some((cause, source.connection()));
-                                if !unpinned || matches!(cause, crate::reply::Pressure::Full { .. })
-                                {
-                                    break;
-                                }
-                                let Some(listed) = source.into_listed() else {
-                                    break;
-                                };
-                                listed
-                            }
-                        };
-                        selected = candidates
-                            .get_or_insert_with(|| listed.remaining())
-                            .next()
-                            .map(requests::Source::Shared);
-                    }
-                    if let Some((cause, conn)) = pressure {
-                        if let Err(error) = ready.signals.egress.try_register(waiter, cx.as_ref()) {
-                            let error = cause.fail(conn, error);
-                            drop(mem::replace(this, State::Done));
-                            waiter.unregister();
-                            return Poll::Ready(Err(error));
-                        }
-                        return Poll::Pending;
-                    }
-                    if unpinned && let Some(count) = ready.blocking() {
-                        break 'failed client.port.backpressure(count).into();
-                    }
-                    match ready.try_register(waiter, cx.as_ref()) {
-                        Ok(()) => return Poll::Pending,
-                        Err(error) => Error::Wait(error),
-                    }
-                };
-                let request = mem::replace(this, State::Done);
-                waiter.unregister();
-                drop(request);
-                Poll::Ready(Err(error))
-            }
-        }
-    }
-}
 
 enum BudgetState<'d> {
     Fresh(Positive),
@@ -215,17 +56,12 @@ impl<'d> From<deadline::Source<'d>> for Budget<'d> {
     }
 }
 
-impl<'d> From<deadline::Guard<'d>> for Budget<'d> {
-    fn from(guard: deadline::Guard<'d>) -> Self {
-        let Some((alarm, window)) = guard.into_parts() else {
-            unreachable!("deadline")
-        };
+impl<'d> From<timer::Alarm<'d, true>> for Budget<'d> {
+    fn from(alarm: timer::Alarm<'d, true>) -> Self {
         let (timer, state) = alarm.into_parts();
-        let state = match (window, state) {
-            (Some(window), timer::heap::State::Idle) => BudgetState::Fresh(window),
-            (None, timer::heap::State::Armed(due)) => BudgetState::Armed(due),
-            (None, timer::heap::State::Fired) => BudgetState::Elapsed,
-            _ => unreachable!("deadline"),
+        let state = match state {
+            Some(due) => BudgetState::Armed(due),
+            None => BudgetState::Elapsed,
         };
         Self { timer, state }
     }

@@ -82,7 +82,7 @@ fn dispatch_kinds() {
         let result = (|| -> Result<(), own::Error<'_>> {
             while let Some(user) = rt
                 .runtime
-                .block_on(stream.next_row())
+                .block_on(stream.next())
                 .expect("runtime drive")
                 .map_err(own::Error::Query)?
             {
@@ -109,12 +109,12 @@ fn row_stream_deadline() {
         |rt| {
             let client = rt.client();
             let mut stream = Lookup::all_stream(client);
-            let first = rt.runtime.block_on(stream.next_row())?;
+            let first = rt.runtime.block_on(stream.next())?;
             ::core::assert!(matches!(first, Ok(Some(_))), "first row must arrive");
             thread::sleep(Duration::from_millis(150));
             ::core::assert!(
                 ::core::matches!(
-                    rt.runtime.block_on(stream.next_row())?,
+                    rt.runtime.block_on(stream.next())?,
                     Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout)))
                         if timeout.phase() == cartel_pg::RequestPhase::Response
                 ),

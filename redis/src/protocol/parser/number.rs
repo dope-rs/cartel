@@ -40,24 +40,21 @@ impl<'a> Number<'a> {
     }
 
     pub(super) fn signed(self) -> Result<i64, protocol::Number> {
-        if self.bytes.is_empty() {
-            return Err(protocol::Number::Empty {
-                offset: self.offset(0),
-            });
-        }
-        let mut cursor = 0;
-        let negative = self.bytes[0] == b'-';
-        if negative || self.bytes[0] == b'+' {
-            cursor = 1;
-            if cursor == self.bytes.len() {
-                return Err(protocol::Number::Missing {
-                    offset: self.offset(cursor),
-                });
+        let Some((&first, tail)) = self.bytes.split_first() else {
+            return Err(protocol::Number::Empty { offset: self.offset(0) });
+        };
+        let negative = first == b'-';
+        let (digits, start) = if negative || first == b'+' {
+            if tail.is_empty() {
+                return Err(protocol::Number::Missing { offset: self.offset(1) });
             }
-        }
+            (tail, 1usize)
+        } else {
+            (self.bytes, 0usize)
+        };
         let mut value = 0i64;
-        while cursor < self.bytes.len() {
-            let byte = self.bytes[cursor];
+        for (index, byte) in digits.iter().copied().enumerate() {
+            let cursor = start.wrapping_add(index);
             let digit = byte.wrapping_sub(b'0');
             if digit > 9 {
                 return Err(protocol::Number::Byte {
@@ -80,7 +77,6 @@ impl<'a> Number<'a> {
                 });
             };
             value = next;
-            cursor += 1;
         }
         Ok(value)
     }

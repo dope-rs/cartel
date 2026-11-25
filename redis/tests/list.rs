@@ -17,7 +17,7 @@ use common::{command::list::*, topology};
 use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::TcpScript;
 
-type Failure<'b, 'c, 'd> = reply::Failure<cartel_redis::Error<'d>, value::Bytes<'b, 'c, 'd>>;
+type Failure<'b, 'd> = reply::Failure<cartel_redis::Error<'d>, value::Bytes<'b, 'd>>;
 
 pub mod common;
 
@@ -54,8 +54,7 @@ fn run(case: List) {
                                 let values = runtime
                                     .block_on(
                                         redis
-                                            .hashes()
-                                            .values(b"hash", Slice::from_pair(&fields)),
+                                            .hmget(b"hash", Slice::from_pair(&fields)),
                                     )
                                     .expect("optional operation")
                                     .ok()
@@ -96,7 +95,7 @@ fn run(case: List) {
                             | List::ArrayVisit
                             | List::ArrayVisitAt => {
                                 let result =
-                                    runtime.block_on(redis.sets().members(b"set"));
+                                    runtime.block_on(redis.smembers(b"set"));
                                 let result =
                                     result.expect("test operation must succeed");
                                 check_array_case(case, result);
@@ -106,7 +105,7 @@ fn run(case: List) {
                             | List::PairsLate
                             | List::PairsVisit => {
                                 let result =
-                                    runtime.block_on(redis.hashes().entries(b"hash"));
+                                    runtime.block_on(redis.hgetall(b"hash"));
                                 let result =
                                     result.expect("test operation must succeed");
                                 check_pairs_case(case, result);
@@ -122,7 +121,7 @@ fn run(case: List) {
     .expect("spawn Redis peer");
 }
 
-fn check_array(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_array(result: Result<bulks::Array<'_, '_, '_>, Failure<'_, '_>>) {
     let values = result.ok().expect("scoped test operation must succeed");
     assert_eq!(values.len(), 3);
     assert!(!values.is_empty());
@@ -145,7 +144,7 @@ fn check_array(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>
     );
 }
 
-fn check_array_proof(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_array_proof(result: Result<bulks::Array<'_, '_, '_>, Failure<'_, '_>>) {
     let values = result.ok().expect("bulk reply");
     let rejected = values.try_chunks::<4>().err().expect("incomplete chunk");
     assert!(matches!(
@@ -180,16 +179,25 @@ fn check_array_proof(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_
     );
 }
 
-fn check_array_empty(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
-    let chunks = result
+fn check_array_empty(result: Result<bulks::Array<'_, '_, '_>, Failure<'_, '_>>) {
+    let (values, error) = result
         .ok()
         .expect("empty reply")
-        .try_chunks::<5>()
-        .ok()
-        .expect("empty chunks");
+        .try_exact::<5>()
+        .err()
+        .expect("not exact")
+        .into_parts();
+    assert!(matches!(
+        error,
+        storage::Length {
+            width: 5,
+            actual: 0
+        }
+    ));
+    let chunks = values.try_chunks::<5>().ok().expect("empty chunks");
     assert!(chunks.is_empty());
     let mut visited = false;
-    let chunks = chunks
+    chunks
         .try_visit::<convert::Infallible, convert::Infallible>(|_| {
             visited = true;
             Ok(())
@@ -197,21 +205,9 @@ fn check_array_empty(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_
         .ok()
         .expect("no chunk callbacks");
     assert!(!visited);
-    let rejected = chunks
-        .into_bulks()
-        .try_exact::<5>()
-        .err()
-        .expect("not exact");
-    assert!(matches!(
-        rejected.error(),
-        storage::Length {
-            width: 5,
-            actual: 0
-        }
-    ));
 }
 
-fn check_array_late(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_array_late(result: Result<bulks::Array<'_, '_, '_>, Failure<'_, '_>>) {
     let error = result
         .err()
         .expect("late status was accepted as a bulk string");
@@ -226,7 +222,7 @@ fn check_array_late(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_,
     );
 }
 
-fn check_array_visit(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_array_visit(result: Result<bulks::Array<'_, '_, '_>, Failure<'_, '_>>) {
     use std::ops::ControlFlow;
 
     let values = result.ok().expect("scoped test operation must succeed");
@@ -243,7 +239,7 @@ fn check_array_visit(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_
     assert_eq!(value.as_slice(), b"two");
 }
 
-fn check_array_visit_at(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_array_visit_at(result: Result<bulks::Array<'_, '_, '_>, Failure<'_, '_>>) {
     use std::ops::ControlFlow;
 
     let values = result.ok().expect("scoped test operation must succeed");
@@ -262,7 +258,7 @@ fn check_array_visit_at(result: Result<bulks::Array<'_, '_, '_, '_>, Failure<'_,
     assert_eq!(value.as_slice(), b"three");
 }
 
-fn check_pairs(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_pairs(result: Result<bulks::Chunks<'_, '_, '_, 2>, Failure<'_, '_>>) {
     let values = result.ok().expect("scoped test operation must succeed");
     assert_eq!(values.len(), 2);
     assert!(!values.is_empty());
@@ -275,7 +271,7 @@ fn check_pairs(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, '_, '
     assert_eq!(iter.next(), None);
 }
 
-fn check_pairs_odd(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_pairs_odd(result: Result<bulks::Chunks<'_, '_, '_, 2>, Failure<'_, '_>>) {
     assert!(
         matches!(
             result,
@@ -290,7 +286,7 @@ fn check_pairs_odd(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, '
     );
 }
 
-fn check_pairs_late(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_pairs_late(result: Result<bulks::Chunks<'_, '_, '_, 2>, Failure<'_, '_>>) {
     let error = result
         .err()
         .expect("late status was accepted as a pair value");
@@ -305,12 +301,12 @@ fn check_pairs_late(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, 
     );
 }
 
-fn check_pairs_visit(result: Result<pair::BulkPairs<'_, '_, '_, '_>, Failure<'_, '_, '_>>) {
+fn check_pairs_visit(result: Result<bulks::Chunks<'_, '_, '_, 2>, Failure<'_, '_>>) {
     let values = result.ok().expect("scoped test operation must succeed");
-    let result = values.try_visit::<(), convert::Infallible>(|field, value| {
+    let result = values.try_visit::<(), convert::Infallible>(|[field, value]| {
         if field == b"b" {
             assert_eq!(value, b"2");
-            Err(pair::Select::Second(()))
+            Err(bulks::Select::at::<1>(()))
         } else {
             Ok(())
         }
@@ -376,9 +372,9 @@ fn pairs_retains_failure() {
     run(List::PairsVisit);
 }
 
-fn check_array_case<'s, 'b, 'c, 'd>(
+fn check_array_case<'s, 'b, 'd>(
     case: List,
-    result: Result<bulks::Array<'s, 'b, 'c, 'd>, Failure<'b, 'c, 'd>>,
+    result: Result<bulks::Array<'s, 'b, 'd>, Failure<'b, 'd>>,
 ) {
     match case {
         List::Array => check_array(result),
@@ -391,9 +387,9 @@ fn check_array_case<'s, 'b, 'c, 'd>(
     }
 }
 
-fn check_pairs_case<'s, 'b, 'c, 'd>(
+fn check_pairs_case<'s, 'b, 'd>(
     case: List,
-    result: Result<pair::BulkPairs<'s, 'b, 'c, 'd>, Failure<'b, 'c, 'd>>,
+    result: Result<bulks::Chunks<'s, 'b, 'd, 2>, Failure<'b, 'd>>,
 ) {
     match case {
         List::Pairs => check_pairs(result),

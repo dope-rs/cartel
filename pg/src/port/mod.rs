@@ -4,10 +4,10 @@ use cartel_core::{deadline, queue, reply};
 use dope::{
     core::driver::{route::KeyTag, schedule::app::Work},
     manifold::{
-        client::{conn, side::registry},
+        client::{app, close, conn, side::registry},
+        network::connection::egress,
         service::bindings::endpoint,
     },
-    net::link::egress,
     runtime::client,
 };
 use o3::{
@@ -17,14 +17,7 @@ use o3::{
 };
 use reply::{layout, order};
 
-use crate::{
-    api,
-    port::{
-        pool::{control, slot},
-        replies::groups,
-    },
-    schema,
-};
+use crate::{api, port::replies::groups, schema};
 
 mod backend;
 pub mod config;
@@ -40,7 +33,7 @@ pub mod requests;
 #[doc(hidden)]
 pub use backend::Backend;
 pub(crate) use backend::Storage;
-pub use node::Node;
+pub use node::{Host, Node};
 pub use plan::Plan;
 
 pub trait Instance {
@@ -74,107 +67,76 @@ pub enum Build {
 }
 
 pub(super) struct Lifecycle<'d, const ID: u8> {
-    pub(super) deadline: deadline::Source<'d>,
     pub(super) cancel: registry::Registry<'d, Backend<'d, ID>, KeyTag<ID>>,
     pub(super) buffer: backend::Storage,
 }
 
-pub struct Port<'e, 'g, 'r, 's, 'b, 'c, 'd, I: Instance, const ID: u8 = 0> {
+pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(super) shared: runtime::Shared<'d, ID, I::Policy>,
     pub(super) lifecycle: Lifecycle<'d, ID>,
-    request_queue: queue::Scoped<'b, 'd, egress::NonEmpty<requests::Frame<'d>>>,
+    pub(super) deadline: deadline::Source<'d>,
+    pub(super) retention_headroom: usize,
+    inflight_limit: layout::Entries,
+    request_queue: queue::Arena<'d, requests::Frame<'d>>,
     pub(crate) requests: Pool,
     controls: Pool,
-    responses: &'e reply::Arena<
-        'b,
-        'c,
-        'd,
-        replies::Row<'d>,
-        replies::ReplyFailure<'d>,
-        replies::Tag<'g, 'r, 's, 'b, 'c, 'd>,
-    >,
-    pub(crate) diagnostics: Option<groups::Access<'g, 'r, 's, 'b, 'c, 'd>>,
+    responses: reply::Arena<'d, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>,
+    pub(crate) diagnostics: Option<groups::Access<'d>>,
 }
 
-impl<
-    'life,
-    'e: 'life,
-    'g: 'life,
-    'r: 'life,
-    's: 'life,
-    'b: 'life,
-    'c,
-    'd: 'life,
-    I: Instance + 'life,
-    const ID: u8,
-> endpoint::Provider<'life, 'd, KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }>
-    for Port<'e, 'g, 'r, 's, 'b, 'c, 'd, I, ID>
+impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8>
+    endpoint::Provider<'port, 'd, KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }>
+    for Port<'d, I, ID>
 {
     type Client<'app, B: ?Sized + 'app>
-        = api::Client<api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>>
+        = api::Client<api::Context<'app, 'port, 'd, B, I, ID>>
     where
-        'life: 'app,
+        'port: 'app,
         'd: 'app;
 
     fn provide<'app, B: ?Sized + 'app>(
-        &'life self,
+        &'port self,
         bound: client::Bound<'app, 'd, B>,
     ) -> Self::Client<'app, B>
     where
-        'life: 'app,
+        'port: 'app,
         'd: 'app,
     {
         api::Client::from_parts(api::Context { port: self, bound }, api::Pooled)
     }
 }
 
-impl<'e, 'g, 'r, 's, 'b, 'c, 'd, I: Instance, const ID: u8>
-    Port<'e, 'g, 'r, 's, 'b, 'c, 'd, I, ID>
-{
+impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
+    pub fn cancellations(&self) -> &registry::Registry<'d, Backend<'d, ID>, KeyTag<ID>> {
+        &self.lifecycle.cancel
+    }
+
     pub fn plan(database: crate::Config, config: config::Configuration<I::Policy>) -> Plan<I, ID> {
         Plan::new(database, config)
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.shared.config.capacities().connections
-    }
-
-    pub fn config(&self) -> &config::Configuration<I::Policy> {
-        &self.shared.config
     }
 
     pub(super) fn backpressure(&self, held: num::NonZero<usize>) -> crate::Error {
         crate::Error::Backpressure {
             inflight: self.responses.inflight(),
             transactions: held,
-            cap: layout::Entries::new(self.shared.config.capacities().inflight),
+            cap: self.inflight_limit,
         }
     }
 
-    fn conn(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<&slot::Slot<'d, ID>> {
-        self.shared.connection(token)
-    }
-
-    pub(super) fn connection(&self) -> control::Control<'_, 'g, 'r, 's, 'b, 'c, 'd, I, ID> {
-        control::Control::new(self)
-    }
-
-    pub(super) fn notify_frames(&self) {
-        if self.requests.available() != 0 {
-            self.shared.frame_waiters.notify();
+    pub(crate) fn activate(&self, entry: &conn::Activation<'_, 'd, KeyTag<ID>>) -> app::Admission {
+        let ready = entry.ready();
+        if self
+            .shared
+            .slot(entry.lane())
+            .is_some_and(|slot| slot.bind(entry.connection(), ready))
+        {
+            self.lane(entry.lane()).bind_retire(ready);
+            app::Admission::Attached
+        } else {
+            let reason = close::Directive::cut_final(crate::error::resource_failure());
+            self.shared.reject(reason.reason());
+            app::Admission::Rejected(reason)
         }
-    }
-
-    pub(super) fn request(&self) -> requests::Access<'_, 'g, 'r, 's, 'b, 'c, 'd, I, ID> {
-        requests::Access::new(self)
-    }
-
-    pub(super) fn responses<'turn>(
-        &'turn self,
-        token: conn::Id<'d, KeyTag<ID>>,
-        region: &'turn mut region::Token<region::Identity<'d>>,
-    ) -> Option<replies::Lane<'turn, 'g, 'r, 's, 'b, 'c, 'd, ID, I::Policy>> {
-        replies::Lane::try_new(self, token, region)
     }
 
     pub(super) fn depth(
@@ -182,19 +144,21 @@ impl<'e, 'g, 'r, 's, 'b, 'c, 'd, I: Instance, const ID: u8>
         token: conn::Id<'d, KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Option<order::Depth> {
-        self.responses(token, region).map(|mut lane| lane.depth())
+        self.shared.connection(token)?;
+        Some(self.lane(token.lane()).depth(region))
     }
 
-    /// Both counts retain u32 domains; o3 admits only usize widths of at least
-    /// 64 bits, so their sum plus the open barrier always fits.
-    pub(super) fn load(
+    pub(super) fn is_idle<const INBOUND: bool>(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<usize> {
-        let conn = self.conn(token)?;
-        let depth = self.lane(token.lane()).depth(region).get();
-        Some(depth + conn.barriers())
+    ) -> bool {
+        let Some(slot) = self.shared.connection(token) else {
+            return false;
+        };
+        (!INBOUND || !slot.is_receiving())
+            && slot.settled()
+            && self.lane(token.lane()).depth(region).get() == 0
     }
 
     pub(crate) fn maintain(
@@ -206,25 +170,111 @@ impl<'e, 'g, 'r, 's, 'b, 'c, 'd, I: Instance, const ID: u8>
             self.shared.signals.egress.notify();
         }
     }
+}
 
-    pub(crate) fn maint(&self) -> reply::Work {
-        self.responses.work()
+mod raw {
+    use o3::depot;
+
+    use super::{Port, Instance, KeyTag, conn, Work, region, egress, order, reply, replies, queue, requests};
+
+    impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
+        pub(crate) fn lane(
+            &self,
+            lane: conn::Lane<'d, KeyTag<ID>>,
+        ) -> replies::Orders<'_, 'd> {
+            let index = reply::LaneIndex::from_conn(lane);
+            // SAFETY: this Port admitted and privately retains both physical lane extents.
+            reply::Arena::lane(unsafe { depot::raw::Proof::new((&self.responses, index)) })
+        }
+
+        pub(super) fn queue_lane(
+            &self,
+            index: reply::LaneIndex,
+        ) -> queue::Lane<'_, 'd, requests::Frame<'d>> {
+            // SAFETY: private callers use a lane admitted by this Port's response or connection owner.
+            queue::Arena::from_source(unsafe { depot::raw::Proof::new((&self.request_queue, index)) })
+        }
+
+        pub(crate) fn retire_replies(
+            &self,
+            token: conn::Id<'d, KeyTag<ID>>,
+            work: Work<'_, 'd>,
+            region: &mut region::Token<region::Identity<'d>>,
+        ) -> egress::Cleared {
+            let Some(cause) = self.shared.closing_failure(token) else {
+                return egress::Cleared::Done;
+            };
+            let lane = self.lane(token.lane());
+            loop {
+                let Some(lease) = work.lease() else {
+                    return if lane.depth(region) == order::Depth::ZERO {
+                        egress::Cleared::Done
+                    } else {
+                        egress::Cleared::Retry
+                    };
+                };
+                // SAFETY: this original selected lane retains its same exclusive region token.
+                let Some((entry, end, signal)) = (unsafe { lane.select(region).parts() }) else {
+                    drop(lease);
+                    return egress::Cleared::Done;
+                };
+                match end {
+                    reply::raw::End::Drained => {
+                        // SAFETY: this exact selected entry is drained; PG tags hold no payload on this entry.
+                        let (_, tag, retired) = unsafe { entry.retire() };
+                        if let Some(tag) = tag {
+                            replies::groups::Access::release_tag(tag, lane);
+                        }
+                        if let Some(retired) = retired {
+                            // SAFETY: this retirement came from the same original lane and is consumed once.
+                            unsafe { lane.defer_retire(retired) };
+                        }
+                    }
+                    reply::raw::End::Open => {
+                        // SAFETY: closing_failure converts to a zero-resource Failed(crate::Error).
+                        unsafe { end.fail_zero(&cause) };
+                        entry.cancel_entry();
+                        let (_, tag) = entry.take();
+                        if let Some(tag) = tag {
+                            replies::groups::Access::release_tag(tag, lane);
+                        }
+                        signal.notify();
+                    }
+                    reply::raw::End::Complete | reply::raw::End::Failed(_)
+                        | reply::raw::End::Draining | reply::raw::End::DrainingFailed(_) =>
+                    {
+                        let (_, tag) = entry.take();
+                        if let Some(tag) = tag {
+                            replies::groups::Access::release_tag(tag, lane);
+                        }
+                    }
+                }
+                drop(lease.commit());
+            }
+        }
     }
 
-    fn lane(
-        &self,
-        lane: conn::Lane<'d, KeyTag<ID>>,
-    ) -> reply::Lane<
-        '_,
-        'b,
-        'c,
-        'd,
-        replies::Row<'d>,
-        replies::ReplyFailure<'d>,
-        replies::Tag<'g, 'r, 's, 'b, 'c, 'd>,
-    > {
-        // SAFETY: the port constructs connection and reply storage from one lane domain.
-        unsafe { self.responses.raw().lane(lane) }
+    impl<I: Instance, const ID: u8> Drop for Port<'_, I, ID> {
+        fn drop(&mut self) {
+            for index in 0..self.responses.capacity().get() {
+                // SAFETY: the loop enumerates this original reply owner's admitted lanes.
+                let index = unsafe { depot::raw::Compact::from_raw(index) };
+                loop {
+                    // SAFETY: no client or native view survives this exclusive Port destruction.
+                    let Some(tag) = reply::Arena::pop_tag(unsafe {
+                        depot::raw::Proof::new((&mut self.responses, index))
+                    }) else {
+                        break;
+                    };
+                    if let Some(tag) = tag {
+                        let lane = reply::Arena::lane(unsafe {
+                            depot::raw::Proof::new((&self.responses, index))
+                        });
+                        replies::groups::Access::release_tag(tag, lane);
+                    }
+                }
+            }
+        }
     }
 }
 

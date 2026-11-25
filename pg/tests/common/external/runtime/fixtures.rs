@@ -16,8 +16,8 @@ use std::{ffi::OsString, iter, marker::PhantomData, num::NonZero};
 pub fn run(
     values: [Option<OsString>; 6],
     limits: Limits,
-    f: impl for<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd> FnOnce(
-        &mut Harness<'app, 'life, 'q, 'h, 'p, 's, 'dg, 'dr, 'ds, 'b, 'c, 'd, Db>,
+    f: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
+        &mut Harness<'app, 'life, 'port, 'w, 'd, Db>,
     ) -> Result<
         (),
         drive::Error,

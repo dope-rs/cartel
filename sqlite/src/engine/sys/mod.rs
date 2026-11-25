@@ -1,14 +1,14 @@
-use std::{mem, path, ptr};
+use std::{marker::PhantomData, mem, path, ptr};
 
 pub use action::Action;
 pub use code::Code;
-pub(crate) use fault::Fault;
+pub(crate) use fault::{Failure, Fault};
 use o3::{alloc::VecExt as _, base::marker::ThreadBound};
 pub(crate) use sql::{Commands, Sql};
-pub(crate) use step::Step;
+pub(crate) use step::{Step, step_result};
 pub(crate) use tx::Tx;
 
-use crate::{open::journal, row, sys};
+use crate::{open::journal, row, runtime::slot::Call, sys};
 
 mod action;
 mod code;
@@ -25,15 +25,10 @@ pub(crate) struct Connection {
 
 pub(crate) struct Filename(pub(in crate::engine) std::ffi::CString);
 
-struct Statement<'connection> {
+/// The borrowed operation cannot retain this statement, which is finalized exactly once.
+struct Statement<'call> {
     raw: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
-    _connection: &'connection Connection,
-}
-
-#[must_use]
-pub(crate) struct Completion<T> {
-    pub(crate) result: Result<T, crate::Error>,
-    pub(crate) cleanup: Option<Finalized>,
+    _call: PhantomData<&'call Call<'call>>,
 }
 
 /// The exact error returned while consuming one native statement.
@@ -74,7 +69,7 @@ impl Connection {
             raw,
             _thread: ThreadBound::NEW,
         };
-        db.result(sys::Action::Open, code)?;
+        db.result(sys::Action::Open, code).map_err(Fault::error)?;
         db.configure(Policy::ForeignKeys)?;
         db.configure(Policy::Defensive)?;
         db.configure(Policy::TrustedSchema)?;
@@ -98,71 +93,11 @@ impl Connection {
         unsafe { libsqlite3_sys::sqlite3_wal_autocheckpoint(self.raw.as_ptr(), pages) };
     }
 
-    pub(crate) fn exec(&self, sql: &str) -> Completion<()> {
-        Statement::run(self, Sql::new(sql), Statement::drain)
-    }
-
-    pub(crate) fn execute(&self, sql: Sql<'_>) -> Completion<()> {
-        Statement::run(self, Ok(sql), Statement::done)
-    }
-
-    pub(crate) fn pragma(&self, name: &str, value: i64) -> Completion<()> {
-        match pragma::Pragma::try_new(name, value) {
-            Ok(pragma) => self.exec(pragma.as_str()),
-            Err(error) => Completion {
-                result: Err(error),
-                cleanup: None,
-            },
-        }
-    }
-
-    pub(crate) fn query_i64(&self, sql: &str) -> Completion<i64> {
-        Statement::run(self, Sql::new(sql), |stmt| {
-            stmt.columns(1)?;
-            match stmt.step()? {
-                sys::Step::Row => {}
-                sys::Step::Done => return Err(crate::Error::QueryReturnedNoRows),
-            }
-            let value = stmt.integer(0)?;
-            stmt.end()?;
-            Ok(value)
-        })
-    }
-
-    pub(crate) fn journal(&self, sql: &str) -> Completion<journal::Mode> {
-        Statement::run(self, Sql::new(sql), |stmt| {
-            stmt.columns(1)?;
-            match stmt.step()? {
-                sys::Step::Row => {}
-                sys::Step::Done => return Err(crate::Error::QueryReturnedNoRows),
-            }
-            stmt.kind(0, row::Class::Text)?;
-            let bytes = stmt.text(0)?;
-            let mode = if bytes.eq_ignore_ascii_case(b"delete") {
-                journal::Mode::Delete
-            } else if bytes.eq_ignore_ascii_case(b"truncate") {
-                journal::Mode::Truncate
-            } else if bytes.eq_ignore_ascii_case(b"persist") {
-                journal::Mode::Persist
-            } else if bytes.eq_ignore_ascii_case(b"memory") {
-                journal::Mode::Memory
-            } else if bytes.eq_ignore_ascii_case(b"wal") {
-                journal::Mode::Wal
-            } else if bytes.eq_ignore_ascii_case(b"off") {
-                journal::Mode::Off
-            } else {
-                return Err(crate::Error::JournalMode);
-            };
-            stmt.end()?;
-            Ok(mode)
-        })
-    }
-
-    pub(crate) fn result(&self, action: sys::Action, code: i32) -> Result<(), crate::Error> {
+    pub(crate) fn result(&self, action: sys::Action, code: i32) -> Result<(), Fault> {
         if code == libsqlite3_sys::SQLITE_OK {
             Ok(())
         } else {
-            Err(self.failure(action, code).error())
+            Err(self.failure(action, code))
         }
     }
 
@@ -174,7 +109,7 @@ impl Connection {
         &self,
         memory: *mut u8,
         layout: crate::memory::Lookaside,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), Failure> {
         let (width, slots) = layout.sqlite_parts();
         let memory = if slots == 0 { ptr::null_mut() } else { memory };
         let code = unsafe {
@@ -186,7 +121,7 @@ impl Connection {
                 slots,
             )
         };
-        self.result(sys::Action::Lookaside, code)
+        self.result(sys::Action::Lookaside, code).map_err(Failure::Native)
     }
 
     fn configure(&self, policy: Policy) -> Result<(), crate::Error> {
@@ -216,7 +151,7 @@ impl Connection {
                 ptr::null_mut::<std::ffi::c_int>(),
             )
         };
-        self.result(action, code)
+        self.result(action, code).map_err(Fault::error)
     }
 }
 
@@ -304,85 +239,152 @@ pub(crate) unsafe fn statement_columns(stmt: ptr::NonNull<libsqlite3_sys::sqlite
     unsafe { libsqlite3_sys::sqlite3_column_count(stmt.as_ptr()) as u32 }
 }
 
-impl<'connection> Statement<'connection> {
-    /// The borrowed operation cannot retain this statement, which is finalized exactly once.
-    fn run<T>(
-        db: &'connection Connection,
-        sql: Result<Sql<'_>, crate::Error>,
-        run: impl FnOnce(&mut Self) -> Result<T, crate::Error>,
-    ) -> Completion<T> {
-        let sql = match sql {
-            Ok(sql) => sql,
-            Err(error) => {
-                return Completion {
-                    result: Err(error),
-                    cleanup: None,
-                };
-            }
-        };
-        sql.prepare(
-            db,
-            0,
-            |error| Completion {
-                result: Err(error),
-                cleanup: None,
-            },
-            |raw, tail| {
-                let mut stmt = Self {
-                    raw,
-                    _connection: db,
-                };
-                let result = tail.check().and_then(|()| run(&mut stmt));
-                stmt.finish(result)
-            },
-        )
+impl Call<'_> {
+    pub(crate) fn exec(&self, sql: &str) -> Result<(), Failure> {
+        self.drain(Sql::new(sql))
     }
 
-    fn finish<T>(self, result: Result<T, crate::Error>) -> Completion<T> {
-        let cleanup = finalize_fault(self.raw)
-            .filter(|fault| !fault.is_repeated(&result))
-            .map(Finalized);
-        Completion { result, cleanup }
+    pub(crate) fn execute(&self, sql: Sql<'_>) -> Result<(), Failure> {
+        self.end::<false>(self.prepare(Ok(sql))?)
     }
 
-    fn step(&mut self) -> Result<sys::Step, crate::Error> {
-        let code = unsafe { libsqlite3_sys::sqlite3_step(self.raw.as_ptr()) };
-        match code {
-            libsqlite3_sys::SQLITE_ROW => Ok(sys::Step::Row),
-            libsqlite3_sys::SQLITE_DONE => Ok(sys::Step::Done),
-            code => Err(sys::Fault::new(sys::Action::Step, sys::Code::new(code)).error()),
-        }
+    pub(crate) fn pragma(&self, name: &str, value: i64) -> Result<(), Failure> {
+        let mut buffer = [mem::MaybeUninit::uninit(); _];
+        self.drain(pragma::sql(&mut buffer, name, value))
     }
 
-    fn done(&mut self) -> Result<(), crate::Error> {
-        // SAFETY: this owner retains its live statement and original connection.
-        unsafe { statement_parameters(self.raw, 0) }?;
-        self.columns(0)?;
-        match self.step()? {
-            sys::Step::Row => Err(crate::Error::UnexpectedRows {
-                expected: 0,
-                minimum: 1,
-            }),
-            sys::Step::Done => Ok(()),
-        }
-    }
-
-    fn end(&mut self) -> Result<(), crate::Error> {
-        match self.step()? {
-            sys::Step::Row => Err(crate::Error::UnexpectedRows {
-                expected: 1,
-                minimum: 2,
-            }),
-            sys::Step::Done => Ok(()),
-        }
-    }
-
-    fn drain(&mut self) -> Result<(), crate::Error> {
+    fn drain(&self, sql: Result<Sql<'_>, crate::Error>) -> Result<(), Failure> {
+        let mut stmt = self.prepare(sql)?;
         loop {
-            match self.step()? {
-                sys::Step::Row => {}
-                sys::Step::Done => return Ok(()),
+            match stmt.step() {
+                Ok(Step::Row) => {}
+                Ok(Step::Done) => return self.finish(stmt),
+                Err(fault) => return Err(self.reject(stmt, fault.into())),
             }
+        }
+    }
+
+    pub(crate) fn query_i64(&self, sql: &str) -> Result<i64, Failure> {
+        let mut stmt = self.prepare(Sql::new(sql))?;
+        let value = match stmt.integer() {
+            Ok(value) => value,
+            Err(error) => return Err(self.reject(stmt, error)),
+        };
+        self.end::<true>(stmt)?;
+        Ok(value)
+    }
+
+    pub(crate) fn journal(&self, sql: &str) -> Result<journal::Mode, Failure> {
+        let mut stmt = self.prepare(Sql::new(sql))?;
+        let value = match stmt.journal() {
+            Ok(value) => value,
+            Err(error) => return Err(self.reject(stmt, error)),
+        };
+        self.end::<true>(stmt)?;
+        Ok(value)
+    }
+
+    fn prepare(&self, sql: Result<Sql<'_>, crate::Error>) -> Result<Statement<'_>, Failure> {
+        let prepared = match sql {
+            Ok(sql) => sql.prepare(self.inner(), 0),
+            Err(error) => Err(error.into()),
+        };
+        let (raw, tail) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(self.failed(error, None)),
+        };
+        match tail.check() {
+            Ok(()) => Ok(Statement { raw, _call: PhantomData }),
+            Err(error) => Err(self.failed(error.into(), finalize(raw))),
+        }
+    }
+
+    fn failed(&self, error: Failure, cleanup: Option<Finalized>) -> Failure {
+        // Executed startup statements also have an independent VM interval.
+        let work = self.guard.charge();
+        if let Some(finalized) = cleanup && !finalized.0.is_repeated(&error) {
+            work.finalized(finalized);
+        }
+        error.charged(self.guard.charge())
+    }
+
+    fn reject<'call>(&'call self, stmt: Statement<'call>, error: Failure) -> Failure {
+        self.failed(error, finalize(stmt.raw))
+    }
+
+    fn finish<'call>(&'call self, stmt: Statement<'call>) -> Result<(), Failure> {
+        match finalize(stmt.raw) {
+            None => {
+                self.guard.charge();
+                self.guard.charge().output(())
+            }
+            Some(finalized) => Err(self.failed(Failure::Native(finalized.0), None)),
+        }
+    }
+
+    fn end<'call, const ROW: bool>(
+        &'call self,
+        mut stmt: Statement<'call>,
+    ) -> Result<(), Failure> {
+        if !ROW {
+            // SAFETY: this owner retains its live statement and original connection.
+            if let Err(error) = unsafe { statement_parameters(stmt.raw, 0) } {
+                return Err(self.reject(stmt, error.into()));
+            }
+            if let Err(error) = stmt.columns(0) {
+                return Err(self.reject(stmt, error.into()));
+            }
+        }
+        match stmt.step() {
+            Ok(Step::Done) => self.finish(stmt),
+            Ok(Step::Row) => {
+                let expected = usize::from(ROW);
+                let error = crate::Error::UnexpectedRows {
+                    expected,
+                    minimum: expected + 1,
+                };
+                Err(self.reject(stmt, error.into()))
+            }
+            Err(fault) => Err(self.reject(stmt, fault.into())),
+        }
+    }
+}
+
+impl Statement<'_> {
+    fn step(&mut self) -> Result<sys::Step, Fault> {
+        let code = unsafe { libsqlite3_sys::sqlite3_step(self.raw.as_ptr()) };
+        match step_result(code) {
+            Ok(step) => Ok(step),
+            Err(code) => Err(Fault::new(Action::Step, code)),
+        }
+    }
+
+    fn first(&mut self) -> Result<(), Failure> {
+        self.columns(1)?;
+        match self.step()? {
+            Step::Row => Ok(()),
+            Step::Done => Err(crate::Error::QueryReturnedNoRows.into()),
+        }
+    }
+
+    fn journal(&mut self) -> Result<journal::Mode, Failure> {
+        self.first()?;
+        self.kind(0, row::Class::Text)?;
+        let bytes = self.text(0)?;
+        if bytes.eq_ignore_ascii_case(b"delete") {
+            Ok(journal::Mode::Delete)
+        } else if bytes.eq_ignore_ascii_case(b"truncate") {
+            Ok(journal::Mode::Truncate)
+        } else if bytes.eq_ignore_ascii_case(b"persist") {
+            Ok(journal::Mode::Persist)
+        } else if bytes.eq_ignore_ascii_case(b"memory") {
+            Ok(journal::Mode::Memory)
+        } else if bytes.eq_ignore_ascii_case(b"wal") {
+            Ok(journal::Mode::Wal)
+        } else if bytes.eq_ignore_ascii_case(b"off") {
+            Ok(journal::Mode::Off)
+        } else {
+            Err(crate::Error::JournalMode.into())
         }
     }
 
@@ -395,9 +397,10 @@ impl<'connection> Statement<'connection> {
         Ok(())
     }
 
-    fn integer(&self, column: i32) -> Result<i64, crate::Error> {
-        self.kind(column, row::Class::Integer)?;
-        Ok(unsafe { libsqlite3_sys::sqlite3_column_int64(self.raw.as_ptr(), column) })
+    fn integer(&mut self) -> Result<i64, Failure> {
+        self.first()?;
+        self.kind(0, row::Class::Integer)?;
+        Ok(unsafe { libsqlite3_sys::sqlite3_column_int64(self.raw.as_ptr(), 0) })
     }
 
     fn kind(&self, column: i32, expected: row::Class) -> Result<(), crate::Error> {
@@ -406,7 +409,7 @@ impl<'connection> Statement<'connection> {
             return Err(crate::Error::ColumnType {
                 column,
                 expected,
-                actual: actual.into_public(),
+                actual,
             });
         }
         Ok(())
@@ -420,15 +423,11 @@ impl<'connection> Statement<'connection> {
 }
 
 pub(crate) fn finalize(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>) -> Option<Finalized> {
-    finalize_fault(stmt).map(Finalized)
-}
-
-fn finalize_fault(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>) -> Option<Fault> {
     let code = unsafe { libsqlite3_sys::sqlite3_finalize(stmt.as_ptr()) };
     if code == libsqlite3_sys::SQLITE_OK {
         None
     } else {
-        Some(Fault::new(Action::Finalize, Code::new(code)))
+        Some(Finalized(Fault::new(Action::Finalize, Code::new(code))))
     }
 }
 

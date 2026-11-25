@@ -6,10 +6,10 @@ pub struct Reader<'row> {
     stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
     left: usize,
     column: i32,
-    kind: Option<row::raw::Kind>,
+    kind: Option<row::Kind>,
     /// Positive, zero-based future column, found strictly after the current column.
     known: Option<num::NonZero<u16>>,
-    future: row::raw::Kind,
+    future: row::Kind,
     marker: marker::PhantomData<&'row mut libsqlite3_sys::sqlite3_stmt>,
 }
 
@@ -60,7 +60,7 @@ impl<'row> Reader<'row> {
             column: 0,
             kind: None,
             known: None,
-            future: row::raw::Kind::Null,
+            future: row::Kind::Null,
             marker: marker::PhantomData,
         })
     }
@@ -77,7 +77,7 @@ impl<'row> Reader<'row> {
             return Presence::Null;
         }
         let cached = self.kind;
-        if self.kind() != row::raw::Kind::Null {
+        if self.kind() != row::Kind::Null {
             return Presence::Value;
         }
         let end = self.column + columns as i32;
@@ -92,7 +92,7 @@ impl<'row> Reader<'row> {
         }
         for column in self.column + 1..end {
             let kind = unsafe { row::raw::kind(self.stmt, column) };
-            if kind != row::raw::Kind::Null {
+            if kind != row::Kind::Null {
                 self.future = kind;
                 self.known = num::NonZero::new(column as u16);
                 return Presence::Value;
@@ -107,25 +107,25 @@ impl<'row> Reader<'row> {
         let stmt = self.stmt.as_ptr();
         let column = self.column;
         let (value, bytes) = match self.kind() {
-            row::raw::Kind::Null => {
+            row::Kind::Null => {
                 self.skip_nulls(column + 1);
                 return Ok(Value::Null);
             }
-            row::raw::Kind::Integer => {
+            row::Kind::Integer => {
                 let value = unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, column) };
                 (Value::Integer(value), mem::size_of::<i64>())
             }
-            row::raw::Kind::Real => {
+            row::Kind::Real => {
                 let value = unsafe { libsqlite3_sys::sqlite3_column_double(stmt, column) };
                 (Value::Real(value), mem::size_of::<f64>())
             }
-            row::raw::Kind::Text => {
+            row::Kind::Text => {
                 // SAFETY: Decode visits each admitted column once while the
                 // exclusive row borrow prevents stepping or resetting the statement.
                 let value = unsafe { row::raw::text(self.stmt, column) }?;
                 (Value::Text(value), value.len())
             }
-            row::raw::Kind::Blob => {
+            row::Kind::Blob => {
                 // SAFETY: this admitted blob column remains unchanged for the
                 // exclusive row borrow carried by Reader.
                 let value = unsafe { row::raw::blob(self.stmt, column) }?;
@@ -145,7 +145,7 @@ impl<'row> Reader<'row> {
         Ok(value)
     }
 
-    fn kind(&mut self) -> row::raw::Kind {
+    fn kind(&mut self) -> row::Kind {
         if let Some(kind) = self.kind {
             return kind;
         }
@@ -159,7 +159,7 @@ impl<'row> Reader<'row> {
         if let Some(known) = self.known {
             let known = i32::from(known.get());
             if column < known {
-                self.kind = Some(row::raw::Kind::Null);
+                self.kind = Some(row::Kind::Null);
                 return;
             }
             self.known = None;

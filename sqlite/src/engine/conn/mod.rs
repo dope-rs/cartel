@@ -51,10 +51,6 @@ impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> Connection<'app, 'loc
         unsafe { &mut *self.app.as_ref().state.get() }
     }
 
-    pub fn query(&mut self) -> exec::Query<'_, 'local, 'd, I> {
-        self.state().query()
-    }
-
     pub fn transaction(
         &mut self,
     ) -> impl abi::Fiber<'d, Output = Result<tx::Transaction<'_, 'local, 'd, I>, crate::Error>>
@@ -71,11 +67,13 @@ impl<I: catalogs::Catalog> Drop for Connection<'_, '_, '_, I> {
     }
 }
 
-impl<'query, 'app: 'query, 'local: 'app, 'd: 'local, I: catalogs::Catalog>
-    api::IntoQuery<'query, 'local, 'd, I> for &'query mut Connection<'app, 'local, 'd, I>
+impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> api::QuerySource<'local, 'd>
+    for Connection<'app, 'local, 'd, I>
 {
-    fn into_query(self) -> exec::Query<'query, 'local, 'd, I> {
-        self.query()
+    type Catalog = I;
+
+    fn borrow_query(&mut self) -> exec::Query<'_, 'local, 'd, I> {
+        self.state().query_in(exec::Tx::NONE)
     }
 }
 

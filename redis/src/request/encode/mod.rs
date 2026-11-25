@@ -1,7 +1,8 @@
-use std::num;
+use std::{mem::ManuallyDrop, num};
 
 use cartel_core::frame::{Buffer, Sensitivity};
-use dope::net::link::egress;
+use dope::manifold::network::connection::egress::NonEmpty;
+use dope::net::link::egress::Geometry;
 use o3::buffer::pool;
 
 use crate::request;
@@ -10,14 +11,14 @@ pub struct Encoder {
     frame: pool::Span,
 }
 
-pub struct Complete(egress::NonEmpty<Buffer>);
+pub struct Complete(NonEmpty<Buffer>);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Length(num::NonZero<usize>);
 
 pub struct Writer {
-    out: pool::Limit<pool::Span, Sensitivity>,
+    out: ManuallyDrop<pool::Limit<pool::Span, Sensitivity>>,
 }
 
 #[derive(Clone, Copy)]
@@ -33,7 +34,8 @@ impl<K: AsRef<[u8]>> Arguments for [K; 1] {
     const WIDTH: num::NonZero<usize> = num::NonZero::<usize>::MIN;
 
     fn values(&self) -> impl Iterator<Item = &[u8]> {
-        [self[0].as_ref()].into_iter()
+        let [value] = self;
+        [value.as_ref()].into_iter()
     }
 }
 
@@ -117,13 +119,12 @@ impl Encoder {
         for argument in prefix.iter().chain(tail) {
             length = length.bulk(argument.len())?;
         }
-        self.admit_with(length, kind, |out| {
-            out.array(count)?;
-            for argument in prefix.iter().chain(tail) {
-                out.bulk(*argument)?;
-            }
-            Ok(())
-        })
+        let mut out = self.admit(length, kind)?;
+        out.array(count)?;
+        for argument in prefix.iter().chain(tail) {
+            out.bulk(*argument)?;
+        }
+        out.finish()
     }
 
     pub(crate) fn sequence<I, const P: usize>(
@@ -149,55 +150,65 @@ impl Encoder {
             }
         }
         check_items(declared, actual)?;
-        self.admit_with(length, Sensitivity::Plain, |out| {
-            out.array(count)?;
-            for value in prefix {
-                out.bulk(*value)?;
+        let mut out = self.admit(length, Sensitivity::Plain)?;
+        out.array(count)?;
+        for value in prefix {
+            out.bulk(*value)?;
+        }
+        let mut actual = 0;
+        for item in items {
+            actual = next_item(declared, actual)?;
+            for value in item.values() {
+                out.bulk(value)?;
             }
-            let mut actual = 0;
-            for item in items {
-                actual = next_item(declared, actual)?;
-                for value in item.values() {
-                    out.bulk(value)?;
-                }
-            }
-            check_items(declared, actual)
-        })
+        }
+        check_items(declared, actual)?;
+        out.finish()
     }
 
-    pub(crate) fn admit_with(
+    pub(crate) fn admit(
         self,
         length: Length,
         kind: Sensitivity,
-        encode: impl FnOnce(&mut Writer) -> Result<(), request::Error>,
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<Writer, request::Error> {
         let out = pool::Limit::try_from(self.frame, length.get(), kind)
             .map_err(|(_, _, cause)| request::Error::Capacity(cause))?;
-        Complete::encode(out, encode)
+        Ok(Writer::new(out))
     }
 }
 
-impl Complete {
-    pub(crate) fn encode(
-        out: pool::Limit<pool::Span, Sensitivity>,
-        encode: impl FnOnce(&mut Writer) -> Result<(), request::Error>,
-    ) -> Result<Self, request::Error> {
-        let mut out = Writer { out };
-        let result = encode(&mut out);
-        let remaining = out.out.remaining();
-        let (span, kind) = out.out.into_parts();
+impl Writer {
+    pub(crate) const fn new(out: pool::Limit<pool::Span, Sensitivity>) -> Self {
+        Self { out: ManuallyDrop::new(out) }
+    }
+
+    pub(crate) fn finish(self) -> Result<Complete, request::Error> {
+        let mut this = ManuallyDrop::new(self);
+        let remaining = this.out.remaining();
+        // SAFETY: consuming finish suppresses Writer Drop and takes its sole live owner once.
+        let (span, kind) = unsafe { ManuallyDrop::take(&mut this.out) }.into_parts();
         let frame = Buffer::new(span, kind);
-        result?;
         if let Some(remaining) = num::NonZero::new(remaining) {
             return Err(request::Error::Incomplete { remaining });
         }
-        egress::NonEmpty::try_new(frame)
-            .map(Self)
-            .map_err(request::Error::Egress)
+        match NonEmpty::try_new(frame) {
+            Ok(frame) => Ok(Complete(frame)),
+            Err(rejected) => Err(request::Error::Egress(rejected.discard())),
+        }
     }
+}
 
-    pub(crate) fn into_frame(self) -> egress::NonEmpty<Buffer> {
-        self.0
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // SAFETY: only finish consumes out, and it suppresses this destructor.
+        let (span, kind) = unsafe { ManuallyDrop::take(&mut self.out) }.into_parts();
+        drop(Buffer::new(span, kind));
+    }
+}
+
+impl From<Complete> for NonEmpty<Buffer> {
+    fn from(frame: Complete) -> Self {
+        frame.0
     }
 }
 
@@ -245,25 +256,17 @@ impl Writer {
         let declared = payload.len();
         let mut header = [0; 23];
         self.extend(format_header_into(&mut header, b'$', declared as u64))?;
-        let mut written = Ok(0usize);
-        payload.visit(|chunk| {
-            let Ok(current) = written else {
-                return;
-            };
-            let Some(actual) = current.checked_add(chunk.len()) else {
-                written = Err(request::Error::Add {
-                    left: current,
-                    right: chunk.len(),
-                });
-                return;
-            };
+        let mut actual = 0usize;
+        for chunk in payload.chunks() {
+            actual = actual.checked_add(chunk.len()).ok_or(request::Error::Add {
+                left: actual,
+                right: chunk.len(),
+            })?;
             if actual > declared {
-                written = Err(request::Error::BulkLength { declared, actual });
-                return;
+                return Err(request::Error::BulkLength { declared, actual });
             }
-            written = self.extend(chunk).and(Ok(actual));
-        });
-        let actual = written?;
+            self.extend(chunk)?;
+        }
         if actual != declared {
             return Err(request::Error::BulkLength { declared, actual });
         }
@@ -282,9 +285,13 @@ fn format_header_into(buffer: &mut [u8; 23], marker: u8, value: u64) -> &[u8] {
     let [_, digits @ .., cr, lf] = buffer;
     *cr = b'\r';
     *lf = b'\n';
-    let start = cartel_core::write_digits(digits, value);
-    buffer[start] = marker;
-    &buffer[start..]
+    let size = cartel_core::raw::write_digits(digits, value).len() + 3;
+    // Digits occupy 1..=20 bytes before the initialized CRLF in this 23-byte buffer.
+    unsafe {
+        let start = buffer.as_mut_ptr().add(23 - size);
+        start.write(marker);
+        std::slice::from_raw_parts(start, size)
+    }
 }
 
 pub(crate) fn format_float(buffer: &mut ryu::Buffer, value: f64) -> &[u8] {
@@ -339,7 +346,7 @@ const _: () = assert!(std::mem::size_of::<Length>() == std::mem::size_of::<usize
 const _: () = assert!(std::mem::size_of::<Writer>() == 3 * std::mem::size_of::<usize>());
 const _: () = assert!(
     std::mem::size_of::<Complete>()
-        == std::mem::size_of::<Buffer>() + std::mem::size_of::<egress::Geometry>()
+        == std::mem::size_of::<Buffer>() + std::mem::size_of::<Geometry>()
 );
 const _: () = assert!(std::mem::size_of::<Option<Complete>>() == std::mem::size_of::<Complete>());
 

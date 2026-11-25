@@ -2,10 +2,10 @@ use crate::{api, catalogs, limits};
 use api::{stmt, work};
 use dope_fiber::context;
 use std::{pin, result, task};
-use work::{cleanup::Status, guard, meter};
+use work::cleanup::Status;
 
 pub(crate) struct Run<'a, 'connection> {
-    controls: stmt::Controls<'a, 'connection>,
+    controls: &'a mut stmt::Controls<'connection>,
     progress: limits::Progress,
     work: &'a work::Work,
 }
@@ -43,6 +43,7 @@ impl<'a, 'connection> Run<'a, 'connection> {
     }
 
     pub(crate) fn park(mut self) {
+        let _scope = self.work.heap.enter();
         if let Err(error) = self.advance() {
             self.work.fail_cleanup().retain(error);
         }
@@ -53,14 +54,8 @@ impl<'a, 'connection> Run<'a, 'connection> {
         let Some(cleanup) = source.pending.control() else {
             return Ok(Status::Idle);
         };
-        let control = cleanup.control();
         source.meter.cleanup(self.progress)?;
-        let result = source.meter.run(|| self.controls.execute(control));
-        let result = match source.meter.call_quota() {
-            meter::Quota::Available => result,
-            meter::Quota::Exhausted => guard::limit(result),
-        };
-        result?;
+        source.native(cleanup.execute(self.controls, source))?;
         source.pending.complete(cleanup, &source.depth);
         let status = source.pending.status();
         if let Status::Idle = status {

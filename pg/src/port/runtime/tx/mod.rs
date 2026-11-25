@@ -1,100 +1,45 @@
-use crate::port::Disposition;
-use crate::{
-    port::{
-        pool::{access, slot},
-        replies,
-    },
-    protocol::runtime::ready,
-};
-use dope::core::driver::route;
-use dope::manifold::client::conn;
-use dope_fiber::context;
-use dope_fiber::wait;
+use crate::{port::pool::access, protocol::runtime::ready};
+use dope_fiber::{context, wait};
 use std::{pin, task::Poll};
 
 pub(crate) mod poll;
 
-pub(crate) struct Access<'a, 'd, const ID: u8, P: ready::Policy> {
-    pub(super) shared: &'a super::Shared<'d, ID, P>,
-}
-
-impl<'a, 'd, const ID: u8, P: ready::Policy> Access<'a, 'd, ID, P> {
-    fn access(
+impl<'d, const ID: u8, P: ready::Policy> super::Shared<'d, ID, P> {
+    pub(crate) fn held(
         &self,
         id: access::Transaction<'d, ID>,
-    ) -> Option<(&'a slot::Slot<'d, ID>, access::State)> {
-        let slot = self.shared.entry(id.conn.index().into_usize())?.slot();
-        Some((slot, slot.access(id.conn)?))
-    }
-
-    pub(crate) fn held(&self, id: access::Transaction<'d, ID>) -> Option<&'a slot::Slot<'d, ID>> {
-        let (slot, state) = self.access(id)?;
-        (state == access::State::Held(id.generation)).then_some(slot)
-    }
-
-    pub(crate) fn is_current<const FINAL: bool>(&self, id: access::Transaction<'d, ID>) -> bool {
-        match self.access(id) {
-            Some((_, access::State::Finalizing(current))) => FINAL && current == id.generation,
-            Some((_, access::State::Reserved(current) | access::State::Held(current))) => {
-                !FINAL && current == id.generation
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn reserve(
-        &self,
-        listed: ready::Listed<'a, 'd, ID, P>,
-        load: impl FnOnce(conn::Id<'d, route::KeyTag<ID>>) -> Option<usize>,
-    ) -> Option<ready::Reservation<'a, 'd, ID, P>> {
-        let slot = slot::Ready::listed(&listed).connection();
-        let state = listed.reserve();
-        if state.is_none() && load(slot) == Some(0) {
-            self.shared.wake_close(
-                slot,
-                replies::Failure::from_error(crate::Error::Closed),
-                Disposition::Reconnect,
-            );
-        }
-        state
+    ) -> Option<ready::Entry<'_, 'd, ID, P>> {
+        let entry = self.entry(id.conn.index().into_usize())?;
+        (entry.slot().access(id.conn) == Some(access::State::Held(id.generation))).then_some(entry)
     }
 
     #[inline]
     pub(crate) fn poll_settled<'target>(
-        &self,
+        &'target self,
         target: access::Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         ctx: pin::Pin<&context::Context<'_, 'd>>,
-    ) -> Poll<Result<poll::Disposition, wait::Error<'d>>>
-    where
-        'a: 'target,
-        'd: 'target,
-    {
-        match self.access(target) {
-            Some((
-                _,
-                access::State::Reserved(current)
-                | access::State::Held(current)
-                | access::State::Finalizing(current),
-            )) if current == target.generation => {}
-            Some(_) => return Poll::Ready(Ok(poll::Disposition::Reusable)),
-            None => return Poll::Ready(Ok(poll::Disposition::Lost)),
+    ) -> Poll<Result<poll::Disposition, wait::Error<'d>>> {
+        if let Some(entry) = self.entry(target.conn.index().into_usize()) {
+            match entry.slot().access(target.conn) {
+                Some(
+                    access::State::Reserved(current)
+                    | access::State::Held(current)
+                    | access::State::Finalizing(current),
+                ) if current == target.generation => {
+                    entry.try_register(target, waiter, ctx)?;
+                    return Poll::Pending;
+                }
+                Some(_) => return Poll::Ready(Ok(poll::Disposition::Reusable)),
+                None => {}
+            }
         }
-        let queue: &'a _ = &self.shared.transactions;
-        queue.try_register(target, waiter, ctx)?;
-        Poll::Pending
-    }
-
-    pub(crate) fn begin_finish(
-        &self,
-        id: access::Transaction<'d, ID>,
-    ) -> access::Finalization<'d, ID> {
-        self.shared.finalize(id)
+        Poll::Ready(Ok(poll::Disposition::Lost))
     }
 }
 
 impl<'d, I: crate::port::Instance, const ID: u8>
-    crate::port::Port<'_, '_, '_, '_, '_, '_, 'd, I, ID>
+    crate::port::Port<'d, I, ID>
 {
     pub(crate) fn poll_idle<'target>(
         &'target self,
@@ -102,12 +47,8 @@ impl<'d, I: crate::port::Instance, const ID: u8>
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         mut cx: pin::Pin<&mut context::Context<'_, 'd>>,
     ) -> Poll<Result<(), crate::reply::Error<'d, ID>>> {
-        let slot = self
-            .shared
-            .transaction()
-            .held(target)
-            .ok_or(crate::Error::Closed)?;
-        if slot.barriers() == 0
+        let entry = self.shared.held(target).ok_or(crate::Error::Closed)?;
+        if entry.slot().settled()
             && self
                 .lane(target.conn.lane())
                 .depth(cx.as_mut().region_token())
@@ -116,8 +57,7 @@ impl<'d, I: crate::port::Instance, const ID: u8>
         {
             return Poll::Ready(Ok(()));
         }
-        self.shared
-            .transactions
+        entry
             .try_register(target, waiter, cx.as_ref())
             .map_err(crate::reply::Error::Wait)?;
         Poll::Pending

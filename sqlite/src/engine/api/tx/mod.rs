@@ -40,11 +40,6 @@ impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
         }
     }
 
-    pub fn query(&mut self) -> exec::Query<'_, 'connection, 'd, I> {
-        let (live, state) = self.scope.parts_mut();
-        state.query_in(exec::Tx::new(&live.failed))
-    }
-
     pub fn savepoint<'transaction>(
         &'transaction mut self,
     ) -> impl abi::Fiber<
@@ -64,7 +59,7 @@ impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
                 let (live, state) = self.scope.parts_mut();
                 let txn = exec::Tx::new(&live.failed);
                 txn.check()?;
-                state.control(stmt::Control::Commit, txn).await
+                state.control(stmt::control::COMMIT, txn).await
             };
             if result.is_ok() || matches!(self.scope.item().tx(), sys::Tx::Idle) {
                 self.scope.item().work().depth.reset();
@@ -83,7 +78,7 @@ impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
             let result = {
                 let (live, state) = self.scope.parts_mut();
                 exec::Tx::new(&live.failed).rollback()?;
-                state.control(stmt::Control::Rollback, exec::Tx::NONE).await
+                state.control(stmt::control::ROLLBACK, exec::Tx::NONE).await
             };
             if result.is_ok() || matches!(self.scope.item().tx(), sys::Tx::Idle) {
                 self.scope.item().work().depth.reset();
@@ -92,6 +87,17 @@ impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
             }
             result
         })
+    }
+}
+
+impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog> api::QuerySource<'connection, 'd>
+    for Transaction<'db, 'connection, 'd, I>
+{
+    type Catalog = I;
+
+    fn borrow_query(&mut self) -> exec::Query<'_, 'connection, 'd, I> {
+        let (live, state) = self.scope.parts_mut();
+        state.query_in(exec::Tx::new(&live.failed))
     }
 }
 

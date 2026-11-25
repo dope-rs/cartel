@@ -12,161 +12,181 @@ use parser::frame;
 use crate::{
     client::{
         self,
-        ops::scripts::Invocation,
+        ops::scripts::{Invocation, Prepared},
         settings::init::{Auth, Command, Plan, Step},
     },
     init,
     port::schedule::Ready,
     protocol::{self, parser},
+    request::encode::{self, write::script},
     value,
     value::source::Reader as _,
 };
 
-type Turn<'a, 'e, 'd, const ID: u8> =
-    turns::Parts<'a, 'e, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>;
+type Turn<'a, 'd, const ID: u8> =
+    turns::Parts<'a, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>;
+
+fn fail<'s, 'd, const ID: u8>(
+    port: &crate::Port<'s, 'd, ID>,
+    cause: client::Failure<'d>,
+    turn: &mut Turn<'_, 'd, ID>,
+) {
+    let policy = cause.start_policy();
+    turn.close
+        .request(close::Directive::with_policy(cause.close_reason(), policy));
+    port.fail(turn.conn_id, cause, turn.driver.region_token());
+}
+
+fn ready<'s, 'd, const ID: u8>(
+    port: &crate::Port<'s, 'd, ID>,
+    turn: &mut Turn<'_, 'd, ID>,
+) {
+    if matches!(
+        port
+            .mark_ready(turn.conn_id, turn.driver.region_token()),
+        Ready::Rejected
+    ) {
+        fail(port, client::Failure::UnexpectedResponse, turn);
+        return;
+    }
+    turn.state.mark_ready();
+}
+
+pub(super) fn response<
+    's,
+    'd,
+    const ID: u8,
+    const EXPECTED: i64,
+    const COUNT: usize,
+>(
+    port: &crate::Port<'s, 'd, ID>,
+    step: Step,
+    reply: frame::Stored<'s, 'd>,
+    ctx: &mut turns::Context<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+) {
+    let mut turn = ctx.parts();
+    let kind = match reply.reader().next_event() {
+        Some(value::Event::Integer(actual)) if COUNT != 0 && step == Step::Eval => {
+            if actual != EXPECTED {
+                fail(
+                    port,
+                    client::Failure::InitReply(init::Mismatch {
+                        expected: EXPECTED,
+                        actual,
+                    }),
+                    &mut turn,
+                );
+                return;
+            }
+            None
+        }
+        Some(value::Event::Ok) if COUNT == 0 || step != Step::Eval => None,
+        Some(value::Event::Error(_)) => Some(init::Kind::Rejected),
+        Some(_) | None => Some(init::Kind::Unexpected),
+    };
+    if let Some(kind) = kind {
+        let frame = reply.with(|frame, _nodes| frame.into_inner());
+        let cause = init::Failure {
+            step,
+            kind,
+            frame: Ok(frame),
+        };
+        fail(port, client::Failure::Handshake(cause), &mut turn);
+        return;
+    }
+    turn.state.advance_init(step);
+}
 
 impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT> {
-    fn send<'e, 's, 'b, 'c, 'd, const ID: u8>(
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
-        command: Command<'_, I>,
-        turn: &mut Turn<'_, 'e, 'd, ID>,
-    ) -> Result<(), client::Failure<'d>> {
-        let frame = match command {
-            Command::Eval(call) => {
-                let call = call.prepare().map_err(client::Failure::Request)?;
-                port.encode_sized(call.length, |out| call.encode(out))
-            }
-            command => port.encode(port.requests.frame(), |out| match command {
-                Command::Authenticate(auth) => match auth {
-                    Auth::Password(pass) => out.auth(pass),
-                    Auth::User {
-                        username: user,
-                        password: pass,
-                    } => out.auth_user(user, pass),
-                },
+    fn begin<'s, 'd, const ID: u8>(
+        &self,
+        port: &crate::Port<'s, 'd, ID>,
+        command: Option<Command<'_>>,
+        turn: &mut Turn<'_, 'd, ID>,
+    ) {
+        let frame = if let Some(command) = command {
+            turn.state.begin_init(match &command {
+                Command::Authenticate(_) => Step::Authenticate,
+                Command::Select(_) => Step::Select,
+                Command::Name(_) => Step::SetClientName,
+            });
+            let out = match port.requests.frame() {
+                Ok(frame) => encode::Encoder::new(frame),
+                Err(cause) => return fail(port, client::Failure::Request(cause), turn),
+            };
+            let frame = match command {
+                Command::Authenticate(Auth::Password(pass)) => out.auth(pass),
+                Command::Authenticate(Auth::User { username, password }) => {
+                    out.auth_user(username, password)
+                }
                 Command::Select(database) => out.select(database),
                 Command::Name(name) => out.set_name(name),
-                Command::Eval(_) => unreachable!("eval"),
-            }),
-        }
-        .map_err(client::Failure::Request)?;
-        match turn
-            .sink
-            .try_insert(turn.driver.region_token(), frame.into_frame())
-        {
-            Ok(()) => Ok(()),
-            Err(rejected) => Err(client::Failure::RequestEgress(
-                egress::Rejection::Capacity {
-                    charge: rejected.load.charge(),
-                    cause: rejected.cause,
-                },
-            )),
-        }
-    }
-
-    fn fail<'e, 's, 'b, 'c, 'd, const ID: u8>(
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
-        cause: client::Failure<'d>,
-        turn: &mut Turn<'_, 'e, 'd, ID>,
-    ) {
-        let policy = cause.start_policy();
-        turn.close
-            .request(close::Directive::with_policy(cause.close_reason(), policy));
-        port.fail(turn.conn_id, cause, turn.driver.region_token());
-    }
-
-    fn begin<'e, 's, 'b, 'c, 'd, const ID: u8>(
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
-        command: Command<'_, I>,
-        turn: &mut Turn<'_, 'e, 'd, ID>,
-    ) {
-        turn.state.begin_init(command.step());
-        if let Err(error) = Self::send(port, command, turn) {
-            Self::fail(port, error, turn);
-        }
-    }
-
-    fn ready<'e, 's, 'b, 'c, 'd, const ID: u8>(
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
-        turn: &mut Turn<'_, 'e, 'd, ID>,
-    ) {
-        if matches!(
-            port.schedule
-                .mark_ready(turn.conn_id, turn.driver.region_token(), &port.activity),
-            Ready::Rejected
-        ) {
-            Self::fail(port, client::Failure::UnexpectedResponse, turn);
-            return;
-        }
-        turn.state.mark_ready();
-    }
-
-    pub(super) fn response<'e, 's, 'b, 'c, 'd, const ID: u8>(
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
-        step: Step,
-        reply: frame::Stored<'s, 'd>,
-        ctx: &mut turns::Context<'_, 'e, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
-    ) {
-        let mut turn = ctx.parts();
-        let kind = match reply.reader().next_event() {
-            Some(value::Event::Integer(actual)) if COUNT != 0 && step == Step::Eval => {
-                if actual != EXPECTED {
-                    Self::fail(
-                        port,
-                        client::Failure::InitReply(init::Mismatch {
-                            expected: EXPECTED,
-                            actual,
-                        }),
-                        &mut turn,
-                    );
-                    return;
-                }
-                None
-            }
-            Some(value::Event::Ok) if COUNT == 0 || step != Step::Eval => None,
-            Some(value::Event::Error(_)) => Some(init::Kind::Rejected),
-            Some(_) | None => Some(init::Kind::Unexpected),
-        };
-        if let Some(kind) = kind {
-            let frame = reply.with(|frame, _nodes| frame.into_inner());
-            let cause = init::Failure {
-                step,
-                kind,
-                frame: Ok(frame),
             };
-            Self::fail(port, client::Failure::Handshake(cause), &mut turn);
-            return;
+            match frame {
+                Ok(frame) => frame,
+                Err(cause) => {
+                    port.activity.wake_send();
+                    return fail(port, client::Failure::Request(cause), turn);
+                }
+            }
+        } else if let Some(call) = self.invocation() {
+            turn.state.begin_init(Step::Eval);
+            let Prepared { source, keys, args, length } = match call.prepare() {
+                Ok(call) => call,
+                Err(cause) => return fail(port, client::Failure::Request(cause), turn),
+            };
+            let out = match port.requests.sized(length) {
+                Ok(out) => encode::Writer::new(out),
+                Err(cause) => return fail(port, client::Failure::Request(cause), turn),
+            };
+            match script::eval(out, source, keys, args) {
+                Ok(frame) => frame,
+                Err(cause) => {
+                    port.activity.wake_send();
+                    return fail(port, client::Failure::Request(cause), turn);
+                }
+            }
+        } else {
+            return ready(port, turn);
+        };
+        if let Err(rejected) = turn
+            .sink
+            .try_insert(turn.driver.region_token(), frame.into())
+        {
+            let cause = egress::Rejection::Capacity {
+                charge: rejected.load.charge(),
+                cause: rejected.cause,
+            };
+            drop(rejected.load);
+            fail(port, client::Failure::RequestEgress(cause), turn);
         }
-        turn.state.advance_init(step);
     }
 
-    pub(super) fn advance<'e, 's, 'b, 'c, 'd, const ID: u8>(
+    pub(super) fn advance<'s, 'd, const ID: u8>(
         &self,
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
+        port: &crate::Port<'s, 'd, ID>,
         step: Step,
         input: session::Input,
-        ctx: &mut turns::Context<'_, 'e, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+        ctx: &mut turns::Context<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
     ) {
         if !matches!(ctx.close_status(), conn::CloseStatus::Open) {
             return;
         }
         let mut turn = ctx.parts();
         match input {
-            session::Input::Empty => match self.next(step) {
-                Some(next) => Self::begin(port, next, &mut turn),
-                None => Self::ready(port, &mut turn),
-            },
+            session::Input::Empty if COUNT != 0 && step == Step::Eval => ready(port, &mut turn),
+            session::Input::Empty => self.begin(port, self.next(step), &mut turn),
             session::Input::Partial => {
-                Self::fail(port, client::Failure::UnexpectedResponse, &mut turn);
+                fail(port, client::Failure::UnexpectedResponse, &mut turn);
             }
             session::Input::Yield | session::Input::Blocked => {}
         }
     }
 
-    pub(super) fn start<'e, 's, 'b, 'c, 'd, const ID: u8>(
+    pub(super) fn start<'s, 'd, const ID: u8>(
         &self,
-        port: &crate::Port<'s, '_, 'b, 'c, 'd, ID>,
-        ctx: turns::Startup<'_, 'e, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+        port: &crate::Port<'s, 'd, ID>,
+        ctx: turns::Startup<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
     ) {
         ctx.state.reset();
         let mut turn = turns::Parts {
@@ -176,9 +196,6 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXP
             driver: ctx.driver,
             close: ctx.close,
         };
-        match self.first() {
-            Some(command) => Self::begin(port, command, &mut turn),
-            None => Self::ready(port, &mut turn),
-        }
+        self.begin(port, self.first(), &mut turn);
     }
 }

@@ -1,9 +1,7 @@
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use zeroize::Zeroize;
 
-use crate::{
-    port::pool::{key, slot},
-    protocol,
-};
+use crate::{port::pool::slot, protocol};
 
 mod bound;
 mod rejected;
@@ -11,57 +9,50 @@ mod rejected;
 pub(crate) use bound::Bound;
 pub(crate) use rejected::Rejected;
 
-#[derive(Clone, Copy)]
-pub(crate) struct Backend<'a, 'd, const ID: u8> {
-    slot: &'a slot::Slot<'d, ID>,
+pub(super) struct Key([u8; 8]);
+
+impl Drop for Key {
+    #[inline]
+    fn drop(&mut self) {
+        self.0[4..].zeroize();
+    }
 }
 
-impl<'a, 'd, const ID: u8> Backend<'a, 'd, ID> {
-    pub(crate) const fn new(slot: &'a slot::Slot<'d, ID>) -> Self {
-        Self { slot }
-    }
-
-    pub(crate) fn try_install(
+impl<'d, const ID: u8, P: protocol::runtime::ready::Policy> protocol::runtime::Shared<'d, ID, P> {
+    pub(crate) fn try_install_key(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
-        key: key::Key,
+        data: protocol::Wire<'_>,
     ) -> Result<(), protocol::Reason> {
-        let Some((bound, slot::Lifecycle::Handshaking)) = self.slot.snapshot() else {
+        let Ok(bytes) = <&[u8; 8]>::try_from(data.as_slice()) else {
+            return Err(protocol::Reason::BackendKeyWidth {
+                actual: data.length(),
+            });
+        };
+        let Some(slot) = self
+            .connection(token)
+            .filter(|slot| matches!(slot.phase(), Some(slot::Lifecycle::Handshaking)))
+        else {
             return Err(protocol::Reason::BackendKeyStale);
         };
-        if bound.token != token {
-            return Err(protocol::Reason::BackendKeyStale);
-        }
-        if self.slot.pid.get().is_some() {
-            return Err(protocol::Reason::DuplicateBackendKey);
-        }
-        self.slot.pid.set(Some(key.pid()));
-        self.slot.key.set(key);
+        // SAFETY: key access is synchronous on this worker and no borrow escapes.
+        unsafe { &mut *slot.key.get() }
+            .vacant()
+            .ok_or(protocol::Reason::DuplicateBackendKey)?
+            .insert(Key(*bytes));
         Ok(())
     }
 
-    pub(crate) fn bind(self, target: conn::Id<'d, KeyTag<ID>>) -> Option<(Bound<'a, 'd, ID>, i32)> {
-        let pid = self.pid(target)?;
-        Some((
-            Bound {
-                slot: self.slot,
-                target,
-            },
-            pid,
-        ))
-    }
-
-    fn pid(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<i32> {
-        let Some((bound, slot::Lifecycle::Ready { .. })) = self.slot.snapshot() else {
-            return None;
-        };
-        if bound.token != token {
-            return None;
-        }
-        self.slot.pid.get()
+    pub(crate) fn cancel_key(
+        &self,
+        target: conn::Id<'d, KeyTag<ID>>,
+    ) -> Option<(Bound<'_, 'd, ID>, i32)> {
+        let slot = self
+            .connection(target)
+            .filter(|slot| matches!(slot.phase(), Some(slot::Lifecycle::Ready { .. })))?;
+        // SAFETY: only the copied PID leaves this synchronous lookup.
+        let key = unsafe { &*slot.key.get() }.get()?;
+        let [a, b, c, d, ..] = key.0;
+        Some((Bound { slot, target }, i32::from_be_bytes([a, b, c, d])))
     }
 }
-
-const _: () = {
-    assert!(std::mem::size_of::<Backend<'static, 'static, 0>>() == std::mem::size_of::<&()>());
-};

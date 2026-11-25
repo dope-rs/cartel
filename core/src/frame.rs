@@ -1,5 +1,5 @@
 use dope::net::link::egress::data;
-use o3::buffer::{Residency, pool};
+use o3::buffer::{Residency, pool, write::{self, SpareExt as _}};
 use std::mem;
 use zeroize::Zeroize as _;
 
@@ -16,7 +16,7 @@ impl Sensitivity {
     }
 }
 
-/// A completed request whose initialized bytes retain their clearing policy.
+/// Owned request bytes retaining their clearing policy.
 pub struct Buffer {
     data: pool::Span,
     kind: Sensitivity,
@@ -25,6 +25,10 @@ pub struct Buffer {
 impl Buffer {
     pub const fn new(data: pool::Span, kind: Sensitivity) -> Self {
         Self { data, kind }
+    }
+
+    pub fn spare(&mut self) -> write::Spare<'_> {
+        self.data.spare()
     }
 }
 

@@ -5,11 +5,7 @@ pub(crate) struct Sql<'a> {
     text: &'a str,
 }
 
-/// The remaining bytes of the exact SQL input consumed by native preparation.
-pub(crate) struct Tail<'sql> {
-    suffix: &'sql [u8],
-    offset: usize,
-}
+pub(crate) struct Tail(Option<u32>);
 
 pub(crate) struct Commands<'sql> {
     sql: &'sql [&'sql str],
@@ -68,13 +64,11 @@ impl<'a> Sql<'a> {
 
     /// Keeps native preparation and its returned tail attached to this input.
     /// Successful preparation transfers the statement to its existing owner.
-    pub(crate) fn prepare<R>(
+    pub(crate) fn prepare(
         self,
         db: &sys::Connection,
         flags: u32,
-        failed: impl FnOnce(crate::Error) -> R,
-        ready: impl FnOnce(ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, Tail<'a>) -> R,
-    ) -> R {
+    ) -> Result<(ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, Tail), sys::Failure> {
         let mut stmt = ptr::null_mut();
         let mut tail = ptr::null();
         let code = unsafe {
@@ -89,32 +83,31 @@ impl<'a> Sql<'a> {
         };
         if code != libsqlite3_sys::SQLITE_OK {
             // Native preparation destroys any partial statement before returning an error.
-            return failed(db.failure(sys::Action::Prepare, code).error());
+            return Err(sys::Failure::Native(db.failure(sys::Action::Prepare, code)));
         }
         let Some(stmt) = ptr::NonNull::new(stmt) else {
-            return failed(crate::Error::StatementMissing { bytes: self.len() });
+            return Err(crate::Error::StatementMissing { bytes: self.len() }.into());
         };
         let bytes = self.text.as_bytes();
         // SAFETY: this successful native call maps its parser tail back into
         // the same NUL-free, length-admitted input, including its one-past end.
         let offset = unsafe { tail.cast::<u8>().offset_from_unsigned(bytes.as_ptr()) };
+        // The remaining bytes of the exact SQL input consumed by native preparation.
         // SAFETY: the same-call native tail identifies this exact input suffix.
         let suffix = unsafe { bytes.get_unchecked(offset..) };
-        ready(stmt, Tail { suffix, offset })
+        let invalid = match suffix.iter().position(|byte| !byte.is_ascii_whitespace()) {
+            Some(extra) => Some((offset + extra) as u32),
+            None => None,
+        };
+        Ok((stmt, Tail(invalid)))
     }
 }
 
-impl Tail<'_> {
+impl Tail {
     pub(crate) fn check(self) -> result::Result<(), crate::Error> {
-        let Some(extra) = self
-            .suffix
-            .iter()
-            .position(|byte| !byte.is_ascii_whitespace())
-        else {
-            return Ok(());
-        };
-        Err(crate::Error::StatementTail {
-            offset: self.offset + extra,
-        })
+        match self.0 {
+            None => Ok(()),
+            Some(offset) => Err(crate::Error::StatementTail { offset: offset as usize }),
+        }
     }
 }

@@ -11,10 +11,11 @@ use crate::{init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::net::link::{
-    egress::{self, reserve::exact},
-    pool::change::opening,
+use dope::manifold::{
+    client::open as opening,
+    network::connection::egress::reserve::exact,
 };
+use dope::net::link::egress;
 use dope_fiber::{
     reply::{order, usage},
     wait,
@@ -108,6 +109,18 @@ impl<'d, const ID: u8> source::Control for Error<'d, ID> {
             Self::ResponseStorageCapacity(error) => Diagnostic::ResponseStorageCapacity(error),
             Self::ResponseValueCapacity(error) => Diagnostic::ResponseValueCapacity(error),
         }
+    }
+}
+
+impl<'d, const ID: u8> From<crate::client::Failure<'d>> for Error<'d, ID> {
+    fn from(failure: crate::client::Failure<'d>) -> Self {
+        failure.into_error()
+    }
+}
+
+impl<const ID: u8> From<rc::Error> for Error<'_, ID> {
+    fn from(cause: rc::Error) -> Self {
+        Self::ResponseRetain(cause)
     }
 }
 

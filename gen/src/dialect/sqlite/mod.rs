@@ -28,19 +28,15 @@ impl backend::TableBackend for Backend {
         spec: backend::TableSpec<'_>,
         dialect: &backend::Dialect,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        let columns = spec.columns();
-        let backend::TableSpec {
-            input,
-            table_name: table,
-            fields,
-        } = spec;
+        let input = spec.input;
+        let fields = spec.fields();
         let rt = &dialect.rt_crate;
         let name = &input.ident;
         let (impl_g, type_g, where_g) = input.generics.split_for_impl();
         let model = syn::parse_quote!(#name #type_g);
         let mut owner = owner::Owner::new(&model);
         let types: Vec<_> = fields
-            .iter()
+            .clone()
             .map(|field| {
                 let mut ty = field.ty.clone();
                 owner.visit_type_mut(&mut ty);
@@ -63,6 +59,7 @@ impl backend::TableBackend for Backend {
                 ),
             ));
         }
+        let columns = spec.columns()?;
         let view = quote::format_ident!("{name}Ref");
         let vis = &input.vis;
         let mut names = backend::Names::default();
@@ -86,11 +83,11 @@ impl backend::TableBackend for Backend {
             syn::GenericParam::Lifetime(syn::LifetimeParam::new(row_lt.clone())),
         );
         let (view_i, view_t, view_w) = view_g.split_for_impl();
-        let tbl_sql = table.quoted();
+        let tbl_sql = spec.table_name.quoted();
 
-        let field_names = fields.iter().map(|field| field.name);
+        let field_names = fields.clone().map(|field| &field.ident);
         let borrow_names = field_names.clone();
-        let field_vis = fields.iter().map(|field| field.vis);
+        let field_vis = fields.clone().map(|field| &field.vis);
         let mut dec_g = row_g;
         let mode = if input.generics.params.is_empty() {
             retain::Retain::of(first, tail)
@@ -102,8 +99,8 @@ impl backend::TableBackend for Backend {
                 mode.require(&mut dec_g, fty);
             }
         }
-        let keeps = fields.iter().zip(&types).map(|(f, fty)| {
-            let fname = f.name;
+        let keeps = fields.zip(&types).map(|(f, fty)| {
+            let fname = &f.ident;
             let state = if tail.is_empty() {
                 quote::quote!(state)
             } else {

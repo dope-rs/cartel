@@ -3,4 +3,4 @@ use cartel_core::reply;
 
 pub trait Sealed {}
 
-impl Sealed for reply::Batch<'_, '_, '_, '_, replies::Row<'_>> {}
+impl<'port, 'd: 'port> Sealed for reply::Batch<'port, 'd, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>> {}

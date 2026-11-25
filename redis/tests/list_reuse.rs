@@ -1,13 +1,13 @@
 use cartel_redis::api::{Client as _, Commands as _};
-use cartel_redis::value::source::{Bulks as _, PairRejected as _, Pairs as _};
-use dope::core::driver::life::recovery;
+use cartel_redis::value::source::{Bulks as _, Chunks as _, PairRejected as _, Pairs as _};
 use std::{convert::Infallible, ops::ControlFlow, time::Duration};
 
 use cartel_redis::client::settings::init::Plan;
-use common::{command::list::*, recover, topology};
+use common::{command::list::*, topology};
 use dope::{
     manifold::{app::env::Bundle, timing::Throughput},
-    net::{tcp::Tcp, wire::Identity},
+    net::tcp::Tcp,
+    manifold::network::wire::Identity,
     runtime::executor::session::Completion,
 };
 use dope_fiber::BlockOn as _;
@@ -51,7 +51,7 @@ fn pair_survives_reuse() {
                             matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))),
                             "connection"
                         );
-                        let pairs = runtime.block_on(redis.hashes().entries(b"hash"));
+                        let pairs = runtime.block_on(redis.hgetall(b"hash"));
                         let pairs = pairs.expect("runtime").ok().expect("first reply");
                         let mut origin = None;
                         let (rejected, counts) = Tracker::usage(|| {
@@ -72,7 +72,7 @@ fn pair_survives_reuse() {
                         assert_eq!(rejected.index(), 1);
                         assert_eq!(*rejected.error(), 7);
                         let origin = origin.expect("rejected source pointers");
-                        let pairs = runtime.block_on(redis.hashes().entries(b"hash"));
+                        let pairs = runtime.block_on(redis.hgetall(b"hash"));
                         let pairs = pairs
                             .expect("runtime")
                             .ok()
@@ -124,10 +124,33 @@ fn drains_before_drop() {
             .expect("Redis topology");
             let mut report = Completion::new();
             let (prepared, report, timeout) = (prepared, &mut report, GUARD);
-            prepared.with_local(
-                |worker| {
-                    worker.lend(|node, stage| {
-                        node.install(stage, |host, stage| {
+            dope_test::scope::Driver::new(prepared.0).run(
+                (), dope_test::scope::Run::new(|_, mut stage| {
+                    let node = prepared.1;
+                    {
+                        let cartel_redis::client::Node { config, set, plan, init } = node;
+                        let parser = cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
+                            .map_err(cartel_redis::client::plan::Error::from)
+                            .map_err(dope::manifold::BuildError::Factory)?;
+                        let root = cartel_redis::Port::<0>::try_new(config, &parser, &mut stage.driver())
+                            .map_err(dope::manifold::BuildError::Factory)?;
+                        let root = std::pin::pin!(root);
+                        let root = root.as_ref().get_ref();
+                        let memory = config.memory_bound().ingress;
+                        let ingress = dope::manifold::client::session::ingress::Plan::local(
+                            dope::manifold::client::session::ingress::Bytes::from_limit(memory.retained),
+                            memory.owners,
+                        );
+                        let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
+                        let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
+                        let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
+                        let pool = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
+                            .prepare::<_, _, dope::manifold::service::sync::Replace, _, Env, 16>(
+                                setup, set, &mut stage.driver(),
+                            )
+                            .map_err(dope::manifold::BuildError::Create)?;
+                        let host = dope::manifold::app::Host::new(pool);
+                        Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
                             stage.with_quiesce(report, host, timeout, |mut runtime| {
                                 let redis = runtime.root_client();
                                 assert!(matches!(
@@ -137,19 +160,19 @@ fn drains_before_drop() {
                                 for case in DRAINS {
                                     if matches!(case, List::Pairs) {
                                         let values = runtime
-                                            .block_on(redis.hashes().entries(b"hash"))
+                                            .block_on(redis.hgetall(b"hash"))
                                             .expect("pair operation")
                                             .ok()
                                             .expect("pair reply");
                                         let after = AfterDrain(|| {
                                             assert!(matches!(
-                                                runtime.block_on(redis.hashes().entries(b"hash")),
+                                                runtime.block_on(redis.hgetall(b"hash")),
                                                 Ok(Ok(_))
                                             ));
                                         });
                                         assert!(
                                             values
-                                                .try_drain::<(), ()>(move |_, _| {
+                                                .try_visit::<(), ()>(move |[_, _]| {
                                                     let _ = &after;
                                                     Ok(())
                                                 })
@@ -157,13 +180,13 @@ fn drains_before_drop() {
                                         );
                                     } else {
                                         let values = runtime
-                                            .block_on(redis.sets().members(b"set"))
+                                            .block_on(redis.smembers(b"set"))
                                             .expect("array operation")
                                             .ok()
                                             .expect("array reply");
                                         let after = AfterDrain(|| {
                                             assert!(matches!(
-                                                runtime.block_on(redis.hashes().entries(b"hash")),
+                                                runtime.block_on(redis.hgetall(b"hash")),
                                                 Ok(Ok(_))
                                             ));
                                         });
@@ -183,9 +206,9 @@ fn drains_before_drop() {
                                 }
                             })
                         })
-                    })
-                },
-                recovery::Policy::new(drop, recover),
+                    }
+                }),
+                drop,
                 |outcome| assert!(matches!(outcome, Ok(Ok(Ok(()))))),
             );
             server.finish().expect("Redis peer completion");

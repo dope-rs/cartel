@@ -33,7 +33,7 @@ impl<'slot, 'd: 'slot, I: catalogs::Catalog> Ready<'slot, 'd, I> {
         Output = result::Result<<T::Access as Access>::Output<()>, crate::Error>,
     > + use<'a, 'slot, 'd, I, T> {
         let (start, _) = self.start(txn);
-        exec::Command::new(start.run(control, ()))
+        exec::Execute::new(start, control, (), exec::Command)
     }
 
     fn start<'a>(

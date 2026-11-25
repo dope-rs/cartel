@@ -1,6 +1,6 @@
 pub(crate) use local::{Local, Vacant};
-pub(crate) use opening::Opening;
-pub(crate) use prepare::{Complete, Failed, Prepare};
+pub(crate) use opening::{Call, Opening};
+pub(crate) use prepare::{Owner, defer};
 pub(crate) use ready::{Ready, Retirement};
 
 mod lease;

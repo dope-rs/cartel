@@ -1,7 +1,7 @@
-use crate::common::plan;
+use crate::common::{self, plan};
 use cartel_sqlite::{
-    Budget, Busy, Cache, Connection, Limits, Lookaside, Memory, OpenOptions, Parameters, Program,
-    Progress, Results, Scan, Table, Work, dsl::query, runtime::Runtime,
+    Budget, Busy, Connection, Limits, Memory, OpenOptions, Parameters, Program, Progress, Results,
+    Scan, Table, Work, dsl::query, runtime::Runtime,
 };
 use dope_runtime::{executor, executor::session};
 use dope_test::fibers;
@@ -66,7 +66,7 @@ pub fn try_settings(
         },
     });
     // The varying quota targets calls and cleanup, after this fixed catalog opens.
-    work.open.progress = Progress::new(NonZero::new(100).ok_or(plan::Error::Progress)?);
+    work.open.progress = common::LIMITS.work.open.progress;
     Ok((
         Limits {
             parameters: Parameters {
@@ -77,22 +77,16 @@ pub fn try_settings(
                 rows: scan,
                 row_bytes: row_size,
             },
-            savepoints: 16,
-            program: Program::new(NonZero::new(1_000_000).ok_or(plan::Error::Program)?),
+            program: const { Program::new(NonZero::new(1_000_000).expect("SQLite program")) },
             work,
+            ..common::LIMITS
         },
         Memory {
-            sqlite_bytes: 4 << 20,
             results: Results {
                 rows,
                 bytes,
             },
-            statement_bytes: 128 << 10,
-            cache: Cache {
-                main_bytes: 1 << 20,
-                temporary_bytes: 1 << 20,
-            },
-            lookaside: Lookaside::try_new(128, 64).ok_or(plan::Error::Lookaside)?,
+            ..common::MEMORY
         },
     ))
 }
@@ -107,20 +101,12 @@ pub fn open<'sql>(runtime: Runtime) -> Result<cartel_sqlite::database::Target<'s
 
 }
 
-pub struct NativeParams;
+cartel_sqlite::catalog! {
+    pub NativeParams;
 
-impl cartel_sqlite::TypedQuery for NativeParams {
-    const SQL: &str = "SELECT ?1";
-    const PARAMETERS: usize = usize::MAX;
-    const COLUMNS: usize = 1;
-}
-
-impl cartel_sqlite::Catalog for NativeParams {
-    const STATEMENTS: &[cartel_sqlite::Entry<'_>] = &[cartel_sqlite::Entry::of::<Self>()];
-}
-
-impl cartel_sqlite::HasQuery<NativeParams> for NativeParams {
-    const SLOT: usize = 0;
+    statements! {
+        VALUE(usize::MAX, 1) = "SELECT ?1",
+    }
 }
 
 pub fn try_seed<'app, 'local: 'app, 'd: 'local, D>(
@@ -135,9 +121,7 @@ where
         fibers::TEST
             .try_run(
                 driver,
-                database
-                    .query()
-                    .run_no_rows(CapacityDatabase::INSERT_ENTRY, (index as i64, (name, ()))),
+                CapacityDatabase::INSERT_ENTRY.execute(database, (index as i64, (name, ()))),
             )
             .map_err(plan::Error::Run)?
             .map_err(plan::Error::Call)?;

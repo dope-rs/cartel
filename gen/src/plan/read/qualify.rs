@@ -77,7 +77,7 @@ impl Qualify {
         state: &mut plan::State<'_, '_>,
         output: &mut Vec<proc_macro2::TokenStream>,
     ) {
-        state.render_into(self.order, output);
+        output.extend(self.order.tokens(state));
         self.bounds.render_into(state, output);
         output.extend(self.lock);
     }
@@ -157,7 +157,13 @@ impl Integer {
                 let idx = pred::sql::intern(&mut state.captures, capture);
                 let id = &state.params[capture.0].0;
                 state.checks.extend(quote::quote! { let _: i64 = #id; });
-                state.mark_nonneg(capture.0, bound);
+                {
+                    let this = &mut *state;
+                    let index = capture.0;
+                    if this.nonnegative.iter().all(|current| current.0 != index) {
+                        this.nonnegative.push((index, bound));
+                    }
+                };
                 state.dialect.placeholder(idx, &state.params[capture.0].1)
             }
         }

@@ -33,11 +33,11 @@ where
 }
 
 pub(crate) fn eval<K, A>(
-    out: &mut encode::Writer,
+    mut out: encode::Writer,
     script: &[u8],
     keys: &[K],
     args: &[A],
-) -> Result<(), crate::request::Error>
+) -> Result<encode::Complete, crate::request::Error>
 where
     K: AsRef<[u8]>,
     A: crate::request::Bulk,
@@ -55,7 +55,7 @@ where
     for argument in args {
         out.bulk(argument)?;
     }
-    Ok(())
+    out.finish()
 }
 
 #[inline(always)]

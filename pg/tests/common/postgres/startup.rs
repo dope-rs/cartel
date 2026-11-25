@@ -13,7 +13,7 @@ pub fn request<'io, 'scope, 'w, 'd: 'w>(
         'scope,
         'w,
         'd,
-        dope::net::wire::Identity,
+        dope::manifold::network::wire::Identity,
         dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<1>>,
     >,
     startup: bool,
@@ -61,7 +61,7 @@ pub fn request<'io, 'scope, 'w, 'd: 'w>(
 pub trait Stream {
     fn prepare(&self) -> Result<(), peer::Error>;
     fn try_start(&mut self, key: Option<(i32, i32)>) -> Result<(), Error>;
-    fn recover(self) -> Result<(), Error>;
+    fn recover(&self) -> Result<(), Error>;
     fn read_closed(&self) -> Result<(), Error>;
     fn reject(&self) -> Result<(), Error>;
 }
@@ -94,11 +94,10 @@ impl Stream for peer::Stream<'_> {
         Ok(())
     }
 
-    fn recover(self) -> Result<(), Error> {
-        read_empty(&self, b'S')?;
-        self.write_all(&Frame::new(b'C', b"SELECT 1\0").encode())?;
-        self.write_all(&Frame::new(b'Z', b"I").encode())
-            .map_err(Error::Io)
+    fn recover(&self) -> Result<(), Error> {
+        read_empty(self, b'S')?;
+        self.write_all(b"C\0\0\0\x0dSELECT 1\0")?;
+        self.write_all(IDLE).map_err(Error::Io)
     }
 
     fn read_closed(&self) -> Result<(), Error> {

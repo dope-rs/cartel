@@ -48,7 +48,7 @@ fn ordering_and_limits(runtime: Runtime) -> Result<(), plan::Error> {
     assert!(
         IntegrationDatabase::STATEMENTS
             .iter()
-            .any(|entry| entry.sql() == sql)
+            .any(|entry| entry.sql == sql)
     );
     schema::run(runtime, |driver, mut conn| {
         fibers::TEST.try_run(

@@ -2,8 +2,11 @@ use cartel_pg::api::traits::{Client as _, Query as _, Status as _};
 use cartel_pg::{api, port, port::config};
 use common::{
     port::*,
-    postgres::accept::Listener,
-    postgres::startup::{self, Stream},
+    postgres::{
+        SELECT_ONE_IDLE,
+        accept::Listener,
+        startup::{self, Stream},
+    },
     topology,
 };
 use dope::core::dope_sys::io::poll::Poll as _;
@@ -32,7 +35,6 @@ fn round_robin_and_shared_admission_progress() {
                 dope::core::dope_sys::io::poll::Entry::readable(socket.as_fd())
             });
             let mut choices = [0; 4];
-            let complete = b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";
             for step in 0..6 {
                 let events = dope::core::Backend::wait::<_, dope::core::Errno>(&mut entries, 1_000)
                     .expect("round-robin readiness");
@@ -56,18 +58,18 @@ fn round_robin_and_shared_admission_progress() {
                             assert_ne!(choices[0], choices[1]);
                             assert_ne!(choices[0], choices[2]);
                             assert_ne!(choices[1], choices[2]);
-                            sockets[choices[2]].write_all(complete).expect("release Z reserve");
+                            sockets[choices[2]].write_all(&SELECT_ONE_IDLE).expect("release Z reserve");
                         }
                     }
                     4 => {
                         assert_eq!((command, index), (4, choices[2]));
                         // Y has already attempted admission. X returns the shared entry.
-                        sockets[choices[0]].write_all(complete).expect("release shared entry");
+                        sockets[choices[0]].write_all(&SELECT_ONE_IDLE).expect("release shared entry");
                     }
                     _ => {
                         assert_eq!(command, 5);
                         for lane in [choices[0], choices[1], index, choices[2]] {
-                            sockets[lane].write_all(complete).expect("remaining replies");
+                            sockets[lane].write_all(&SELECT_ONE_IDLE).expect("remaining replies");
                         }
                     }
                 }
@@ -100,7 +102,7 @@ fn round_robin_and_shared_admission_progress() {
                     config,
                 );
                 topology::run(plan, server.addr(), (1, 1_024), Throughput, |mut runtime| {
-                    let client: api::Client<api::Context<'_, '_, '_, '_, '_, '_, '_, _, _>> =
+                    let client: api::Client<api::Context<'_, '_, '_, _, _>> =
                         runtime.root_client();
 
                     assert!(

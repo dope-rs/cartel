@@ -1,33 +1,25 @@
 use crate::{config, engine::retry, sys};
 use dope_core::driver::schedule::{clock, ready::wake};
-use o3::mem::{self, lease};
-use std::{marker, task};
+use std::task;
 
-pub(crate) trait Role {
-    const FINISH: bool;
+pub(crate) struct Lease<'slot, 'd, const CALL: bool>(retry::raw::Loan<'slot, 'd>);
 
-    fn limits(config: &config::Config) -> &config::Contention;
-}
+pub(crate) type Open<'slot, 'd> = Lease<'slot, 'd, false>;
+pub(crate) type Call<'slot, 'd> = Lease<'slot, 'd, true>;
 
-pub(crate) enum Open {}
-
-pub(crate) enum Call {}
-
-pub(crate) struct Lease<'slot, 'd, R: Role> {
-    slot: mem::Lease<Return<'slot, 'd, R>, lease::Open>,
-}
-
-struct Return<'slot, 'd, R>(marker::PhantomData<(retry::raw::Loan<'slot, 'd>, R)>);
-
-impl<'slot, 'd, R: Role> Lease<'slot, 'd, R> {
-    pub(super) const fn new(slot: retry::raw::Loan<'slot, 'd>) -> Self {
-        Self {
-            slot: mem::Lease::open(Return(marker::PhantomData), slot),
-        }
+impl<'slot, 'd> retry::raw::Loan<'slot, 'd> {
+    pub(crate) fn open(&mut self) -> Open<'_, 'd> {
+        Lease(self.reborrow())
     }
 
+    pub(crate) fn call(self) -> Call<'slot, 'd> {
+        Lease(self)
+    }
+}
+
+impl<'slot, 'd, const CALL: bool> Lease<'slot, 'd, CALL> {
     pub(crate) fn config(&self) -> &'slot config::Config {
-        self.slot.item().config()
+        self.0.config()
     }
 
     pub(crate) fn defer(
@@ -36,15 +28,17 @@ impl<'slot, 'd, R: Role> Lease<'slot, 'd, R> {
         fault: sys::Fault,
         wake: wake::Waker<'d>,
     ) -> task::Poll<Result<(), crate::Error>> {
-        let limits = R::limits(self.config());
-        self.slot
-            .item_mut()
-            .slot_mut()
-            .defer(limits, now, fault, wake)
+        let work = &self.config().work;
+        let limits = if CALL {
+            &work.call.contention
+        } else {
+            &work.open.contention
+        };
+        self.0.slot_mut().defer(limits, now, fault, wake)
     }
 
     pub(crate) fn wait(&self) -> retry::Wait {
-        self.slot.item().slot().wait()
+        self.0.slot().wait()
     }
 
     pub(crate) fn poll(
@@ -52,38 +46,20 @@ impl<'slot, 'd, R: Role> Lease<'slot, 'd, R> {
         now: clock::Moment<'d>,
         wake: wake::Waker<'d>,
     ) -> task::Poll<Result<(), crate::Error>> {
-        self.slot.item_mut().slot_mut().poll(now, wake)
+        self.0.slot_mut().poll(now, wake)
     }
 }
 
-impl<'slot, 'd, R: Role> mem::Return for Return<'slot, 'd, R> {
-    type Item = retry::raw::Loan<'slot, 'd>;
-
-    fn return_item(self, mut slot: Self::Item) {
-        if R::FINISH {
-            slot.finish();
+impl<const CALL: bool> Drop for Lease<'_, '_, CALL> {
+    fn drop(&mut self) {
+        if CALL {
+            self.0.finish();
         }
-    }
-}
-
-impl Role for Open {
-    const FINISH: bool = false;
-
-    fn limits(config: &config::Config) -> &config::Contention {
-        &config.work.open.contention
-    }
-}
-
-impl Role for Call {
-    const FINISH: bool = true;
-
-    fn limits(config: &config::Config) -> &config::Contention {
-        &config.work.call.contention
     }
 }
 
 const _: () = {
     let word = size_of::<usize>();
-    assert!(size_of::<Lease<'static, 'static, Open>>() == word);
-    assert!(size_of::<Lease<'static, 'static, Call>>() == word);
+    assert!(size_of::<Open<'static, 'static>>() == word);
+    assert!(size_of::<Call<'static, 'static>>() == word);
 };

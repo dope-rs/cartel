@@ -1,6 +1,6 @@
 use crate::common::postgres::{Error, Frame, startup};
 use cartel_pg::{
-    PgRow, port::config, protocol::value::encode::Arguments, schema, schema::groups,
+    PgRow, port::config, protocol::value::encode::Arguments, schema,
     schema::result,
 };
 use dope_test::harness::peer;
@@ -12,7 +12,8 @@ pub struct TextRow {
     pub name: String,
 }
 
-#[derive(PgRow)]
+#[derive(cartel_pg::PgTable, PgRow)]
+#[table_name("mixed")]
 pub struct MixedRow {
     pub low: i64,
     pub middle: i32,
@@ -23,39 +24,29 @@ pub struct MixedRow {
 
 pub struct TextQuery;
 
-pub struct MixedQuery;
+#[cartel_pg::query_group]
+impl MixedRow {
+    pub fn all_rows() -> Vec<MixedRow> {
+        MixedRow::filter(|_row| true).all()
+    }
+}
 
 pub struct ArrayQuery<const SCALAR: bool = false>;
 
-pub struct Group;
+pub struct Empty;
 
-pub struct Database;
+cartel_pg::pg_instance!(pub Database: TextQuery, MixedRow, Empty, ArrayQuery);
 
 impl schema::TypedQuery for TextQuery {
     type Params<'p> = ();
     type Row = TextRow;
     type Result = result::Rows;
-    type Group = Group;
+    type Group = TextQuery;
     const STATEMENT_NAME: &str = "text";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 2;
-    fn bind(_: &Self::Params<'_>) -> impl Arguments {
-        ()
-    }
-}
-
-impl schema::TypedQuery for MixedQuery {
-    type Params<'p> = ();
-    type Row = MixedRow;
-    type Result = result::Rows;
-    type Group = Group;
-    const STATEMENT_NAME: &str = "mixed";
-    const SQL: &str = "SELECT 1";
-    const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
-    const N_RESULT_COLS: u16 = 5;
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
         ()
     }
@@ -65,116 +56,31 @@ impl<const SCALAR: bool> schema::TypedQuery for ArrayQuery<SCALAR> {
     type Params<'p> = ();
     type Row = Vec<String>;
     type Result = result::Rows<SCALAR>;
-    type Group = Group;
+    type Group = ArrayQuery;
     const STATEMENT_NAME: &str = if SCALAR { "scalararray" } else { "namearray" };
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = if SCALAR {
+        schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<true>>::size() }>()
+    } else {
+        schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<false>>::size() }>()
+    };
     const N_RESULT_COLS: u16 = 1;
     fn bind(_: &Self::Params<'_>) -> impl Arguments {
         ()
     }
 }
 
-impl schema::QueryGroup for Group {
-    type Items = groups::Item<
-        TextQuery,
-        groups::Item<
-            MixedQuery,
-            groups::Item<ArrayQuery, groups::Item<ArrayQuery<true>, groups::Empty>>,
-        >,
-    >;
-    const QUERIES: &[schema::QueryMeta<'_>] = &[
-        schema::QueryMeta::fixed::<TextQuery>(),
-        schema::QueryMeta::fixed::<MixedQuery>(),
-        schema::QueryMeta::fixed::<ArrayQuery>(),
-        schema::QueryMeta::fixed::<ArrayQuery<true>>(),
-    ];
+impl schema::QueryGroup for TextQuery {
+    type Items = (TextQuery, ());
 }
 
-impl schema::QuerySet for Database {
-    type Groups = groups::Cons<Group, groups::End>;
-    const QUERIES: &[&[schema::QueryMeta<'_>]] = &[<Group as schema::QueryGroup>::QUERIES];
-    const PREPARE: schema::Prepare<'_> = PREPARED.prepare();
+impl schema::QueryGroup for Empty {
+    type Items = ();
 }
 
-impl schema::HasGroup<Group> for Database {}
-
-const SIZE: usize = schema::Prepare::fixed_len::<Database>();
-
-const PREPARED: schema::Wire<'_, SIZE> = schema::Prepare::fixed::<Database, SIZE>();
-
-pub struct Command<const OTHER: bool>;
-
-pub struct CommandGroup;
-
-pub struct Mismatch;
-
-impl<const OTHER: bool> schema::TypedQuery for Command<OTHER> {
-    type Params<'p> = ();
-    type Row = ();
-    type Result = result::Command;
-    type Group = CommandGroup;
-    const STATEMENT_NAME: &str = "command";
-    const SQL: &str = if OTHER {
-        "SET application_name='other'"
-    } else {
-        "SET application_name='expected'"
-    };
-    const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
-    const N_RESULT_COLS: u16 = 0;
-    fn bind(_: &Self::Params<'_>) -> impl Arguments {
-        ()
-    }
-}
-
-impl schema::QueryGroup for CommandGroup {
-    type Items = groups::Item<Command<false>, groups::Empty>;
-    const QUERIES: &[schema::QueryMeta<'_>] = &[schema::QueryMeta::fixed::<Command<true>>()];
-}
-
-impl schema::QuerySet for Mismatch {
-    type Groups = groups::Cons<CommandGroup, groups::End>;
-    const QUERIES: &[&[schema::QueryMeta<'_>]] = &[&[schema::QueryMeta::fixed::<Command<false>>()]];
-    const PREPARE: schema::Prepare<'_> = {
-        const SIZE: usize = schema::Prepare::fixed_len::<Mismatch>();
-        const WIRE: schema::Wire<'_, SIZE> = schema::Prepare::fixed::<Mismatch, SIZE>();
-        WIRE.prepare()
-    };
-}
-
-impl schema::HasGroup<CommandGroup> for Mismatch {}
-
-impl Mismatch {
-    pub fn serve(socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
-        use startup::Stream as _;
-
-        socket.prepare()?;
-        startup::read(socket)?;
-        socket.write_all(&Frame::new(b'R', &0u32.to_be_bytes()).encode())?;
-        socket.write_all(&Frame::new(b'Z', b"I").encode())?;
-        let (tag, _) = match try_frame(socket) {
-            Ok(frame) => frame,
-            Err(Error::Io(peer::Error::UnexpectedEof)) => return Ok(()),
-            Err(Error::Io(peer::Error::Syscall(error))) if error.is_reset() => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        if tag != b'P' {
-            return Err(Error::UnexpectedRequest);
-        }
-        socket.write_all(&Frame::new(b'1', &[]).encode())?;
-        if try_frame(socket)?.0 != b'D' {
-            return Err(Error::UnexpectedRequest);
-        }
-        socket.write_all(&Frame::new(b't', &0u16.to_be_bytes()).encode())?;
-        socket.write_all(&Frame::new(b'n', &[]).encode())?;
-        if try_frame(socket)?.0 != b'S' {
-            return Err(Error::UnexpectedRequest);
-        }
-        socket.write_all(&Frame::new(b'Z', b"I").encode())?;
-        socket.read_closed()
-    }
+impl schema::QueryGroup for ArrayQuery {
+    type Items = (ArrayQuery, (ArrayQuery<true>, ()));
 }
 
 impl TextRow {
@@ -377,7 +283,7 @@ impl Database {
 
 pub const OVERSIZED: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-pub struct Bind;
+cartel_pg::pg_instance!(pub Bind: Bind);
 
 pub struct CountedBind;
 
@@ -389,7 +295,7 @@ impl schema::TypedQuery for CountedBind {
     const STATEMENT_NAME: &str = "count_projection";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 5;
 
     fn bind((calls, ordinal): &Self::Params<'_>) -> impl Arguments {
@@ -408,7 +314,7 @@ impl schema::TypedQuery for BadResultFormat {
     const STATEMENT_NAME: &str = "text";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const N_PARAMS: i16 = 0;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 2;
     const RESULT_FORMAT_CODES: &[u16] = &[1, 0];
 
@@ -425,7 +331,7 @@ impl schema::TypedQuery for Bind {
     const STATEMENT_NAME: &str = "bind";
     const SQL: &str = "INSERT INTO bindings VALUES ($1, $2, $3)";
     const PARAM_OIDS: &[u32] = &[23, 25, 1009];
-    const N_PARAMS: i16 = 3;
+    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
 
     fn bind(params: &Self::Params<'_>) -> impl Arguments {
@@ -434,26 +340,8 @@ impl schema::TypedQuery for Bind {
 }
 
 impl schema::QueryGroup for Bind {
-    type Items =
-        groups::Item<Self, groups::Item<BadResultFormat, groups::Item<CountedBind, groups::Empty>>>;
-    const QUERIES: &[schema::QueryMeta<'_>] = &[
-        schema::QueryMeta::fixed::<Self>(),
-        schema::QueryMeta::fixed::<BadResultFormat>(),
-        schema::QueryMeta::fixed::<CountedBind>(),
-    ];
+    type Items = (Self, (BadResultFormat, (CountedBind, ())));
 }
-
-impl schema::QuerySet for Bind {
-    type Groups = groups::Cons<Self, groups::End>;
-    const QUERIES: &[&[schema::QueryMeta<'_>]] = &[<Self as schema::QueryGroup>::QUERIES];
-    const PREPARE: schema::Prepare<'_> = {
-        const SIZE: usize = schema::Prepare::fixed_len::<Bind>();
-        const WIRE: schema::Wire<'_, SIZE> = schema::Prepare::fixed::<Bind, SIZE>();
-        WIRE.prepare()
-    };
-}
-
-impl schema::HasGroup<Bind> for Bind {}
 
 impl Bind {
     pub const BODY: &[u8] = b"\0bind\0\0\x01\0\x01\0\x03\
@@ -474,6 +362,7 @@ impl Bind {
             if tag != b'B' {
                 return Err(Error::UnexpectedRequest);
             }
+            let command = if body.as_slice() == Self::BODY { &b"INSERT 0 1\0"[..] } else { b"SELECT 0\0" };
             received.push(body);
             for (expected, bytes) in [(b'E', &b"\0\0\0\0\0"[..]), (b'S', &b""[..])] {
                 let (tag, body) = try_frame(socket)?;
@@ -484,7 +373,7 @@ impl Bind {
             socket.write_all(
                 &[
                     Frame::new(b'2', &[]).encode(),
-                    Frame::new(b'C', b"INSERT 0 1\0").encode(),
+                    Frame::new(b'C', command).encode(),
                     Frame::new(b'Z', b"I").encode(),
                 ]
                 .concat(),

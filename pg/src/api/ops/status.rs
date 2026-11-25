@@ -4,8 +4,8 @@ use dope_fiber::{abi, context, wait};
 use std::task;
 use traits::sealed::Sealed;
 
-pub struct Status<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I, const ID: u8 = 0>(
-    pub(in crate::api) api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>,
+pub struct Status<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>(
+    pub(in crate::api) api::Context<'app, 'port, 'd, B, I, ID>,
 )
 where
     I: Instance<Queries: 'd> + 'd;
@@ -13,23 +13,19 @@ where
 #[pin_project::pin_project]
 struct Wait<
     'app,
-    'g,
-    'r,
-    's,
-    'b,
-    'c,
-    'd: 'app,
+    'port: 'app,
+    'd: 'port,
     B: ?Sized,
     I: Instance<Queries: 'd> + 'd,
     const ID: u8,
 > {
-    client: api::Context<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>,
+    client: api::Context<'app, 'port, 'd, B, I, ID>,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    abi::Fiber<'d> for Wait<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
+    abi::Fiber<'d> for Wait<'app, 'port, 'd, B, I, ID>
 {
     type Output = Result<(), crate::reply::Error<'d, ID>>;
 
@@ -42,7 +38,7 @@ impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I: Instance<Queries: 'd> + '
             waiter.unregister();
             return task::Poll::Ready(Err(error));
         }
-        if shared.count() == this.client.port.capacity() {
+        if shared.all_ready() {
             waiter.unregister();
             return task::Poll::Ready(Ok(()));
         }
@@ -56,18 +52,18 @@ impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I: Instance<Queries: 'd> + '
     }
 }
 
-impl<B: ?Sized, I: Instance, const ID: u8> Copy for Status<'_, '_, '_, '_, '_, '_, '_, B, I, ID> {}
+impl<B: ?Sized, I: Instance, const ID: u8> Copy for Status<'_, '_, '_, B, I, ID> {}
 
-impl<B: ?Sized, I: Instance, const ID: u8> Clone for Status<'_, '_, '_, '_, '_, '_, '_, B, I, ID> {
+impl<B: ?Sized, I: Instance, const ID: u8> Clone for Status<'_, '_, '_, B, I, ID> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<B: ?Sized, I: Instance, const ID: u8> Sealed for Status<'_, '_, '_, '_, '_, '_, '_, B, I, ID> {}
+impl<B: ?Sized, I: Instance, const ID: u8> Sealed for Status<'_, '_, '_, B, I, ID> {}
 
-impl<'app, 'g, 'r, 's, 'b, 'c, 'd: 'app, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Status<'d, ID> for Status<'app, 'g, 'r, 's, 'b, 'c, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
+    traits::Status<'d, ID> for Status<'app, 'port, 'd, B, I, ID>
 {
     fn is_failed(self) -> bool {
         self.0.port.shared.signals.is_failed()

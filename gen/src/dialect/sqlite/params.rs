@@ -11,11 +11,8 @@ pub(super) fn bind(
         capture.set_span(span);
         let bound = match checks.iter().find(|entry| entry.0 == index) {
             Some((_, kind)) => {
-                let role = match kind {
-                    plan::Bound::Limit => quote::quote! { ::cartel_sqlite::Limit },
-                    plan::Bound::Offset => quote::quote! { ::cartel_sqlite::Offset },
-                };
-                quote::quote! { ::cartel_sqlite::Bound::<#role>::new(#capture) }
+                let offset = matches!(kind, plan::Bound::Offset);
+                quote::quote! { ::cartel_sqlite::Bound::<#offset>::new(#capture) }
             }
             None => quote::quote! { #capture },
         };

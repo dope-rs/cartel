@@ -162,8 +162,8 @@ impl Order for Buckets {
         unsafe { self.nodes.add(index.get()).as_ref() }.rank.get()
     }
 
-    unsafe fn insert(&self, index: links::Index, depth: impl FnOnce() -> usize) {
-        unsafe { self.attach(index, Row::clamp(self, depth())) };
+    unsafe fn insert(&self, index: links::Index, depth: usize) {
+        unsafe { self.attach(index, Row::clamp(self, depth)) };
     }
 
     unsafe fn remove(&self, index: links::Index, rank: Self::Rank) {
@@ -186,13 +186,8 @@ impl Order for Buckets {
         }
     }
 
-    unsafe fn reprioritize(
-        &self,
-        index: links::Index,
-        rank: Self::Rank,
-        depth: impl FnOnce() -> usize,
-    ) {
-        let row = Row::clamp(self, depth());
+    unsafe fn reprioritize(&self, index: links::Index, rank: Self::Rank, depth: usize) {
+        let row = Row::clamp(self, depth);
         if row.position() != rank || self.head(rank).front() != Some(index.get()) {
             unsafe {
                 self.remove(index, rank);

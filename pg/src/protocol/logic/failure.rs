@@ -1,27 +1,23 @@
-use dope::{core::driver::result::SubmitCause, manifold::client::conn};
-use o3::buffer::{hold, resident, storage::provided::account};
+use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use o3::{
+    base::cell::region,
+    buffer::{hold, resident, storage::provided::account},
+};
 use resident::copy;
 
 use crate::{
-    port::{Disposition, replies},
-    protocol::logic::{state, turn::Turn},
-    reply::{self, server},
+    port::{Disposition, Instance, runtime::Shared},
+    protocol::logic::{State, state},
     scram,
 };
 
-impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, const ID: u8>
-    Turn<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd, I, ID>
-{
-    pub(super) fn fail(&mut self, error: crate::Error) {
-        let class = match &error {
-            crate::Error::Transmit(conn::Transmit::Rejected(failure))
-                if failure.into_error().cause() == SubmitCause::IdentityExhausted =>
-            {
-                reply::Class::Permanent
-            }
-            crate::Error::Input(_)
-            | crate::Error::Retirement { .. }
-            | crate::Error::Scram(
+impl crate::Error {
+    fn startup_disposition(&self) -> Disposition {
+        match self {
+            Self::Transmit(failure) => Disposition::transmit(failure),
+            Self::Input(_)
+            | Self::Retirement { .. }
+            | Self::Scram(
                 scram::Error::InvalidEncoding
                 | scram::Error::ExtensionsNotSupported
                 | scram::Error::InvalidProof
@@ -33,85 +29,83 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
                 | scram::Error::InvalidUsernameEncoding
                 | scram::Error::Other,
             )
-            | crate::Error::Auth(_)
-            | crate::Error::UnsupportedAuthMethod(_)
-            | crate::Error::ServerFirst(_)
-            | crate::Error::ServerFirstBase64(_)
-            | crate::Error::ServerFinal(_)
-            | crate::Error::ServerFinalBase64(_)
-            | crate::Error::TransactionSlot(_)
-            | crate::Error::ScramSlot(_)
-            | crate::Error::ScramIterations { .. }
-            | crate::Error::Protocol(_)
-            | crate::Error::DescriptionLtreeOidZero
-            | crate::Error::DescriptionRowCountTruncated { .. }
-            | crate::Error::DescriptionRowCountNegative { .. }
-            | crate::Error::DescriptionColumnCount { .. }
-            | crate::Error::DescriptionDecoderOverflow { .. }
-            | crate::Error::DescriptionFieldName { .. }
-            | crate::Error::DescriptionFieldMetadata { .. }
-            | crate::Error::DescriptionFieldFormat { .. }
-            | crate::Error::DescriptionOid { .. }
-            | crate::Error::DescriptionStringOid { .. }
-            | crate::Error::DescriptionStringArrayOid { .. }
-            | crate::Error::DescriptionLtreeOid { .. }
-            | crate::Error::DescriptionUnvalidated { .. }
-            | crate::Error::DescriptionRowTrailing { .. }
-            | crate::Error::DescriptionParameterCountTruncated { .. }
-            | crate::Error::DescriptionParameterCountNegative { .. }
-            | crate::Error::DescriptionParameterCount { .. }
-            | crate::Error::DescriptionParameterOidTruncated { .. }
-            | crate::Error::DescriptionParameterOid { .. }
-            | crate::Error::DescriptionParameterTrailing { .. }
-            | crate::Error::DescriptionUnexpectedRows
-            | crate::Error::QueryMetadata
-            | crate::Error::UnexpectedStartupMessage(_)
-            | crate::Error::UnexpectedSaslMessage(_)
-            | crate::Error::UnexpectedEagerPrepareMessage(_)
-            | crate::Error::UnexpectedReadyMessage(_)
-            | crate::Error::Request(_)
-            | crate::Error::CopyFinishWithoutStart
-            | crate::Error::CopyFinishDuringPipeline { .. }
-            | crate::Error::ReplyCapacity(_)
-            | crate::Error::GroupDiagnosticRecords { .. }
-            | crate::Error::GroupDiagnosticBytes(_)
-            | crate::Error::ReplyFront(_)
-            | crate::Error::ReplyFootprint { .. }
-            | crate::Error::ResponseRetention(
+            | Self::Auth(_)
+            | Self::UnsupportedAuthMethod(_)
+            | Self::ServerFirst(_)
+            | Self::ServerFirstBase64(_)
+            | Self::ServerFinal(_)
+            | Self::ServerFinalBase64(_)
+            | Self::ScramSlot(_)
+            | Self::ScramIterations { .. }
+            | Self::Protocol(_)
+            | Self::DescriptionLtreeOidZero
+            | Self::DescriptionRowCountTruncated { .. }
+            | Self::DescriptionRowCountNegative { .. }
+            | Self::DescriptionColumnCount { .. }
+            | Self::DescriptionDecoderOverflow { .. }
+            | Self::DescriptionFieldName { .. }
+            | Self::DescriptionFieldMetadata { .. }
+            | Self::DescriptionFieldFormat { .. }
+            | Self::DescriptionOid { .. }
+            | Self::DescriptionStringOid { .. }
+            | Self::DescriptionStringArrayOid { .. }
+            | Self::DescriptionLtreeOid { .. }
+            | Self::DescriptionUnvalidated { .. }
+            | Self::DescriptionRowTrailing { .. }
+            | Self::DescriptionParameterCountTruncated { .. }
+            | Self::DescriptionParameterCountNegative { .. }
+            | Self::DescriptionParameterCount { .. }
+            | Self::DescriptionParameterOidTruncated { .. }
+            | Self::DescriptionParameterOid { .. }
+            | Self::DescriptionParameterTrailing { .. }
+            | Self::DescriptionUnexpectedRows
+            | Self::QueryMetadata
+            | Self::UnexpectedStartupMessage(_)
+            | Self::UnexpectedSaslMessage(_)
+            | Self::UnexpectedEagerPrepareMessage(_)
+            | Self::UnexpectedReadyMessage(_)
+            | Self::Request(_)
+            | Self::CopyFinishWithoutStart
+            | Self::CopyFinishDuringPipeline { .. }
+            | Self::ReplyCapacity(_)
+            | Self::GroupDiagnosticRecords { .. }
+            | Self::GroupDiagnosticBytes(_)
+            | Self::ReplyFront(_)
+            | Self::ReplyFootprint { .. }
+            | Self::ResponseRetention(
                 hold::Error::Range(_)
                 | hold::Error::Resident(
                     resident::AllocError::Capacity(_) | resident::AllocError::Layout(_),
                 )
                 | hold::Error::Account(account::Cause::Foreign),
             )
-            | crate::Error::StorageCapacity(_) => reply::Class::Permanent,
-            crate::Error::Scram(scram::Error::NoResources)
-            | crate::Error::Closed
-            | crate::Error::Connection(_)
-            | crate::Error::Receive(_)
-            | crate::Error::Transmit(_)
-            | crate::Error::Timeout(_)
-            | crate::Error::RequestTimeout(_)
-            | crate::Error::Random(_)
-            | crate::Error::NotFound
-            | crate::Error::Deadline(_)
-            | crate::Error::RequestEgress(_)
-            | crate::Error::RequestLoad(_)
-            | crate::Error::RequestReserve(_)
-            | crate::Error::RequestCapacity
-            | crate::Error::RequestDepthOverflow { .. }
-            | crate::Error::GroupOpen { .. }
-            | crate::Error::GroupDisabled
-            | crate::Error::GroupOwnerCapacity
-            | crate::Error::GroupRecordCapacity
-            | crate::Error::GroupBytesCapacity
-            | crate::Error::RequestCloseDuringCopy { .. }
-            | crate::Error::RequestOpenDuringCopy { .. }
-            | crate::Error::CopyDuringPipeline { .. }
-            | crate::Error::CopyAlreadyOpen { .. }
-            | crate::Error::RequestQueue { .. }
-            | crate::Error::Reply(_)
-            | crate::Error::ResponseRetention(
+            | Self::StorageCapacity(_) => Disposition::Permanent,
+            Self::Scram(scram::Error::NoResources)
+            | Self::Closed
+            | Self::Connection(_)
+            | Self::Receive(_)
+            | Self::Timeout(_)
+            | Self::RequestTimeout(_)
+            | Self::Random(_)
+            | Self::NotFound
+            | Self::Deadline(_)
+            | Self::RequestEgress(_)
+            | Self::RequestLoad(_)
+            | Self::RequestReserve(_)
+            | Self::RequestCapacity
+            | Self::RequestDepthOverflow { .. }
+            | Self::GroupOpen { .. }
+            | Self::GroupDisabled
+            | Self::GroupOwnerCapacity
+            | Self::GroupRecordCapacity
+            | Self::GroupBytesCapacity
+            | Self::RequestCloseDuringCopy { .. }
+            | Self::RequestOpenDuringCopy { .. }
+            | Self::CopyDuringPipeline { .. }
+            | Self::CopyAlreadyOpen { .. }
+            | Self::RequestQueue { .. }
+            | Self::Reply(_)
+            | Self::ResponseRetention(
                 hold::Error::Resident(
                     resident::AllocError::Budget(_)
                     | resident::AllocError::Retain(_)
@@ -124,92 +118,61 @@ impl<'turn, 'life, 'e, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: crate::port::Instance, 
                     | account::Cause::Retain(_),
                 ),
             )
-            | crate::Error::ResponseRetain(_)
-            | crate::Error::Allocation(_)
-            | crate::Error::StorageExhausted(_)
-            | crate::Error::NotificationDropOverflow
-            | crate::Error::Skipped
-            | crate::Error::CommitRolledBack
-            | crate::Error::Backpressure { .. } => reply::Class::Transient,
-        };
-        let cause = replies::Failure::from_error(error);
-        self.finish_failure(class, cause, None);
-    }
-
-    pub(super) fn fail_server(&mut self, class: reply::Class, error: server::Diagnostic<'d>) {
-        self.finish_failure(
-            class,
-            replies::Failure::from_error(crate::Error::Closed),
-            Some(error),
-        );
-    }
-
-    pub(super) fn fail_classified(&mut self, class: reply::Class) {
-        self.finish_failure(
-            class,
-            replies::Failure::from_error(crate::Error::Closed),
-            None,
-        );
-    }
-
-    fn finish_failure(
-        &mut self,
-        class: reply::Class,
-        cause: replies::Failure,
-        server: Option<server::Diagnostic<'d>>,
-    ) {
-        let wake = self.state.cancel(self.region);
-        if let Some(wake) = wake {
-            self.port.connection().wake(wake);
+            | Self::ResponseRetain(_)
+            | Self::Allocation(_)
+            | Self::StorageExhausted(_)
+            | Self::NotificationDropOverflow
+            | Self::Skipped
+            | Self::CommitRolledBack
+            | Self::Backpressure { .. } => Disposition::Reconnect,
         }
-        let mode = match (&self.state.phase, class) {
-            (
-                state::Phase::StartupSent
-                | state::Phase::Sasl { .. }
-                | state::Phase::AwaitingReady
-                | state::Phase::Preparing { .. },
-                reply::Class::Permanent,
-            ) => Disposition::Permanent,
-            (
-                state::Phase::NeedsStartup
-                | state::Phase::Ready(_)
-                | state::Phase::CopyInActive(_)
-                | state::Phase::CopyOutActive(_)
-                | state::Phase::Retiring(_)
-                | state::Phase::Failed,
-                reply::Class::Permanent,
-            )
-            | (
-                state::Phase::NeedsStartup
-                | state::Phase::StartupSent
-                | state::Phase::Sasl { .. }
-                | state::Phase::AwaitingReady
-                | state::Phase::Preparing { .. }
-                | state::Phase::Ready(_)
-                | state::Phase::CopyInActive(_)
-                | state::Phase::CopyOutActive(_)
-                | state::Phase::Retiring(_)
-                | state::Phase::Failed,
-                reply::Class::Transient,
-            ) => Disposition::Reconnect,
+    }
+}
+
+impl<I: Instance> State<I> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fail<'d, const ID: u8>(
+        &mut self,
+        shared: &Shared<'d, ID, I::Policy>,
+        conn: conn::Id<'d, KeyTag<ID>>,
+        region: &mut region::Token<region::Identity<'d>>,
+        mut error: crate::Error,
+    ) {
+        let disposition = match self.phase {
+            state::Phase::Startup
+            | state::Phase::Sasl { .. }
+            | state::Phase::AwaitingReady
+            | state::Phase::Preparing { .. } => error.startup_disposition(),
+            state::Phase::Ready(_)
+            | state::Phase::CopyInActive(_)
+            | state::Phase::CopyOutActive(_)
+            | state::Phase::Retiring(_)
+            | state::Phase::Failed => Disposition::Reconnect,
         };
-        self.state.phase = self
-            .state
+        self.retire(shared, conn, region, &mut error, disposition);
+        if disposition == Disposition::Permanent {
+            shared.signals.record_fatal(error);
+        }
+    }
+
+    pub(super) fn retire<'d, const ID: u8>(
+        &mut self,
+        shared: &Shared<'d, ID, I::Policy>,
+        conn: conn::Id<'d, KeyTag<ID>>,
+        region: &mut region::Token<region::Identity<'d>>,
+        cause: &mut crate::Error,
+        disposition: Disposition,
+    ) {
+        if let Some(wake) = self.cancel(shared, region) {
+            shared.wake_connection(wake);
+        }
+        self.phase = self
             .entry()
             .map_or(state::Phase::Failed, state::Phase::Retiring);
-        self.state.progress = state::Progress::Running;
-        let shared = &self.port.shared;
-        match mode {
-            Disposition::Permanent => {
-                let cause = shared.wake_close(self.conn, cause, Disposition::Permanent);
-                match server {
-                    Some(error) => shared.signals.record_reply(error),
-                    None => shared.signals.record_fatal(cause.into_error()),
-                }
-            }
-            Disposition::Reconnect => {
-                shared.wake_close(self.conn, cause, Disposition::Reconnect);
-            }
+        self.progress = state::Progress::Running;
+        if let Some(wake) = shared.try_close(conn, cause, disposition) {
+            wake.wake();
         }
     }
 }

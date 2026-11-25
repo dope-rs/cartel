@@ -46,6 +46,10 @@ impl Env {
             database: Self::read(database, "bench")?,
         })
     }
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
     pub const fn address(&self) -> SocketAddr {
         self.address
     }

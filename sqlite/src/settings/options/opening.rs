@@ -1,27 +1,25 @@
 use crate::options::{Checkpoint, Journal, OpenOptions};
-use crate::{api, database, open::journal};
-use api::work;
-use work::call::Call;
+use crate::{database, open::journal, runtime::slot::Call, sys};
 
 impl OpenOptions {
-    pub(crate) fn set_journal(&self, call: &Call<'_, '_, '_>) -> Result<(), crate::Error> {
+    pub(crate) fn set_journal(&self, call: &Call<'_>) -> Result<(), sys::Failure> {
         let (sql, expected) = match self.journal {
             Journal::Rollback => ("PRAGMA journal_mode=DELETE", journal::Mode::Delete),
             Journal::Wal(_) => ("PRAGMA journal_mode=WAL", journal::Mode::Wal),
         };
         let actual = call.journal(sql)?;
         if actual != expected {
-            return Err(crate::Error::Journal { expected, actual });
+            return Err(crate::Error::Journal { expected, actual }.into());
         }
         Ok(())
     }
 
-    pub(crate) fn retain(&self, call: &Call<'_, '_, '_>) -> Result<(), crate::Error> {
+    pub(crate) fn retain(&self, call: &Call<'_>) -> Result<(), sys::Failure> {
         if let Journal::Wal(wal) = self.journal
             && let Some(value) = wal.retained_bytes
         {
             if value > i64::MAX as u64 {
-                return Err(crate::Error::JournalBytes { value });
+                return Err(crate::Error::JournalBytes { value }.into());
             }
             let bytes = value as i64;
             call.pragma("journal_size_limit", bytes)?;
@@ -31,17 +29,17 @@ impl OpenOptions {
 
     pub(crate) fn set_mapped(
         &self,
-        call: &Call<'_, '_, '_>,
+        call: &Call<'_>,
         kind: database::Kind,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), sys::Failure> {
         call.pragma("mmap_size", self.mapped(kind)?)
     }
 
-    pub(crate) fn sync(&self, call: &Call<'_, '_, '_>) -> Result<(), crate::Error> {
+    pub(crate) fn sync(&self, call: &Call<'_>) -> Result<(), sys::Failure> {
         call.pragma("synchronous", i64::from(self.synchronous.value()))
     }
 
-    pub(crate) fn checkpoint(&self, call: &Call<'_, '_, '_>) -> Result<(), crate::Error> {
+    pub(crate) fn checkpoint(&self, call: &Call<'_>) -> Result<(), crate::Error> {
         if let Journal::Wal(wal) = self.journal {
             let pages = match wal.checkpoint {
                 Checkpoint::Auto => 1_000,

@@ -1,4 +1,4 @@
-use crate::dialect::{name::Name, sqlite::Query};
+use crate::dialect::sqlite::Query;
 use syn::parse;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned as _;
@@ -11,9 +11,8 @@ pub(crate) struct Catalog {
 
 struct Raw {
     name: syn::Ident,
-    parameters: syn::LitInt,
-    columns: syn::LitInt,
-    assign: syn::Token![=],
+    parameters: syn::Expr,
+    columns: syn::Expr,
     sql: syn::LitStr,
 }
 
@@ -30,13 +29,12 @@ impl parse::Parse for Raw {
         if !content.is_empty() {
             return Err(content.error("expected two arity values"));
         }
-        let assign = input.parse()?;
+        input.parse::<syn::Token![=]>()?;
         let sql = input.parse()?;
         Ok(Self {
             name,
             parameters: params,
             columns,
-            assign,
             sql,
         })
     }
@@ -123,55 +121,40 @@ impl Catalog {
                 item => emitted.push(quote::quote! { #item }),
             }
         }
-        let raw_ids = raw
-            .iter()
-            .map(|entry| syn::Path::from(entry.marker(&name)))
-            .collect::<Vec<_>>();
-        let markers = raw.iter().zip(&raw_ids).map(|(entry, marker)| {
+        let raw_entries = raw.iter().map(|entry| {
             let sql = &entry.sql;
             let params = &entry.parameters;
             let columns = &entry.columns;
-            let assign = &entry.assign;
             quote::quote! {
-                #[doc(hidden)]
-                pub struct #marker;
-
-                impl ::cartel_sqlite::TypedQuery for #marker {
-                    const SQL: &str #assign #sql;
-                    const PARAMETERS: usize = #params;
-                    const COLUMNS: usize = #columns;
+                ::cartel_sqlite::Entry {
+                    sql: #sql, parameters: #params, columns: #columns,
                 }
             }
         });
-        let queries = queries.iter().chain(raw_ids.iter());
-        let metas = queries.clone().map(|query| {
-            quote::quote! {
-                ::cartel_sqlite::Entry::of::<#query>()
-            }
-        });
-        let slots = queries.enumerate().map(|(slot, query)| {
+        let slots = queries.iter().enumerate().map(|(slot, query)| {
             quote::quote! {
                 impl ::cartel_sqlite::HasQuery<#query> for #name {
                     const SLOT: usize = #slot;
                 }
             }
         });
-        let consts = raw.iter().zip(raw_ids.iter()).map(|(entry, query)| {
+        let consts = raw.iter().enumerate().map(|(index, entry)| {
             let stmt = &entry.name;
+            let slot = queries.len() + index;
             quote::quote! {
-                pub const #stmt: ::cartel_sqlite::Statement<Self, #query> =
-                    ::cartel_sqlite::Statement::<Self, #query>::of();
+                pub const #stmt: ::cartel_sqlite::Statement<Self, ::cartel_sqlite::Slot<Self, #slot>> =
+                    ::cartel_sqlite::Statement::of();
             }
         });
         Ok(quote::quote! {
             #(#emitted)*
-            #(#markers)*
 
             #vis struct #name;
 
             impl ::cartel_sqlite::Catalog for #name {
-                const STATEMENTS: &[::cartel_sqlite::Entry<'_>] = &[
-                    #(#metas,)*
+                const STATEMENTS: &[::cartel_sqlite::Entry] = &[
+                    #(<#queries as ::cartel_sqlite::TypedQuery>::ENTRY,)*
+                    #(#raw_entries,)*
                 ];
             }
 
@@ -181,14 +164,5 @@ impl Catalog {
                 #(#consts)*
             }
         })
-    }
-}
-
-impl Raw {
-    fn marker(&self, catalog: &syn::Ident) -> syn::Ident {
-        let catalog = Name::new(catalog);
-        let stmt = Name::new(&self.name);
-        let (catalog, stmt) = (catalog.as_str(), stmt.as_str());
-        quote::format_ident!("__CartelSqliteRaw{catalog}{stmt}")
     }
 }

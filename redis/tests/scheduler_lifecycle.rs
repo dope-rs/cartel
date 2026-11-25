@@ -1,6 +1,5 @@
 use cartel_redis::api::{Client as _, Commands as _, Connection as _};
 use cartel_redis::value::source::Bulks as _;
-use dope::core::driver::life::recovery;
 use dope::runtime::executor::session::Completion;
 use dope_test::harness::peer;
 use std::{fmt, mem, net::Shutdown, time::Duration};
@@ -13,14 +12,14 @@ use cartel_redis::{
     value::{self, reply},
 };
 use common::{
-    recover,
     session::{config, held::*},
     topology,
 };
 use dope::{
     core::driver::route::Id,
     manifold::{app::env::Bundle, timing::Throughput},
-    net::{tcp::Tcp, wire::Identity},
+    net::tcp::Tcp,
+    manifold::network::wire::Identity,
 };
 use dope_fiber::{
     BlockOn,
@@ -180,7 +179,7 @@ fn half_close_preserves_truncated_response() {
                 let reports = topology::run(config, server.addr(), |mut rt| {
                     let redis = rt.root_client();
                     let result = fibers::TEST
-                        .try_run(&mut rt, redis.server().ping())
+                        .try_run(&mut rt, redis.ping())
                         .expect("drive truncated response");
                     assert!(match (partial[0], result) {
                         (
@@ -269,8 +268,8 @@ fn mixed_close_drains() {
                     let result = BlockOn::block_on(
                         &mut rt,
                         Join::new(
-                            redis.server().ping(),
-                            redis.scripts().eval::<i64, _, _>(
+                            redis.ping(),
+                            redis.eval::<i64, _, _>(
                                 b"return 1",
                                 &keys,
                                 &args,
@@ -286,7 +285,7 @@ fn mixed_close_drains() {
                         Ok(Ok(()))
                     ));
                     assert!(matches!(
-                        BlockOn::block_on(&mut rt, redis.server().ping()),
+                        BlockOn::block_on(&mut rt, redis.ping()),
                         Ok(Ok(()))
                     ));
                 });
@@ -353,14 +352,14 @@ fn bulk_admission() {
                     let args = [vec![b'x'; ARGUMENT_BYTES]];
                     let value = BlockOn::block_on(
                         &mut rt,
-                        redis.scripts().eval::<i64, _, _>(b"return 1", &keys, &args),
+                        redis.eval::<i64, _, _>(b"return 1", &keys, &args),
                     );
                     assert!(
                         matches!(value, Ok(Ok(1))),
                         "a frame past the direct limit must be admitted through the bulk buffer"
                     );
                     assert!(matches!(
-                        BlockOn::block_on(&mut rt, redis.server().ping()),
+                        BlockOn::block_on(&mut rt, redis.ping()),
                         Ok(Ok(()))
                     ));
                 });
@@ -401,7 +400,7 @@ fn binding_reconnects() {
                         BlockOn::block_on(&mut rt, redis.wait_active()),
                         Ok(Ok(()))
                     ));
-                    let first = BlockOn::block_on(&mut rt, redis.server().ping());
+                    let first = BlockOn::block_on(&mut rt, redis.ping());
                     let cause: Option<(&str, &dyn fmt::Debug)> = match &first {
                         Ok(Err(Failure::Control(Closed(value)))) => {
                             Some(("Closed", value))
@@ -426,7 +425,7 @@ fn binding_reconnects() {
                         first.as_ref().err(),
                     );
 
-                    let result = BlockOn::block_on(&mut rt, redis.server().ping());
+                    let result = BlockOn::block_on(&mut rt, redis.ping());
                     let result = result.expect("drive reconnecting request");
                     if result.is_err() {
                         assert!(matches!(
@@ -434,7 +433,7 @@ fn binding_reconnects() {
                             Ok(Ok(()))
                         ));
                         assert!(matches!(
-                            BlockOn::block_on(&mut rt, redis.server().ping()),
+                            BlockOn::block_on(&mut rt, redis.ping()),
                             Ok(Ok(()))
                         ));
                     }
@@ -459,8 +458,9 @@ fn waiter_slot_reclaims() {
         },
         manifold::{app::receive, network::listener, service},
         net::wire::domain,
-        runtime::topology::{self, lending::Stage},
     };
+    use dope::core::driver::{life::{creation::Attempt, domain as generation}, settings::claim};
+    use dope::runtime::executor::{self, Build as _};
     use dope_fiber::net::server;
 
     let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
@@ -483,113 +483,118 @@ fn waiter_slot_reclaims() {
         service::Revision::new(1),
         service::Endpoint::new(addr, addr),
     );
-    let (_, node) = cartel_redis::client::plan::Plan::<0>::new(config)
+    let node = cartel_redis::client::plan::Plan::<0>::new(config)
         .assemble::<Env, _, _, _>(
             snapshot,
             settings::DEFAULT_BACKOFF,
             settings::DEFAULT_BACKOFF_MAXIMUM,
             init,
         )
-        .expect("Redis plan")
-        .into_parts();
+        .expect("Redis plan");
     let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<1>(), Identity);
     let layout =
         listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<1>());
-    let prepared = topology::Plan::new((), (node, layout))
-        .for_install::<Throughput>()
-        .expect("topology fixture completed");
-    let mut reports = Reports::new(prepared.layout(), [Id::fixed::<0>(), Id::fixed::<1>()]);
+    let layout = claim::Needs::from_tree(&(&node, &layout))
+        .and_then(|needs| needs.resolve::<Throughput>()).expect("topology");
+    let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut report = Completion::new();
-    prepared.with_local(
-        |worker| {
-            worker.lend(|(node, _), stage| {
-                node.install(stage, |host, stage| {
-                    let hash = stage.hash_state(listener::Domain::DEFAULT);
-                    let port = peer
-                        .try_build(stage.driver().storage)
-                        .expect("peer storage");
-                    server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
-                        &port,
-                        server::Config {
-                            direct_flights: 0.into(),
-                            bind: addr,
-                            backlog: socket::Backlog::fixed::<1>(),
-                            stream: Default::default(),
-                            transport: Default::default(),
-                            egress: Default::default(),
-                            bound,
-                            wire: domain::Local::new(Identity),
-                        },
-                        |cause| cause.eliminate(),
-                        hash,
-                        stage,
-                        Stage::driver,
-                        |listener, stage| {
-                            let peer = listener.handle();
-                            stage.with_quiesce(
-                                &mut report,
-                                common::connect::App::new(host, listener),
-                                GUARD,
-                                |mut rt| {
-                                    let redis = rt.client(common::connect::App::connector);
-                                    let mut io = fibers::TEST
-                                        .try_run(&mut rt, peer.accept())
-                                        .expect("peer accept driver")
-                                        .ok()
-                                        .expect("peer connection");
-                                    fibers::TEST
-                                        .try_run(
-                                            &mut rt,
-                                            common::connect::expect(
-                                                &mut io,
-                                                b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n",
-                                            ),
-                                        )
-                                        .expect("AUTH request");
-                                    let wait = redis.wait_active();
-                                    assert_eq!(
-                                        mem::size_of_val(&wait),
-                                        6 * mem::size_of::<usize>()
-                                    );
-                                    let mut held = Box::pin(Task::new(wait));
-                                    assert!(
-                                        rt.block_on(fibers::TEST.poll_once(held.as_mut()))
-                                            .expect("poll original waiter")
-                                            .is_none(),
-                                        "readiness completed before the AUTH response"
-                                    );
-                                    assert!(matches!(
-                                        fibers::TEST.try_run(&mut rt, redis.wait_active()),
-                                        Ok(Err(cartel_redis::Error::Wait(
-                                            dope_fiber::wait::Error::QueueFull { capacity, .. }
-                                        ))) if capacity == dope_fiber::wait::Capacity::new(1)
-                                    ));
-                                    drop(held);
-                                    let mut wait = Box::pin(Task::new(redis.wait_active()));
-                                    assert!(
-                                        rt.block_on(fibers::TEST.poll_once(wait.as_mut()))
-                                            .expect("poll replacement waiter")
-                                            .is_none(),
-                                        "replacement waiter was not registered"
-                                    );
-                                    assert!(matches!(
-                                        fibers::TEST.try_run(&mut rt, io.write_all(b"+OK\r\n")),
-                                        Ok(Ok(()))
-                                    ));
-                                    let result = fibers::TEST.try_run(&mut rt, wait.as_mut());
-                                    drop(wait);
-                                    assert!(matches!(result, Ok(Ok(()))));
-                                },
-                            )
-                        },
-                    )
-                    .expect("install peer")
-                })
-            })
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
-        |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis scope"),
-    );
+    let mut attempt = Attempt::new();
+    let source = ().try_build(&mut attempt, layout).expect("driver");
+    let mut teardown = generation::Teardown::default();
+    executor::enter(
+        source, &mut teardown, (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let cartel_redis::client::Node { config, set, plan, init } = node;
+            let parser = cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
+                .expect("Redis parser");
+            let root = cartel_redis::Port::try_new(config, &parser, &mut session.driver())
+                .expect("Redis port");
+            let root = std::pin::pin!(root);
+            let root = root.as_ref().get_ref();
+            let memory = config.memory_bound().ingress;
+            let ingress = dope::manifold::client::session::ingress::Plan::local(
+                dope::manifold::client::session::ingress::Bytes::from_limit(memory.retained),
+                memory.owners,
+            );
+            let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
+            let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
+            let hash = dope::runtime::random::HashState::new(
+                &mut session.driver(), dope::manifold::service::health::Domain::for_id(0),
+            );
+            let pool = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
+                .prepare::<_, _, dope::manifold::service::sync::Replace, _, Env, 16>(
+                    setup, set, &mut session.driver(),
+                ).expect("Redis connector");
+            let host = dope::manifold::app::Host::new(pool);
+            let hash = dope::runtime::random::HashState::new(&mut session.driver(), listener::Domain::DEFAULT);
+            let port = peer.try_build(session.driver().storage).expect("peer storage");
+            let watch = listener::Watch::new();
+            let listener = server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
+                &port,
+                server::Config {
+                    direct_flights: 0.into(), bind: addr,
+                    backlog: socket::Backlog::fixed::<1>(),
+                    stream: Default::default(), transport: Default::default(), egress: Default::default(),
+                    bound, wire: domain::Local::new(Identity),
+                },
+                |cause| cause.eliminate(), hash, &watch, &mut session.driver(),
+            ).expect("install peer");
+            let peer = listener.handle();
+            session.with_quiesce(
+                &mut report, common::connect::App::new(host, listener), GUARD, |mut rt| {
+                    let redis = rt.client(common::connect::App::connector);
+                    let mut io = fibers::TEST
+                        .try_run(&mut rt, peer.accept())
+                        .expect("peer accept driver")
+                        .ok()
+                        .expect("peer connection");
+                    fibers::TEST
+                        .try_run(
+                            &mut rt,
+                            common::connect::expect(
+                                &mut io,
+                                b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n",
+                            ),
+                        )
+                        .expect("AUTH request");
+                    let wait = redis.wait_active();
+                    assert_eq!(
+                        mem::size_of_val(&wait),
+                        6 * mem::size_of::<usize>()
+                    );
+                    let mut held = Box::pin(Task::new(wait));
+                    assert!(
+                        rt.block_on(fibers::TEST.poll_once(held.as_mut()))
+                            .expect("poll original waiter")
+                            .is_none(),
+                        "readiness completed before the AUTH response"
+                    );
+                    assert!(matches!(
+                        fibers::TEST.try_run(&mut rt, redis.wait_active()),
+                        Ok(Err(cartel_redis::Error::Wait(
+                            dope_fiber::wait::Error::QueueFull { capacity, .. }
+                        ))) if capacity == dope_fiber::wait::Capacity::new(1)
+                    ));
+                    drop(held);
+                    let mut wait = Box::pin(Task::new(redis.wait_active()));
+                    assert!(
+                        rt.block_on(fibers::TEST.poll_once(wait.as_mut()))
+                            .expect("poll replacement waiter")
+                            .is_none(),
+                        "replacement waiter was not registered"
+                    );
+                    assert!(matches!(
+                        fibers::TEST.try_run(&mut rt, io.write_all(b"+OK\r\n")),
+                        Ok(Ok(()))
+                    ));
+                    let result = fibers::TEST.try_run(&mut rt, wait.as_mut());
+                    drop(wait);
+                    assert!(matches!(result, Ok(Ok(()))));
+                },
+            ).expect("application session");
+        }),
+        |event| reports.push(event),
+    ).as_ref().map_err(|error| error.cause()).expect("executor completion");
     reports.events().expect("valid reclaim observations");
 }
 
@@ -648,12 +653,12 @@ fn parser_lane_waits_for_retained_replies() {
                     assert!(a.is_ok() && b.is_ok());
                 }
                 let held = fibers::TEST
-                    .try_run(&mut rt, redis.sets().members(b"set"))
+                    .try_run(&mut rt, redis.smembers(b"set"))
                     .expect("first array operation")
                     .ok()
                     .expect("first retained array");
                 assert!(held.iter().eq([b"one".as_slice(), b"uno".as_slice()]));
-                let mut second = Box::pin(Task::new(redis.sets().members(b"set")));
+                let mut second = Box::pin(Task::new(redis.smembers(b"set")));
                 assert!(
                     rt.block_on(fibers::TEST.poll_once(second.as_mut()))
                         .expect("submit second array")
@@ -662,7 +667,7 @@ fn parser_lane_waits_for_retained_replies() {
                 fibers::TEST
                     .try_pause(&mut rt, Duration::from_millis(20))
                     .expect("retain the second decoded reply");
-                let mut third = Box::pin(Task::new(redis.sets().members(b"set")));
+                let mut third = Box::pin(Task::new(redis.smembers(b"set")));
                 assert!(
                     rt.block_on(fibers::TEST.poll_once(third.as_mut()))
                         .expect("submit third array")
@@ -712,7 +717,7 @@ fn parser_lane_waits_for_retained_replies() {
                 let (a, b) = fibers::TEST
                     .try_run(
                         &mut rt,
-                        Join::new(redis.server().ping(), redis.server().ping()),
+                        Join::new(redis.ping(), redis.ping()),
                     )
                     .expect("reuse both original connections");
                 assert!(a.is_ok() && b.is_ok());

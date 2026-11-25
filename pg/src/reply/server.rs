@@ -115,7 +115,7 @@ impl<'a> Fields<'a> {
 
     pub(crate) fn try_classify(
         payload: Wire<'a>,
-    ) -> Result<(reply::Scope, reply::Class), protocol::Reason> {
+    ) -> Result<(reply::Scope, crate::port::Disposition), protocol::Reason> {
         let mut severity = None;
         let mut code = None;
         let mut seen = 0u32;
@@ -191,7 +191,7 @@ impl<'a> Fields<'a> {
             "FATAL" | "PANIC" => reply::Scope::Connection,
             _ => reply::Scope::Unknown,
         };
-        Ok((scope, code.class()))
+        Ok((scope, code.disposition()))
     }
 
     pub const fn severity(self) -> &'a str {

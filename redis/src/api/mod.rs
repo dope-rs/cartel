@@ -8,7 +8,7 @@ pub mod decode;
 mod sealed;
 mod storage;
 
-pub use client::{Acquired, Client, Commands};
+pub use client::{Acquired, BitOperation, Call, Client, Commands, GeoUnit};
 pub(crate) use sealed::Sealed;
 pub use storage::Storage;
 

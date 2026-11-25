@@ -1,4 +1,6 @@
-use crate::common::postgres::{Error, Frame, SettleError, read_empty, startup::Stream as _};
+use crate::common::postgres::{
+    Error, Frame, SELECT_ONE_IDLE, SettleError, read_empty, startup::Stream as _,
+};
 use crate::common::wire::{
     checked::{Database, TextRow},
     queries::{DIAGNOSTIC, DUPLICATE},
@@ -120,13 +122,7 @@ pub fn copy_finish(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
         .concat(),
     )?;
     read_empty(&socket, b'S')?;
-    socket.write_all(
-        &[
-            Frame::new(b'C', b"SELECT 1\0").encode(),
-            Frame::new(b'Z', b"I").encode(),
-        ]
-        .concat(),
-    )?;
+    socket.write_all(&SELECT_ONE_IDLE)?;
     socket.read_closed()
 }
 
@@ -183,16 +179,20 @@ pub fn queued_cancel_reuse(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), E
 }
 
 pub fn fatal(
-    socket: &mut &peer::Stream<'_>,
+    listener: &mut peer::TcpAcceptor<'_>,
     detail: &[u8],
     buffered: bool,
+    detached: bool,
 ) -> Result<(), SettleError> {
+    let socket = listener
+        .accept_within(Duration::from_secs(1))
+        .map_err(SettleError::Connect)?;
     socket
         .prepare()
         .map_err(Error::Io)
         .map_err(SettleError::Startup)?;
-    Database::start(socket).map_err(SettleError::Startup)?;
-    read_empty(socket, b'S').map_err(SettleError::Command)?;
+    Database::start(&socket).map_err(SettleError::Startup)?;
+    read_empty(&socket, b'S').map_err(SettleError::Command)?;
     if buffered {
         socket
             .write_all(&Frame::new(b'D', &TextRow::wire(1, b"retained")).encode())
@@ -203,13 +203,103 @@ pub fn fatal(
         .write_all(&Frame::new(b'E', detail).encode())
         .map_err(Error::Io)
         .map_err(SettleError::Command)?;
-    socket.read_closed().map_err(SettleError::Close)
+    socket.read_closed().map_err(SettleError::Close)?;
+    drop(socket);
+    if detached {
+        let next = listener
+            .accept_within(Duration::from_secs(1))
+            .map_err(SettleError::Reconnect)?;
+        next.prepare()
+            .map_err(Error::Io)
+            .map_err(SettleError::Restart)?;
+        Database::serve_rows(&next, [TextRow::wire(2, b"replacement").as_slice()])
+            .map_err(SettleError::Command)?;
+        next.read_closed().map_err(SettleError::Stop)?;
+    }
+    Ok(())
+}
+
+pub fn completed_all_reconnect(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
+    let first = listener.accept_within(Duration::from_secs(1))?;
+    first.prepare()?;
+    Database::serve_batch(
+        &first,
+        [
+            TextRow::wire(3, b"retained-first"),
+            TextRow::wire(7, b"retained-second"),
+        ]
+        .iter()
+        .map(Vec::as_slice),
+    )?;
+    drop(first);
+
+    let next = listener.accept_within(Duration::from_secs(1))?;
+    next.prepare()?;
+    Database::start(&next)?;
+    next.write_all(&Frame::new(b'A', b"\0\0\0\x02replacement\0ready\0").encode())?;
+    next.recover()?;
+
+    read_empty(&next, b'S')?;
+    read_empty(&next, b'S')?;
+    next.write_all(&Frame::new(b'2', &[]).encode())?;
+    for (id, name) in [
+        (11, b"replacement-first".as_slice()),
+        (13, b"replacement-second".as_slice()),
+    ] {
+        next.write_all(&Frame::new(b'D', &TextRow::wire(id, name)).encode())?;
+    }
+    next.write_all(&Frame::new(b'C', b"SELECT 2\0").encode())?;
+    next.write_all(&Frame::new(b'Z', b"I").encode())?;
+    next.write_all(&Frame::new(b'C', b"SELECT 1\0").encode())?;
+    next.write_all(&Frame::new(b'Z', b"I").encode())?;
+    next.read_closed()
+}
+
+pub fn late_collect(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
+    let stream = listener.accept_within(Duration::from_secs(1))?;
+    stream.prepare()?;
+    Database::start(&stream)?;
+
+    read_empty(&stream, b'S')?;
+    // Valid DataRow framing, incompatible with the requested projection.
+    let row = Frame::new(b'D', b"\0\0").encode();
+    stream.write_all(&row)?;
+    stream.write_all(
+        &[
+            Frame::new(b'C', b"SELECT 1\0").encode(),
+            Frame::new(b'A', b"\0\0\0\x01settlement\0complete\0").encode(),
+        ]
+        .concat(),
+    )?;
+
+    read_empty(&stream, b'S')?;
+    let error = Frame::new(b'E', b"SERROR\0C23505\0Mlate sync\0\0").encode();
+    stream.write_all(&error)?;
+    // The client can send this Sync only after observing the first error.
+    read_empty(&stream, b'S')?;
+    stream.write_all(
+        &[
+            Frame::new(b'Z', b"I").encode(),
+            Frame::new(b'C', b"SELECT 1\0").encode(),
+            Frame::new(b'Z', b"I").encode(),
+        ]
+        .concat(),
+    )?;
+    stream.write_all(&row)?;
+    stream.write_all(&row)?;
+    stream.write_all(&error)?;
+    stream.read_closed()?;
+    drop(stream);
+
+    let next = listener.accept_within(Duration::from_secs(1))?;
+    next.prepare()?;
+    Database::serve_rows(&next, [TextRow::wire(2, b"replacement").as_slice()])?;
+    next.read_closed()
 }
 
 pub trait Listener<'a> {
     fn accept_within(&self, timeout: Duration) -> Result<peer::Stream<'a>, peer::Error>;
     fn group_settle(&self) -> Result<(), SettleError>;
-    fn reply_settle(&self) -> Result<(), Error>;
     fn finalizer(&self) -> Result<(), Error>;
     fn copy_recover(&self) -> Result<(), Error>;
     fn recovery(&self, idle: bool, held: bool) -> Result<(), Error>;
@@ -265,40 +355,10 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         Database::start(&stream).map_err(SettleError::Restart)?;
         read_empty(&stream, b'S').map_err(SettleError::Command)?;
         stream
-            .write_all(
-                &[
-                    Frame::new(b'C', b"SELECT 1\0").encode(),
-                    Frame::new(b'Z', b"I").encode(),
-                ]
-                .concat(),
-            )
+            .write_all(&SELECT_ONE_IDLE)
             .map_err(Error::Io)
             .map_err(SettleError::Command)?;
         stream.read_closed().map_err(SettleError::Stop)
-    }
-
-    fn reply_settle(&self) -> Result<(), Error> {
-        let mut stream = self.accept_within(Duration::from_secs(1))?;
-        stream.try_start(None)?;
-
-        read_empty(&stream, b'S')?;
-        let reply = [
-            Frame::new(b'C', b"SELECT 1\0").encode(),
-            Frame::new(b'A', b"\0\0\0\x01settlement\0complete\0").encode(),
-        ]
-        .concat();
-        stream.write_all(&reply)?;
-
-        read_empty(&stream, b'S')?;
-        let response = [
-            Frame::new(b'E', b"SERROR\0C23505\0Mlate sync\0\0").encode(),
-            Frame::new(b'Z', b"I").encode(),
-            Frame::new(b'C', b"SELECT 1\0").encode(),
-            Frame::new(b'Z', b"I").encode(),
-        ]
-        .concat();
-        stream.write_all(&response)?;
-        stream.read_closed()
     }
 
     fn finalizer(&self) -> Result<(), Error> {
@@ -325,13 +385,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         let mut stream = self.accept_within(Duration::from_secs(1))?;
         stream.try_start(None)?;
         read_empty(&stream, b'S')?;
-        stream.write_all(
-            &[
-                Frame::new(b'C', b"SELECT 1\0").encode(),
-                Frame::new(b'Z', b"I").encode(),
-            ]
-            .concat(),
-        )?;
+        stream.write_all(&SELECT_ONE_IDLE)?;
         stream.read_closed()
     }
 
@@ -350,12 +404,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
             stream = self.accept_within(Duration::from_secs(1))?;
             stream.try_start(None)?;
             read_empty(&stream, b'S')?;
-            let reply = [
-                Frame::new(b'C', b"SELECT 1\0").encode(),
-                Frame::new(b'Z', b"I").encode(),
-            ]
-            .concat();
-            stream.write_all(&reply)?;
+            stream.write_all(&SELECT_ONE_IDLE)?;
         }
         stream.read_closed()
     }
@@ -386,9 +435,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
                 .write_all(&Frame::new(b'E', b"SERROR\0CXX000\0Mstale generation\0\0").encode());
             let _ = first.write_all(&Frame::new(b'Z', b"I").encode());
         }
-        next.recover()?;
-        drop(first);
-        Ok(())
+        next.recover()
     }
 
     fn least_loaded(&self, initial: usize) -> Result<([peer::Stream<'a>; 2], usize), Error> {
@@ -401,14 +448,9 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         let mut second = self.accept_within(Duration::from_secs(1))?;
         second.try_start(None)?;
         read_empty(&second, b'S')?;
-        let response = [
-            Frame::new(b'C', b"SELECT 1\0").encode(),
-            Frame::new(b'Z', b"I").encode(),
-        ]
-        .concat();
         let done = usize::from(initial == 3);
         if done != 0 {
-            first.write_all(&response)?;
+            first.write_all(&SELECT_ONE_IDLE)?;
         }
 
         let mut sockets = [first, second];
@@ -437,7 +479,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         counts[last] += 1;
         for (socket, count) in sockets.iter_mut().zip(counts) {
             for _ in 0..count {
-                socket.write_all(&response)?;
+                socket.write_all(&SELECT_ONE_IDLE)?;
             }
             socket.read_wait(Some(Duration::from_secs(1)))?;
         }

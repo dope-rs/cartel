@@ -1,30 +1,33 @@
 use crate::runtime::heap;
-use std::{cell, mem, ptr};
+use std::{cell, marker, mem, ptr};
 
 thread_local! {
     static CURRENT: cell::Cell<Option<heap::raw::Owner>> = const { cell::Cell::new(None) };
 }
 
-/// Owns this worker's exact destination for new native allocations.
-/// Live allocations retain their original arena independently of this scope.
-pub(crate) struct Scope {
-    _heap: heap::raw::Local,
+#[must_use]
+pub(crate) struct Scope<'heap> {
+    previous: Option<heap::raw::Owner>,
+    loan: marker::PhantomData<&'heap heap::raw::Retained>,
 }
 
-impl Scope {
+impl heap::raw::Retained {
     #[inline]
-    pub(crate) fn enter(heap: heap::raw::Local) -> Result<Self, crate::Error> {
-        if CURRENT.get().is_some() {
-            return Err(crate::Error::LocalAllocatorOccupied);
+    pub(crate) fn enter(&self) -> Scope<'_> {
+        Scope {
+            previous: CURRENT.replace(Some(self.owner())),
+            loan: marker::PhantomData,
         }
-        CURRENT.set(Some(heap.owner()));
-        Ok(Self { _heap: heap })
     }
+}
 
-    pub(crate) fn finish(self) {
-        CURRENT.set(None);
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        CURRENT.set(self.previous);
     }
+}
 
+impl Scope<'_> {
     /// Rejects a new Core allocation when this worker has no admitted arena.
     pub(super) fn allocate(order: heap::raw::Order) -> *mut u8 {
         let Some(owner) = CURRENT.get() else {

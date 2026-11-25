@@ -1,26 +1,29 @@
-use std::mem;
+use std::{mem, pin::Pin, task::Poll};
 
 use cartel_core::{frame, queue, reply};
 use dope::{
-    core::driver::{route::KeyTag, schedule::app},
-    manifold::client::{app::request, close, conn},
+    core::driver::route::KeyTag,
+    manifold::{
+        client::{app::request, close, conn},
+        network::connection::egress::{NonEmpty, Queue},
+    },
     net::link::egress::{self, data},
 };
+use dope_fiber::{context, wait};
 use o3::{
     base::cell::region,
     buffer::{Residency, pool},
     mem::credit::fair,
 };
-use port::{pool::slot, replies};
+use port::runtime::ready;
 use reply::{order, recv::attach};
 
-use crate::reply::Pressure;
-use crate::{error, port, port::Disposition, protocol::encode};
-
-pub(crate) enum Rejection {
-    Pressure(Pressure),
-    Failed(error::Error),
-}
+use crate::{
+    api,
+    protocol::runtime::ready::{Grant, Source},
+    reply::{Error, Pressure},
+};
+use crate::{error, port, protocol::encode};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -39,161 +42,38 @@ const _: () = {
     assert!(mem::align_of::<Boundary>() == mem::align_of::<bool>());
 };
 
-pub(crate) use crate::protocol::runtime::ready::{ReplyContext, Source};
-
-pub(crate) struct Access<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: port::Instance, const ID: u8> {
-    port: &'life port::Port<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>,
+pub(crate) fn try_acquire(pool: &pool::Pool) -> Result<pool::Span, error::Error> {
+    pool.acquire().ok_or(error::Error::RequestCapacity)
 }
 
-impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: port::Instance, const ID: u8>
-    Access<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>
-{
-    pub(super) const fn new(port: &'life port::Port<'life, 'g, 'r, 's, 'b, 'c, 'd, I, ID>) -> Self {
-        Self { port }
-    }
+pub(crate) type Sink<'a, 'd> = Queue<'a, 'd, Frame<'d>>;
 
-    fn frame<T>(
-        span: Option<pool::Span>,
-        kind: frame::Sensitivity,
-        write: impl FnOnce(&mut pool::Span) -> Result<T, encode::Error>,
-    ) -> Result<(Complete<'d>, T), error::Error> {
-        let mut span = span.ok_or(error::Error::RequestCapacity)?;
-        let result = write(&mut span);
-        let frame = frame::Buffer::new(span, kind);
-        let value = result.map_err(error::Error::Request)?;
-        let frame = egress::NonEmpty::try_new(Frame(Body::Owned(frame)))
-            .map_err(error::Error::RequestLoad)?;
-        Ok((frame, value))
-    }
+pub(crate) fn try_insert<'d>(
+    sink: &Sink<'_, 'd>,
+    region: &mut region::Token<region::Identity<'d>>,
+    frame: Complete<'d>,
+) -> Result<(), error::Error> {
+    sink.try_insert(region, frame).map_err(|rejected| {
+        error::Error::RequestEgress(egress::Rejection::Capacity {
+            charge: rejected.load.charge(),
+            cause: rejected.cause,
+        })
+    })
+}
 
-    pub(crate) fn encode(
-        &self,
-        span: Option<pool::Span>,
-        write: impl FnOnce(&mut pool::Span) -> Result<(), encode::Error>,
-    ) -> Result<Complete<'d>, error::Error> {
-        Self::frame(span, frame::Sensitivity::Plain, write).map(|(frame, ())| frame)
-    }
-
+impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
     pub(crate) fn control(
         &self,
-        write: impl FnOnce(&mut encode::Writer) -> Result<(), encode::Error>,
-    ) -> Result<Complete<'d>, error::Error> {
-        Self::frame(
-            self.port.controls.acquire(),
-            frame::Sensitivity::Plain,
-            |span| encode::Writer::with(span, write),
-        )
-        .map(|(frame, ())| frame)
+        kind: frame::Sensitivity,
+    ) -> Result<frame::Buffer, error::Error> {
+        Ok(frame::Buffer::new(try_acquire(&self.controls)?, kind))
     }
 
-    pub(crate) fn secret<T>(
-        &self,
-        write: impl FnOnce(&mut encode::Writer) -> Result<T, encode::Error>,
-    ) -> Result<(Complete<'d>, T), error::Error> {
-        Self::frame(
-            self.port.controls.acquire(),
-            frame::Sensitivity::Secret,
-            |span| encode::Writer::with(span, write),
-        )
-    }
-
-    fn request_lane(
+    pub(crate) fn request_lane(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
-    ) -> queue::Lane<'life, 'd, egress::NonEmpty<Frame<'d>>> {
-        self.port
-            .request_queue
-            .lane_for(self.port.lane(token.lane()))
-    }
-
-    pub(crate) fn try_with<'a, J, K, R>(
-        &self,
-        context: ReplyContext<'_, 'a, 'd, ID, I::Policy>,
-        input: J,
-        prepare: impl FnOnce(
-            &mut region::Token<region::Identity<'d>>,
-            reply::Lane<
-                'life,
-                'b,
-                'c,
-                'd,
-                replies::Row<'d>,
-                replies::ReplyFailure<'d>,
-                replies::Tag<'g, 'r, 's, 'b, 'c, 'd>,
-            >,
-            replies::Batch,
-            Boundary,
-            J,
-        ) -> Result<(order::Depth, K), (attach::Error, J)>,
-        build: impl FnOnce(K, conn::Id<'d, KeyTag<ID>>) -> (Complete<'d>, R),
-    ) -> Result<R, (Rejection, Source<'a, 'd, ID, I::Policy>, J)> {
-        let (ready, source, boundary, region) = context.into_parts();
-        let token = ready.connection();
-        let permit = match ready.try_reply(boundary) {
-            Ok(permit) => permit,
-            Err(error) => return Err((Rejection::Failed(error), source, input)),
-        };
-        let replies = self.port.lane(token.lane());
-        let conn = permit.slot();
-        let batch = permit.batch();
-        let lane = self.port.request_queue.lane_for(replies);
-        let result = lane.try_with(region, (source, input), |region, (source, input)| {
-            let (depth, input) = match prepare(region, replies, batch, boundary, input) {
-                Ok(prepared) => prepared,
-                Err((cause, input)) => return Err((queue::Failure::Reply(cause), (source, input))),
-            };
-            let (bytes, done) = build(input, token);
-            if !permit.commit() {
-                self.port.shared.wake_ready();
-            }
-            source.reprioritize(|| depth.get() + conn.barriers());
-            Ok((bytes, done))
-        });
-        match result {
-            Ok(done) => {
-                conn.wake();
-                Ok(done)
-            }
-            Err((queue::Failure::Reply(cause), (source, input))) => {
-                let cause = match cause {
-                    attach::Error::Full { len, capacity } => {
-                        Rejection::Pressure(Pressure::Full { len, capacity })
-                    }
-                    attach::Error::Capacity {
-                        lane,
-                        cause:
-                            fair::Cause::Exhausted {
-                                axis,
-                                required,
-                                available,
-                            },
-                    } => Rejection::Pressure(Pressure::Capacity {
-                        lane,
-                        axis,
-                        required,
-                        available,
-                    }),
-                    cause => Rejection::Failed(error::Error::Reply(cause)),
-                };
-                Err((cause, source, input))
-            }
-            Err((queue::Failure::Queue(cause), (source, input))) => {
-                let queued = lane.weight(region);
-                let cause = match cause {
-                    queue::Rejection::Capacity(fair::Cause::Exhausted {
-                        required,
-                        available,
-                        ..
-                    }) => Rejection::Pressure(Pressure::Queue {
-                        queued,
-                        required,
-                        available,
-                    }),
-                    cause => Rejection::Failed(error::Error::RequestQueue { queued, cause }),
-                };
-                Err((cause, source, input))
-            }
-        }
+    ) -> queue::Lane<'_, 'd, Frame<'d>> {
+        self.queue_lane(reply::LaneIndex::from_conn(token.lane()))
     }
 
     pub(crate) fn try_enqueue(
@@ -202,53 +82,57 @@ impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: port::Instance, const ID: u8>
         bytes: Complete<'d>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), error::Error> {
-        let Some(conn) = self.port.conn(token) else {
-            return Err(error::Error::Closed);
-        };
-        let ready = conn.ready(token)?;
-        let requests = self.request_lane(token);
-        let queued = requests.weight(region);
-        requests
-            .try_push(region, bytes)
-            .map_err(|queue::Rejected { cause, .. }| error::Error::RequestQueue {
-                queued,
-                cause,
-            })?;
+        let ready = self.shared.ready(token)?;
+        self.reserve_request(token, region)?.push(region, bytes);
         ready.wake();
         Ok(())
     }
 
+    #[inline(always)]
+    fn reserve_request(
+        &self,
+        token: conn::Id<'d, KeyTag<ID>>,
+        region: &region::Token<region::Identity<'d>>,
+    ) -> Result<queue::Reservation<'_, 'd, Frame<'d>, usize>, error::Error> {
+        let requests = self.request_lane(token);
+        requests
+            .reserve()
+            .map_err(|cause| error::Error::RequestQueue {
+                queued: requests.weight(region),
+                cause,
+            })
+    }
+
     pub(crate) fn drain(
         &self,
-        requests: &mut request::Requests<'_, '_, '_, 'd, Frame<'d>, KeyTag<ID>>,
+        requests: &mut request::Requests<'_, '_, 'd, Frame<'d>, KeyTag<ID>>,
     ) {
         let token = requests.connection();
-        let Some(conn) = self.port.conn(token) else {
+        let Some(slot) = self.shared.connection(token) else {
             return;
         };
-        match conn.egress() {
-            slot::Egress::Open => {}
-            slot::Egress::Close(close) => {
-                requests.close(close);
-                return;
-            }
+        if let Some(port::pool::slot::Lifecycle::Closing { disposition }) = slot.phase() {
+            // SAFETY: the same connection slot remains Closing during this drain turn.
+            let failure = port::pool::slot::Slot::failure(unsafe {
+                o3::depot::raw::Proof::new(slot)
+            });
+            let reason = failure.close_reason();
+            requests.close(match disposition {
+                port::Disposition::Reconnect => close::Directive::cut_retry(reason),
+                port::Disposition::Permanent => close::Directive::cut_final(reason),
+            });
+            return;
         }
-        let lane = self.request_lane(token);
-        let queued = lane.len(requests.region());
-        let result = lane.drain(requests);
-        if lane.len(requests.region()) != queued {
-            self.port.shared.signals.egress.notify();
+        let (released, result) = self.request_lane(token).drain(requests);
+        if released {
+            self.shared.signals.egress.notify();
         }
         let Err(cause) = result else {
             return;
         };
-        let error = error::Error::RequestReserve(cause);
-        let failure = replies::Failure::from_error(error);
-        let close = close::Directive::cut_retry(failure.close_reason());
-        self.port
-            .shared
-            .wake_close(token, failure, Disposition::Reconnect);
-        requests.close(close);
+        self.shared
+            .reconnect(token, error::Error::RequestReserve(cause));
+        requests.close(close::Directive::cut_retry(error::resource_failure()));
     }
 
     pub(crate) fn try_sync(
@@ -256,60 +140,231 @@ impl<'life, 'g, 'r, 's, 'b, 'c, 'd: 'life, I: port::Instance, const ID: u8>
         token: conn::Id<'d, KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), error::Error> {
-        let bytes = egress::NonEmpty::try_new(Frame::from(encode::COPY_DONE_SYNC.as_slice()))
-            .map_err(error::Error::RequestLoad)?;
-        let Some(conn) = self.port.conn(token) else {
-            return Err(error::Error::Closed);
-        };
-        let sync = conn.ready(token)?.try_finish()?;
-        let requests = self.request_lane(token);
-        let queued = requests.weight(region);
-        let unchanged = requests
-            .try_with(region, bytes, |_, bytes| Ok((bytes, sync.commit())))
-            .map_err(|(cause, _)| error::Error::RequestQueue { queued, cause })?;
-        if !unchanged {
-            self.port.shared.wake_ready();
-        }
-        conn.wake();
+        let bytes = Body::Borrowed(encode::COPY_DONE_SYNC).try_complete()?;
+        let sync = self.shared.ready(token)?.try_finish()?;
+        self.reserve_request(token, region)?.push(region, bytes);
+        self.shared.commit_sync(sync).wake();
         Ok(())
-    }
-
-    pub(crate) fn retire(
-        &self,
-        token: conn::Id<'d, KeyTag<ID>>,
-        work: app::Work<'_, 'd>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> egress::Cleared {
-        if self.port.conn(token).is_none() {
-            return egress::Cleared::Done;
-        }
-        let requests = self.request_lane(token);
-        let queued = requests.len(region);
-        let result = requests.clear(work, region, drop);
-        if requests.len(region) != queued {
-            self.port.shared.signals.egress.notify();
-        }
-        match result {
-            queue::Drain::Empty => egress::Cleared::Done,
-            queue::Drain::Exhausted => egress::Cleared::Retry,
-        }
     }
 }
 
-enum Body<'d> {
+pub(crate) struct Admission<'port, 'd, const ID: u8, P: ready::Policy> {
+    selected: Option<Source<'port, 'd, ID, P>>,
+    candidates: Option<ready::Remaining<'port, 'd, ID, P>>,
+    pressure: Option<(Pressure, conn::Id<'d, KeyTag<ID>>)>,
+    unpinned: bool,
+}
+
+impl<'port, 'd, const ID: u8, P: ready::Policy> Admission<'port, 'd, ID, P> {
+    fn refused<G: Grant<'port, 'd, ID, P>>(
+        &mut self,
+        id: conn::Id<'d, KeyTag<ID>>,
+        source: Source<'port, 'd, ID, P>,
+        grant: G,
+        cause: Pressure,
+    ) {
+        let source = grant.rejected(source);
+        self.pressure = Some((cause, id));
+        self.selected = if !self.unpinned || matches!(cause, Pressure::Full { .. }) {
+            None
+        } else {
+            match source.into_listed() {
+                Some(listed) => listed.next(&mut self.candidates).map(Source::Shared),
+                None => None,
+            }
+        };
+    }
+
+    pub(crate) fn reject<G: Grant<'port, 'd, ID, P>>(
+        &mut self,
+        id: conn::Id<'d, KeyTag<ID>>,
+        source: Source<'port, 'd, ID, P>,
+        grant: G,
+        cause: attach::Error,
+        waiter: Pin<&wait::Waiter<'_, 'd>>,
+    ) -> Result<(), Error<'d, ID>> {
+        let cause = match cause {
+            attach::Error::Full { len, capacity } => Pressure::Full { len, capacity },
+            attach::Error::Capacity {
+                lane,
+                cause: fair::Cause::Exhausted { axis, required, available },
+            } => Pressure::Capacity { lane, axis, required, available },
+            cause => {
+                drop(grant);
+                drop(source);
+                waiter.unregister();
+                return Err(error::Error::Reply(cause).into());
+            }
+        };
+        self.refused(id, source, grant, cause);
+        Ok(())
+    }
+}
+
+impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
+    pub(crate) fn admission<'port, 'target>(
+        &'port self,
+        target: Option<api::Target<'d, ID>>,
+        mut cx: Pin<&mut context::Context<'_, 'd>>,
+        waiter: Pin<&wait::Waiter<'target, 'd>>,
+    ) -> Result<Admission<'port, 'd, ID, I::Policy>, Error<'d, ID>>
+    where
+        'port: 'target,
+    {
+        self.maintain(cx.as_ref().work(), cx.as_mut().region_token());
+        if let Some(error) = self.shared.failure() {
+            waiter.unregister();
+            return Err(error);
+        }
+        let selected = match target.as_ref() {
+            Some(target) => match self.shared.select(target) {
+                Ok(source) => source,
+                Err(target) => {
+                    waiter.unregister();
+                    return Err(Error::Pinned(target));
+                }
+            },
+            None => self.shared.pick().map(Source::Shared),
+        };
+        Ok(Admission {
+            selected,
+            candidates: None,
+            pressure: None,
+            unpinned: target.is_none(),
+        })
+    }
+
+    pub(crate) fn poll_candidate<'port, 'target, G>(
+        &'port self,
+        admission: &mut Admission<'port, 'd, ID, I::Policy>,
+        boundary: Boundary,
+        mut cx: Pin<&mut context::Context<'_, 'd>>,
+        waiter: Pin<&wait::Waiter<'target, 'd>>,
+    ) -> Poll<Result<(
+        conn::Id<'d, KeyTag<ID>>,
+        Source<'port, 'd, ID, I::Policy>,
+        G,
+        port::pool::slot::Permit<'port, 'd, ID>,
+        queue::Reservation<'port, 'd, Frame<'d>, usize>,
+    ), Error<'d, ID>>>
+    where
+        'port: 'target,
+        G: Grant<'port, 'd, ID, I::Policy>,
+    {
+        let shared = &self.shared;
+        let error = 'failed: {
+            while let Some(source) = admission.selected.take() {
+                let source = match source {
+                    Source::Shared(listed)
+                        if admission.unpinned
+                            && matches!(boundary, Boundary::Group)
+                            && !listed.slot().is_synced() =>
+                    {
+                        admission.selected =
+                            listed.next(&mut admission.candidates).map(Source::Shared);
+                        continue;
+                    }
+                    source => source,
+                };
+                let region = cx.as_mut().region_token();
+                let Some((source, grant)) =
+                    G::select(source, &mut admission.candidates, self, region)
+                else {
+                    break;
+                };
+                let ready = source.ready();
+                let id = ready.connection();
+                let permit = match ready.try_reply(boundary) {
+                    Ok(permit) => permit,
+                    Err(error) => break 'failed error.into(),
+                };
+                let lane = self.request_lane(id);
+                match lane.reserve() {
+                    Ok(reserved) => {
+                        return Poll::Ready(Ok((id, source, grant, permit, reserved)));
+                    }
+                    Err(fair::Cause::Exhausted { required, available, .. }) => {
+                        let cause = Pressure::Queue {
+                            queued: lane.weight(region), required, available,
+                        };
+                        drop(permit);
+                        admission.refused(id, source, grant, cause);
+                    }
+                    Err(cause) => break 'failed error::Error::RequestQueue {
+                        queued: lane.weight(region), cause,
+                    }.into(),
+                }
+            }
+            if G::TRANSACTION {
+                waiter.unregister();
+            }
+            if admission.pressure.is_none() && admission.unpinned
+                && let Some(count) = shared.blocking()
+            {
+                break 'failed self.backpressure(count).into();
+            }
+            if G::TRANSACTION && let Some(error) = shared.failure() {
+                break 'failed error;
+            }
+            let registered = match admission.pressure {
+                Some((cause, conn)) => shared.signals.egress
+                    .try_register(waiter, cx.as_ref())
+                    .map_err(|error| Error::Admission { conn, cause, error }),
+                None => shared.try_register(waiter, cx.as_ref()).map_err(Error::Wait),
+            };
+            match registered {
+                Ok(()) => return Poll::Pending,
+                Err(error) => error,
+            }
+        };
+        waiter.unregister();
+        Poll::Ready(Err(error))
+    }
+
+    pub(crate) fn publish_request<'port, 'frame, 'target>(
+        &'port self,
+        source: Source<'port, 'd, ID, I::Policy>,
+        permit: port::pool::slot::Permit<'port, 'd, ID>,
+        reserved: queue::Reservation<'port, 'd, Frame<'d>, usize>,
+        frame: o3::mem::slot::Occupied<'frame, Complete<'d>>,
+        depth: order::Depth,
+        region: &mut region::Token<region::Identity<'d>>,
+        waiter: Pin<&wait::Waiter<'target, 'd>>,
+    ) where
+        'port: 'target,
+    {
+        reserved.push_from(region, frame);
+        let ready = self.shared.commit_sync(permit);
+        source.reprioritize(depth);
+        ready.wake();
+        waiter.unregister();
+    }
+}
+
+
+pub(crate) enum Body<'d> {
     Owned(frame::Buffer),
     Borrowed(&'d [u8]),
 }
 
-pub(crate) type Complete<'d> = egress::NonEmpty<Frame<'d>>;
+pub(crate) type Complete<'d> = NonEmpty<Frame<'d>>;
 
 #[repr(transparent)]
 #[doc(hidden)]
 pub struct Frame<'d>(Body<'d>);
 
-impl<'d> From<&'d [u8]> for Frame<'d> {
-    fn from(value: &'d [u8]) -> Self {
-        Self(Body::Borrowed(value))
+impl From<pool::Span> for Body<'_> {
+    #[inline]
+    fn from(span: pool::Span) -> Self {
+        Self::Owned(frame::Buffer::new(span, frame::Sensitivity::Plain))
+    }
+}
+
+impl<'d> Body<'d> {
+    #[inline(always)]
+    pub(crate) fn try_complete(self) -> Result<Complete<'d>, error::Error> {
+        NonEmpty::try_new(Frame(self))
+            .map_err(|rejected| error::Error::RequestLoad(rejected.discard()))
     }
 }
 

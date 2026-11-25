@@ -1,13 +1,12 @@
 use crate::backend;
-use syn::spanned::Spanned as _;
 
-pub(super) trait TableParse {
-    fn parse_table(&self) -> syn::Result<backend::TableSpec<'_>>;
-}
+pub(crate) trait TableBackend: backend::Backend {
+    fn emit_table(
+        spec: backend::TableSpec<'_>,
+        dialect: &backend::Dialect,
+    ) -> syn::Result<proc_macro2::TokenStream>;
 
-impl TableParse for syn::DeriveInput {
-    fn parse_table(&self) -> syn::Result<backend::TableSpec<'_>> {
-        let input = self;
+    fn derive_table(input: &syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let data = match &input.data {
             syn::Data::Struct(data) => data,
             syn::Data::Enum(data) => {
@@ -23,13 +22,16 @@ impl TableParse for syn::DeriveInput {
                 ));
             }
         };
-        if let syn::Fields::Unnamed(fields) = &data.fields {
-            return Err(syn::Error::new(
-                fields.paren_token.span.open(),
-                "Table can only be derived for structs with named fields",
-            ));
-        }
-        let fields = data.fields.iter();
+        let fields = match &data.fields {
+            syn::Fields::Named(fields) => &fields.named,
+            syn::Fields::Unit => &syn::punctuated::Punctuated::new(),
+            syn::Fields::Unnamed(fields) => {
+                return Err(syn::Error::new(
+                    fields.paren_token.span.open(),
+                    "Table can only be derived for structs with named fields",
+                ));
+            }
+        };
         let mut names = input
             .attrs
             .iter()
@@ -70,21 +72,13 @@ impl TableParse for syn::DeriveInput {
                 table
             }
         };
-        let mut cols = Vec::with_capacity(fields.len());
-        for field in fields {
-            let Some(name) = field.ident.as_ref() else {
-                return Err(syn::Error::new(field.span(), "expected a named field"));
-            };
-            cols.push(backend::TableField {
-                name,
-                ty: &field.ty,
-                vis: &field.vis,
-            });
-        }
-        Ok(backend::TableSpec {
-            input,
-            table_name: table,
-            fields: cols,
-        })
+        Self::emit_table(
+            backend::TableSpec {
+                input,
+                table_name: table,
+                fields,
+            },
+            &Self::dialect(),
+        )
     }
 }

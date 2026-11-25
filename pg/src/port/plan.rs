@@ -1,12 +1,22 @@
 use std::time;
 
+use cartel_core::{deadline, queue, reply};
 use dope::{
-    manifold::{app::env, network::client::topology::plan, service::health},
-    net::wire::Identity,
-    runtime::topology,
+    manifold::{
+        app::env,
+        client::{session, side::registry},
+        network::client::topology::plan,
+        service::health,
+    },
+    manifold::network::wire::Identity,
 };
 
-use crate::port::{self, Node, config};
+use o3::buffer::pool;
+
+use crate::{
+    port::{self, Node, config, replies, replies::groups},
+    protocol,
+};
 
 pub struct Plan<I: port::Instance, const ID: u8 = 0> {
     pub(super) database: crate::Config,
@@ -27,12 +37,69 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
         set: port::Snapshot<E>,
         base: time::Duration,
         max: time::Duration,
-    ) -> Result<topology::Plan<(), Node<I, ID, E>>, health::Error>
+    ) -> Result<Node<I, ID, E>, health::Error>
     where
         E: env::Spec<Wire = Identity>,
     {
         let plan =
             plan::Layout::from_side(self.config.side()).into_plan(plan::Spec::new(base, max)?);
-        Ok(topology::Plan::new((), Node::new(self, set, plan)))
+        Ok(Node::new(self, set, plan))
+    }
+
+    pub fn prepare<'d>(
+        self,
+        driver: &mut dope::core::driver::Context<'_, 'd>,
+    ) -> Result<
+        (port::Port<'d, I, ID>, protocol::logic::Session, session::ingress::Plan<session::ingress::Local>),
+        port::Build,
+    > {
+        let Self { database, config } = self;
+        let layouts = config.layouts();
+        let cap = config.side().primary();
+        let shared = protocol::runtime::Shared::try_new(
+            database, &config, driver.driver_ref(), driver.region_token().proof(),
+        ).map_err(port::Build::Runtime)?;
+        let requests = pool::Pool::try_from(layouts.request_pool)
+            .map_err(port::Build::Requests)?;
+        let controls = pool::Pool::try_from(layouts.control_pool)
+            .map_err(port::Build::Requests)?;
+        let cancel = registry::Registry::try_new(cap).map_err(port::Build::Cancel)?;
+        let buffer = port::backend::Storage::try_new(cap)
+            .map_err(port::Build::CancelBuffer)?;
+        let queue = queue::Arena::try_new(layouts.request_queue, driver.region_token())
+            .map_err(port::Build::Queue)?;
+        let deadline =
+            deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
+        let proof = driver.region_token().proof();
+        let memory = config.memory_bound().ingress;
+        let ingress = session::ingress::Plan::local(
+            session::ingress::Bytes::from_limit(memory.retained), memory.owners,
+        );
+        let protocol = protocol::logic::Session(protocol::Codec::new(&config));
+        let storage = reply::Storage::try_new(layouts.response_arena, proof)
+            .map_err(port::Build::Replies)?;
+        let diagnostics = match layouts.groups {
+            Some(layout) => Some(groups::Access::try_new(
+                layout, driver.state_token().proof(),
+            )?),
+            None => None,
+        };
+        let responses = storage.try_arena::<replies::ReplyFailure<'d>, replies::Tag<'d>>()
+            .map_err(port::Build::Replies)?;
+        let queue = queue.try_bind(responses.capacity())
+            .map_err(port::Build::QueueDomain)?;
+        let port = port::Port {
+            shared,
+            lifecycle: port::Lifecycle { cancel, buffer },
+            deadline,
+            inflight_limit: layouts.inflight,
+            retention_headroom: layouts.retention_headroom,
+            request_queue: queue,
+            requests,
+            controls,
+            responses,
+            diagnostics,
+        };
+        Ok((port, protocol, ingress))
     }
 }

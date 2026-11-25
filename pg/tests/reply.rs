@@ -10,7 +10,10 @@ use dope::{
     manifold::timing::Throughput,
 };
 use dope_fiber::{BlockOn as _, abi::poll_fn};
-use dope_test::{fibers, harness::peer::TcpScript};
+use dope_test::{
+    fibers,
+    harness::peer::{AcceptScript, TcpScript},
+};
 use std::{os::fd::AsFd as _, task::Poll};
 use cartel_pg::{reply, reply::server::Fields};
 use common::port::Queries;
@@ -76,35 +79,6 @@ fn startup_closes_live() {
         },
     )
     .expect("startup peer");
-}
-
-#[test]
-fn catalog_mismatch() {
-    use common::wire::checked::Mismatch;
-
-    let ready = TcpScript::with(Mismatch::serve, |server| {
-        let plan = port::Port::<Mismatch>::plan(
-            Queries::try_config().expect("database configuration"),
-            Queries::try_reply().expect("port configuration"),
-        );
-        let ready = topology::run(plan, server.addr(), (1, 1_024), Throughput, |mut runtime| {
-            let client = runtime.root_client();
-            runtime
-                .block_on(client.status().wait_ready())
-                .expect("startup driver")
-                .map_err(|error| error.try_own().ok().expect("owned rejection"))
-        });
-        server
-            .finish()
-            .expect("startup peer execution")
-            .expect("startup peer protocol");
-        ready
-    })
-    .expect("startup peer");
-    assert!(matches!(
-        ready,
-        Err(owned::Error::Driver(cartel_pg::Error::QueryMetadata))
-    ));
 }
 
 #[test]
@@ -185,9 +159,12 @@ fn request_errors() {
 }
 
 #[test]
-fn connection_errors_preserve_pending_diagnostics() {
-    use common::wire::checked::{Database, TextQuery};
+fn detached_pending_diagnostic_reconnects() {
+    pending_diagnostic(b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0", true, "FATAL", true);
+}
 
+#[test]
+fn connection_errors_preserve_pending_diagnostics() {
     for (detail, buffered, severity) in [
         (
             b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0".as_slice(),
@@ -200,58 +177,81 @@ fn connection_errors_preserve_pending_diagnostics() {
             "PANIC",
         ),
     ] {
-        TcpScript::with(
-            move |socket| accept::fatal(socket, detail, buffered),
-            |server| {
-                let mut caps = Queries::try_reply().expect("reply capacity").capacities();
-                caps.inflight = 1;
-                caps.responses.items = 1;
-                let plan = port::Port::<Database>::plan(
-                    Queries::try_config().expect("database configuration"),
-                    port::config::Config::new(caps).expect("one retained value"),
-                );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut runtime| {
-                    let client = runtime.root_client();
-                    runtime
-                        .block_on(client.status().wait_ready())
-                        .expect("ready driver")
-                        .ok()
-                        .expect("ready PostgreSQL");
-                    let mut rows = client.run_stream::<TextQuery>(());
-                    if buffered {
-                        let row = runtime
-                            .block_on(rows.next_row())
-                            .expect("row driver")
-                            .ok()
-                            .flatten()
-                            .expect("retained row");
-                        fibers::TEST
-                            .try_run(&mut runtime, poll_fn(|context| {
-                                if client.status().is_ready() {
-                                    context.wake();
-                                    Poll::Pending
-                                } else {
-                                    Poll::Ready(())
-                                }
-                            }))
-                            .expect("fatal removes connection while row holds reply credit");
-                        assert_eq!(row.decode().expect("retained payload").name, "retained");
-                    }
-                    let error = runtime
-                        .block_on(rows.next_row())
-                        .expect("failure driver")
-                        .err()
-                        .expect("fatal diagnostic");
-                    let reply::Error::Server(error) = error else {
-                        panic!("fatal diagnostic replaced by driver failure: {:?}", error.kind());
-                    };
-                    assert_eq!(error.fields().severity(), severity);
-                    assert_eq!(error.fields().message(), "closed");
-                    assert!(!client.status().is_ready());
-                });
-                server.finish().expect("fatal peer").expect("fatal protocol");
-            },
-        )
-        .expect("fatal peer startup");
+        pending_diagnostic(detail, buffered, severity, false);
     }
+}
+
+fn pending_diagnostic(detail: &[u8], buffered: bool, severity: &str, detached: bool) {
+    use common::wire::checked::{Database, TextQuery};
+
+    AcceptScript::with(
+        move |listener| accept::fatal(listener, detail, buffered, detached),
+        |server| {
+            let mut caps = Queries::try_reply().expect("reply capacity").capacities();
+            caps.inflight = 1;
+            caps.responses.items = 1;
+            let plan = port::Port::<Database>::plan(
+                Queries::try_config().expect("database configuration"),
+                port::config::Config::new(caps).expect("one retained value"),
+            );
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut runtime| {
+                let client = runtime.root_client();
+                runtime
+                    .block_on(client.status().wait_ready())
+                    .expect("ready driver")
+                    .ok()
+                    .expect("ready PostgreSQL");
+                let mut rows = client.run_stream::<TextQuery>(());
+                if buffered {
+                    let row = runtime
+                        .block_on(rows.next())
+                        .expect("row driver")
+                        .ok()
+                        .flatten()
+                        .expect("retained row");
+                    fibers::TEST
+                        .try_run(&mut runtime, poll_fn(|context| {
+                            if client.status().is_ready() {
+                                context.wake();
+                                Poll::Pending
+                            } else {
+                                Poll::Ready(())
+                            }
+                        }))
+                        .expect("fatal removes connection while row holds reply credit");
+                    assert_eq!(row.decode().expect("retained payload").name, "retained");
+                    if detached {
+                        drop(rows);
+                        drop(row);
+                        fibers::TEST
+                            .try_run(&mut runtime, client.status().wait_ready())
+                            .expect("replacement driver")
+                            .ok()
+                            .expect("replacement PostgreSQL");
+                        let row = fibers::TEST
+                            .try_run(&mut runtime, client.run_one::<TextQuery>(()))
+                            .expect("replacement query driver")
+                            .ok()
+                            .expect("reused reply entry");
+                        let row = row.decode().expect("replacement row");
+                        assert_eq!((row.lease, row.name), (2, "replacement"));
+                        return;
+                    }
+                }
+                let error = runtime
+                    .block_on(rows.next())
+                    .expect("failure driver")
+                    .err()
+                    .expect("fatal diagnostic");
+                let reply::Error::Server(error) = error else {
+                    panic!("fatal diagnostic replaced by driver failure: {:?}", error.kind());
+                };
+                assert_eq!(error.fields().severity(), severity);
+                assert_eq!(error.fields().message(), "closed");
+                assert!(!client.status().is_ready());
+            });
+            server.finish().expect("fatal peer").expect("fatal protocol");
+        },
+    )
+    .expect("fatal peer startup");
 }

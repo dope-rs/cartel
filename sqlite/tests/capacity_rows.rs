@@ -1,8 +1,7 @@
-use crate::common::{assert_reclaimed, assert_retirement, plan};
+use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, open};
 use common::engine::capacity::*;
-use dope_core::driver::life::recovery::Policy;
 use dope_runtime::topology;
 use dope_test::fibers;
 use std::mem;
@@ -31,9 +30,8 @@ fn integer_error_is_exact(runtime: Runtime) -> Result<(), plan::Error> {
                 let error = (fibers::TEST
                     .try_run(
                         driver,
-                        database
-                            .query()
-                            .run_no_rows(CapacityDatabase::INSERT_ENTRY, (u64::MAX, ("u64", ()))),
+                        CapacityDatabase::INSERT_ENTRY
+                            .execute(&mut database, (u64::MAX, ("u64", ()))),
                     )
                     .map_err(plan::Error::Run)?)
                 .expect_err("maximum u64 fit SQLite INTEGER");
@@ -42,10 +40,8 @@ fn integer_error_is_exact(runtime: Runtime) -> Result<(), plan::Error> {
                 let error = (fibers::TEST
                     .try_run(
                         driver,
-                        database.query().run_no_rows(
-                            CapacityDatabase::INSERT_ENTRY,
-                            (usize::MAX, ("usize", ())),
-                        ),
+                        CapacityDatabase::INSERT_ENTRY
+                            .execute(&mut database, (usize::MAX, ("usize", ()))),
                     )
                     .map_err(plan::Error::Run)?)
                 .expect_err("maximum usize fit SQLite INTEGER");
@@ -54,9 +50,7 @@ fn integer_error_is_exact(runtime: Runtime) -> Result<(), plan::Error> {
                 let error = (fibers::TEST
                     .try_run(
                         driver,
-                        database
-                            .query()
-                            .run_one::<i32, _, _>(CapacityDatabase::WIDE_INTEGER, ()),
+                        CapacityDatabase::WIDE_INTEGER.fetch_one::<i32>(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?)
                 .expect_err("wide SQLite integer fit i32");
@@ -69,8 +63,6 @@ fn integer_error_is_exact(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
                 Ok(())
             },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
         )
     }
     .expect("SQLite capacity scope failed")?;
@@ -84,9 +76,7 @@ fn vm_work_is_interrupted(runtime: Runtime) -> Result<(), plan::Error> {
             |driver, mut database| {
                 let result = fibers::TEST.try_run(
                     driver,
-                    database
-                        .query()
-                        .run_one::<i64, _, _>(CapacityDatabase::RECURSIVE_SUM, ()),
+                    CapacityDatabase::RECURSIVE_SUM.fetch_one::<i64>(&mut database, ()),
                 );
                 assert!(matches!(
                     result,
@@ -95,8 +85,6 @@ fn vm_work_is_interrupted(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
                 Ok(())
             },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
         )
     }
     .expect("SQLite capacity scope failed")?;
@@ -113,9 +101,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                 let found = fibers::TEST
                     .try_run(
                         driver,
-                        database
-                            .query()
-                            .run_one::<Entry, _, _>(CapacityDatabase::EXACT_ROW, ()),
+                        CapacityDatabase::EXACT_ROW.fetch_one::<Entry>(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?
                     .map_err(plan::Error::Call)?;
@@ -123,8 +109,6 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                 assert_eq!(found.name, name);
                 Ok(())
             },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
         )
     }
     .expect("SQLite capacity scope failed")?;
@@ -136,9 +120,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                     fibers::TEST
                         .try_run(
                             driver,
-                            database
-                                .query()
-                                .run_one::<Entry, _, _>(CapacityDatabase::EXACT_ROW, ()),
+                            CapacityDatabase::EXACT_ROW.fetch_one::<Entry>(&mut database, ()),
                         )
                         .map_err(plan::Error::Run)?,
                     Err(Error::RowBytes {
@@ -148,8 +130,6 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
                 Ok(())
             },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
         )
     }
     .expect("SQLite capacity scope failed")?;
@@ -164,9 +144,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                 let error = (fibers::TEST
                     .try_run(
                         driver,
-                        database
-                            .query()
-                            .run_one::<(i64, i64), _, _>(CapacityDatabase::RECURSIVE_SUM, ()),
+                        CapacityDatabase::RECURSIVE_SUM.fetch_one::<(i64, i64)>(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?)
                 .expect_err("invalid result shape was accepted");
@@ -180,9 +158,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                 fibers::TEST
                     .try_run(
                         driver,
-                        database
-                            .query()
-                            .run_no_rows(CapacityDatabase::ADD_COLUMN, ()),
+                        CapacityDatabase::ADD_COLUMN.execute(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?
                     .map_err(plan::Error::Call)?;
@@ -190,9 +166,8 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                     fibers::TEST
                         .try_run(
                             driver,
-                            database
-                                .query()
-                                .run_first::<Entry, _, _>(CapacityDatabase::ALL_COLUMNS, ()),
+                            CapacityDatabase::ALL_COLUMNS
+                                .fetch_optional::<Entry>(&mut database, ()),
                         )
                         .map_err(plan::Error::Run)?,
                     Err(Error::ColumnCount {
@@ -202,8 +177,6 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                 ));
                 Ok(())
             },
-            Policy::new(assert_reclaimed, assert_retirement),
-            |result| result.expect("SQLite scope"),
         )
     }
     .expect("SQLite capacity scope failed")?;
@@ -236,10 +209,8 @@ fn catalog_reservation() {
 fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
     let (limits, mut memory) = try_settings(128, 4, 256, 2, 512, 10)?;
     memory.statement_bytes = 4 << 10;
-    let result = plan::Plan::<CapacityDatabase>::try_new(open(runtime)?, limits, memory)?
-        .try_install(Policy::new(assert_reclaimed, assert_retirement), |result| {
-            result.expect("SQLite scope")
-        });
+    let result =
+        plan::Plan::<CapacityDatabase>::try_new(open(runtime)?, limits, memory)?.try_install();
     assert!(matches!(
         result,
         Err(plan::Failure::Install(

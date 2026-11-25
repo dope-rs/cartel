@@ -53,7 +53,19 @@ pub(in crate::plan) fn build<'a>(
     )?;
     let target = shape::QuerySource::new(table.clone());
     let action = Conflict::new(&insert.conflict, &target, state)?;
+    let mut sql = projection(state, &target, assigns, keyword, COMMA_TIGHT);
+    sql.push(fragment(PAREN_CLOSE));
+    action.append(state, &mut sql);
+    Ok(reply::build(state, sql, &target, output))
+}
 
+fn projection(
+    state: &mut plan::State<'_, '_>,
+    target: &shape::QuerySource<'_>,
+    assigns: Vec<assign::Assign>,
+    keyword: proc_macro2::TokenStream,
+    separator: &str,
+) -> Vec<proc_macro2::TokenStream> {
     let mut cols_str = String::new();
     for (i, a) in assigns.iter().enumerate() {
         if i > 0 {
@@ -71,13 +83,11 @@ pub(in crate::plan) fn build<'a>(
     ]);
     for (index, assign) in assigns.into_iter().enumerate() {
         if index > 0 {
-            sql.push(fragment(COMMA_TIGHT));
+            sql.push(fragment(separator));
         }
-        state.render_into(assign.value, &mut sql);
+        sql.extend(assign.value.tokens(state));
     }
-    sql.push(fragment(PAREN_CLOSE));
-    action.append(state, &mut sql);
-    Ok(reply::build(state, sql, table, target.qualifier(0), output))
+    sql
 }
 
 fn from<'a>(
@@ -97,8 +107,7 @@ fn from<'a>(
 
     let query = &selection.source;
     let scope = pred::RowScope::for_source(query, &selection.idents)?;
-    let where_ = pred::build(selection.predicate, &scope, false, &state.context())?;
-    state.condition(&scope, where_.rust);
+    let where_ = state.predicate(selection.predicate, &scope, false)?;
     let scope = pred::RowScope::for_primary(query, source);
     let selected = assign::Assign::collect::<false>(
         body,
@@ -111,30 +120,11 @@ fn from<'a>(
     let target = shape::QuerySource::new(table.clone());
     let action = Conflict::new(conflict, &target, state)?;
 
-    let mut cols_str = String::new();
-    let mut select: Vec<proc_macro2::TokenStream> = Vec::new();
-    for (index, assign) in selected.into_iter().enumerate() {
-        if index > 0 {
-            cols_str.push(',');
-            select.push(fragment(COMMA));
-        }
-        cols_str.push_str(&assign.column.quoted());
-        state.render_into(assign.value, &mut select);
-    }
-    let where_ = state.render(where_.sql);
-
-    let mut sql = vec![fragment(INSERT_INTO)];
-    sql.extend(target.render_base());
-    sql.extend([
-        fragment(PAREN_OPEN_LEADING_SPACE),
-        quote::quote! { #cols_str },
-        fragment(") SELECT "),
-    ]);
-    sql.extend(select);
+    let mut sql = projection(state, &target, selected, fragment(") SELECT "), COMMA);
     sql.push(fragment(FROM));
     sql.extend(query.render_base());
     sql.push(fragment(WHERE));
-    sql.extend(where_);
+    sql.extend(where_.tokens(state));
     action.append(state, &mut sql);
-    Ok(reply::build(state, sql, table, target.qualifier(0), output))
+    Ok(reply::build(state, sql, &target, output))
 }

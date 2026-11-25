@@ -1,9 +1,8 @@
-use dope::manifold::client::session::codec;
-use o3::{buffer, depot::array::copy};
+use o3::depot::array::copy;
 use std::{mem, num};
 
 use crate::protocol::{self, Failure, parser};
-use parser::{frame, limit, number, storage};
+use parser::{limit, number, storage};
 
 #[derive(Default)]
 enum Mode {
@@ -85,14 +84,11 @@ impl State {
         self.mode = Mode::Start;
     }
 
-    fn write<'id, 'a, 'input, 'd, 'storage, 'g, R: buffer::Cursor>(
+    fn write<'a, 'storage, 'g>(
         mode: &mut Mode,
         write: Result<storage::Stored<'a, 'storage, 'g>, storage::Error>,
         restore: Restore,
-    ) -> Result<storage::Stored<'a, 'storage, 'g>, parser::Scan<'id, 'input, 'd, 'storage, 'g, R>>
-    where
-        'd: 'input,
-    {
+    ) -> Result<storage::Stored<'a, 'storage, 'g>, parser::Scan<'storage, 'g>> {
         match write {
             Ok(stored) => Ok(stored),
             Err(storage::Error::Blocked(slot)) => {
@@ -149,17 +145,13 @@ impl State {
         }
     }
 
-    pub(super) fn scan<'id, 'input, 'd, 'storage, 'g, R: buffer::Cursor>(
+    pub(super) fn scan<'storage, 'g>(
         &mut self,
         builder: &mut storage::Builder<'storage, 'g>,
-        buf: &codec::Input<'id, 'input, 'd, R>,
+        bytes: &[u8],
         byte_max: limit::Bound<limit::Frame>,
         node_max: limit::Bound<limit::Value>,
-    ) -> parser::Scan<'id, 'input, 'd, 'storage, 'g, R>
-    where
-        'd: 'input,
-    {
-        let bytes: &[u8] = buf;
+    ) -> parser::Scan<'storage, 'g> {
         if self.mode.cursor() > bytes.len() || self.scan > bytes.len() {
             self.reset();
             builder.reset();
@@ -284,7 +276,7 @@ impl State {
                             match count {
                                 number::Length::Nil => parser::Kind::Nil,
                                 number::Length::Count(count) => {
-                                    let count = match node_max.array(builder.len(), count) {
+                                    let count = match node_max.array(&slot, count) {
                                         Ok(count) => count,
                                         Err(error) => {
                                             break (Failure::ValueCapacity(error), end.consumed());
@@ -315,7 +307,7 @@ impl State {
                                     };
                                     let Some((vacant, left)) = nested else {
                                         if matches!(self.finish_value(end), Completion::Root) {
-                                            return complete(self, stored, buf, end.consumed());
+                                            return complete(self, stored, end.consumed());
                                         }
                                         continue;
                                     };
@@ -335,7 +327,7 @@ impl State {
                         Err(scan) => return scan,
                     };
                     if matches!(self.finish_value(end), Completion::Root) {
-                        return complete(self, stored, buf, end.consumed());
+                        return complete(self, stored, end.consumed());
                     }
                 }
                 Mode::Bulk { end, slot } => {
@@ -367,34 +359,22 @@ impl State {
                         Err(scan) => return scan,
                     };
                     if matches!(self.finish_value(end.end()), Completion::Root) {
-                        return complete(self, stored, buf, end.consumed());
+                        return complete(self, stored, end.consumed());
                     }
                 }
             }
         };
-        match buf.try_consumed(amount) {
-            Ok(consumed) => parser::Scan::Rejected(failure, consumed),
-            Err(error) => parser::Scan::Source(error),
-        }
+        parser::Scan::End(amount, Err(failure))
     }
 }
 
-fn complete<'id, 'input, 'd, 'storage, 'g, R: buffer::Cursor>(
+fn complete<'s, 'g>(
     state: &mut State,
-    stored: storage::Stored<'_, 'storage, 'g>,
-    buf: &codec::Input<'id, 'input, 'd, R>,
+    stored: storage::Stored<'_, 's, 'g>,
     count: num::NonZero<usize>,
-) -> parser::Scan<'id, 'input, 'd, 'storage, 'g, R>
-where
-    'd: 'input,
-{
-    let (frame, consumed) = match buf.try_prefix(0, count) {
-        Ok(prefix) => prefix,
-        Err(error) => return parser::Scan::Source(error),
-    };
-    let storage::Finished { nodes, lane } = stored.finish();
+) -> parser::Scan<'s, 'g> {
     state.reset();
-    parser::Scan::Complete(frame::Parsed { frame, nodes, lane }, consumed)
+    parser::Scan::End(count, Ok(stored.finish()))
 }
 
 const _: [(); 16] = [(); mem::size_of::<Mode>()];

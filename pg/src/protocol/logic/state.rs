@@ -1,28 +1,23 @@
 use crate::port::Instance;
-use dope::{
-    core::driver::route::KeyTag,
-    manifold::client::{app, conn},
-};
-use o3::base::cell::region;
-use o3::base::time::Positive;
-use std::num;
+use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use o3::{base::cell::region, depot::{queue::links, raw::Proof}};
 
 use crate::{
     port::replies,
-    protocol::{runtime::ready, scram},
-    schema::{self, desc},
+    protocol::{Reason, Wire, logic::payloads, messages::Be, scram},
+    schema,
 };
 
-pub struct State<'a, 'd, I: Instance, const ID: u8> {
-    pub(super) phase: Phase<'a, 'd, I, ID>,
+pub struct State<I: Instance> {
+    pub(super) phase: Phase<I>,
     pub(super) progress: Progress,
     pub(super) batch: replies::Batch,
 }
 
-impl<I: Instance, const ID: u8> Default for State<'_, '_, I, ID> {
+impl<I: Instance> Default for State<I> {
     fn default() -> Self {
         Self {
-            phase: Phase::NeedsStartup,
+            phase: Phase::Startup,
             progress: Progress::Running,
             batch: replies::Batch::default(),
         }
@@ -42,73 +37,75 @@ pub(super) enum Progress {
     Unknown,
 }
 
-pub(super) enum Prepare<I> {
-    LtreeParse {
-        next: schema::Step<I>,
-    },
-    LtreeParameters {
-        next: schema::Step<I>,
-    },
-    LtreeResult {
-        next: schema::Step<I>,
-    },
-    QueryParse {
-        cursor: schema::Cursor<I>,
-        registry: desc::Registry,
-    },
-    QueryParameters {
-        cursor: schema::Cursor<I>,
-        registry: desc::Registry,
-    },
-    QueryResult {
-        cursor: schema::Cursor<I>,
-        registry: desc::Registry,
-    },
-    Complete,
+enum Expect {
+    Parse,
+    Parameters,
+    Description,
 }
 
-impl<I> Copy for Prepare<I> {}
-
-impl<I> Clone for Prepare<I> {
-    fn clone(&self) -> Self {
-        *self
-    }
+pub(super) struct Prepare<I> {
+    cursor: schema::Cursor<I>,
+    expect: Expect,
 }
 
 impl<I: schema::QuerySet> Prepare<I> {
-    pub(super) fn new(catalog: schema::Catalog<I>) -> Self {
-        let next = catalog.first();
-        if I::PREPARE.flags() & desc::DYNAMIC_LTREE == 0 {
-            Self::resume(next, desc::Registry::default())
-        } else {
-            Self::LtreeParse { next }
-        }
+    pub(super) fn first() -> Option<Self> {
+        schema::Cursor::first().map(|cursor| Self {
+            cursor,
+            expect: Expect::Parse,
+        })
     }
 
-    pub(super) fn register(next: schema::Step<I>, oid: num::NonZero<u32>) -> Self {
-        Self::resume(next, desc::Registry::default().with_ltree(oid))
-    }
-
-    pub(super) fn resume(next: schema::Step<I>, registry: desc::Registry) -> Self {
-        match next {
-            schema::Step::Query(cursor) => Self::QueryParse { cursor, registry },
-            schema::Step::Complete => Self::Complete,
-        }
+    #[inline(always)]
+    pub(super) fn receive(
+        remaining: &mut Option<Self>,
+        typ: u8,
+        data: Wire<'_>,
+    ) -> Result<(), crate::Error> {
+        let prepare = match (typ, remaining.as_mut()) {
+            (Be::PARAMETER_STATUS, _) => return payloads::parameter(data),
+            (Be::READY_FOR_QUERY, _) => {
+                return Err(crate::Error::Protocol(Reason::ReadyBeforeDescription));
+            }
+            (_, Some(prepare)) => prepare,
+            (_, None) => return Err(crate::Error::UnexpectedEagerPrepareMessage(typ)),
+        };
+        prepare.expect = match (&prepare.expect, typ) {
+            (Expect::Parse, Be::PARSE_COMPLETE) => {
+                payloads::empty(typ, data)?;
+                Expect::Parameters
+            }
+            (Expect::Parameters, Be::PARAMETER_DESCRIPTION) => {
+                prepare.cursor.parameters(data.as_slice())?;
+                Expect::Description
+            }
+            (Expect::Description, Be::ROW_DESCRIPTION | Be::NO_DATA) => {
+                if !prepare
+                    .cursor
+                    .advance(data.as_slice(), typ == Be::ROW_DESCRIPTION)?
+                {
+                    *remaining = None;
+                    return Ok(());
+                }
+                Expect::Parse
+            }
+            (_, other) => return Err(crate::Error::UnexpectedEagerPrepareMessage(other)),
+        };
+        Ok(())
     }
 }
 
 const _: () = assert!(std::mem::size_of::<Progress>() == std::mem::size_of::<bool>());
 const _: () = assert!(std::mem::align_of::<Progress>() == std::mem::align_of::<bool>());
 
-impl<'a, 'd, I: Instance, const ID: u8> State<'a, 'd, I, ID> {
-    pub(super) fn entry(&self) -> Option<ready::Entry<'a, 'd, ID, I::Policy>> {
+impl<I: Instance> State<I> {
+    pub(super) fn entry(&self) -> Option<links::Index> {
         match self.phase {
             Phase::Ready(entry)
             | Phase::CopyInActive(entry)
             | Phase::CopyOutActive(entry)
             | Phase::Retiring(entry) => Some(entry),
-            Phase::NeedsStartup
-            | Phase::StartupSent
+            Phase::Startup
             | Phase::Sasl { .. }
             | Phase::AwaitingReady
             | Phase::Preparing { .. }
@@ -116,14 +113,19 @@ impl<'a, 'd, I: Instance, const ID: u8> State<'a, 'd, I, ID> {
         }
     }
 
-    pub(super) fn cancel(
+    pub(super) fn cancel<'d, const ID: u8>(
         &self,
+        shared: &crate::protocol::runtime::Shared<'d, ID, I::Policy>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<conn::Id<'d, KeyTag<ID>>> {
         match &self.phase {
-            Phase::Sasl { scram } => scram.ticket.cancel(token),
-            Phase::NeedsStartup
-            | Phase::StartupSent
+            Phase::Sasl { scram } => {
+                // SAFETY: this native state retains the slot admitted by this same Port.
+                scram::Runtime::cancel(unsafe {
+                    Proof::new((&shared.scram, scram.slot))
+                }, token)
+            },
+            Phase::Startup
             | Phase::AwaitingReady
             | Phase::Preparing { .. }
             | Phase::Ready(_)
@@ -131,38 +133,19 @@ impl<'a, 'd, I: Instance, const ID: u8> State<'a, 'd, I, ID> {
             | Phase::CopyOutActive(_)
             | Phase::Retiring(_)
             | Phase::Failed => None,
-        }
-    }
-
-    pub(super) fn inbound(&self, load: Option<usize>, idle: Positive) -> app::Inbound {
-        match &self.phase {
-            Phase::StartupSent
-            | Phase::Sasl { .. }
-            | Phase::AwaitingReady
-            | Phase::Preparing { .. } => app::Inbound::Awaiting(idle),
-            Phase::NeedsStartup
-            | Phase::Ready(_)
-            | Phase::CopyInActive(_)
-            | Phase::CopyOutActive(_)
-            | Phase::Retiring(_)
-            | Phase::Failed => match load {
-                Some(0) => app::Inbound::Quiescent,
-                None | Some(1..) => app::Inbound::Awaiting(idle),
-            },
         }
     }
 }
 
-pub(super) enum Phase<'a, 'd, I: Instance, const ID: u8> {
-    NeedsStartup,
-    StartupSent,
-    Sasl { scram: scram::Scram<'a, 'd, ID> },
+pub(super) enum Phase<I: Instance> {
+    Startup,
+    Sasl { scram: scram::Scram },
     AwaitingReady,
-    Preparing { remaining: Prepare<I::Queries> },
-    Ready(ready::Entry<'a, 'd, ID, I::Policy>),
-    CopyInActive(ready::Entry<'a, 'd, ID, I::Policy>),
-    CopyOutActive(ready::Entry<'a, 'd, ID, I::Policy>),
-    Retiring(ready::Entry<'a, 'd, ID, I::Policy>),
+    Preparing { remaining: Option<Prepare<I::Queries>> },
+    Ready(links::Index),
+    CopyInActive(links::Index),
+    CopyOutActive(links::Index),
+    Retiring(links::Index),
     Failed,
 }
 

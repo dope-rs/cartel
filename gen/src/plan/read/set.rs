@@ -14,13 +14,7 @@ use syn::spanned::Spanned as _;
 
 use crate::ext::ExprExt as _;
 use crate::ext::PatExt as _;
-use crate::plan::read::{filter, qualify::Bounds};
-
-struct Output<'a> {
-    ty: &'a syn::ReturnType,
-    row: &'a syn::Type,
-    kind: shape::Terminator,
-}
+use crate::plan::read::qualify::Bounds;
 
 struct Order {
     col: pred::SqlColRef,
@@ -33,7 +27,11 @@ pub(in crate::plan) fn build<'a>(
     end: shape::Terminator,
     outer: &qualify::State<'_>,
 ) -> syn::Result<emit::Plan<'a>> {
-    let output = Output::new(state, set, end)?;
+    let row = end.row(
+        state.return_type,
+        "set-op (UNION / INTERSECT / EXCEPT) queries require an explicit return type",
+    )?;
+    validate_branches(set)?;
     outer
         .lock
         .reject("row locking is not supported on set-operation queries")?;
@@ -58,11 +56,6 @@ pub(in crate::plan) fn build<'a>(
         .enumerate()
     {
         let scope = pred::RowScope::for_source(&branch.source, &branch.idents)?;
-        let filter = if branch.predicate.is_none_or(syn::Expr::is_true) {
-            None
-        } else {
-            Some(filter::build(state, branch.predicate, &scope, false)?)
-        };
         if let Some(op) = op {
             sql.push(op.sql_ref(state.dialect, branch.source.primary_path.span()));
         }
@@ -71,9 +64,13 @@ pub(in crate::plan) fn build<'a>(
         sql.push(quote::quote! { <#path>::__CARTEL_SELECT_COLS });
         sql.push(fragment(FROM));
         sql.extend(branch.source.render_base());
-        if let Some(filter) = filter {
+        if !branch.predicate.is_none_or(syn::Expr::is_true) {
             sql.push(fragment(WHERE));
-            sql.extend(filter);
+            sql.extend(
+                state
+                    .predicate(branch.predicate, &scope, false)?
+                    .tokens(state),
+            );
         }
         sql.extend(end_branch.map(fragment));
         if index > 0 && index <= groups {
@@ -94,52 +91,17 @@ pub(in crate::plan) fn build<'a>(
     }
     bounds.render_into(state, &mut sql);
 
-    let cols = row::View::new(output.row).cols();
+    let cols = row::View::new(row).cols();
     Ok(emit::Plan {
-        output: output.ty,
-        sql_parts: sql,
+        sql_parts: emit::section(&sql),
         n_result_cols: cols,
-        dispatch: emit::Kind::rows(output.kind, output.row),
+        dispatch: emit::Kind::Rows(end, row),
         result: end.result({
             let table = &set.first.source.primary_path;
             let scope = backend::scope();
             quote::quote! { #scope.value::<#table>() }
         }),
     })
-}
-
-impl<'a> Output<'a> {
-    fn new(
-        state: &plan::State<'_, 'a>,
-        set: &shape::SetQuery<'_>,
-        end: shape::Terminator,
-    ) -> syn::Result<Self> {
-        let explicit = match shape::ReturnShape::parse(state.return_type) {
-            shape::ReturnShape::Default => {
-                return Err(syn::Error::new(
-                    state.return_type.span(),
-                    "set-op (UNION / INTERSECT / EXCEPT) queries require an explicit return type",
-                ));
-            }
-            shape::ReturnShape::Explicit(explicit) => explicit,
-        };
-        let actual = explicit.kind();
-        if actual != end {
-            return Err(syn::Error::new(
-                explicit.row().span(),
-                format!(
-                    "return type {} does not match terminator `.{}()`; expected {}",
-                    actual.syntax(),
-                    end.method(),
-                    end.syntax(),
-                ),
-            ));
-        }
-
-        validate_branches(set)?;
-        let (ty, row, kind) = explicit.into_parts();
-        Ok(Self { ty, row, kind })
-    }
 }
 
 fn validate_branches(set: &shape::SetQuery<'_>) -> syn::Result<()> {

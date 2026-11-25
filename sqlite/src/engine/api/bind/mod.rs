@@ -4,7 +4,7 @@ use std::result;
 mod atoms;
 mod bound;
 
-pub use bound::{Bound, Limit, Offset};
+pub use bound::Bound;
 
 pub trait Bind: Sized {
     const COUNT: usize;

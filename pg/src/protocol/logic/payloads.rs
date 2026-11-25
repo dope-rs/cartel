@@ -218,6 +218,7 @@ impl<'a> AuthRequest<'a> {
     }
 }
 
+#[inline(never)]
 pub(super) fn notification<'input, 'd, R: buffer::Cursor + hold::raw::Retain<'d>>(
     source: frame::Payload<'input, 'd, R>,
     queue: &notify::Queue<'d>,

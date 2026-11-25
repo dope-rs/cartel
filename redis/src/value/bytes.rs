@@ -11,22 +11,22 @@ use crate::{
 };
 
 /// Driver-retained Redis bytes whose clones and slices remain zero-copy.
-pub struct Bytes<'arena, 'credits, 'region> {
+pub struct Bytes<'arena, 'region> {
     inner: resident::Shared<'region>,
-    credit: Option<retain::Bytes<'arena, 'credits, 'region>>,
+    credit: Option<retain::Bytes<'arena, 'region>>,
 }
 
-impl<'arena, 'credits, 'region> Bytes<'arena, 'credits, 'region> {
+impl<'arena, 'region> Bytes<'arena, 'region> {
     pub(super) fn new(
         inner: resident::Shared<'region>,
-        credit: Option<retain::Bytes<'arena, 'credits, 'region>>,
+        credit: Option<retain::Bytes<'arena, 'region>>,
     ) -> Self {
         let credit = credit.filter(|_| !inner.is_empty());
         Self { inner, credit }
     }
 
     pub(crate) fn try_decode<'s, const TYPE_NAME: bool, const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'credits, 'region>,
+        reply: value::Reply<'s, 'arena, 'region>,
     ) -> Result<Self, reply::Failure<crate::Error<'region, ID>, Self>> {
         wire::Wire::with(reply, |wire| {
             let value = match wire.try_next() {
@@ -50,9 +50,9 @@ impl<'arena, 'credits, 'region> Bytes<'arena, 'credits, 'region> {
     }
 }
 
-impl source::Sealed for Bytes<'_, '_, '_> {}
+impl source::Sealed for Bytes<'_, '_> {}
 
-impl source::Bytes for Bytes<'_, '_, '_> {
+impl source::Bytes for Bytes<'_, '_> {
     fn as_slice(&self) -> &[u8] {
         self.inner.as_slice()
     }
@@ -77,13 +77,13 @@ impl source::Bytes for Bytes<'_, '_, '_> {
     }
 }
 
-impl AsRef<[u8]> for Bytes<'_, '_, '_> {
+impl AsRef<[u8]> for Bytes<'_, '_> {
     fn as_ref(&self) -> &[u8] {
         self.inner.as_slice()
     }
 }
 
-impl ops::Deref for Bytes<'_, '_, '_> {
+impl ops::Deref for Bytes<'_, '_> {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
