@@ -1,5 +1,5 @@
 use crate::api;
-use api::{exec, stmt::access::Access};
+use api::{exec, stmt};
 use std::{convert, ops};
 
 pub(crate) struct Command;
@@ -15,9 +15,10 @@ impl<'query> exec::Mode<'query> for Command {
         Ok(())
     }
 
-    fn row<P, A: Access>(
-        _: &mut exec::Active<'_, '_, '_, P, A>,
+    fn row(
+        _: &mut stmt::Prepared<'_>,
         (): &mut Self::State,
+        _: &crate::config::Config,
     ) -> Result<ops::ControlFlow<Self::Break>, crate::Error> {
         Err(crate::Error::UnexpectedRows {
             expected: 0,

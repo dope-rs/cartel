@@ -1,10 +1,4 @@
-use cartel_pg::{
-    api::traits::{Client as _, Notify as _, Query as _, Status as _},
-    port,
-    protocol::Reason,
-    reply,
-    schema::TypedQuery as _,
-};
+use cartel_pg::{port, protocol::Reason, reply, schema::TypedQuery as _};
 use dope::manifold::timing::Throughput;
 use dope_fiber::{
     BlockOn as _,

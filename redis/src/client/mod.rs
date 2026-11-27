@@ -8,43 +8,42 @@ use dope::core::{Errno, driver::result::SubmitCause};
 use o3::buffer::write::consume::scope;
 use o3::buffer::{hold, resident};
 
-use crate::api::{self, decode::Decode};
-use crate::client::dispatch::command::Command;
+use crate::api;
 use crate::protocol::{self, parser};
-use crate::request::{self, encode};
+use crate::request;
 use crate::value::{self, reply};
 use cartel_core::{
     deadline::Elapsed,
     reply::{order, usage},
 };
+use dope::core::client;
+use dope::manifold::network::connection::egress::reserve::exact;
 use dope::manifold::{
     app::receive,
     client::{close, conn::Transmit, deadline},
 };
-use dope::manifold::network::connection::egress::reserve::exact;
 use dope::net::link::egress;
-use dope::runtime::client;
 use dope_fiber::abi;
 use parser::limit;
 use std::mem;
 
 pub mod conn;
 pub mod connect;
-pub mod dispatch;
-mod logic;
+pub(crate) mod logic;
 mod node;
 pub mod nonempty;
 pub mod ops;
 pub mod plan;
 pub mod settings;
 
+pub use crate::port::schedule::plan::Command;
 use conn::acquire;
 pub(crate) use logic::{Pending, Root};
 pub use node::{Host, Node};
 
 pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
 
-type ReplyError<'app, 'd, const ID: u8 = 0> =
+pub type ReplyError<'app, 'd, const ID: u8 = 0> =
     reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>;
 
 pub(crate) enum Failure<'d> {
@@ -258,8 +257,8 @@ impl<B: ?Sized, const ID: u8> Clone for Redis<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8>
-    AsRef<crate::Port<'s, 'd, ID>> for Redis<'app, 's, 'd, B, ID>
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> AsRef<crate::Port<'s, 'd, ID>>
+    for Redis<'app, 's, 'd, B, ID>
 {
     fn as_ref(&self) -> &crate::Port<'s, 'd, ID> {
         &self.port
@@ -274,81 +273,36 @@ impl<B: ?Sized, const ID: u8> o3::mem::Return for Redis<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> api::Client<'d, ID>
-    for Redis<'app, 's, 'd, B, ID>
-{
-    type Connection = conn::Connection<'app, 's, 'd, B, ID>;
-    type Call<D: Decode<Self>> = Command<'app, 's, 'd, Self, D, ID>;
-
-    fn acquire(
+impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> {
+    pub fn acquire(
         self,
     ) -> impl abi::Fiber<'d, Output = Result<api::Acquired<'d, Self>, crate::Error<'d, ID>>> {
         acquire::Frame::new(self, &self.port.requests.direct)
     }
 
-    fn try_acquire_bulk(
+    pub fn try_acquire_bulk(
         self,
         required: std::num::NonZero<usize>,
     ) -> Result<
         impl abi::Fiber<'d, Output = Result<api::Acquired<'d, Self>, crate::Error<'d, ID>>>,
         request::Error,
     > {
-        Ok(acquire::Frame::new(self, self.port.requests.bulk(required)?))
+        Ok(acquire::Frame::new(
+            self,
+            self.port.requests.bulk(required)?,
+        ))
     }
 
-    fn reject<D: Decode<Self>>(self, cause: request::Error) -> Self::Call<D> {
-        Command::rejected(self, cause)
-    }
-
-    fn finish<D: Decode<Self>>(
+    pub fn connection(
         self,
-        frame: Result<encode::Complete, request::Error>,
-        clock: impl cartel_core::deadline::Start<'d>,
-    ) -> Self::Call<D> {
-        Command::new(self, frame, clock)
-    }
-
-    fn connection(
-        self,
-    ) -> impl abi::Fiber<
-        'd,
-        Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>,
-    > {
+    ) -> impl abi::Fiber<'d, Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>>
+    {
         acquire::Acquire::new(self)
     }
 
     /// Waits until this client's pool has an active Redis connection.
-    ///
-    /// The wait retains the application lease and cannot escape it:
-    ///
-    fn wait_active(self) -> impl abi::Fiber<'d, Output = Result<(), crate::Error<'d, ID>>> {
+    pub fn wait_active(self) -> impl abi::Fiber<'d, Output = Result<(), crate::Error<'d, ID>>> {
         acquire::Ready::new(self)
-    }
-}
-
-impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> api::Commands<'d, ID>
-    for Redis<'app, 's, 'd, B, ID>
-{
-    type Client = Self;
-    type Clock = cartel_core::deadline::Source<'d>;
-
-    fn into_parts(self) -> (Self, Result<o3::buffer::pool::Span, request::Error>, Self::Clock) {
-        (self, self.port.requests.frame(), self.port.deadline)
-    }
-
-    fn into_sized_parts(
-        self,
-        length: Result<encode::Length, request::Error>,
-    ) -> (
-        Self,
-        Result<o3::buffer::pool::Limit<o3::buffer::pool::Span, cartel_core::frame::Sensitivity>, request::Error>,
-        Self::Clock,
-    ) {
-        let out = match length {
-            Ok(length) => self.port.requests.sized(length),
-            Err(cause) => Err(cause),
-        };
-        (self, out, self.port.deadline)
     }
 }
 
@@ -358,16 +312,9 @@ const _: () = {
     assert!(mem::size_of::<Failure<'static>>() == mem::size_of::<egress::Rejection>());
     assert!(mem::size_of::<Option<Failure<'static>>>() == mem::size_of::<Failure<'static>>());
     assert!(mem::size_of::<Redis<'static, 'static, 'static, ()>>() == word);
-    assert!(
-        mem::align_of::<Redis<'static, 'static, 'static, ()>>()
-            == mem::align_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<Redis<'static, 'static, 'static, ()>>>() == word
-    );
-    assert!(!mem::needs_drop::<
-        Redis<'static, 'static, 'static, ()>,
-    >());
+    assert!(mem::align_of::<Redis<'static, 'static, 'static, ()>>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<Option<Redis<'static, 'static, 'static, ()>>>() == word);
+    assert!(!mem::needs_drop::<Redis<'static, 'static, 'static, ()>>());
 };
 
 type Snapshot<E> = service::Snapshot<

@@ -3,7 +3,7 @@ use o3::buffer::{self, bytes::bounded, hold, hold::scope};
 use crate::protocol::Wire;
 
 mod codec;
-pub use codec::{Codec, Complete, Item};
+pub use codec::Codec;
 
 pub(crate) fn declared(header: &[u8; 5]) -> u32 {
     u32::from_be_bytes([header[1], header[2], header[3], header[4]])
@@ -11,7 +11,9 @@ pub(crate) fn declared(header: &[u8; 5]) -> u32 {
 
 /// The original retained range, selected with endpoints already bounded by u32.
 #[repr(transparent)]
-pub struct Payload<'input, 'd, R: buffer::Cursor>(scope::Deferred<'input, 'd, R>);
+pub struct Payload<'input, 'd, R: buffer::Cursor>(
+    pub(super) scope::Deferred<'input, 'd, R>,
+);
 
 impl<'input, 'd, R: buffer::Cursor> Payload<'input, 'd, R> {
     pub fn as_slice(&self) -> &'input [u8] {

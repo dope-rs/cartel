@@ -1,6 +1,9 @@
 use std::{marker::PhantomData, pin::Pin};
 
-use dope::{core::driver::route::KeyTag, manifold::network::listener::conn, net::wire::Identity};
+use dope::{
+    core::driver::route::KeyTag,
+    manifold::network::{listener::conn, wire::Identity},
+};
 use dope_fiber::{abi::Fiber, net::Io};
 
 #[pin_project::pin_project]
@@ -11,7 +14,7 @@ pub struct App<'d, C, L> {
     #[app]
     connector: C,
     #[pin]
-    #[manifold]
+    #[app]
     listener: L,
     #[dispatcher(state)]
     scope: PhantomData<&'d ()>,

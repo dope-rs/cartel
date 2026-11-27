@@ -1,7 +1,7 @@
 use crate::port::Instance;
 use crate::{api, port, reply::Error};
-use api::{ops, traits, tx};
-use dope::runtime::client;
+use api::{ops, tx};
+use dope::core::client;
 
 pub struct Context<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance, const ID: u8 = 0> {
     pub(crate) port: &'port port::Port<'d, I, ID>,
@@ -40,9 +40,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
         std::task::Poll::Pending
     }
 
-    pub(crate) fn reborrow<'short>(
-        &'short self,
-    ) -> Context<'short, 'port, 'd, B, I, ID>
+    pub(crate) fn reborrow<'short>(&'short self) -> Context<'short, 'port, 'd, B, I, ID>
     where
         'app: 'short,
     {
@@ -54,9 +52,9 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
 }
 
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Client<'d, ID> for ops::Query<Context<'app, 'port, 'd, B, I, ID>>
+    ops::Query<Context<'app, 'port, 'd, B, I, ID>>
 {
-    fn transaction(self) -> impl traits::Begin<'d, Self, ID> {
+    pub fn transaction(self) -> tx::Builder<'app, 'port, 'd, B, I, ID> {
         tx::Builder {
             client: self.client,
             isolation: tx::Isolation::Default,
@@ -66,8 +64,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
         }
     }
 
-    fn status(self) -> impl traits::Status<'d, ID> {
+    pub fn status(self) -> ops::Status<'app, 'port, 'd, B, I, ID> {
         ops::Status(self.client)
     }
 }
-

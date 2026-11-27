@@ -4,40 +4,54 @@ use std::{ops::ControlFlow, pin::Pin};
 
 use dope::{
     core::driver::{
-        self, route::KeyTag, settings as driver_settings,
+        self,
+        route::KeyTag,
+        settings as driver_settings,
         settings::{claim, errors},
     },
+    core::{client as runtime, topology::lending},
+    manifold::network::wire::{Identity, domain},
     manifold::{
         self,
-        app::{self, creation, env},
+        app::{creation, env},
         client::{
             attempt::{self, ConnectFault, queue, queue::mailbox},
-            close, conn::engine, session,
+            close,
+            conn::engine,
+            session,
         },
         network::client::topology::plan::Layout,
-        service::bindings::{self, endpoint},
+        service::bindings,
         timing::Balanced,
     },
     net::tcp::Tcp,
-    manifold::network::wire::{Identity, domain},
-    runtime::{client as runtime, topology::lending},
 };
 use dope_fiber::abi::{self, machine};
 use o3::depot::capacity;
 
 use crate::{
-    api::Client as _,
-    client::{self, ops::scripts::Invocation, settings::{Config, init}},
-    port, protocol::parser::storage::Storage,
+    client::{
+        self,
+        ops::scripts::Invocation,
+        settings::{Config, init},
+    },
+    port,
+    protocol::parser::storage::Storage,
 };
 
 type Mailbox<'d, const ID: u8> = mailbox::Domain<'d, Tcp, (), Result<(), ConnectFault>, KeyTag<ID>>;
 type Session<'r, 's, 'd, const ID: u8, Init> = bindings::Bound<
-    'r, 'd, Endpoint<'s, 'd, ID>, Init, KeyTag<ID>,
+    'r,
+    'd,
+    Endpoint<'s, 'd, ID>,
+    Init,
+    KeyTag<ID>,
     { client::CONNECTOR_CONNECTION_LIMIT },
 >;
 type Machine<'r, 'd, const ID: u8, N> = engine::Machine<
-    'd, 'd, KeyTag<ID>,
+    'd,
+    'd,
+    KeyTag<ID>,
     session::app::State<'d, 'd, KeyTag<ID>, N, Identity>,
     queue::Control<'r, 'd, Tcp, KeyTag<ID>>,
     env::Bundle<Tcp, Identity, Balanced>,
@@ -70,22 +84,23 @@ pub struct Endpoint<'s, 'd, const ID: u8> {
 }
 
 #[pin_project::pin_project]
-#[derive(dope::Forward)]
+#[derive(dope::Application)]
+#[dispatcher(driver = 'd)]
 #[repr(transparent)]
 pub struct Connector<'r, 'd, const ID: u8, N: session::Parser<'d, KeyTag<ID>>> {
     #[pin]
-    #[forward('d)]
+    #[app]
     engine: Machine<'r, 'd, ID, N>,
 }
 
 impl<'r, 'd, const ID: u8, N> lending::Root<'d> for Connector<'r, 'd, ID, N>
 where
-    N: session::Parser<'d, KeyTag<ID>> + runtime::Provider<'d> + Unpin,
+    N: session::Parser<'d, KeyTag<ID>> + lending::Root<'d> + Unpin,
 {
-    type Provider = N;
+    type Provider = N::Provider;
 
     fn provider(self: Pin<&Self>) -> Pin<&Self::Provider> {
-        Pin::new(self.project_ref().engine.application().session())
+        lending::Root::provider(Pin::new(self.project_ref().engine.application().session()))
     }
 }
 
@@ -102,8 +117,15 @@ pub struct Connected<'app, 's, 'd: 'app, B: ?Sized, const ID: u8 = 0> {
 impl<const ID: u8, I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>
     Plan<ID, init::Plan<I, EXPECTED, COUNT>>
 {
-    pub fn new(config: Config, init: init::Plan<I, EXPECTED, COUNT>) -> Result<Self, errors::Claim> {
-        Ok(Self { layout: Layout::new(config.connections())?, config, init })
+    pub fn new(
+        config: Config,
+        init: init::Plan<I, EXPECTED, COUNT>,
+    ) -> Result<Self, errors::Claim> {
+        Ok(Self {
+            layout: Layout::new(config.connections())?,
+            config,
+            init,
+        })
     }
 }
 
@@ -117,10 +139,10 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
     pub fn try_new(
         config: Config,
         parser: &'s Storage<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, CreateError> {
         let port = crate::Port::try_new(config, parser, driver).map_err(CreateError::Port)?;
-        let pending = Mailbox::try_new(capacity::Count::new(1), &mut driver.storage)
+        let pending = Mailbox::try_new(capacity::Count::new(1), &mut driver.storage())
             .map_err(CreateError::Native)?;
         Ok(Self { port, pending })
     }
@@ -130,21 +152,31 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
         config: &Config,
         init: init::Plan<I, EXPECTED, COUNT>,
         layout: Layout<KeyTag<ID>, 1>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<app::Host<Connector<'r, 'd, ID, Session<'r, 's, 'd, ID, init::Plan<I, EXPECTED, COUNT>>>>, creation::Error> {
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        Connector<'r, 'd, ID, Session<'r, 's, 'd, ID, init::Plan<I, EXPECTED, COUNT>>>,
+        creation::Error,
+    > {
         let memory = config.memory_bound().ingress;
         let input = session::ingress::Plan::local(
-            session::ingress::Bytes::from_limit(memory.retained), memory.owners,
+            session::ingress::Bytes::from_limit(memory.retained),
+            memory.owners,
         );
         let session = bindings::Bound::bind(self, init);
         let app = session::app::State::try_new(
-            session::Setup::new(session, input), layout.connections(), driver,
+            session::Setup::new(session, input),
+            layout.connections(),
+            driver,
         )?;
         let engine = engine::Machine::try_new(
-            app, self.pending.source(), layout.connections(), config.egress(),
-            domain::Local::new(Identity), driver,
+            app,
+            self.pending.source(),
+            layout.connections(),
+            config.egress(),
+            domain::Local::new(Identity),
+            driver,
         )?;
-        Ok(app::Host::new(Connector { engine }))
+        Ok(Connector { engine })
     }
 }
 
@@ -171,26 +203,26 @@ impl<'s, 'd, const ID: u8> client::Root<'d, ID> for Endpoint<'s, 'd, ID> {
     }
 }
 
-impl<'r, 's, 'd: 'r, const ID: u8>
-    endpoint::Provider<'r, 'd, KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>
-    for Endpoint<'s, 'd, ID>
+impl<'r, 's, 'd: 'r, const ID: u8> runtime::Provider<'d> for &'r Endpoint<'s, 'd, ID>
 where
     Self: 'r,
 {
-    type Client<'app, B: ?Sized + 'app> = Contact<'app, 's, 'd, B, ID>
+    type Client<'app>
+        = Contact<'app, 's, 'd, Self, ID>
     where
-        'r: 'app,
+        Self: 'app,
         'd: 'app;
 
-    fn provide<'app, B: ?Sized + 'app>(
-        &'r self,
-        bound: runtime::Bound<'app, 'd, B>,
-    ) -> Self::Client<'app, B>
+    fn provide<'app>(context: runtime::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
-        'r: 'app,
+        Self: 'app,
         'd: 'app,
     {
-        Contact { root: self, bound }
+        let (source, bound) = context.into_parts();
+        Contact {
+            root: *source.get_ref(),
+            bound,
+        }
     }
 }
 
@@ -223,6 +255,8 @@ impl<'app, 's, 'd: 'app, B: ?Sized + 'app, const ID: u8> Contact<'app, 's, 'd, B
 
 impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connected<'app, 's, 'd, B, ID> {
     pub fn redis(&self) -> client::Redis<'_, 's, 'd, B, ID> {
-        endpoint::Provider::provide(&self.contact.root.port, self.contact.bound.borrow())
+        client::Redis {
+            port: self.contact.bound.borrow().bind(&self.contact.root.port),
+        }
     }
 }

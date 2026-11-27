@@ -1,8 +1,5 @@
 use crate::common::postgres::{Error, Frame, startup};
-use cartel_pg::{
-    PgRow, port::config, protocol::value::encode::Arguments, schema,
-    schema::result,
-};
+use cartel_pg::{PgRow, port::config, protocol::value::encode::Arguments, schema, schema::result};
 use dope_test::harness::peer;
 use std::{cell::Cell, iter};
 
@@ -362,7 +359,11 @@ impl Bind {
             if tag != b'B' {
                 return Err(Error::UnexpectedRequest);
             }
-            let command = if body.as_slice() == Self::BODY { &b"INSERT 0 1\0"[..] } else { b"SELECT 0\0" };
+            let command = if body.as_slice() == Self::BODY {
+                &b"INSERT 0 1\0"[..]
+            } else {
+                b"SELECT 0\0"
+            };
             received.push(body);
             for (expected, bytes) in [(b'E', &b"\0\0\0\0\0"[..]), (b'S', &b""[..])] {
                 let (tag, body) = try_frame(socket)?;

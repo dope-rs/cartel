@@ -1,12 +1,11 @@
 use cartel_core::reply::retain;
 
 use crate::protocol::parser::{self, frame};
-use crate::value::source::Control;
-use crate::value::{self, source};
-use std::{fmt, num::ParseFloatError};
+use crate::value;
+use std::num::ParseFloatError;
 
 mod fault;
-pub(in crate::value) use fault::Fault;
+pub(crate) use fault::Fault;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Expectation {
@@ -49,6 +48,12 @@ impl<'arena, 'region> Actual<value::Bytes<'arena, 'region>> {
             parser::Value::Bulk(span) => Self::Bulk(value::Bytes::new(frame.project(span), credit)),
             parser::Value::Array { len } => Self::Array { len: len as usize },
         }
+    }
+}
+
+impl<C, B> From<std::convert::Infallible> for Failure<C, B> {
+    fn from(value: std::convert::Infallible) -> Self {
+        match value {}
     }
 }
 
@@ -174,18 +179,10 @@ impl<C, B> From<Decode<B>> for Failure<C, B> {
     }
 }
 
-impl<'region, const ID: u8> source::Sealed
-    for Failure<crate::Error<'region, ID>, value::Bytes<'_, 'region>>
+impl<'arena, 'region, const ID: u8>
+    Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>
 {
-}
-
-impl<'arena, 'region, const ID: u8> source::Error
-    for Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>
-{
-    type Bytes = value::Bytes<'arena, 'region>;
-    type DriverError = crate::Error<'region, ID>;
-
-    fn kind(&self) -> Kind {
+    pub fn kind(&self) -> Kind {
         match self {
             Self::Control(_) => Kind::Control,
             Self::Server(_) => Kind::Server,
@@ -194,9 +191,9 @@ impl<'arena, 'region, const ID: u8> source::Error
         }
     }
 
-    fn diagnostic(&self) -> impl fmt::Debug {
+    pub fn diagnostic(&self) -> Failure<crate::Diagnostic<'_, 'region, ID>, &[u8]> {
         match self {
-            Self::Control(cause) => Failure::Control(Control::diagnostic(cause)),
+            Self::Control(cause) => Failure::Control(cause.diagnostic()),
             Self::Server(value) => Failure::Server(value.as_ref()),
             Self::Number(cause) => Failure::Number(cause.as_ref()),
             Self::Decode(cause) => Failure::Decode(cause.as_ref()),

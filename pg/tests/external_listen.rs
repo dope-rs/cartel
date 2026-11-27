@@ -2,8 +2,6 @@ use crate::common::external::runtime::fixtures;
 use crate::common::external::runtime::fixtures::try_suffix;
 use crate::common::external::runtime::limits::Limits;
 use cartel_pg::Identifier;
-use cartel_pg::api::traits::Connection as _;
-use cartel_pg::api::traits::{Listener as _, Notify as _, Query as _};
 use common::env;
 use dope_fiber::BlockOn as _;
 use std::env::var_os;

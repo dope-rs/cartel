@@ -1,8 +1,5 @@
 use crate::common::external::Db;
-use cartel_pg::{
-    api::traits::Client,
-    reply,
-};
+use cartel_pg::reply;
 use dope_fiber::abi;
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE q1_0 (id BIGINT PRIMARY KEY, value BIGINT NOT NULL)",
@@ -126,14 +123,11 @@ pub(super) const ROWS: &[&str] = &[
         (1, 100), (2, 200), (3, 300), (4, 400), (5, 500)",
 ];
 
-pub trait Seed<'d> {
-    fn seed_types(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d>>>;
-}
-
-impl<'d, C: Client<'d, Schema = Db>> Seed<'d> for C {
-    fn seed_types(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d>>> {
-        self.command(
-            "INSERT INTO cartel_pg_types
+pub fn seed_types<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
+    client: cartel_pg::api::Client<cartel_pg::api::Context<'app, 'port, 'd, B, Db>>,
+) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d>>> {
+    client.command(
+        "INSERT INTO cartel_pg_types
             (id, v_i16, v_i32, v_i64, v_f32, v_f64, v_bool, v_string, v_bytes,
              v_uuid, v_ts, v_date, v_ltree,
              arr_i32, arr_i64, arr_str)
@@ -142,6 +136,5 @@ impl<'d, C: Client<'d, Schema = Db>> Seed<'d> for C {
              '11111111-1111-1111-1111-111111111111'::uuid,
              NOW(), CURRENT_DATE, 'root'::ltree,
              ARRAY[]::int4[], ARRAY[]::int8[], ARRAY[]::text[])",
-        )
-    }
+    )
 }

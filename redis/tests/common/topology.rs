@@ -4,11 +4,11 @@ use cartel_redis::{
     client, client::plan, client::settings, client::settings::Config, client::settings::init,
 };
 use dope::{
-    core::driver::{ route::Id},
+    core::driver::route::Id,
+    core::executor::session,
+    manifold::network::wire::Identity,
     manifold::{app::env, service, timing::Throughput},
     net::{Transport, tcp::Tcp},
-    manifold::network::wire::Identity,
-    runtime::executor::session,
 };
 use dope_test::{harness::GUARD, reclaim::Reports};
 
@@ -21,7 +21,13 @@ pub fn try_new<
     config: Config,
     address: <E::Transport as Transport>::Addr,
     init: init::Plan<I, EXPECTED, COUNT>,
-) -> Result<(dope::core::driver::settings::Config, client::Node<0, E, init::Plan<I, EXPECTED, COUNT>>), plan::Error>
+) -> Result<
+    (
+        dope::core::driver::settings::Config,
+        client::Node<0, E, init::Plan<I, EXPECTED, COUNT>>,
+    ),
+    plan::Error,
+>
 where
     E: env::Spec<Wire = Identity>,
     E::Transport: Transport<Addr: Clone>,
@@ -53,6 +59,7 @@ pub fn run(
             'life,
             'd,
             client::Host<'port, 'parser, 'w, 'd, 0, Env, init::Plan>,
+            Reports<1>,
         >,
     ),
 ) -> Reports<1> {
@@ -61,13 +68,20 @@ pub fn run(
     let mut reports = Reports::new(prepared.0, [Id::fixed::<0>()]);
     let mut completion = session::Completion::new();
     dope_test::scope::Driver::new(prepared.0).run(
-        (), dope_test::scope::Run::new(|_, mut stage| {
+        (),
+        dope_test::scope::Run::new(|_, mut stage| {
             let node = prepared.1;
             {
-                let cartel_redis::client::Node { config, set, plan, init } = node;
-                let parser = cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
-                    .map_err(cartel_redis::client::plan::Error::from)
-                    .map_err(dope::manifold::BuildError::Factory)?;
+                let cartel_redis::client::Node {
+                    config,
+                    set,
+                    plan,
+                    init,
+                } = node;
+                let parser =
+                    cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
+                        .map_err(cartel_redis::client::plan::Error::from)
+                        .map_err(dope::manifold::BuildError::Factory)?;
                 let root = cartel_redis::Port::<0>::try_new(config, &parser, &mut stage.driver())
                     .map_err(dope::manifold::BuildError::Factory)?;
                 let root = std::pin::pin!(root);
@@ -79,19 +93,27 @@ pub fn run(
                 );
                 let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
                 let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
-                let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                let pool = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
+                let hash = dope::runtime::random::HashState::new(
+                    &mut stage.driver(),
+                    dope::manifold::service::health::Domain::for_id(0),
+                );
+                let host = plan
+                    .bind(
+                        dope::manifold::network::wire::domain::Local::new(Identity),
+                        hash,
+                    )
                     .prepare::<_, _, dope::manifold::service::sync::Replace, _, Env, 16>(
-                        setup, set, &mut stage.driver(),
+                        setup,
+                        set,
+                        &mut stage.driver(),
                     )
                     .map_err(dope::manifold::BuildError::Create)?;
-                let host = dope::manifold::app::Host::new(pool);
                 Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
                     stage.with_quiesce(&mut completion, host, GUARD, test)
                 })
             }
         }),
-        |event| reports.push(event),
+        &mut reports,
         |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis scope"),
     );
     reports

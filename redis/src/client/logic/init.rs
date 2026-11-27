@@ -20,7 +20,6 @@ use crate::{
     protocol::{self, parser},
     request::encode::{self, write::script},
     value,
-    value::source::Reader as _,
 };
 
 type Turn<'a, 'd, const ID: u8> =
@@ -37,13 +36,9 @@ fn fail<'s, 'd, const ID: u8>(
     port.fail(turn.conn_id, cause, turn.driver.region_token());
 }
 
-fn ready<'s, 'd, const ID: u8>(
-    port: &crate::Port<'s, 'd, ID>,
-    turn: &mut Turn<'_, 'd, ID>,
-) {
+fn ready<'s, 'd, const ID: u8>(port: &crate::Port<'s, 'd, ID>, turn: &mut Turn<'_, 'd, ID>) {
     if matches!(
-        port
-            .mark_ready(turn.conn_id, turn.driver.region_token()),
+        port.mark_ready(turn.conn_id, turn.driver.region_token()),
         Ready::Rejected
     ) {
         fail(port, client::Failure::UnexpectedResponse, turn);
@@ -52,13 +47,7 @@ fn ready<'s, 'd, const ID: u8>(
     turn.state.mark_ready();
 }
 
-pub(super) fn response<
-    's,
-    'd,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
->(
+pub(crate) fn response<'s, 'd, const ID: u8, const EXPECTED: i64, const COUNT: usize>(
     port: &crate::Port<'s, 'd, ID>,
     step: Step,
     reply: frame::Stored<'s, 'd>,
@@ -85,7 +74,7 @@ pub(super) fn response<
         Some(_) | None => Some(init::Kind::Unexpected),
     };
     if let Some(kind) = kind {
-        let frame = reply.with(|frame, _nodes| frame.into_inner());
+        let frame = reply.into_frame();
         let cause = init::Failure {
             step,
             kind,
@@ -131,7 +120,12 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXP
             }
         } else if let Some(call) = self.invocation() {
             turn.state.begin_init(Step::Eval);
-            let Prepared { source, keys, args, length } = match call.prepare() {
+            let Prepared {
+                source,
+                keys,
+                args,
+                length,
+            } = match call.prepare() {
                 Ok(call) => call,
                 Err(cause) => return fail(port, client::Failure::Request(cause), turn),
             };

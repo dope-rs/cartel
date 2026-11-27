@@ -18,26 +18,6 @@ pub(super) enum Presence {
     Value,
 }
 
-pub(super) enum Value<'row> {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(&'row [u8]),
-    Blob(&'row [u8]),
-}
-
-impl Value<'_> {
-    pub(super) const fn kind(&self) -> row::Kind {
-        match self {
-            Self::Null => row::Kind::Null,
-            Self::Integer(_) => row::Kind::Integer,
-            Self::Real(_) => row::Kind::Real,
-            Self::Text(_) => row::Kind::Text,
-            Self::Blob(_) => row::Kind::Blob,
-        }
-    }
-}
-
 impl<'row> Reader<'row> {
     const LAYOUT: () =
         assert!(mem::size_of::<Self>() == 2 * mem::size_of::<usize>() + 2 * mem::size_of::<i32>());
@@ -103,35 +83,85 @@ impl<'row> Reader<'row> {
         Presence::Null
     }
 
-    pub(super) fn value(&mut self) -> result::Result<Value<'row>, crate::Error> {
-        let stmt = self.stmt.as_ptr();
+    pub(super) fn integer(&mut self) -> result::Result<i64, crate::Error> {
+        let kind = self.kind();
+        if kind != row::Kind::Integer {
+            return Err(self.reject(kind, row::Class::Integer));
+        }
+        let value = self.read_integer();
+        self.advance(mem::size_of::<i64>())?;
+        Ok(value)
+    }
+
+    pub(super) fn number(&mut self) -> result::Result<f64, crate::Error> {
+        let value = match self.kind() {
+            row::Kind::Integer => self.read_integer() as f64,
+            row::Kind::Real => self.read_real(),
+            kind => return Err(self.reject(kind, row::Class::Number)),
+        };
+        self.advance(mem::size_of::<f64>())?;
+        Ok(value)
+    }
+
+    pub(super) fn text(&mut self) -> result::Result<&'row [u8], crate::Error> {
+        let kind = self.kind();
+        if kind != row::Kind::Text {
+            return Err(self.reject(kind, row::Class::Text));
+        }
+        let value = self.read_text()?;
+        self.advance(value.len())?;
+        Ok(value)
+    }
+
+    pub(super) fn blob(&mut self) -> result::Result<&'row [u8], crate::Error> {
+        let kind = self.kind();
+        if kind != row::Kind::Blob {
+            return Err(self.reject(kind, row::Class::Blob));
+        }
+        let value = self.read_blob()?;
+        self.advance(value.len())?;
+        Ok(value)
+    }
+
+    fn reject(&mut self, actual: row::Kind, expected: row::Class) -> crate::Error {
         let column = self.column;
-        let (value, bytes) = match self.kind() {
+        let bytes = match actual {
             row::Kind::Null => {
                 self.skip_nulls(column + 1);
-                return Ok(Value::Null);
+                return crate::Error::ColumnType {
+                    column,
+                    expected,
+                    actual,
+                };
             }
             row::Kind::Integer => {
-                let value = unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, column) };
-                (Value::Integer(value), mem::size_of::<i64>())
+                self.read_integer();
+                mem::size_of::<i64>()
             }
             row::Kind::Real => {
-                let value = unsafe { libsqlite3_sys::sqlite3_column_double(stmt, column) };
-                (Value::Real(value), mem::size_of::<f64>())
+                self.read_real();
+                mem::size_of::<f64>()
             }
-            row::Kind::Text => {
-                // SAFETY: Decode visits each admitted column once while the
-                // exclusive row borrow prevents stepping or resetting the statement.
-                let value = unsafe { row::raw::text(self.stmt, column) }?;
-                (Value::Text(value), value.len())
-            }
-            row::Kind::Blob => {
-                // SAFETY: this admitted blob column remains unchanged for the
-                // exclusive row borrow carried by Reader.
-                let value = unsafe { row::raw::blob(self.stmt, column) }?;
-                (Value::Blob(value), value.len())
-            }
+            row::Kind::Text => match self.read_text() {
+                Ok(value) => value.len(),
+                Err(error) => return error,
+            },
+            row::Kind::Blob => match self.read_blob() {
+                Ok(value) => value.len(),
+                Err(error) => return error,
+            },
         };
+        match self.advance(bytes) {
+            Ok(()) => crate::Error::ColumnType {
+                column,
+                expected,
+                actual,
+            },
+            Err(error) => error,
+        }
+    }
+
+    fn advance(&mut self, bytes: usize) -> result::Result<(), crate::Error> {
         let left = self.left;
         let Some(next) = left.checked_sub(bytes) else {
             return Err(crate::Error::RowBytes {
@@ -142,7 +172,27 @@ impl<'row> Reader<'row> {
         self.left = next;
         self.column += 1;
         self.kind = None;
-        Ok(value)
+        Ok(())
+    }
+
+    fn read_integer(&self) -> i64 {
+        // SAFETY: the current column is admitted and exclusively borrowed until this row ends.
+        unsafe { libsqlite3_sys::sqlite3_column_int64(self.stmt.as_ptr(), self.column) }
+    }
+
+    fn read_real(&self) -> f64 {
+        // SAFETY: the current column is admitted and exclusively borrowed until this row ends.
+        unsafe { libsqlite3_sys::sqlite3_column_double(self.stmt.as_ptr(), self.column) }
+    }
+
+    fn read_text(&self) -> result::Result<&'row [u8], crate::Error> {
+        // SAFETY: the admitted text column cannot be stepped or reset during the row borrow.
+        unsafe { row::raw::text(self.stmt, self.column) }
+    }
+
+    fn read_blob(&self) -> result::Result<&'row [u8], crate::Error> {
+        // SAFETY: the admitted blob column cannot be stepped or reset during the row borrow.
+        unsafe { row::raw::blob(self.stmt, self.column) }
     }
 
     fn kind(&mut self) -> row::Kind {

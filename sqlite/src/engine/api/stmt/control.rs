@@ -1,9 +1,9 @@
-use crate::api::{self, exec, stmt, work};
+use crate::api::{exec, stmt, work};
 use crate::{catalogs, config, sys};
+use std::convert::Infallible;
 use stmt::access;
 use stmt::target::Target;
 use work::cleanup::Cleanup;
-use work::guard::{self, call};
 
 pub(crate) type Controls<'connection> =
     [stmt::Prepared<'connection>; config::CONTROL_STATEMENT_ITEMS];
@@ -44,17 +44,6 @@ impl From<()> for Slot {
     }
 }
 
-impl Slot {
-    pub(crate) fn bind<'a, 'connection, P: api::Bind>(
-        self,
-        slots: &'a mut Controls<'connection>,
-        params: P,
-        config: &config::Config,
-    ) -> Result<stmt::Bound<'a, 'connection, P>, crate::Error> {
-        stmt::Bound::new(&mut slots[self as usize], params, config, 0)
-    }
-}
-
 impl<const RETRY: bool, S: Into<Slot>> Control<RETRY, S> {
     pub(crate) fn execute(
         self,
@@ -82,17 +71,20 @@ impl Cleanup {
 
 impl<I: catalogs::Catalog, const RETRY: bool, S: Into<Slot>> Target<I> for Control<RETRY, S> {
     type Access = access::Control<RETRY>;
+    type Error = Infallible;
+    const PARAMETERS: usize = 0;
 
-    fn bind<'query, 'connection, P: api::Bind>(
+    fn access(&self, _: &work::Work, _: &config::Config) -> Result<Self::Access, Infallible> {
+        Ok(access::Control(()))
+    }
+
+    fn statement<'query>(
         self,
-        engine: &'query mut stmt::Engine<'connection, I>,
-        params: P,
-        config: &config::Config,
-        _: &guard::Guard<'_, call::Call>,
-    ) -> Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error> {
+        statements: &'query mut stmt::Storage<I>,
+        _: &Self::Access,
+    ) -> &'query mut stmt::Prepared<'query> {
         let slot: Slot = self.0.into();
-        let bound = slot.bind(engine.controls(), params, config)?;
-        Ok((bound, access::Control(())))
+        &mut statements.controls()[slot as usize]
     }
 }
 

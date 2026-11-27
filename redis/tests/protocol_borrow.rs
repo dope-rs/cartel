@@ -1,4 +1,4 @@
-use cartel_redis::value::{self, source::Reader as _};
+use cartel_redis::value;
 use cartel_redis::{protocol, protocol::parser::capacity, protocol::parser::storage::Storage};
 use common::{protocol::config, protocol::new_codec, protocol::try_with_budget};
 use o3::buffer::{hold, storage::Shared};

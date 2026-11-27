@@ -1,5 +1,4 @@
 use cartel_core::{frame::Buffer, reply::order::Cutoff};
-use codec::mode;
 use codec::staging::Limit;
 use dope::{
     core::{Errno, driver, driver::route, io::socket},
@@ -32,8 +31,8 @@ use crate::{
 };
 mod pending;
 pub(crate) use pending::Pending;
-pub(in crate::client) mod init;
-pub(in crate::client) mod reply;
+pub(crate) mod init;
+pub(crate) mod reply;
 
 pub trait Root<'d, const ID: u8> {
     type Port;
@@ -64,16 +63,8 @@ impl<'s, 'd, const ID: u8> Root<'d, ID> for Port<'s, 'd, ID> {
     }
 }
 
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> protocol::Spec<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    protocol::Spec<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -84,13 +75,58 @@ where
     type Connect = Full;
     type ConnState = crate::protocol::ConnState;
     type Failure = P::Failure;
-    type Mode = mode::Stored;
     type Requests = request::Enabled;
     type Response = response::Resume<Pending<'s, 'd>, Pending<'s, 'd>>;
     type Receipt = (Option<Step>, Cutoff);
     type Send = Buffer;
     fn codec<'a>(owner: &'a Owner<'r, 'd, P, Self, ID>) -> &'a Self::Codec {
         &owner.root().port().codec
+    }
+
+    fn decode<S>(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
+        conn: conn::Id<'d, route::KeyTag<ID>>,
+        storage: &mut <Self::Codec as codec::Codec>::Storage<S>,
+        state: &mut <Self::Codec as codec::Codec>::State<'d>,
+        budget: &resident::Budget<'d>,
+        limit: Limit,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+    ) -> codec::Step<<Self::Response as response::Plan>::Delivery>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        owner
+            .root()
+            .port()
+            .receive::<EXPECTED, COUNT, S>(conn, storage, state, budget, limit, ctx)
+    }
+
+    fn decode_eof<S>(
+        owner: &mut Owner<'r, 'd, P, Self, ID>,
+        input: &mut (
+            <Self::Codec as codec::Codec>::Storage<S>,
+            <Self::Codec as codec::Codec>::State<'d>,
+        ),
+        _: &resident::Budget<'d>,
+        _: Limit,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
+    ) -> Result<
+        codec::Finish<<Self::Response as response::Plan>::Delivery>,
+        <Self::Response as response::Plan>::Delivery,
+    >
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let (storage, state) = input;
+        let port = owner.root().port();
+        let finish = match port.codec.eof(storage.as_ref().len(), state) {
+            Some(failure) => {
+                reply::reject(port, failure, ctx);
+                codec::Finish::Item(response::Outcome::committed())
+            }
+            None => codec::Finish::Empty,
+        };
+        Ok(finish)
     }
 
     fn receipt(
@@ -184,16 +220,8 @@ where
     }
 }
 
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> policy::Requests<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    policy::Requests<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -214,16 +242,8 @@ where
         port.fail(token, cause, reqs.region());
     }
 }
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> admit::Register<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    admit::Register<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -274,16 +294,8 @@ where
         owner.root().complete(&key, Ok(()));
     }
 }
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> policy::Exhausted<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    policy::Exhausted<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -294,7 +306,7 @@ where
         owner: &mut Owner<'r, 'd, P, Self, ID>,
         key: attempt::Completion<'_, 'd, route::KeyTag<ID>>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner
             .root()
@@ -307,16 +319,8 @@ where
         owner.root().complete(&key, Ok(()));
     }
 }
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> policy::Failed<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    policy::Failed<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -327,21 +331,13 @@ where
         owner: &mut Owner<'r, 'd, P, Self, ID>,
         key: attempt::Completion<'_, 'd, route::KeyTag<ID>>,
         cause: ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner.root().complete(&key, Err(cause));
     }
 }
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P: 'r,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> policy::Lifecycle<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P: 'r, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    policy::Lifecycle<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -382,12 +378,8 @@ where
         ctx: turns::Retired<'_, 'd, Self::ConnState, route::KeyTag<ID>, Owner<'r, 'd, P, Self, ID>>,
     ) {
         let reason = ctx.reason();
-        owner
-            .root()
-            .port()
-            .routes
-            .retire(ctx.into_drained());
-        owner.root().retired(reason);
+        owner.root().port().routes.retire(ctx.into_drained());
+        owner.root().retired(*reason);
     }
     fn quarantine(
         owner: &Owner<'r, 'd, P, Self, ID>,
@@ -399,10 +391,7 @@ where
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        owner
-            .root()
-            .port()
-            .quarantine(conn, reason, &mut regions.0);
+        owner.root().port().quarantine(conn, reason, &mut regions.0);
     }
     fn clear_send<'turn>(
         owner: &Owner<'r, 'd, P, Self, ID>,
@@ -434,16 +423,8 @@ where
         }
     }
 }
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> policy::Scheduling<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+impl<'r, 's, 'd: 'r, P, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    policy::Scheduling<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
     for Plan<I, EXPECTED, COUNT>
 where
     's: 'r,
@@ -498,93 +479,5 @@ where
                 Some(_) | None => app::Inbound::Quiescent,
             },
         }
-    }
-}
-
-impl<
-    'r,
-    's,
-    'd: 'r,
-    P,
-    I: Unpin,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> protocol::Stored<'r, 'd, P, route::KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
-    for Plan<I, EXPECTED, COUNT>
-where
-    's: 'r,
-    'd: 's,
-    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
-{
-    fn blocked(
-        owner: &Owner<'r, 'd, P, Self, ID>,
-        conn: conn::Id<'d, route::KeyTag<ID>>,
-        state: &mut <Self::Codec as codec::Stateful>::State<'d>,
-    ) -> session::Blocking {
-        let port = owner.root().port();
-        if let Some(target) = port.routes.target(conn) {
-            match state.builder.wait(conn, target) {
-                Ok(()) => session::Blocking::Registered,
-                Err(cause) => {
-                    port.activity.record_stop(port::Stop::ParserWait(cause));
-                    session::Blocking::Unsupported
-                }
-            }
-        } else {
-            session::Blocking::Unsupported
-        }
-    }
-
-    fn decode<S>(
-        owner: &mut Owner<'r, 'd, P, Self, ID>,
-        _: conn::Id<'d, route::KeyTag<ID>>,
-        storage: &mut <Self::Codec as codec::Stateful>::Storage<S>,
-        state: &mut <Self::Codec as codec::Stateful>::State<'d>,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
-    ) -> codec::Step<<Self::Response as response::Plan>::Delivery>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let port = owner.root().port();
-        port.codec.receive(
-            storage,
-            state,
-            budget,
-            limit,
-            (port, ctx),
-            reply::frame::<ID, EXPECTED, COUNT>,
-            reply::refuse::<ID>,
-        )
-    }
-
-    fn finish<S>(
-        owner: &mut Owner<'r, 'd, P, Self, ID>,
-        input: &mut (
-            <Self::Codec as codec::Stateful>::Storage<S>,
-            <Self::Codec as codec::Stateful>::State<'d>,
-        ),
-        _: &resident::Budget<'d>,
-        _: Limit,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, route::KeyTag<ID>>,
-    ) -> Result<
-        codec::Finish<<Self::Response as response::Plan>::Delivery>,
-        <Self::Response as response::Plan>::Delivery,
-    >
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let (storage, state) = input;
-        let port = owner.root().port();
-        let finish = match port.codec.eof(storage.as_ref().len(), state) {
-            Some(failure) => {
-                reply::reject(port, failure, ctx);
-                codec::Finish::Item(response::Outcome::committed())
-            }
-            None => codec::Finish::Empty,
-        };
-        Ok(finish)
     }
 }

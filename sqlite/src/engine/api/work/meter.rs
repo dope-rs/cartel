@@ -1,7 +1,7 @@
 use crate::limits;
 use std::{cell, mem};
 
-pub(in crate::engine::api) struct Meter {
+pub(in crate::engine) struct Meter {
     primary: cell::Cell<u64>,
     mode: cell::Cell<Mode>,
     permission: cell::Cell<bool>,
@@ -65,7 +65,7 @@ impl Meter {
         }
     }
 
-    pub(super) fn finish(&self) {
+    pub(in crate::engine) fn finish(&self) {
         self.mode.set(Mode::Idle);
     }
 

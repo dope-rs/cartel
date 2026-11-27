@@ -58,7 +58,7 @@ fn stream_stop_releases(runtime: Runtime) -> Result<(), plan::Error> {
 
                 fibers::Yield::new().await;
                 let seen = Cell::new(0_usize);
-                let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut conn, (), |_| {
+                let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64, _>(&mut conn, (), |_| {
                         seen.set(seen.get() + 1);
                         ::core::ops::ControlFlow::Continue(())
                     });
@@ -68,7 +68,7 @@ fn stream_stop_releases(runtime: Runtime) -> Result<(), plan::Error> {
                 drop(task);
 
                 let mut first = None;
-                IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut conn, (), |row| {
+                IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64, _>(&mut conn, (), |row| {
                         first = Some(row);
                         ::core::ops::ControlFlow::Break(())
                     })

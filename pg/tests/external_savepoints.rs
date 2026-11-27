@@ -4,10 +4,6 @@ use crate::{
     common::external::reports::Aggregate, common::external::user::Lookup,
     common::external::user::Write,
 };
-use cartel_pg::api::traits::Connection as _;
-use cartel_pg::api::traits::{
-    Begin as _, Client as _, Query as _, Savepoint as _, Transaction as _,
-};
 use cartel_pg::{Identifier, api::sql, api::tx::Isolation};
 use common::env;
 use dope_fiber::BlockOn as _;

@@ -3,7 +3,6 @@ use crate::{
     common::external::runtime::fixtures::try_suffix,
     common::{external::Db, port::Queries},
 };
-use cartel_pg::api::traits::{Client as _, Query as _, Status as _};
 use common::env::{self, Env};
 use dope_fiber::BlockOn as _;
 use dope_test::fibers;

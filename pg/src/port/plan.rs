@@ -2,13 +2,13 @@ use std::time;
 
 use cartel_core::{deadline, queue, reply};
 use dope::{
+    manifold::network::wire::Identity,
     manifold::{
         app::env,
         client::{session, side::registry},
         network::client::topology::plan,
         service::health,
     },
-    manifold::network::wire::Identity,
 };
 
 use o3::buffer::pool;
@@ -48,45 +48,53 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
 
     pub fn prepare<'d>(
         self,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+        driver: &mut dope::core::driver::Local<'d>,
     ) -> Result<
-        (port::Port<'d, I, ID>, protocol::logic::Session, session::ingress::Plan<session::ingress::Local>),
+        (
+            port::Port<'d, I, ID>,
+            protocol::logic::Session,
+            session::ingress::Plan<session::ingress::Local>,
+        ),
         port::Build,
     > {
         let Self { database, config } = self;
         let layouts = config.layouts();
         let cap = config.side().primary();
         let shared = protocol::runtime::Shared::try_new(
-            database, &config, driver.driver_ref(), driver.region_token().proof(),
-        ).map_err(port::Build::Runtime)?;
-        let requests = pool::Pool::try_from(layouts.request_pool)
-            .map_err(port::Build::Requests)?;
-        let controls = pool::Pool::try_from(layouts.control_pool)
-            .map_err(port::Build::Requests)?;
+            database,
+            &config,
+            driver.driver_ref(),
+            driver.region_token().proof(),
+        )
+        .map_err(port::Build::Runtime)?;
+        let requests = pool::Pool::try_from(layouts.request_pool).map_err(port::Build::Requests)?;
+        let controls = pool::Pool::try_from(layouts.control_pool).map_err(port::Build::Requests)?;
         let cancel = registry::Registry::try_new(cap).map_err(port::Build::Cancel)?;
-        let buffer = port::backend::Storage::try_new(cap)
-            .map_err(port::Build::CancelBuffer)?;
+        let buffer = port::backend::Storage::try_new(cap).map_err(port::Build::CancelBuffer)?;
         let queue = queue::Arena::try_new(layouts.request_queue, driver.region_token())
             .map_err(port::Build::Queue)?;
-        let deadline =
-            deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
+        let deadline = deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
         let proof = driver.region_token().proof();
         let memory = config.memory_bound().ingress;
         let ingress = session::ingress::Plan::local(
-            session::ingress::Bytes::from_limit(memory.retained), memory.owners,
+            session::ingress::Bytes::from_limit(memory.retained),
+            memory.owners,
         );
         let protocol = protocol::logic::Session(protocol::Codec::new(&config));
-        let storage = reply::Storage::try_new(layouts.response_arena, proof)
-            .map_err(port::Build::Replies)?;
+        let storage =
+            reply::Storage::try_new(layouts.response_arena, proof).map_err(port::Build::Replies)?;
         let diagnostics = match layouts.groups {
             Some(layout) => Some(groups::Access::try_new(
-                layout, driver.state_token().proof(),
+                layout,
+                driver.state_token().proof(),
             )?),
             None => None,
         };
-        let responses = storage.try_arena::<replies::ReplyFailure<'d>, replies::Tag<'d>>()
+        let responses = storage
+            .try_arena::<replies::ReplyFailure<'d>, replies::Tag<'d>>()
             .map_err(port::Build::Replies)?;
-        let queue = queue.try_bind(responses.capacity())
+        let queue = queue
+            .try_bind(responses.capacity())
             .map_err(port::Build::QueueDomain)?;
         let port = port::Port {
             shared,

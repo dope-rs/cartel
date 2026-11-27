@@ -3,7 +3,8 @@ use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Error, open};
 use common::{assert_reclaimed, engine::smoke::*};
 use dope_manifold::timing::Throughput;
-use dope_test::fibers;
+use dope_core::driver::settings;
+use dope_test::{fibers, scope};
 
 pub mod common;
 
@@ -20,35 +21,41 @@ fn smoke_contracts() -> Result<(), plan::Error> {
 }
 
 fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
-    database(runtime)?
+    let layout = database(runtime)?
         .plan::<SmokeDatabase>(LIMITS, MEMORY)
-        .map_err(plan::Error::Plan)?
-        .for_profile::<Throughput>()
-        .map_err(plan::Error::Claim)?
-        .try_scoped(
-            |worker| {
-                let mut cleanup = open::Completion::new();
-                assert!(matches!(
-                    worker.install_with(|(), stage| {
-                        let state = stage.pinned();
-                        drop(state.install(&mut cleanup));
-                        state.install(&mut cleanup)
-                    }),
-                    Err(dope_runtime::topology::InstallError::Install(
-                        cartel_sqlite::open::Error::AlreadyStarted
-                    ))
-                ));
-                assert!(cleanup.take().is_ok(), "unpolled open cleanup");
-            },
-            assert_reclaimed,
-            |outcome| {
-                outcome
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("SQLite scope");
-            },
-        );
-    Ok(())
+        .map_err(plan::Error::Plan)?;
+    let config = settings::claim::Needs::from_tree(&layout)
+        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
+        .map_err(plan::Error::Claim)?;
+    scope::Driver::new(config).try_run(
+        layout,
+        scope::Run::new::<runtime::Layout<'_, SmokeDatabase>, (), _>(|stage, mut session| {
+            let mut cleanup = open::Completion::new();
+            let state = stage.pinned();
+            drop(state.install(&mut cleanup));
+            assert!(matches!(
+                session
+                    .drive(state.install(&mut cleanup))
+                    .map_err(plan::Failure::Boot)?,
+                Err(cartel_sqlite::open::Error::AlreadyStarted)
+            ));
+            assert!(cleanup.take().is_ok(), "unpolled open cleanup");
+            Ok(())
+        }),
+        assert_reclaimed,
+        |outcome| match outcome {
+            Ok(output) => output.map_err(plan::Error::Install),
+            Err(error) => {
+                let cause = match &error {
+                    scope::Error::Create(error) => plan::Cause::<()>::Create(error.kind()),
+                    scope::Error::Close(error) => {
+                        plan::Cause::Close(error.cause().map_storage(|error| &error.cause))
+                    }
+                };
+                Err(cause).expect("SQLite scope")
+            }
+        },
+    )
 }
 
 fn exclusive_reusable_lease(runtime: Runtime) -> Result<(), plan::Error> {

@@ -1,5 +1,5 @@
 use crate::common::external::runtime::limits::Limits;
-use cartel_pg::api::traits::{Client as _, Notify as _, Query as _, Sink as _, Status as _, Stream as _};
+use cartel_pg::api::traits::{Sink as _, Stream as _};
 use common::env;
 use dope_fiber::{BlockOn as _, abi::poll_fn, context::raw::Live};
 use dope_test::harness::peer;

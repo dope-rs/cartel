@@ -1,192 +1,88 @@
 use crate::protocol::parser::{frame, storage};
-use crate::value::source::Bulks as _;
-use crate::value::{self, list, list::pair, reply, source};
+use crate::value::{self, reply};
 use cartel_core::reply::retain;
 use o3::{depot::array, mem};
-use std::{iter, marker, ops::ControlFlow};
+use std::iter;
+
+pub use frame::{ExactRow, PendingRow, Row, SelectedPending as Pending};
 
 pub struct Rejected<B, E> {
     pub value: B,
     pub error: E,
 }
 
-/// A validated bulk-string array retaining one frame and one parser-tape lease.
-pub struct Array<'s, 'arena, 'region>(
-    pub(super) list::Lease<'s, 'arena, 'region, storage::Bulk<1>>,
+/// A retained bulk array with one validated, nonzero row width.
+pub struct Groups<'s, 'arena, 'region, const W: usize>(
+    pub(crate)  retain::Retained<
+        'arena,
+        'region,
+        frame::Stored<'s, 'region, storage::Region<'s, storage::Bulk<W>>>,
+    >,
 );
 
-impl source::Sealed for Array<'_, '_, '_> {}
+impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
+    pub fn len(&self) -> usize {
+        self.0.value().len()
+    }
 
-impl<'s, 'arena, 'region> Array<'s, 'arena, 'region> {
-    pub(super) fn try_new<const ID: u8>(
-        lease: list::Lease<'s, 'arena, 'region, storage::Raw>,
-    ) -> Result<
-        Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    > {
-        lease.bulks::<1, ID>().map(Self)
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = [&[u8]; W]> + iter::FusedIterator {
+        self.0.value().iter()
     }
 }
 
-impl<'s, 'arena, 'region> source::Bulks for Array<'s, 'arena, 'region> {
-    type Bytes = value::Bytes<'arena, 'region>;
-    type Chunks<const N: usize> = Chunks<'s, 'arena, 'region, N>;
-    type Exact<const N: usize> = Exact<'s, 'arena, 'region, N>;
-    type Iter<'a>
-        = ArrayIter<'a, 's, 'arena, 'region>
-    where
-        Self: 'a;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.len() == 0
-    }
-
-    fn iter(&self) -> Self::Iter<'_> {
-        ArrayIter(self.0.stored.iter(), marker::PhantomData)
-    }
-
-    fn try_chunks<const N: usize>(
+impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
+    pub fn try_chunks<const N: usize>(
         self,
-    ) -> Result<Self::Chunks<N>, mem::Rejected<Self, storage::Length>> {
-        let list::Lease { stored, keep } = self.0;
+    ) -> Result<Groups<'s, 'arena, 'region, N>, mem::Rejected<Self, storage::Length>> {
+        let (stored, keep) = self.0.into_parts();
         match stored.try_chunks::<N>() {
-            Ok(stored) => Ok(Chunks(list::Lease { stored, keep })),
-            Err(rejected) => Err(rejected.map(|stored| Self(list::Lease { stored, keep }))),
+            Ok(stored) => Ok(Groups(retain::Retained::new(stored, keep))),
+            Err(rejected) => Err(rejected.map(|stored| Self(retain::Retained::new(stored, keep)))),
         }
     }
 
-    fn try_exact<const N: usize>(
+    pub fn try_exact<const N: usize>(
         self,
-    ) -> Result<Self::Exact<N>, mem::Rejected<Self, storage::Length>> {
-        let list::Lease { stored, keep } = self.0;
+    ) -> Result<Exact<'s, 'arena, 'region, N>, mem::Rejected<Self, storage::Length>> {
+        let (stored, keep) = self.0.into_parts();
         match stored.try_exact::<N>() {
-            Ok(stored) => Ok(Exact { stored, keep }),
-            Err(rejected) => Err(rejected.map(|stored| Self(list::Lease { stored, keep }))),
+            Ok(stored) => Ok(Exact(retain::Retained::new(stored, keep))),
+            Err(rejected) => Err(rejected.map(|stored| Self(retain::Retained::new(stored, keep)))),
         }
-    }
-
-    fn try_visit<E>(
-        self,
-        mut inspect: impl FnMut(&[u8]) -> ControlFlow<E>,
-    ) -> Result<Self, Rejected<Self::Bytes, E>> {
-        self.try_visit_at(|_, value| inspect(value))
-    }
-
-    fn try_drain<E>(
-        self,
-        mut inspect: impl FnMut(&[u8]) -> ControlFlow<E>,
-    ) -> Result<(), Rejected<Self::Bytes, E>> {
-        self.try_visit(&mut inspect).map(drop)
-    }
-
-    fn try_visit_at<E>(
-        self,
-        mut inspect: impl FnMut(usize, &[u8]) -> ControlFlow<E>,
-    ) -> Result<Self, Rejected<Self::Bytes, E>> {
-        let list::Lease { stored, keep } = self.0;
-        stored.with(|frame, nodes| {
-            let mut cursor = nodes.cursor();
-            let mut index = 0;
-            while let Some(batch) = cursor.batch::<1>() {
-                let read = nodes.read(batch);
-                cursor = read.cursor;
-                let [value] = read.value;
-                match inspect(index, frame.slice(value)) {
-                    ControlFlow::Continue(()) => {}
-                    ControlFlow::Break(error) => {
-                        let (credit, _) = keep.into_parts();
-                        return Err(Rejected {
-                            value: value::Bytes::new(frame.project(value), credit),
-                            error,
-                        });
-                    }
-                }
-                index += 1;
-            }
-            Ok(Self(list::Lease {
-                stored: frame.store(nodes),
-                keep,
-            }))
-        })
-    }
-
-    fn try_drain_at<E>(
-        self,
-        mut inspect: impl FnMut(usize, &[u8]) -> ControlFlow<E>,
-    ) -> Result<(), Rejected<Self::Bytes, E>> {
-        self.try_visit_at(&mut inspect).map(drop)
-    }
-}
-
-impl<'s, 'arena, 'region> Array<'s, 'arena, 'region> {
-    pub fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'region>,
-    ) -> Result<
-        Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    > {
-        Self::try_new(list::Lease::top(reply)?)
-    }
-}
-
-pub struct ArrayIter<'a, 's, 'arena, 'region>(
-    frame::Iter<'a, 's, 'region, storage::Bulk<1>>,
-    marker::PhantomData<&'arena ()>,
-);
-
-impl<'a> Iterator for ArrayIter<'a, '_, '_, '_> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|[value]| value)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.0.remaining() as usize;
-        (len, Some(len))
-    }
-}
-
-impl iter::FusedIterator for ArrayIter<'_, '_, '_, '_> {}
-
-impl<'a, 's, 'arena, 'region> IntoIterator for &'a Array<'s, 'arena, 'region> {
-    type Item = &'a [u8];
-    type IntoIter = ArrayIter<'a, 's, 'arena, 'region>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
     }
 }
 
 /// A validated bulk-string array whose members may be nil.
 pub struct Optional<'s, 'arena, 'region>(
-    list::Lease<'s, 'arena, 'region, storage::Maybe>,
+    pub(crate)  retain::Retained<
+        'arena,
+        'region,
+        frame::Stored<'s, 'region, storage::Region<'s, storage::Maybe>>,
+    >,
 );
 
-impl source::Sealed for Optional<'_, '_, '_> {}
-
-impl<'s, 'arena, 'region> source::Optional for Optional<'s, 'arena, 'region> {
-    type Bytes = value::Bytes<'arena, 'region>;
-
-    fn len(&self) -> usize {
-        self.0.len()
+impl<'s, 'arena, 'region> Optional<'s, 'arena, 'region> {
+    pub fn len(&self) -> usize {
+        self.0.value().len()
     }
 
-    fn is_empty(&self) -> bool {
-        self.0.len() == 0
+    pub fn is_empty(&self) -> bool {
+        self.0.value().len() == 0
     }
 
-    fn iter(&self) -> impl ExactSizeIterator<Item = Option<&[u8]>> {
-        self.0.stored.iter()
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<&[u8]>> {
+        self.0.value().iter()
     }
 
-    fn try_array<const N: usize>(&self) -> Result<[Option<&[u8]>; N], reply::Decode<Self::Bytes>> {
+    pub fn try_array<const N: usize>(
+        &self,
+    ) -> Result<[Option<&[u8]>; N], reply::Decode<value::Bytes<'arena, 'region>>> {
         self.0
-            .stored
+            .value()
             .try_array::<N>()
             .map_err(|error| reply::Decode::ArrayLength {
                 expected: N,
@@ -195,42 +91,20 @@ impl<'s, 'arena, 'region> source::Optional for Optional<'s, 'arena, 'region> {
     }
 }
 
-impl<'s, 'arena, 'region> Optional<'s, 'arena, 'region> {
-    pub(crate) fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'region>,
-    ) -> Result<
-        Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    > {
-        list::Lease::top(reply)?.optional().map(Self)
-    }
-}
-
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Array<'_, '_, '_>>()];
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Option<Array<'_, '_, '_>>>()];
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Optional<'_, '_, '_>>()];
-const _: [(); 10 * size_of::<usize>()] = [(); size_of::<Option<Optional<'_, '_, '_>>>()];
-
-/// A validated array grouped into nonempty, fixed-width chunks.
-pub struct Chunks<'s, 'arena, 'region, const N: usize>(
-    pub(super) list::Lease<'s, 'arena, 'region, storage::Bulk<N>>,
+/// One retained bulk batch carrying its exact cardinality.
+pub struct Exact<'s, 'arena, 'region, const N: usize>(
+    pub(crate) retain::Retained<'arena, 'region, frame::Stored<'s, 'region, storage::Exact<'s, N>>>,
 );
 
-/// A validated array carrying its exact cardinality and original reply owners.
-pub struct Exact<'s, 'arena, 'region, const N: usize> {
-    stored: frame::Stored<'s, 'region, storage::Exact<'s, N>>,
-    keep: retain::Held<'arena, 'region>,
-}
-
 #[derive(Debug)]
-enum Selection<E, D, const N: usize> {
+pub(crate) enum Selection<E, D, const N: usize> {
     Value { index: array::Vacancy<N>, error: E },
     Domain(D),
 }
 
 /// Selects a statically bounded member or an application error.
 #[derive(Debug)]
-pub struct Select<E, D, const N: usize>(Selection<E, D, N>);
+pub struct Select<E, D, const N: usize>(pub(crate) Selection<E, D, N>);
 
 impl<E, D, const N: usize> Select<E, D, N> {
     pub const fn at<const I: usize>(error: E) -> Self {
@@ -242,102 +116,21 @@ impl<E, D, const N: usize> Select<E, D, N> {
         const { assert!(N != 0 && N <= u32::MAX as usize) };
         Self(Selection::Domain(error))
     }
-
-    fn into_failure<'id, 'arena, 'region>(
-        self,
-        frame: frame::Owner<'id, 'region>,
-        keep: retain::Held<'arena, 'region>,
-        mut spans: [frame::Selection<'id>; N],
-    ) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
-        match self.0 {
-            Selection::Value { index, error } => {
-                let span = *index.get_mut(&mut spans);
-                pair::VisitError::Value {
-                    value: value::Bytes::new(frame.project(span), keep.into_parts().0),
-                    error,
-                }
-            }
-            Selection::Domain(error) => pair::VisitError::Domain(error),
-        }
-    }
 }
 
-impl<const N: usize> source::Sealed for Chunks<'_, '_, '_, N> {}
-
-impl<'s, 'arena, 'region, const N: usize> source::Chunks<N>
-    for Chunks<'s, 'arena, 'region, N>
-{
-    type Bytes = value::Bytes<'arena, 'region>;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.len() == 0
-    }
-
-    fn try_visit<E, D>(
-        self,
-        mut inspect: impl FnMut([&[u8]; N]) -> Result<(), Select<E, D, N>>,
-    ) -> Result<(), pair::VisitError<Self::Bytes, E, D>> {
-        let list::Lease { stored, keep } = self.0;
-        stored.with(|frame, nodes| {
-            let mut cursor = nodes.cursor();
-            while let Some(batch) = cursor.batch::<N>() {
-                let read = nodes.read(batch);
-                cursor = read.cursor;
-                let spans = read.value;
-                let values = spans.map(|span| frame.slice(span));
-                if let Err(error) = inspect(values) {
-                    return Err(error.into_failure(frame, keep, spans));
-                }
-            }
-            drop(inspect);
-            drop(frame);
-            Ok(())
-        })
-    }
-}
-
-impl<const N: usize> source::Sealed for Exact<'_, '_, '_, N> {}
-
-impl<'s, 'arena, 'region, const N: usize> source::Exact<N>
-    for Exact<'s, 'arena, 'region, N>
-{
-    type Bytes = value::Bytes<'arena, 'region>;
-    type Bulks = Array<'s, 'arena, 'region>;
-
-    fn as_array(&self) -> [&[u8]; N] {
-        self.stored.array()
-    }
-
-    fn into_bulks(self) -> Self::Bulks {
-        Array(list::Lease {
-            stored: self.stored.into_bulks(),
-            keep: self.keep,
-        })
-    }
-
-    fn try_map<R, E, D>(
-        self,
-        inspect: impl FnOnce([&[u8]; N]) -> Result<R, Select<E, D, N>>,
-    ) -> Result<R, pair::VisitError<Self::Bytes, E, D>> {
-        self.stored.with(|frame, nodes| {
-            let spans = nodes.read();
-            let values = spans.map(|span| frame.slice(span));
-            match inspect(values) {
-                Ok(value) => Ok(value),
-                Err(error) => Err(error.into_failure(frame, self.keep, spans)),
-            }
-        })
+impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
+    pub fn as_array(&self) -> [&[u8]; N] {
+        self.0.value().array()
     }
 }
 
 const _: () = {
-    assert!(size_of::<Chunks<'_, '_, '_, 2>>() == size_of::<Array<'_, '_, '_>>());
+    assert!(size_of::<Groups<'_, '_, '_, 1>>() == 10 * size_of::<usize>());
+    assert!(size_of::<Option<Groups<'_, '_, '_, 1>>>() == 10 * size_of::<usize>());
+    assert!(size_of::<Optional<'_, '_, '_>>() == 10 * size_of::<usize>());
+    assert!(size_of::<Option<Optional<'_, '_, '_>>>() == 10 * size_of::<usize>());
     assert!(
         size_of::<Exact<'_, '_, '_, 2>>() + size_of::<usize>()
-            == size_of::<Array<'_, '_, '_>>()
+            == size_of::<Groups<'_, '_, '_, 1>>()
     );
 };

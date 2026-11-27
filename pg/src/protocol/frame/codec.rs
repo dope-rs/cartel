@@ -7,8 +7,6 @@ use codec::staging::{Buffered, Policy};
 use dope::manifold::client::session::codec;
 use std::num;
 
-use o3::buffer::write::consume::scope;
-
 pub struct Codec {
     pub(in crate::protocol) max_frame_bytes: u32,
 }
@@ -21,10 +19,7 @@ impl Codec {
     }
 
     #[inline]
-    pub fn required(
-        max_frame_bytes: u32,
-        bytes: &[u8],
-    ) -> Result<u32, (protocol::Reason, usize)> {
+    pub fn required(max_frame_bytes: u32, bytes: &[u8]) -> Result<u32, (protocol::Reason, usize)> {
         let Some(header) = bytes.first_chunk::<5>() else {
             return Ok(5);
         };
@@ -73,79 +68,14 @@ impl Codec {
     }
 }
 
-pub type Item<'id, T> = Result<
-    (
-        T,
-        scope::End<'id, { dope::core::io::transfer::MAX_BYTES as u32 }>,
-    ),
-    scope::Error,
->;
-
-pub struct Complete<'id, 'input, 'd, R: buffer::Cursor> {
-    pub(in crate::protocol) input: codec::Input<'id, 'input, 'd, R>,
-    pub(in crate::protocol) len: usize,
-    pub(in crate::protocol) typ: u8,
-    pub(in crate::protocol) max_frame_bytes: u32,
-}
-
-impl<'id, 'input, 'd, R: buffer::Cursor> Complete<'id, 'input, 'd, R> {
-    pub const fn tag(&self) -> u8 {
-        self.typ
-    }
-
-    pub fn try_payload(self) -> Item<'id, frame::Payload<'input, 'd, R>> {
-        let (payload, consumed) = self.input.try_prefix(
-            config::FRAME_HEADER_BYTES,
-            num::NonZero::<usize>::MIN.saturating_add(self.len - 1),
-        )?;
-        Ok((frame::Payload(payload), consumed))
-    }
-
-    pub fn collected(self) -> Item<'id, (frame::Payload<'input, 'd, R>, num::NonZero<u32>)>
-    where
-        R: buffer::hold::raw::Retain<'d>,
-    {
-        let (end, rows) = if self.typ == Be::DATA_ROW {
-            let input = self.input.as_slice();
-            let input = match input.get(..dope::core::io::transfer::MAX_BYTES) {
-                Some(prefix) => prefix,
-                None => input,
-            };
-            // SAFETY: Complete retains a fully present first frame admitted within MAX_BYTES.
-            let tail = unsafe { input.get_unchecked(self.len..) };
-            // SAFETY: this suffix retains the admitted native input extent.
-            let tail = protocol::Wire::from_raw(unsafe {
-                o3::buffer::bytes::bounded::raw::Input::new(tail)
-            });
-            let (remaining, rows) = Codec::following_rows(self.max_frame_bytes, tail);
-            (input.len() - remaining, rows)
-        } else {
-            (self.len, num::NonZero::<u32>::MIN)
-        };
-        let (payload, consumed) = self
-            .input
-            .try_prefix(0, num::NonZero::<usize>::MIN.saturating_add(end - 1))?;
-        Ok(((frame::Payload(payload), rows), consumed))
-    }
-}
-
 impl codec::Codec for Codec {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = std::convert::Infallible
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = scope::Error;
     type Staging = Buffered;
+    type State<'d> = ();
+    type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
         memory::try_staging(self.max_frame_bytes as usize)
     }
-}
-
-impl codec::Stateful for Codec {
-    type State<'d> = ();
-    type Storage<S> = S;
 
     fn state<'d>(&self, _: buffer::resident::Budget<'d>) {}
 
@@ -160,9 +90,4 @@ impl codec::Stateful for Codec {
     fn edit<S>(storage: &mut S) -> codec::storage::Edit<'_, S> {
         codec::storage::Edit::new(storage)
     }
-
-    fn restart<'a, 'd, S>(&self, storage: &'a mut S, _: &()) -> codec::storage::Edit<'a, S> {
-        Self::edit(storage)
-    }
 }
-

@@ -5,9 +5,6 @@ use crate::common::external::{
     own::Convert as _,
     user::{Lookup, LookupById, User, Write, WriteAddOne},
 };
-use cartel_pg::api::traits::{
-    Begin as _, Client as _, Connection as _, Query as _, Transaction as _,
-};
 use cartel_pg::{
     Identifier,
     api::{
@@ -152,9 +149,7 @@ fn explicit_end() {
             let saved = Lookup::by_id(tx.query(), 1)
                 .await
                 .try_own()?;
-            let name = cartel_pg::api::traits::Transaction::finish(
-                tx,
-                Ok::<_, Infallible>(saved.name.as_str()),
+            let name = tx.finish(Ok::<_, Infallible>(saved.name.as_str()),
             )
             .await
             .ok()

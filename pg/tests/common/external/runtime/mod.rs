@@ -1,4 +1,3 @@
-use cartel_pg::api::traits::{Client as _, Query as _, Status as _};
 pub mod fixtures;
 pub mod limits;
 use std::{marker, mem::MaybeUninit, net::SocketAddr, num::NonZero, time::Duration};
@@ -7,20 +6,13 @@ use crate::common::{
     port::Reply,
     topology::{self, Host},
 };
-use cartel_pg::{api, port, port::config, protocol::logic, schema};
+use cartel_pg::{api, port, port::config, schema};
 use dope::{
-    core::{
-        driver::route::{Id, KeyTag},
-        io::Reclaimed,
-    },
-    manifold::{
-        app::env::Bundle,
-        service::bindings,
-        timing::Throughput,
-    },
-    net::tcp::Tcp,
+    core::executor::{drive, session},
+    core::{driver::route::Id, io::Reclaimed},
     manifold::network::wire::Identity,
-    runtime::executor::{drive, session},
+    manifold::{app::env::Bundle, timing::Throughput},
+    net::tcp::Tcp,
 };
 use dope_fiber::{BlockOn as _, abi::Ready};
 use dope_test::{
@@ -41,33 +33,23 @@ pub enum Error {
     Reclaim(Result<Vec<Reclaimed>, reclaim::Error>),
 }
 
-type Handle<'app, 'port, 'd, I> = api::Client<
-    api::Context<
-        'app,
-        'port,
-        'd,
-        bindings::Bound<
-            'port,
-            'd,
-            port::Port<'d, I>,
-            logic::Session,
-            KeyTag<0>,
-            { u32::MAX as usize },
-        >,
-        I,
-    >,
->;
+type Handle<'app, 'port, 'd, I> =
+    api::Client<api::Context<'app, 'port, 'd, &'port port::Port<'d, I>, I>>;
 
 pub struct Harness<
-    'app, 'life: 'app, 'port: 'life, 'w: 'life, 'd: 'port + 'w,
+    'app,
+    'life: 'app,
+    'port: 'app,
+    'w: 'app,
+    'd: 'life + 'port + 'w,
     I: schema::QuerySet + 'd,
 > {
-    pub runtime: session::App<'app, 'life, 'd, Host<'port, 'w, 'd, I>>,
+    pub runtime: session::App<'app, 'life, 'd, Host<'port, 'w, 'd, I>, Reports<1>>,
     client: Handle<'app, 'port, 'd, I>,
     schema: String,
 }
 
-impl<'app, 'life: 'app, 'port: 'life, 'w: 'life, 'd: 'port + 'w, I: schema::QuerySet + 'd>
+impl<'app, 'life: 'app, 'port: 'app, 'w: 'app, 'd: 'life + 'port + 'w, I: schema::QuerySet + 'd>
     Harness<'app, 'life, 'port, 'w, 'd, I>
 {
     pub fn client(&self) -> Handle<'app, 'port, 'd, I> {
@@ -170,12 +152,11 @@ impl<I: schema::QuerySet + 'static> Session<I> {
                     let mode = dope::manifold::client::side::Enabled::new(port.cancellations());
                     let wire = dope::manifold::network::wire::domain::Local::new(Identity);
                     let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                    let pool = plan.bind(wire, hash)
+                    let host = plan.bind(wire, hash)
                         .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
                             pg_setup, mode, set, &mut stage.driver(),
                         )
                         .map_err(dope::manifold::BuildError::Create)?;
-                    let host = dope::manifold::app::Host::new(pool);
                     Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
                         stage.with_quiesce(&mut done, host, GUARD, |mut runtime| {
                             let client = runtime.root_client();
@@ -191,7 +172,7 @@ impl<I: schema::QuerySet + 'static> Session<I> {
                     })
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
             |outcome| {
                 let view = outcome.as_ref().map_err(|error| error.cause());
                 assert!(

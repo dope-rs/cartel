@@ -1,12 +1,9 @@
-use cartel_pg::api::traits::Connection as _;
-use cartel_pg::api::traits::{
-    Begin as _, Client as _, Notify as _, Query as _, Status as _, Stream as _, Transaction as _,
-};
+use cartel_pg::api::traits::Stream as _;
 use std::{num::NonZero, pin::pin, time::Duration};
 
 use cartel_pg::{
     api::{
-        results::group::{Diagnostics as _, Outcome, Position, Sync},
+        results::group::{Outcome, Position, Sync},
         tx::FinishError,
     },
     port,
@@ -21,10 +18,10 @@ use common::{
 };
 use dope::{
     core::driver::route::Id,
+    core::executor::session::Completion,
+    manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
-    manifold::network::wire::Identity,
-    runtime::executor::session::Completion,
 };
 use dope_fiber::{BlockOn as _, abi::Task};
 use dope_test::{
@@ -72,18 +69,21 @@ fn deadline_keeps_results() {
 }
 
 #[test]
-fn rows_outlive_group() {
+fn rows_outlive_group() -> Result<(), String> {
     use common::postgres::startup;
+    use dope::core::driver::{
+        life::{creation::Attempt, domain as generation},
+        settings::claim,
+    };
+    use dope::core::executor::{self, Build as _};
     use dope::{
         core::{
             driver::route::{KeyTag, table::conn::Capacity},
             io::socket,
         },
-        manifold::{app::receive, network::listener, service},
         manifold::network::wire::domain,
+        manifold::{app::receive, network::listener, service},
     };
-    use dope::core::driver::{life::{creation::Attempt, domain as generation}, settings::claim};
-    use dope::runtime::executor::{self, Build as _};
     use dope_fiber::{abi::Join, net::server};
 
     let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
@@ -110,11 +110,15 @@ fn rows_outlive_group() {
     let layout =
         listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<1>());
     let layout = claim::Needs::from_tree(&(&node, &layout))
-        .and_then(|needs| needs.resolve::<Throughput>()).expect("topology");
+        .and_then(|needs| needs.resolve::<Throughput>())
+        .expect("topology");
     let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut report = Completion::new();
     let mut attempt = Attempt::new();
-    let source = ().try_build(&mut attempt, layout).expect("driver");
+    let source = match ().try_build(&mut attempt, layout) {
+        Ok(source) => source,
+        Err(error) => return Err(format!("driver: {:?}", error.kind())),
+    };
     let mut teardown = generation::Teardown::default();
     executor::enter(
         source, &mut teardown, (),
@@ -131,11 +135,10 @@ fn rows_outlive_group() {
             let hash = dope::runtime::random::HashState::new(
                 &mut session.driver(), dope::manifold::service::health::Domain::for_id(0),
             );
-            let pool = plan.bind(wire, hash)
+            let host = plan.bind(wire, hash)
                 .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
                     pg_setup, mode, set, &mut session.driver(),
                 ).expect("PostgreSQL connector");
-            let host = dope::manifold::app::Host::new(pool);
             let hash = dope::runtime::random::HashState::new(&mut session.driver(), listener::Domain::DEFAULT);
             let port = peer.try_build(session.driver().storage).expect("peer storage");
             let watch = listener::Watch::new();
@@ -207,6 +210,7 @@ fn rows_outlive_group() {
         |event| reports.push(event),
     ).as_ref().map_err(|error| error.cause()).expect("executor completion");
     assert!(reports.events().expect("native reclamation").is_empty());
+    Ok(())
 }
 
 #[test]
@@ -289,39 +293,45 @@ fn classify_error_scope() {
                     )
                     .expect("bounded group config"),
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut runtime| {
-                    let client = runtime.root_client();
-                    runtime
-                        .block_on(client.status().wait_ready())
-                        .expect("ready driver")
-                        .ok()
-                        .expect("ready PostgreSQL");
-                    let failure = runtime
-                        .block_on(client.run_group::<TextQuery, 2>([(); 2]))
-                        .expect("group driver")
-                        .err()
-                        .expect("server failure");
-                    let detail = failure
-                        .diagnostics()
-                        .iter()
-                        .next()
-                        .expect("retained diagnostic");
-                    assert_eq!(detail.position, position);
-                    if ready {
-                        assert_eq!(failure.sync(), Sync::Complete);
-                        assert!(matches!(
-                            failure.outcomes(),
-                            [Outcome::Server, Outcome::Skipped]
-                        ));
-                    } else {
-                        assert_eq!(failure.sync(), Sync::Unobserved);
-                        assert!(matches!(
-                            failure.outcomes(),
-                            [Outcome::Interrupted(_), Outcome::Interrupted(_)]
-                        ));
-                        assert!(failure.sync_error().is_some());
-                    }
-                });
+                topology::run(
+                    plan,
+                    server.addr(),
+                    (1, 1_000),
+                    Throughput,
+                    |mut runtime| {
+                        let client = runtime.root_client();
+                        runtime
+                            .block_on(client.status().wait_ready())
+                            .expect("ready driver")
+                            .ok()
+                            .expect("ready PostgreSQL");
+                        let failure = runtime
+                            .block_on(client.run_group::<TextQuery, 2>([(); 2]))
+                            .expect("group driver")
+                            .err()
+                            .expect("server failure");
+                        let detail = failure
+                            .diagnostics()
+                            .iter()
+                            .next()
+                            .expect("retained diagnostic");
+                        assert_eq!(detail.position, position);
+                        if ready {
+                            assert_eq!(failure.sync(), Sync::Complete);
+                            assert!(matches!(
+                                failure.outcomes(),
+                                [Outcome::Server, Outcome::Skipped]
+                            ));
+                        } else {
+                            assert_eq!(failure.sync(), Sync::Unobserved);
+                            assert!(matches!(
+                                failure.outcomes(),
+                                [Outcome::Interrupted(_), Outcome::Interrupted(_)]
+                            ));
+                            assert!(failure.sync_error().is_some());
+                        }
+                    },
+                );
                 server
                     .finish()
                     .expect("group peer execution")
@@ -349,39 +359,45 @@ fn capacity_keeps_error() {
                 )
                 .expect("bounded group config"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut runtime| {
-                let client = runtime.root_client();
-                runtime
-                    .block_on(client.status().wait_ready())
-                    .expect("ready driver")
-                    .ok()
-                    .expect("ready PostgreSQL");
-                let failure = runtime
-                    .block_on(client.run_group::<TextQuery, 2>([(); 2]))
-                    .expect("group driver")
-                    .err()
-                    .expect("diagnostic capacity failure");
-                assert_eq!(failure.diagnostics().len(), 1);
-                let first = failure.diagnostic(0).expect("first diagnostic");
-                assert_eq!(
-                    (first.code().as_str(), first.message()),
-                    ("23505", "duplicate")
-                );
-                assert_eq!(failure.sync(), Sync::Unobserved);
-                assert!(matches!(
-                    failure.outcomes(),
-                    [Outcome::Server, Outcome::Interrupted(_)]
-                ));
-                assert!(match failure.sync_error() {
-                    Some(reply::Error::Driver(
-                        cartel_pg::Error::GroupDiagnosticRecords { capacity },
-                    )) if records => capacity.get() == 1,
-                    Some(reply::Error::Driver(
-                        cartel_pg::Error::GroupDiagnosticBytes(_),
-                    )) if !records => true,
-                    _ => false,
-                });
-            });
+            topology::run(
+                plan,
+                server.addr(),
+                (1, 1_000),
+                Throughput,
+                |mut runtime| {
+                    let client = runtime.root_client();
+                    runtime
+                        .block_on(client.status().wait_ready())
+                        .expect("ready driver")
+                        .ok()
+                        .expect("ready PostgreSQL");
+                    let failure = runtime
+                        .block_on(client.run_group::<TextQuery, 2>([(); 2]))
+                        .expect("group driver")
+                        .err()
+                        .expect("diagnostic capacity failure");
+                    assert_eq!(failure.diagnostics().len(), 1);
+                    let first = failure.diagnostic(0).expect("first diagnostic");
+                    assert_eq!(
+                        (first.code().as_str(), first.message()),
+                        ("23505", "duplicate")
+                    );
+                    assert_eq!(failure.sync(), Sync::Unobserved);
+                    assert!(matches!(
+                        failure.outcomes(),
+                        [Outcome::Server, Outcome::Interrupted(_)]
+                    ));
+                    assert!(match failure.sync_error() {
+                        Some(reply::Error::Driver(cartel_pg::Error::GroupDiagnosticRecords {
+                            capacity,
+                        })) if records => capacity.get() == 1,
+                        Some(reply::Error::Driver(cartel_pg::Error::GroupDiagnosticBytes(_)))
+                            if !records =>
+                            true,
+                        _ => false,
+                    });
+                },
+            );
             server
                 .finish()
                 .expect("group peer execution")

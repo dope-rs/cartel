@@ -2,8 +2,8 @@ use cartel_sqlite::{Action, Error, open, runtime};
 use common::catalog::{LIMITS, MEMORY, Stable, open as file};
 use common::plan::{self, SchemaAttempt as Attempt, SchemaError};
 use dope_manifold::timing::Throughput;
-use dope_runtime::{executor::session, topology::InstallError};
-use dope_test::{fibers, harness::support::file::Directory};
+use dope_core::{driver::settings, executor::session};
+use dope_test::{fibers, harness::support::file::Directory, scope};
 use std::path::Path;
 
 pub mod common;
@@ -29,22 +29,25 @@ fn catalog_and_schema_commit_together() -> Result<(), plan::Error> {
     ] {
         let plan = file(runtime, &path)?
             .plan::<Stable>(LIMITS, MEMORY)
-            .map_err(plan::Error::Plan)?
-            .for_profile::<Throughput>()
+            .map_err(plan::Error::Plan)?;
+        let config = settings::claim::Needs::from_tree(&plan)
+            .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
             .map_err(plan::Error::Claim)?;
-        plan.try_scoped(
-            |worker| {
+        scope::Driver::new(config).try_run(
+            plan,
+            scope::Run::new::<runtime::Layout<'_, Stable>, (), _>(|stage, mut session| {
                 let mut report = open::Completion::new();
-                match worker.install_with(|(), stage| {
-                    stage
-                        .pinned()
-                        .install_immediate(&mut report, |schema| attempt.initialize(schema))
-                }) {
+                match session
+                    .drive(stage.pinned().install_immediate(&mut report, |schema| {
+                        attempt.initialize(schema)
+                    }))
+                    .map_err(plan::Failure::Boot)?
+                {
                     Ok(live) => {
                         assert!(matches!(attempt, Attempt::Success));
-                        live.with_app(&mut session::Completion::new(), |mut app| {
+                        session.with_app(&mut session::Completion::new(), live, |mut app| {
                             let mut conn = app.root_client().expect("committed connection");
-                            let query = Stable::COUNT.fetch_one::<i64>(&mut conn, ());
+                            let query = Stable::COUNT.fetch_one::<i64, _>(&mut conn, ());
                             let count = fibers::TEST
                                 .try_run(&mut app, query)
                                 .expect("drive count")
@@ -53,13 +56,13 @@ fn catalog_and_schema_commit_together() -> Result<(), plan::Error> {
                         })
                         .expect("session");
                     }
-                    Err(InstallError::Install(SchemaError::Rejected(n))) => {
+                    Err(SchemaError::Rejected(n)) => {
                         assert!(matches!(attempt, Attempt::Refusal));
                         assert_eq!(n, 3);
                     }
-                    Err(InstallError::Install(SchemaError::Open(open::Error::Step(
+                    Err(SchemaError::Open(open::Error::Step(
                         Error::Sqlite { action, code },
-                    )))) => {
+                    ))) => {
                         let expected = match attempt {
                             Attempt::MissingTable => {
                                 (Action::Prepare, libsqlite3_sys::SQLITE_ERROR)
@@ -75,15 +78,22 @@ fn catalog_and_schema_commit_together() -> Result<(), plan::Error> {
                     Err(error) => panic!("installation failed: {error:?}"),
                 }
                 report.take().expect("native cleanup");
-            },
+                Ok(())
+            }),
             common::assert_reclaimed,
-            |outcome| {
-                outcome
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("driver scope");
+            |outcome| match outcome {
+                Ok(output) => output.map_err(plan::Error::Install),
+                Err(error) => {
+                    let cause = match &error {
+                        scope::Error::Create(error) => plan::Cause::<()>::Create(error.kind()),
+                        scope::Error::Close(error) => {
+                            plan::Cause::Close(error.cause().map_storage(|error| &error.cause))
+                        }
+                    };
+                    Err(cause).expect("driver scope")
+                }
             },
-        );
+        )?;
     }
     let count = plan::Plan::<Stable>::try_new(file(runtime, &path)?, LIMITS, MEMORY)?
         .try_count(Stable::COUNT)

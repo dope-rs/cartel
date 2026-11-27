@@ -1,11 +1,11 @@
 use crate::api;
-use crate::port::{Instance, pool::access, runtime::Shared};
+use crate::port::{Instance, Port, pool::access};
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use std::mem::ManuallyDrop;
 
-pub(crate) trait Target<'d, const ID: u8>: Copy {
+pub trait Target<'d, const ID: u8>: Copy {
     fn connection(self) -> conn::Id<'d, KeyTag<ID>>;
-    fn abort<P: crate::port::ready::Policy>(self, shared: &Shared<'d, ID, P>, cause: crate::Error);
+    fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error);
 }
 
 impl<'d, const ID: u8> Target<'d, ID> for conn::Id<'d, KeyTag<ID>> {
@@ -13,8 +13,8 @@ impl<'d, const ID: u8> Target<'d, ID> for conn::Id<'d, KeyTag<ID>> {
         self
     }
 
-    fn abort<P: crate::port::ready::Policy>(self, shared: &Shared<'d, ID, P>, cause: crate::Error) {
-        shared.reconnect(self, cause);
+    fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
+        port.shared.reconnect(self, cause);
     }
 }
 
@@ -23,26 +23,23 @@ impl<'d, const ID: u8> Target<'d, ID> for access::Transaction<'d, ID> {
         self.conn
     }
 
-    fn abort<P: crate::port::ready::Policy>(self, shared: &Shared<'d, ID, P>, cause: crate::Error) {
-        shared.abort_transaction::<false>(self.conn, self.generation, &cause);
+    fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
+        port.shared.abort_transaction::<false>(self.conn, self.generation, &cause);
     }
 }
 
-impl<'d, const ID: u8> Target<'d, ID> for access::Finalization<'d, ID> {
+impl<'d, const ID: u8> Target<'d, ID> for access::Finalizing<'d, ID> {
     fn connection(self) -> conn::Id<'d, KeyTag<ID>> {
-        self.id().conn
+        self.0.conn
     }
 
-    fn abort<P: crate::port::ready::Policy>(self, shared: &Shared<'d, ID, P>, cause: crate::Error) {
-        if let Self::Pending(id) = self {
-            shared.abort_transaction::<true>(id.conn, id.generation, &cause);
-        }
+    fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
+        port.shared.abort_transaction::<true>(self.0.conn, self.0.generation, &cause);
     }
 }
 
-pub(in crate::api) struct Lease<
-    'app, 'port: 'app, 'd: 'port, B: ?Sized, I, T, const ID: u8 = 0,
-> where
+pub struct Lease<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, T, const ID: u8 = 0>
+where
     I: Instance<Queries: 'd> + 'd,
     T: Target<'d, ID>,
 {
@@ -56,21 +53,16 @@ where
     I: Instance<Queries: 'd> + 'd,
     T: Target<'d, ID>,
 {
-    pub(in crate::api) fn new(
-        client: api::Context<'app, 'port, 'd, B, I, ID>,
-        target: T,
-    ) -> Self {
+    pub(in crate::api) fn new(client: api::Context<'app, 'port, 'd, B, I, ID>, target: T) -> Self {
         Self { client, target }
     }
 
     pub(in crate::api) fn abort(self, error: crate::Error) {
         let this = ManuallyDrop::new(self);
-        this.target.abort(&this.client.port.shared, error);
+        this.target.abort(this.client.port, error);
     }
 
-    pub(in crate::api) fn client(
-        &self,
-    ) -> api::Context<'app, 'port, 'd, B, I, ID> {
+    pub(in crate::api) fn client(&self) -> api::Context<'app, 'port, 'd, B, I, ID> {
         self.client
     }
 
@@ -113,6 +105,7 @@ where
     T: Target<'d, ID>,
 {
     fn drop(&mut self) {
-        self.target.abort(&self.client.port.shared, crate::Error::Closed);
+        self.target
+            .abort(self.client.port, crate::Error::Closed);
     }
 }

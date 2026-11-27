@@ -5,17 +5,16 @@ pub(crate) use open::Open;
 use crate::api::tx;
 use crate::{api, catalogs, runtime};
 use api::{exec, stmt, work};
-use dope_core::driver::schedule;
 use dope_fiber::abi;
-pub(crate) use runtime::slot::Ready as State;
-use std::result;
+pub(crate) use runtime::slot::Session as State;
+use std::{ops::ControlFlow, result};
 use work::cleanup::Status;
 
 impl<'local, 'd: 'local, I: catalogs::Catalog> State<'local, 'd, I> {
-    pub(crate) fn progress(&self) -> schedule::Progress<'d> {
+    pub(crate) fn progress(&self) -> ControlFlow<()> {
         match self.pending() {
-            Status::Idle => schedule::Progress::Quiescent,
-            Status::Pending => schedule::Progress::Runnable,
+            Status::Idle => ControlFlow::Continue(()),
+            Status::Pending => ControlFlow::Break(()),
         }
     }
 
@@ -35,7 +34,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> State<'local, 'd, I> {
         dope_fiber::fiber!('d => async move {
             self.control(
                 stmt::control::BEGIN,
-                exec::Tx::NONE,
+                exec::Tx::<0>::NONE,
             )
             .await?;
             Ok(tx::Transaction::new(self))

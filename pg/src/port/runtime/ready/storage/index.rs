@@ -8,19 +8,16 @@ use std::{
 
 use dope::core::driver::route;
 use dope::manifold::client::conn;
-use o3::base::{cell::region, num::bounded};
+use o3::base::num::bounded;
 use o3::{alloc::Error, base::marker::ThreadBound, depot, depot::queue::links};
 
 use crate::{
-    port::{
-        self,
-        pool::{access, slot},
-    },
+    port::pool::{access, slot},
     protocol::{
         self,
         runtime::{
             Shared,
-            ready::{Grant, Source, plan, storage},
+            ready::{plan, storage},
         },
     },
 };
@@ -34,19 +31,14 @@ pub(in crate::port::runtime) struct Index<'d, const ID: u8, P: Policy> {
     capacity: route::table::conn::Capacity,
     pub(super) order: P::Order,
     live: cell::Cell<bounded::U32<0, { route::SLOT_MASK as u32 }>>,
-    blockers: cell::Cell<bounded::U32<0, { route::SLOT_MASK as u32 }>>,
+    pub(super) blockers: cell::Cell<bounded::U32<0, { route::SLOT_MASK as u32 }>>,
     thread: marker::PhantomData<ThreadBound>,
 }
 
-pub(crate) struct Reservation<'a, 'd, const ID: u8, P: Policy> {
-    listed: storage::Listed<'a, 'd, ID, P>,
-    phase: access::Reservation<'a, 'd, ID>,
-}
-
 pub(crate) struct Remaining<'a, 'd, const ID: u8, P: Policy> {
-    core: &'a Shared<'d, ID, P>,
-    next: Option<(links::Index, <P::Order as Order>::Rank)>,
-    end: <P::Order as Order>::End,
+    pub(super) core: &'a Shared<'d, ID, P>,
+    pub(super) next: Option<(links::Index, <P::Order as Order>::Rank)>,
+    pub(super) end: <P::Order as Order>::End,
 }
 
 impl<'a, 'd, const ID: u8, P: Policy> Iterator for Remaining<'a, 'd, ID, P> {
@@ -56,81 +48,15 @@ impl<'a, 'd, const ID: u8, P: Policy> Iterator for Remaining<'a, 'd, ID, P> {
         let (index, rank) = self.next?;
         // SAFETY: this cursor is consumed within the same exclusive admission turn.
         self.next = unsafe { self.core.index.order.following(index, rank, &self.end) };
+        let slot = unsafe { self.core.index.values().get_unchecked(index.get()) };
         Some(storage::Listed {
-            core: self.core,
+            ready: slot::Ready {
+                slot,
+                proof: marker::PhantomData,
+            },
             index,
             rank,
         })
-    }
-}
-
-impl<'a, 'd, const ID: u8, P: Policy> storage::Listed<'a, 'd, ID, P> {
-    pub(crate) fn next(self, remaining: &mut Option<Remaining<'a, 'd, ID, P>>) -> Option<Self> {
-        remaining
-            .get_or_insert_with(|| {
-                // SAFETY: the cursor starts at the first rejected member of this turn.
-                let (next, end) = unsafe { self.core.index.order.remaining(self.index, self.rank) };
-                Remaining {
-                    core: self.core,
-                    next,
-                    end,
-                }
-            })
-            .next()
-    }
-}
-
-impl<'a, 'd, const ID: u8, P: Policy> Grant<'a, 'd, ID, P> for Reservation<'a, 'd, ID, P> {
-    type Target = access::Transaction<'d, ID>;
-    const TRANSACTION: bool = true;
-
-    fn select(
-        source: Source<'a, 'd, ID, P>,
-        remaining: &mut Option<Remaining<'a, 'd, ID, P>>,
-        port: &port::Port<'d, impl port::Instance<Policy = P>, ID>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<(Source<'a, 'd, ID, P>, Self)> {
-        let first = source.into_listed()?;
-        let core = first.core;
-        let mut next = Some(first);
-        while let Some(listed) = next {
-            if !listed.slot().can_begin() {
-                next = listed.next(remaining);
-                continue;
-            }
-            let conn = match access::Reservation::reserve(&listed) {
-                Ok(phase) => {
-                    let ready = slot::Ready::reserved(&phase);
-                    return Some((Source::Exclusive(ready), Self { listed, phase }));
-                }
-                Err(conn) => conn,
-            };
-            let entry = listed.remove();
-            if entry.slot().settled() && port.lane(conn.lane()).depth(region).get() == 0 {
-                core.reconnect(conn, crate::Error::Closed);
-            }
-            next = match remaining {
-                Some(cursor) => cursor.next(),
-                None => core.pick(),
-            };
-        }
-        None
-    }
-
-    fn rejected(self, _: Source<'a, 'd, ID, P>) -> Source<'a, 'd, ID, P> {
-        Source::Shared(self.listed)
-    }
-
-    fn commit(self, _: conn::Id<'d, route::KeyTag<ID>>) -> Self::Target {
-        let id = self.phase.commit();
-        let entry = self.listed.remove();
-        // SAFETY: this Shared -> Reserved transition adds one previously uncounted blocker.
-        entry
-            .core
-            .index
-            .blockers
-            .set(unsafe { bounded::raw::u32(entry.core.index.blockers.get().get() + 1) });
-        id
     }
 }
 
@@ -186,8 +112,12 @@ impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
 
     pub(crate) fn pick(&self) -> Option<storage::Listed<'_, 'd, ID, P>> {
         let (index, rank) = self.index.order.pick()?;
+        let slot = unsafe { self.index.values().get_unchecked(index.get()) };
         Some(storage::Listed {
-            core: self,
+            ready: slot::Ready {
+                slot,
+                proof: marker::PhantomData,
+            },
             index,
             rank,
         })
@@ -212,19 +142,6 @@ impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
             self.signals.clear_open();
         }
         Ok(entry)
-    }
-
-    pub(crate) fn finalize(&self, id: access::Transaction<'d, ID>) -> access::Finalization<'d, ID> {
-        let Some(entry) = self.entry(id.conn.index().into_usize()) else {
-            return access::Finalization::Lost(id);
-        };
-        let state = entry.slot().finalize(id);
-        if let access::Finalization::Pending(_) = state {
-            // SAFETY: Held -> Finalizing consumes the original counted blocker.
-            let left = self.index.blockers.get().get() - 1;
-            self.index.blockers.set(unsafe { bounded::raw::u32(left) });
-        }
-        state
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -279,7 +196,7 @@ impl<'a, 'd, const ID: u8, P: Policy> storage::Entry<'a, 'd, ID, P> {
         if matches!(state, access::State::Shared)
             && let Some(listed) = self.listed()
         {
-            listed.remove();
+            listed.remove(self.core);
         }
         self.core.wake_ready();
     }

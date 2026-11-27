@@ -3,7 +3,7 @@ use std::{alloc::Layout, ptr::NonNull};
 
 pub(crate) use entry::{Entry, Listed};
 pub(in crate::port::runtime) use index::Index;
-pub(crate) use index::{Remaining, Reservation};
+pub(crate) use index::Remaining;
 
 mod buckets;
 mod entry;

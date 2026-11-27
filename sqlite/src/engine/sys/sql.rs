@@ -5,7 +5,11 @@ pub(crate) struct Sql<'a> {
     text: &'a str,
 }
 
-pub(crate) struct Tail(Option<u32>);
+pub(crate) enum PrepareError {
+    Native(sys::Fault),
+    Missing(u32),
+    Tail(u32),
+}
 
 pub(crate) struct Commands<'sql> {
     sql: &'sql [&'sql str],
@@ -62,13 +66,13 @@ impl<'a> Sql<'a> {
         self.text.len()
     }
 
-    /// Keeps native preparation and its returned tail attached to this input.
-    /// Successful preparation transfers the statement to its existing owner.
-    pub(crate) fn prepare(
+    /// Transfers the native statement after checking this exact input and its tail.
+    pub(crate) fn prepare<'db>(
         self,
-        db: &sys::Connection,
+        db: &'db sys::Connection,
+        work: &crate::api::work::Work,
         flags: u32,
-    ) -> Result<(ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, Tail), sys::Failure> {
+    ) -> Result<sys::Statement<'db>, PrepareError> {
         let mut stmt = ptr::null_mut();
         let mut tail = ptr::null();
         let code = unsafe {
@@ -83,10 +87,10 @@ impl<'a> Sql<'a> {
         };
         if code != libsqlite3_sys::SQLITE_OK {
             // Native preparation destroys any partial statement before returning an error.
-            return Err(sys::Failure::Native(db.failure(sys::Action::Prepare, code)));
+            return Err(PrepareError::Native(db.failure(sys::Action::Prepare, code)));
         }
         let Some(stmt) = ptr::NonNull::new(stmt) else {
-            return Err(crate::Error::StatementMissing { bytes: self.len() }.into());
+            return Err(PrepareError::Missing(self.len() as u32));
         };
         let bytes = self.text.as_bytes();
         // SAFETY: this successful native call maps its parser tail back into
@@ -95,19 +99,29 @@ impl<'a> Sql<'a> {
         // The remaining bytes of the exact SQL input consumed by native preparation.
         // SAFETY: the same-call native tail identifies this exact input suffix.
         let suffix = unsafe { bytes.get_unchecked(offset..) };
-        let invalid = match suffix.iter().position(|byte| !byte.is_ascii_whitespace()) {
-            Some(extra) => Some((offset + extra) as u32),
-            None => None,
-        };
-        Ok((stmt, Tail(invalid)))
+        if let Some(extra) = suffix.iter().position(|byte| !byte.is_ascii_whitespace()) {
+            if let Some(error) = sys::finalize(stmt) {
+                work.finalized(error);
+            }
+            return Err(PrepareError::Tail((offset + extra) as u32));
+        }
+        Ok(sys::Statement {
+            raw: stmt,
+            _call: std::marker::PhantomData,
+        })
     }
 }
 
-impl Tail {
-    pub(crate) fn check(self) -> result::Result<(), crate::Error> {
-        match self.0 {
-            None => Ok(()),
-            Some(offset) => Err(crate::Error::StatementTail { offset: offset as usize }),
+impl From<PrepareError> for sys::Failure {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Native(fault) => Self::Native(fault),
+            PrepareError::Missing(bytes) => {
+                crate::Error::StatementMissing { bytes: bytes as usize }.into()
+            }
+            PrepareError::Tail(offset) => {
+                crate::Error::StatementTail { offset: offset as usize }.into()
+            }
         }
     }
 }

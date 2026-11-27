@@ -1,5 +1,4 @@
 use cartel_gen::pg_instance;
-use cartel_pg::api::traits::{Client as _, Status as _};
 use cartel_pg::{api, port, port::config};
 use common::{
     env::{self, Env},
@@ -42,18 +41,19 @@ fn probe_step_by_step() {
             input.try_config().expect("PostgreSQL credentials"),
             settings,
         );
-        topology::run(plan, input.address(), (500, 512_000), Throughput, |mut runtime| {
-            let client: api::Client<
-                api::Context<'_, '_, '_, _, _>,
-            > = runtime.root_client();
+        topology::run(
+            plan,
+            input.address(),
+            (500, 512_000),
+            Throughput,
+            |mut runtime| {
+                let client: api::Client<api::Context<'_, '_, '_, _, _>> = runtime.root_client();
 
-            assert!(
-                matches!(
-                    runtime.block_on(client.status().wait_ready()),
-                    Ok(Ok(()))
-                ),
-                "PostgreSQL connection ready"
-            );
-        });
+                assert!(
+                    matches!(runtime.block_on(client.status().wait_ready()), Ok(Ok(()))),
+                    "PostgreSQL connection ready"
+                );
+            },
+        );
     }
 }

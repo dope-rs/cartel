@@ -11,7 +11,7 @@ enum BudgetState<'d> {
     Elapsed,
 }
 
-pub(in crate::api) struct Budget<'d> {
+pub struct Budget<'d> {
     pub(super) timer: timer::Timer<'d>,
     state: BudgetState<'d>,
 }

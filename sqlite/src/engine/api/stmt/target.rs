@@ -1,19 +1,22 @@
 use crate::{api, catalogs, config};
 use api::stmt::{self, access};
-use api::work;
-use std::result;
-use work::guard::{self, call};
+use std::convert::Infallible;
 
 pub(crate) trait Target<I: catalogs::Catalog>: Sized {
     type Access: access::Access;
+    type Error: Into<crate::Error>;
+    const PARAMETERS: usize;
 
-    fn bind<'query, 'connection, P: api::Bind>(
-        self,
-        engine: &'query mut stmt::Engine<'connection, I>,
-        params: P,
+    fn access(
+        &self,
+        work: &api::work::Work,
         config: &config::Config,
-        guard: &guard::Guard<'_, call::Call>,
-    ) -> result::Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error>;
+    ) -> Result<Self::Access, Self::Error>;
+    fn statement<'query>(
+        self,
+        statements: &'query mut stmt::Storage<I>,
+        access: &Self::Access,
+    ) -> &'query mut stmt::Prepared<'query>;
 }
 
 impl<I, Q> Target<I> for catalogs::Statement<I, Q>
@@ -22,17 +25,24 @@ where
     Q: catalogs::TypedQuery,
 {
     type Access = access::Plain;
+    type Error = Infallible;
+    const PARAMETERS: usize = Q::ENTRY.parameters;
 
-    fn bind<'query, 'connection, P: api::Bind>(
+    fn access(&self, _: &api::work::Work, _: &config::Config) -> Result<Self::Access, Infallible> {
+        Ok(access::Plain)
+    }
+
+    fn statement<'query>(
         self,
-        engine: &'query mut stmt::Engine<'connection, I>,
-        params: P,
-        config: &config::Config,
-        _: &guard::Guard<'_, call::Call>,
-    ) -> result::Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error> {
-        Ok((
-            stmt::Bound::new(engine.lease(self), params, config, Q::ENTRY.parameters)?,
-            access::Plain,
-        ))
+        statements: &'query mut stmt::Storage<I>,
+        _: &Self::Access,
+    ) -> &'query mut stmt::Prepared<'query> {
+        statements.lease(self)
+    }
+}
+
+impl From<Infallible> for crate::Error {
+    fn from(never: Infallible) -> Self {
+        match never {}
     }
 }

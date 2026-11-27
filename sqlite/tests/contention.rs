@@ -64,7 +64,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     blocker.commit().map_err(plan::Error::Call)?;
                     blocker.read().map_err(plan::Error::Call)?;
                     let mut rows = 0;
-                    let query = ContentionDatabase::INSERT_RETURNING.stream::<i64>(db, (2_i64, ()),
+                    let query = ContentionDatabase::INSERT_RETURNING.stream::<i64, _>(db, (2_i64, ()),
                         |_| {
                             rows += 1;
                             std::ops::ControlFlow::Continue(())
@@ -81,7 +81,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
 
                     let mut locked = None;
                     let probe = LockOnDrop { peer: &mut blocker, result: &mut locked };
-                    let write = ContentionDatabase::INSERT_RETURNING.stream::<i64>(db, (5_i64, ()),
+                    let write = ContentionDatabase::INSERT_RETURNING.stream::<i64, _>(db, (5_i64, ()),
                         move |id| {
                             assert_eq!(id, 5);
                             assert!(probe.pending());
@@ -107,7 +107,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     ));
                     let result = fibers::TEST.try_run(
                         driver,
-                        ContentionDatabase::COUNT_ITEMS.fetch_one::<i64>(&mut tx, ()),
+                        ContentionDatabase::COUNT_ITEMS.fetch_one::<i64, _>(&mut tx, ()),
                     );
                     assert!(matches!(
                         result,
@@ -123,7 +123,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     let count = fibers::TEST
                         .try_run(
                             driver,
-                            ContentionDatabase::COUNT_ITEMS.fetch_one::<i64>(db, ()),
+                            ContentionDatabase::COUNT_ITEMS.fetch_one::<i64, _>(db, ()),
                         )
                         .map_err(plan::Error::Run)?
                         .map_err(plan::Error::Call)?;
@@ -189,7 +189,7 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                     let count = fibers::TEST
                         .try_run(
                             driver,
-                            ContentionDatabase::COUNT_ITEMS.fetch_one::<i64>(db, ()),
+                            ContentionDatabase::COUNT_ITEMS.fetch_one::<i64, _>(db, ()),
                         )
                         .map_err(plan::Error::Run)?
                         .map_err(plan::Error::Call)?;

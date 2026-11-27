@@ -1,82 +1,29 @@
-use crate::value::source::Coordinates as _;
-use crate::{
-    client::GeoCoord,
-    protocol::parser::storage,
-    value::{self, reply, scalar, source},
-};
+use crate::{client::GeoCoord, protocol::parser::storage};
 use cartel_core::reply::retain;
 
 pub use crate::protocol::parser::storage::CoordinateIter as Iter;
 
 /// Optional coordinates retaining a validated parser tape and its value credits.
 pub struct Coordinates<'s, 'arena, 'region> {
-    coordinates: storage::Region<'s, storage::Coordinate>,
-    _values: Option<retain::Values<'arena, 'region>>,
+    pub(crate) coordinates: storage::Region<'s, storage::Coordinate>,
+    pub(crate) _values: Option<retain::Values<'arena, 'region>>,
 }
 
-impl source::Sealed for Coordinates<'_, '_, '_> {}
-
-impl<'s, 'arena, 'region> source::Coordinates
-    for Coordinates<'s, 'arena, 'region>
-{
-    type Iter<'a>
-        = Iter<'a, 's, 'arena, 'region>
-    where
-        Self: 'a;
-
-    fn len(&self) -> usize {
+impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
+    pub fn len(&self) -> usize {
         self.coordinates.len()
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn iter(&self) -> Self::Iter<'_> {
+    pub fn iter(&self) -> Iter<'_, 's, 'arena, 'region> {
         Iter::new(&self.coordinates)
     }
 }
 
-impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
-    pub(crate) fn try_decode<const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'region>,
-    ) -> Result<
-        Self,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    > {
-        let (stored, keep) = reply.into_parts();
-        stored.with(|frame, nodes| {
-            let nodes = match nodes.coordinates(|value| scalar::float(value, &frame)) {
-                Ok(nodes) => nodes,
-                Err(error) => {
-                    let fault = match error {
-                        storage::CoordError::Array(error) => {
-                            reply::Fault::mismatch(reply::Expectation::Array, error)
-                        }
-                        storage::CoordError::Member(error) => {
-                            reply::Fault::mismatch(reply::Expectation::ArrayOrNil, error)
-                        }
-                        storage::CoordError::Length { actual } => reply::Fault::ArrayLength {
-                            expected: 2,
-                            actual,
-                        },
-                        storage::CoordError::Number(error) => error,
-                    };
-                    return Err(fault.into_reply(frame, keep));
-                }
-            };
-            drop(frame);
-            Ok(Self {
-                coordinates: nodes,
-                _values: keep.into_parts().1,
-            })
-        })
-    }
-}
-
-impl<'a, 's, 'arena, 'region> IntoIterator
-    for &'a Coordinates<'s, 'arena, 'region>
-{
+impl<'a, 's, 'arena, 'region> IntoIterator for &'a Coordinates<'s, 'arena, 'region> {
     type Item = Option<GeoCoord>;
     type IntoIter = Iter<'a, 's, 'arena, 'region>;
 

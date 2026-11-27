@@ -2,7 +2,6 @@ use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, open};
 use common::engine::capacity::*;
-use dope_runtime::topology;
 use dope_test::fibers;
 use std::mem;
 
@@ -50,7 +49,7 @@ fn integer_error_is_exact(runtime: Runtime) -> Result<(), plan::Error> {
                 let error = (fibers::TEST
                     .try_run(
                         driver,
-                        CapacityDatabase::WIDE_INTEGER.fetch_one::<i32>(&mut database, ()),
+                        CapacityDatabase::WIDE_INTEGER.fetch_one::<i32, _>(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?)
                 .expect_err("wide SQLite integer fit i32");
@@ -76,7 +75,7 @@ fn vm_work_is_interrupted(runtime: Runtime) -> Result<(), plan::Error> {
             |driver, mut database| {
                 let result = fibers::TEST.try_run(
                     driver,
-                    CapacityDatabase::RECURSIVE_SUM.fetch_one::<i64>(&mut database, ()),
+                    CapacityDatabase::RECURSIVE_SUM.fetch_one::<i64, _>(&mut database, ()),
                 );
                 assert!(matches!(
                     result,
@@ -101,7 +100,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                 let found = fibers::TEST
                     .try_run(
                         driver,
-                        CapacityDatabase::EXACT_ROW.fetch_one::<Entry>(&mut database, ()),
+                        CapacityDatabase::EXACT_ROW.fetch_one::<Entry, _>(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?
                     .map_err(plan::Error::Call)?;
@@ -120,7 +119,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                     fibers::TEST
                         .try_run(
                             driver,
-                            CapacityDatabase::EXACT_ROW.fetch_one::<Entry>(&mut database, ()),
+                            CapacityDatabase::EXACT_ROW.fetch_one::<Entry, _>(&mut database, ()),
                         )
                         .map_err(plan::Error::Run)?,
                     Err(Error::RowBytes {
@@ -144,7 +143,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                 let error = (fibers::TEST
                     .try_run(
                         driver,
-                        CapacityDatabase::RECURSIVE_SUM.fetch_one::<(i64, i64)>(&mut database, ()),
+                        CapacityDatabase::RECURSIVE_SUM.fetch_one::<(i64, i64), _>(&mut database, ()),
                     )
                     .map_err(plan::Error::Run)?)
                 .expect_err("invalid result shape was accepted");
@@ -167,7 +166,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                         .try_run(
                             driver,
                             CapacityDatabase::ALL_COLUMNS
-                                .fetch_optional::<Entry>(&mut database, ()),
+                                .fetch_optional::<Entry, _>(&mut database, ()),
                         )
                         .map_err(plan::Error::Run)?,
                     Err(Error::ColumnCount {
@@ -214,12 +213,12 @@ fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
     assert!(matches!(
         result,
         Err(plan::Failure::Install(
-            topology::InstallError::Install(open::Error::Step(
+            open::Error::Step(
                 Error::StatementBytes {
                     required,
                     available,
                 }
-            ))
+            )
         )) if required > available && available == 4 << 10
     ));
     Ok(())

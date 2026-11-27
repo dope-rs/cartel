@@ -1,105 +1,79 @@
-use std::mem;
+use std::{mem, ops};
 
-use crate::{Error, api::Storage, client, protocol::parser};
+use crate::{client, protocol::parser};
 use cartel_core::reply::retain;
 use list::{bulks, coords, pair};
+use o3::{buffer::bytes::scope, mem::slot};
 use parser::frame;
-use reply::Fault;
 
 mod bytes;
 pub mod list;
 pub mod reply;
 mod scalar;
-pub mod source;
 mod wire;
 
 pub use bytes::Bytes;
+pub use frame::Wire;
+
+pub type Input<'id, 'out, 's, 'arena, 'region, const ID: u8 = 0> = frame::Wire<
+    'id,
+    slot::Occupied<'out, retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>,
+    ID,
+>;
 
 /// One validated RESP reply retaining exactly one frame and parser tape.
-pub struct Reply<'s, 'arena, 'region> {
-    stored: frame::Stored<'s, 'region>,
-    keep: retain::Held<'arena, 'region>,
-}
+pub struct Reply<'s, 'arena, 'region, const ID: u8 = 0>(
+    retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>,
+);
 
-impl<'s, 'arena, 'region> Reply<'s, 'arena, 'region> {
-    pub(crate) fn new(
-        scanned: frame::Stored<'s, 'region>,
-        keep: retain::Held<'arena, 'region>,
-    ) -> Self {
-        Self {
-            stored: scanned,
-            keep,
-        }
+impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
+    pub(crate) fn into_parts(self) -> (frame::Stored<'s, 'region>, retain::Held<'arena, 'region>) {
+        self.0.into_parts()
     }
 
-    fn into_parts(
-        self,
-    ) -> (
-        frame::Stored<'s, 'region>,
-        retain::Held<'arena, 'region>,
-    ) {
-        (self.stored, self.keep)
+    pub fn reader(&self) -> parser::Reader<'_, 's> {
+        self.0.value().reader()
     }
 
-    pub(crate) fn try_pair<const ID: u8>(
-        self,
-    ) -> Result<
-        (
-            Bytes<'arena, 'region>,
-            Bytes<'arena, 'region>,
-        ),
-        reply::Failure<Error<'region, ID>, Bytes<'arena, 'region>>,
-    > {
-        wire::Wire::with(self, |wire| {
-            let array = match wire.nodes.array(wire.nodes.root()) {
-                Ok(array) => array,
-                Err(error) => {
-                    return Err(wire.failure(Fault::mismatch(reply::Expectation::Array, error)));
-                }
-            };
-            let batch = array
-                .exact::<2>()
-                .map_err(|error| reply::Decode::ArrayLength {
-                    expected: 2,
-                    actual: error.actual,
-                })?;
-            let [first, second] = wire.nodes.pair(batch);
-            let bulk = |value| match value {
-                Ok(parser::Value::Bulk(span)) => Ok(span),
-                Ok(actual) => Err(Fault::expected(reply::Expectation::Bulk, actual)),
-                Err(span) => Err(Fault::Server(span)),
-            };
-            let first = match bulk(first) {
-                Ok(span) => span,
-                Err(error) => return Err(wire.failure(error)),
-            };
-            let second = match bulk(second) {
-                Ok(span) => span,
-                Err(error) => return Err(wire.failure(error)),
-            };
-            let frame = wire
-                .frame
-                .try_clone()
-                .map_err(crate::Error::ResponseRetain)?;
-            let (credit, _) = wire.keep.into_parts();
-            let cloned = credit
-                .as_ref()
-                .map(retain::Bytes::try_clone)
-                .transpose()
-                .map_err(crate::Error::ResponseRetain)?;
-            Ok((
-                Bytes::new(wire.frame.project(first), credit),
-                Bytes::new(frame.project(second), cloned),
-            ))
+    pub fn decode<R>(self) -> Result<R, client::ReplyError<'arena, 'region, ID>>
+    where
+        R: for<'id> TryFrom<frame::Wire<'id, Self, ID>>,
+        for<'id> <R as TryFrom<frame::Wire<'id, Self, ID>>>::Error:
+            Into<client::ReplyError<'arena, 'region, ID>>,
+    {
+        scope::Owner::with((), |token| {
+            R::try_from(frame::Wire::new(self, token)).map_err(Into::into)
         })
     }
 }
 
-impl source::Sealed for Reply<'_, '_, '_> {}
+impl<'s, 'arena, 'region, const ID: u8> ops::Deref for Reply<'s, 'arena, 'region, ID> {
+    type Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>;
 
-impl source::Reply for Reply<'_, '_, '_> {
-    fn reader(&self) -> impl source::Reader<'_> {
-        self.stored.reader()
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'out, 's, 'arena, 'region, const ID: u8>
+    From<slot::Occupied<'out, retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>>
+    for Reply<'s, 'arena, 'region, ID>
+{
+    fn from(
+        source: slot::Occupied<'out, retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>,
+    ) -> Self {
+        Self(source.into_inner())
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> From<frame::Wire<'id, S, ID>>
+    for Reply<'s, 'arena, 'region, ID>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Self>,
+{
+    fn from(wire: frame::Wire<'id, S, ID>) -> Self {
+        wire.into_reply()
     }
 }
 
@@ -115,101 +89,277 @@ pub enum Event<'a> {
     Error(&'a [u8]),
 }
 
-const _: () = assert!(
-    mem::size_of::<Reply<'static, 'static, 'static>>() == 8 * mem::size_of::<usize>()
-);
+const _: () =
+    assert!(mem::size_of::<Reply<'static, 'static, 'static>>() == 8 * mem::size_of::<usize>());
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Storage
-    for client::Redis<'app, 's, 'd, B, ID>
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>> for ()
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
 {
-    type DriverError = Error<'d, ID>;
-    type Bytes = Bytes<'app, 'd>;
-    type Error = reply::Failure<Error<'d, ID>, Self::Bytes>;
-    type Bulks = bulks::Array<'s, 'app, 'd>;
-    type Optional = bulks::Optional<'s, 'app, 'd>;
-    type Pairs = bulks::Chunks<'s, 'app, 'd, 2>;
-    type Scan = list::Scan<'s, 'app, 'd>;
-    type Reply = Reply<'s, 'app, 'd>;
-    type Text = pair::ScoredText<'s, 'app, 'd>;
-    type Scored = pair::ScoredBulks<'s, 'app, 'd>;
-    type Coordinates = coords::Coordinates<'s, 'app, 'd>;
+    type Error = client::ReplyError<'arena, 'region, ID>;
 
-    fn unit(reply: Self::Reply) -> Result<(), Self::Error> {
-        wire::Wire::discard(reply).map_err(reply::Failure::Server)
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        wire.discard().map_err(reply::Failure::Server)
     }
+}
 
-    fn signed(reply: Self::Reply) -> Result<i64, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::signed(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>> for i64
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.signed();
+        wire.finish(value)
     }
+}
 
-    fn unsigned(reply: Self::Reply) -> Result<u64, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::unsigned(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>> for u64
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.unsigned();
+        wire.finish(value)
     }
+}
 
-    fn boolean(reply: Self::Reply) -> Result<bool, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::boolean(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>> for bool
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.boolean();
+        wire.finish(value)
     }
+}
 
-    fn float(reply: Self::Reply) -> Result<f64, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::float(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>> for f64
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.float();
+        wire.finish(value)
     }
+}
 
-    fn optional_u64(reply: Self::Reply) -> Result<Option<u64>, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::opt_unsigned(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for Option<u64>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.opt_unsigned();
+        wire.finish(value)
     }
+}
 
-    fn optional_f64(reply: Self::Reply) -> Result<Option<f64>, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::opt_float(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for Option<f64>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.opt_float();
+        wire.finish(value)
     }
+}
 
-    fn coordinate(reply: Self::Reply) -> Result<client::GeoCoord, Self::Error> {
-        wire::Wire::decode(reply, |wire| wire::Wire::coordinate(wire))
+impl<'id, 's, 'arena, 'region: 'arena, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for client::GeoCoord
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let value = wire.coordinate();
+        wire.finish(value)
     }
+}
 
-    fn maybe_bytes(reply: Self::Reply) -> Result<Option<Self::Bytes>, Self::Error> {
-        wire::Wire::with(reply, |wire| {
-            let value = match wire.try_next() {
-                Ok(value) => value,
-                Err(error) => return Err(wire.failure(error)),
-            };
-            let span = match value {
-                parser::Value::Nil => None,
-                parser::Value::Bulk(span) => Some(span),
-                actual => {
-                    return Err(
-                        wire.failure(Fault::expected(reply::Expectation::BulkOrNil, actual))
-                    );
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for Option<Bytes<'arena, 'region>>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        wire.optional_bytes()
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for Bytes<'arena, 'region>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        wire.bytes::<false>()
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for (Bytes<'arena, 'region>, Bytes<'arena, 'region>)
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        wire.pair_bytes()
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const W: usize, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for bulks::Groups<'s, 'arena, 'region, W>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let array = match wire.array(wire.root()) {
+            Ok(array) => array,
+            Err(error) => {
+                return Err(wire.failure(reply::Fault::mismatch(reply::Expectation::Array, error)));
+            }
+        };
+        wire.bulks::<W>(array)
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for bulks::Optional<'s, 'arena, 'region>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let array = match wire.array(wire.root()) {
+            Ok(array) => array,
+            Err(error) => {
+                return Err(wire.failure(reply::Fault::mismatch(reply::Expectation::Array, error)));
+            }
+        };
+        wire.optional(array)
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for pair::ScoredBulks<'s, 'arena, 'region>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let array = match wire.array(wire.root()) {
+            Ok(array) => array,
+            Err(error) => {
+                return Err(wire.failure(reply::Fault::mismatch(reply::Expectation::Array, error)));
+            }
+        };
+        wire.scored(array)
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for coords::Coordinates<'s, 'arena, 'region>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        wire.coordinates()
+    }
+}
+
+impl<'id, 's, 'arena, 'region, S, const ID: u8> TryFrom<frame::Wire<'id, S, ID>>
+    for list::Scan<'s, 'arena, 'region>
+where
+    S: ops::Deref<Target = retain::Retained<'arena, 'region, frame::Stored<'s, 'region>>>
+        + Into<Reply<'s, 'arena, 'region, ID>>,
+{
+    type Error = client::ReplyError<'arena, 'region, ID>;
+
+    fn try_from(wire: frame::Wire<'id, S, ID>) -> Result<Self, Self::Error> {
+        let outer = match wire.array(wire.root()) {
+            Ok(outer) => outer,
+            Err(error) => {
+                return Err(wire.failure(reply::Fault::mismatch(reply::Expectation::Array, error)));
+            }
+        };
+        let batch = match outer.exact::<2>() {
+            Ok(batch) => batch,
+            Err(error) => {
+                wire.release();
+                return Err(reply::Decode::ArrayLength {
+                    expected: 2,
+                    actual: error.actual,
                 }
-            };
-            Ok(span.map(|span| wire.project(span)))
-        })
-    }
-
-    fn bulks(reply: Self::Reply) -> Result<Self::Bulks, Self::Error> {
-        bulks::Array::try_decode::<ID>(reply)
-    }
-
-    fn optional(reply: Self::Reply) -> Result<Self::Optional, Self::Error> {
-        bulks::Optional::try_decode::<ID>(reply)
-    }
-
-    fn pairs(reply: Self::Reply) -> Result<Self::Pairs, Self::Error> {
-        bulks::Chunks::<2>::try_decode::<ID>(reply)
-    }
-
-    fn scan(reply: Self::Reply) -> Result<Self::Scan, Self::Error> {
-        list::Scan::try_decode::<ID>(reply)
-    }
-
-    fn scored(reply: Self::Reply) -> Result<Self::Scored, Self::Error> {
-        pair::ScoredBulks::try_decode::<ID>(reply)
-    }
-
-    fn coordinates(reply: Self::Reply) -> Result<Self::Coordinates, Self::Error> {
-        coords::Coordinates::try_decode::<ID>(reply)
-    }
-
-    fn bytes<const TYPE_NAME: bool>(reply: Self::Reply) -> Result<Self::Bytes, Self::Error> {
-        Bytes::try_decode::<TYPE_NAME, ID>(reply)
+                .into());
+            }
+        };
+        let (first, second) = wire.scan(batch);
+        let span = match first {
+            Ok(parser::Value::Bulk(span)) => span,
+            Ok(actual) => {
+                return Err(wire.failure(reply::Fault::expected(
+                    reply::Expectation::ScanCursor,
+                    actual,
+                )));
+            }
+            Err(span) => return Err(wire.failure(reply::Fault::Server(span))),
+        };
+        let cursor = match scalar::unsigned(wire.slice(span)) {
+            Ok(cursor) => cursor,
+            Err(scalar::Error::Negative(value)) => {
+                return Err(wire.failure(reply::Fault::NegativeCursor(value)));
+            }
+            Err(scalar::Error::Invalid(reason)) => {
+                return Err(wire.failure(reply::Fault::Integer { span, reason }));
+            }
+        };
+        let keys = match second {
+            Ok(keys) => keys,
+            Err(error) => {
+                return Err(wire.failure(reply::Fault::mismatch(reply::Expectation::Array, error)));
+            }
+        };
+        let keys = wire.bulks::<1>(keys)?;
+        Ok(Self { cursor, keys })
     }
 }

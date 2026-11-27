@@ -1,9 +1,10 @@
-use crate::{catalogs, database, options, runtime, sys};
-use runtime::{local, slot};
+use crate::{api, catalogs, conn, database, options, runtime, sys};
+use runtime::local;
 use std::pin;
 
-pub(super) struct Opening<'local, 'd: 'local, I: catalogs::Catalog> {
-    pub(super) resources: slot::Opening<'local, 'd, I>,
+pub(super) struct Opening<'local, 'd: 'local> {
+    lookaside: &'local mut runtime::raw::Span,
+    lookaside_layout: crate::memory::Lookaside,
     value_bytes: i32,
     statement_sql_bytes: i32,
     storage: database::Kind,
@@ -48,11 +49,11 @@ pub(super) enum Progress {
     Ready,
 }
 
-impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
-    pub(super) fn new(
+impl<'local, 'd: 'local> Opening<'local, 'd> {
+    pub(super) fn new<I: catalogs::Catalog>(
         local: pin::Pin<&'local local::State<'d, I>>,
         report: &'local mut crate::open::Completion,
-    ) -> Result<(Self, crate::conn::raw::Vacant<'local, 'd, I>), crate::open::Error> {
+    ) -> Result<(Self, conn::Installed<'local, 'd, I, true>), crate::open::Error> {
         let (database, lease, vacant) = local.try_lease(report)?;
         let _scope = lease.work().heap.enter();
         let (location, options, commands) = database.into_parts();
@@ -68,10 +69,11 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
                 libsqlite3_sys::SQLITE_OPEN_READWRITE | libsqlite3_sys::SQLITE_OPEN_CREATE,
             )?,
         };
-        let opened = lease.open(db)?;
+        let (owner, lookaside, lookaside_layout) = lease.open(db, vacant)?;
         Ok((
             Self {
-                resources: opened,
+                lookaside,
+                lookaside_layout,
                 value_bytes: local.value_bytes(),
                 statement_sql_bytes: local.sql_bytes(),
                 storage,
@@ -79,46 +81,58 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
                 commands,
                 phase: Phase::Configure(Configure::Limits),
             },
-            vacant,
+            owner,
         ))
     }
 
-    pub(super) fn configure_next(&mut self) -> Result<Progress, sys::Failure> {
+    pub(super) fn configure_next<I: catalogs::Catalog>(
+        &mut self,
+        state: &mut api::State<'_, '_, I>,
+    ) -> Result<Progress, sys::Failure> {
         match self.phase {
-            Phase::Configure(step) => self.configure(step),
-            Phase::Settings(step) => self.settings(step),
-            Phase::Verify(step) => self.verify(step),
+            Phase::Configure(step) => self.configure(step, state),
+            Phase::Settings(step) => self.settings(step, state),
+            Phase::Verify(step) => self.verify(step, state),
         }
     }
 
-    pub(super) fn command(&mut self) -> Result<Progress, sys::Failure> {
+    pub(super) fn command<I: catalogs::Catalog>(
+        &mut self,
+        state: &mut api::State<'_, '_, I>,
+    ) -> Result<Progress, sys::Failure> {
         let Some((sql, tail)) = self.commands.split_first() else {
             return Ok(Progress::Ready);
         };
-        self.resources.call.execute(sql)?;
+        state.db.execute(state.work(), sql)?;
         self.commands = tail;
         Ok(Progress::Pending)
     }
 
-    fn configure(&mut self, step: Configure) -> Result<Progress, sys::Failure> {
-        let call = &self.resources.call;
+    fn configure<I: catalogs::Catalog>(
+        &mut self,
+        step: Configure,
+        state: &mut api::State<'_, '_, I>,
+    ) -> Result<Progress, sys::Failure> {
+        let db = state.db;
+        let work = state.work();
         self.phase = Phase::Configure(match step {
             Configure::Limits => {
-                self.limits()?;
+                self.limits(state)?;
                 Configure::TemporaryStore
             }
             Configure::TemporaryStore => {
-                call.exec("PRAGMA temp_store=FILE")?;
+                db.exec(work, "PRAGMA temp_store=FILE")?;
                 Configure::MainCache
             }
             Configure::MainCache => {
-                call.pragma("cache_size", i64::from(-self.resources.config().main_kib()))?;
+                db.pragma(work, "cache_size", i64::from(-state.config().main_kib()))?;
                 Configure::TemporaryCache
             }
             Configure::TemporaryCache => {
-                call.pragma(
+                db.pragma(
+                    work,
                     "temp.cache_size",
-                    i64::from(-self.resources.config().temp_kib()),
+                    i64::from(-state.config().temp_kib()),
                 )?;
                 // Native connection and pager creation already enable cache spilling.
                 self.phase = Phase::Settings(Settings::Journal);
@@ -128,33 +142,38 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         Ok(Progress::Pending)
     }
 
-    fn settings(&mut self, step: Settings) -> Result<Progress, sys::Failure> {
-        let call = &self.resources.call;
+    fn settings<I: catalogs::Catalog>(
+        &mut self,
+        step: Settings,
+        state: &mut api::State<'_, '_, I>,
+    ) -> Result<Progress, sys::Failure> {
+        let db = state.db;
+        let work = state.work();
         self.phase = Phase::Settings(match step {
             Settings::Journal => {
                 match self.storage {
-                    database::Kind::File => self.options.set_journal(call)?,
+                    database::Kind::File => self.options.set_journal(db, work)?,
                     database::Kind::Memory => {}
                 }
                 Settings::JournalLimit
             }
             Settings::JournalLimit => {
                 match self.storage {
-                    database::Kind::File => self.options.retain(call)?,
+                    database::Kind::File => self.options.retain(db, work)?,
                     database::Kind::Memory => {}
                 }
                 Settings::Mapped
             }
             Settings::Mapped => {
-                self.options.set_mapped(call, self.storage)?;
+                self.options.set_mapped(db, work, self.storage)?;
                 Settings::Synchronous
             }
             Settings::Synchronous => {
-                self.options.sync(call)?;
+                self.options.sync(db, work)?;
                 Settings::Checkpoint
             }
             Settings::Checkpoint => {
-                self.options.checkpoint(call)?;
+                self.options.checkpoint(db)?;
                 self.phase = Phase::Verify(Verify::Mapped);
                 return Ok(Progress::Pending);
             }
@@ -162,12 +181,17 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         Ok(Progress::Pending)
     }
 
-    fn verify(&mut self, step: Verify) -> Result<Progress, sys::Failure> {
-        let call = &self.resources.call;
+    fn verify<I: catalogs::Catalog>(
+        &mut self,
+        step: Verify,
+        state: &mut api::State<'_, '_, I>,
+    ) -> Result<Progress, sys::Failure> {
+        let db = state.db;
+        let work = state.work();
         match step {
             Verify::Mapped => {
                 let found = match self.storage {
-                    database::Kind::File => call.query_i64("PRAGMA mmap_size")?,
+                    database::Kind::File => db.query_i64(work, "PRAGMA mmap_size")?,
                     database::Kind::Memory => 0,
                 };
                 let expected = self.options.mapped(self.storage)?;
@@ -181,23 +205,23 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
                 self.phase = Phase::Verify(Verify::TemporaryStore);
             }
             Verify::TemporaryStore => {
-                let actual = call.query_i64("PRAGMA temp_store")?;
+                let actual = db.query_i64(work, "PRAGMA temp_store")?;
                 if actual != 1 {
                     return Err(crate::Error::TemporaryStore { actual }.into());
                 }
                 self.phase = Phase::Verify(Verify::MainCache);
             }
             Verify::MainCache => {
-                let expected = i64::from(-self.resources.config().main_kib());
-                let actual = call.query_i64("PRAGMA cache_size")?;
+                let expected = i64::from(-state.config().main_kib());
+                let actual = db.query_i64(work, "PRAGMA cache_size")?;
                 if actual != expected {
                     return Err(crate::Error::MainCache { expected, actual }.into());
                 }
                 self.phase = Phase::Verify(Verify::TemporaryCache);
             }
             Verify::TemporaryCache => {
-                let expected = i64::from(-self.resources.config().temp_kib());
-                let actual = call.query_i64("PRAGMA temp.cache_size")?;
+                let expected = i64::from(-state.config().temp_kib());
+                let actual = db.query_i64(work, "PRAGMA temp.cache_size")?;
                 if actual != expected {
                     return Err(crate::Error::TemporaryCache { expected, actual }.into());
                 }
@@ -207,11 +231,14 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
         Ok(Progress::Pending)
     }
 
-    fn limits(&mut self) -> Result<(), sys::Failure> {
-        self.resources.install()?;
-        let max = self
-            .resources
-            .limit(libsqlite3_sys::SQLITE_LIMIT_SQL_LENGTH, -1);
+    fn limits<I: catalogs::Catalog>(
+        &mut self,
+        state: &mut api::State<'_, '_, I>,
+    ) -> Result<(), sys::Failure> {
+        state
+            .db
+            .lookaside(self.lookaside.as_mut_ptr(), self.lookaside_layout)?;
+        let max = state.db.limit(libsqlite3_sys::SQLITE_LIMIT_SQL_LENGTH, -1);
         if self.statement_sql_bytes > max {
             return Err(crate::Error::StatementSqlLimit {
                 requested: self.statement_sql_bytes,
@@ -219,15 +246,16 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Opening<'local, 'd, I> {
             }
             .into());
         }
-        self.resources
+        state
+            .db
             .limit(libsqlite3_sys::SQLITE_LIMIT_LENGTH, self.value_bytes);
-        self.resources
-            .limit(libsqlite3_sys::SQLITE_LIMIT_ATTACHED, 0);
-        self.resources
+        state.db.limit(libsqlite3_sys::SQLITE_LIMIT_ATTACHED, 0);
+        state
+            .db
             .limit(libsqlite3_sys::SQLITE_LIMIT_WORKER_THREADS, 0);
-        self.resources.limit(
+        state.db.limit(
             libsqlite3_sys::SQLITE_LIMIT_VDBE_OP,
-            self.resources.config().program_ops(),
+            state.config().program_ops(),
         );
         Ok(())
     }

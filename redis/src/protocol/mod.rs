@@ -1,4 +1,3 @@
-use o3::buffer::write::consume::scope;
 use o3::buffer::{self, hold, resident};
 
 use std::{mem, num};
@@ -165,38 +164,13 @@ impl<'a, 'd> Codec<'a, 'd> {
 }
 
 impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = std::convert::Infallible
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = scope::Error;
     type Staging = Buffered;
+    type State<'d> = parser::Parser<'storage, 'g>;
+    type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
         cartel_core::memory::try_staging(self.frame.get())
     }
-}
-
-/// Progress, a failure, or the retained frame from one raw RESP read.
-pub enum Decoded<'storage, 'd, 'g> {
-    More,
-    Blocked,
-    Capacity,
-    /// A retained frame and its parser charge until reply admission or discard.
-    Frame(
-        frame::Stored<'storage, 'd>,
-        parser::storage::Lane<'storage, 'g>,
-    ),
-    /// The frame violated the protocol or exceeded a configured limit.
-    Rejected(Failure),
-    /// The frame could not be retained inside the resident budget.
-    Retain(hold::Error),
-}
-
-impl<'storage, 'g> codec::Stateful for Codec<'storage, 'g> {
-    type State<'d> = parser::Parser<'storage, 'g>;
-    type Storage<S> = S;
 
     fn state<'d>(&self, _: resident::Budget<'d>) -> parser::Parser<'storage, 'g> {
         parser::Parser::new(self.store)
@@ -217,6 +191,22 @@ impl<'storage, 'g> codec::Stateful for Codec<'storage, 'g> {
     fn restart<'a, 'd, S>(&self, storage: &'a mut S, _: &Self::State<'d>) -> storage::Edit<'a, S> {
         Self::edit(storage)
     }
+}
+
+/// Progress, a failure, or the retained frame from one raw RESP read.
+pub enum Decoded<'storage, 'd, 'g> {
+    More,
+    Blocked,
+    Capacity,
+    /// A retained frame and its parser charge until reply admission or discard.
+    Frame(
+        frame::Stored<'storage, 'd>,
+        parser::storage::Lane<'storage, 'g>,
+    ),
+    /// The frame violated the protocol or exceeded a configured limit.
+    Rejected(Failure),
+    /// The frame could not be retained inside the resident budget.
+    Retain(hold::Error),
 }
 
 impl<'s, 'g> Codec<'s, 'g> {

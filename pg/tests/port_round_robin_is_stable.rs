@@ -1,4 +1,3 @@
-use cartel_pg::api::traits::{Client as _, Query as _, Status as _};
 use cartel_pg::{api, port, port::config};
 use common::{
     port::*,
@@ -31,9 +30,9 @@ fn round_robin_and_shared_admission_progress() {
                 socket
             });
 
-            let mut entries = sockets.each_ref().map(|socket| {
-                dope::core::dope_sys::io::poll::Entry::readable(socket.as_fd())
-            });
+            let mut entries = sockets
+                .each_ref()
+                .map(|socket| dope::core::dope_sys::io::poll::Entry::readable(socket.as_fd()));
             let mut choices = [0; 4];
             for step in 0..6 {
                 let events = dope::core::Backend::wait::<_, dope::core::Errno>(&mut entries, 1_000)
@@ -58,18 +57,24 @@ fn round_robin_and_shared_admission_progress() {
                             assert_ne!(choices[0], choices[1]);
                             assert_ne!(choices[0], choices[2]);
                             assert_ne!(choices[1], choices[2]);
-                            sockets[choices[2]].write_all(&SELECT_ONE_IDLE).expect("release Z reserve");
+                            sockets[choices[2]]
+                                .write_all(&SELECT_ONE_IDLE)
+                                .expect("release Z reserve");
                         }
                     }
                     4 => {
                         assert_eq!((command, index), (4, choices[2]));
                         // Y has already attempted admission. X returns the shared entry.
-                        sockets[choices[0]].write_all(&SELECT_ONE_IDLE).expect("release shared entry");
+                        sockets[choices[0]]
+                            .write_all(&SELECT_ONE_IDLE)
+                            .expect("release shared entry");
                     }
                     _ => {
                         assert_eq!(command, 5);
                         for lane in [choices[0], choices[1], index, choices[2]] {
-                            sockets[lane].write_all(&SELECT_ONE_IDLE).expect("remaining replies");
+                            sockets[lane]
+                                .write_all(&SELECT_ONE_IDLE)
+                                .expect("remaining replies");
                         }
                     }
                 }
@@ -101,49 +106,57 @@ fn round_robin_and_shared_admission_progress() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::run(plan, server.addr(), (1, 1_024), Throughput, |mut runtime| {
-                    let client: api::Client<api::Context<'_, '_, '_, _, _>> =
-                        runtime.root_client();
+                topology::run(
+                    plan,
+                    server.addr(),
+                    (1, 1_024),
+                    Throughput,
+                    |mut runtime| {
+                        let client: api::Client<api::Context<'_, '_, '_, _, _>> =
+                            runtime.root_client();
 
-                    assert!(
-                        matches!(
-                            runtime.block_on(client.status().wait_ready()),
-                            Ok(Ok(()))
-                        ),
-                        "all PostgreSQL connections ready"
-                    );
+                        assert!(
+                            matches!(runtime.block_on(client.status().wait_ready()), Ok(Ok(()))),
+                            "all PostgreSQL connections ready"
+                        );
 
-                    let mut pool = runtime.block_on(batch::Pool::<4>::acquire())
-                        .expect("batch driver").expect("batch slots");
-                    let queries = batch::Join::from_map(&mut pool, [0, 1, 2, 3], |index| {
-                        dope_fiber::fiber!('_ => async move {
-                            let sql = ["SELECT 0", "SELECT 1", "SELECT 2", "SELECT 3"][index];
-                            assert!(client.command(sql).await.is_ok());
-                            if index == 2 {
-                                let (waiting, marker) = abi::Join::new(
-                                    client.command("SELECT 4"),
-                                    client.command("SELECT 5"),
-                                ).await;
-                                assert!(waiting.is_ok() && marker.is_ok());
-                            }
-                        })
-                    });
-                    let mut queries = pin!(abi::Task::new(queries));
-                    runtime.block_on(abi::poll_fn(|mut context| {
-                        let result = context.as_mut().try_poll(queries.as_mut());
-                        let work = context.as_ref().work();
-                        while work.remaining() > 1 {
-                            let _ = work.permit();
-                        }
-                        match result {
-                            PollResult::Polled(Poll::Ready(output)) => Poll::Ready(output),
-                            PollResult::Polled(Poll::Pending) | PollResult::Exhausted => {
-                                context.as_ref().waker().wake();
-                                Poll::Pending
-                            }
-                        }
-                    })).expect("saturated driver").expect("independent query wakes");
-                });
+                        let mut pool = runtime
+                            .block_on(batch::Pool::<4>::acquire())
+                            .expect("batch driver")
+                            .expect("batch slots");
+                        let queries = batch::Join::from_map(&mut pool, [0, 1, 2, 3], |index| {
+                            dope_fiber::fiber!('_ => async move {
+                                let sql = ["SELECT 0", "SELECT 1", "SELECT 2", "SELECT 3"][index];
+                                assert!(client.command(sql).await.is_ok());
+                                if index == 2 {
+                                    let (waiting, marker) = abi::Join::new(
+                                        client.command("SELECT 4"),
+                                        client.command("SELECT 5"),
+                                    ).await;
+                                    assert!(waiting.is_ok() && marker.is_ok());
+                                }
+                            })
+                        });
+                        let mut queries = pin!(abi::Task::new(queries));
+                        runtime
+                            .block_on(abi::poll_fn(|mut context| {
+                                let result = context.as_mut().try_poll(queries.as_mut());
+                                let work = context.as_ref().work();
+                                while work.remaining() > 1 {
+                                    let _ = work.permit();
+                                }
+                                match result {
+                                    PollResult::Polled(Poll::Ready(output)) => Poll::Ready(output),
+                                    PollResult::Polled(Poll::Pending) | PollResult::Exhausted => {
+                                        context.as_ref().waker().wake();
+                                        Poll::Pending
+                                    }
+                                }
+                            }))
+                            .expect("saturated driver")
+                            .expect("independent query wakes");
+                    },
+                );
             }
             server.finish().expect("server");
         },

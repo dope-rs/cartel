@@ -1,5 +1,8 @@
 use super::{Order, Policy};
-use crate::{port::pool::slot, protocol::runtime::Shared};
+use crate::{
+    port::pool::{access, slot},
+    protocol::runtime::Shared,
+};
 use cartel_core::reply::order::Depth;
 use o3::depot::{capacity, queue::links, raw::Proof};
 
@@ -9,12 +12,11 @@ pub(crate) struct Entry<'a, 'd, const ID: u8, P: Policy> {
     pub(super) index: links::Index,
 }
 
-pub(crate) struct Listed<'a, 'd, const ID: u8, P: Policy> {
-    pub(super) core: &'a Shared<'d, ID, P>,
+pub struct Listed<'a, 'd, const ID: u8, P: Policy> {
+    pub(super) ready: slot::Ready<'a, 'd, ID, access::Sequence>,
     pub(super) index: links::Index,
     pub(super) rank: <P::Order as Order>::Rank,
 }
-
 impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
     pub(crate) fn from_source(
         source: Proof<(&'a Shared<'d, ID, P>, links::Index), capacity::Physical>,
@@ -35,7 +37,10 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
     pub(in crate::port::runtime::ready) fn listed(self) -> Option<Listed<'a, 'd, ID, P>> {
         let rank = unsafe { self.core.index.order.rank(self.index) }?;
         Some(Listed {
-            core: self.core,
+            ready: slot::Ready {
+                slot: self.slot(),
+                proof: std::marker::PhantomData,
+            },
             index: self.index,
             rank,
         })
@@ -50,38 +55,29 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         if P::Order::RANKED
             && let Some(listed) = self.listed()
         {
-            listed.reprioritize(depth);
+            listed.reprioritize(self.core, depth);
         }
     }
 }
 
 impl<'a, 'd, const ID: u8, P: Policy> Listed<'a, 'd, ID, P> {
-    fn entry(&self) -> Entry<'a, 'd, ID, P> {
+    pub(crate) fn slot(&self) -> &'a slot::Slot<'d, ID> {
+        self.ready.slot
+    }
+
+    pub(super) fn remove(self, core: &'a Shared<'d, ID, P>) -> Entry<'a, 'd, ID, P> {
+        // SAFETY: this consuming witness carries the exact current member and its rank.
+        unsafe { core.index.order.remove(self.index, self.rank) };
         Entry {
-            core: self.core,
+            core,
             index: self.index,
         }
     }
 
-    pub(crate) fn slot(&self) -> &'a slot::Slot<'d, ID> {
-        self.entry().slot()
-    }
-
-    pub(super) fn remove(self) -> Entry<'a, 'd, ID, P> {
-        // SAFETY: this consuming witness carries the exact current member and its rank.
-        unsafe { self.core.index.order.remove(self.index, self.rank) };
-        self.entry()
-    }
-
-    pub(crate) fn reprioritize(self, depth: Depth) {
+    pub(crate) fn reprioritize(self, core: &Shared<'d, ID, P>, depth: Depth) {
         let load = depth.get() + self.slot().barriers();
         // SAFETY: this witness retains the current member and its rank.
-        unsafe {
-            self.core
-                .index
-                .order
-                .reprioritize(self.index, self.rank, load)
-        };
+        unsafe { core.index.order.reprioritize(self.index, self.rank, load) };
     }
 }
 

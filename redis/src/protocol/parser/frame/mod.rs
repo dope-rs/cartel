@@ -1,120 +1,154 @@
-use crate::protocol;
-use crate::protocol::parser::{self, storage};
-use crate::value::source;
-use cartel_core::reply::usage;
+use crate::{
+    client::{
+        self,
+        logic::{Pending, init, reply},
+    },
+    port,
+    protocol::{
+        self,
+        parser::{self, storage},
+    },
+};
+use cartel_core::{frame::Buffer, reply::usage};
 use dope::{
-    core::io::transfer,
-    manifold::client::session::{codec, response},
+    core::{driver::route, io::transfer},
+    manifold::client::{
+        conn,
+        session::{codec, response, turns},
+    },
 };
 use o3::buffer::write::consume::scope as consume;
-use o3::buffer::{self, bytes::scope, hold, hold::scope::Deferred, resident};
+use o3::buffer::{self, bytes::scope, hold, resident};
 use o3::mem::Rejected;
-use std::{marker, num};
+use std::{iter, marker, num};
 
 mod raw;
 mod scopes;
-pub(crate) use scopes::{Nodes, Owner, Selected, Selection};
+pub use scopes::{ExactRow, Pending as SelectedPending, PendingRow, Row, Wire};
+pub(crate) use scopes::{Owner, Selected, Selection};
 
-pub(crate) type End<'id> = consume::End<'id, { transfer::MAX_BYTES as u32 }>;
-
-pub(crate) enum Refusal<'id> {
-    Source(consume::Error),
-    Invalid(End<'id>, protocol::Failure),
-    Retain(End<'id>, hold::Error),
+impl<'s, 'g> storage::Finished<'s, 'g> {
+    fn retain<'d, S>(
+        self,
+        selected: &buffer::Input<&mut S, buffer::Prefix<{ transfer::MAX_BYTES as u32 }>>,
+        budget: &resident::Budget<'d>,
+        keep: hold::Policy,
+    ) -> Result<(Stored<'s, 'd>, storage::Lane<'s, 'g>), hold::Error>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let Self { nodes, lane } = self;
+        match selected.defer(budget).bind(keep).try_into() {
+            Ok(frame) => Ok((
+                Stored {
+                    frame,
+                    nodes,
+                    storage: marker::PhantomData,
+                },
+                lane,
+            )),
+            Err(cause) => {
+                drop(nodes);
+                drop(lane);
+                Err(cause)
+            }
+        }
+    }
 }
 
-fn complete<
-    'id,
-    'input,
-    'd: 'input,
-    's,
-    'g,
-    S: buffer::Cursor + hold::raw::Retain<'d> + 'input,
-    A,
-    T,
->(
-    state: &mut parser::Parser<'s, 'g>,
-    parsed: Result<storage::Finished<'s, 'g>, protocol::Failure>,
-    prefix: Result<(Deferred<'input, 'd, S>, End<'id>), consume::Error>,
-    keep: hold::Policy,
-    target: A,
-    frame: impl FnOnce(A, End<'id>, Stored<'s, 'd>, storage::Lane<'s, 'g>) -> T,
-    refuse: impl FnOnce(A, Refusal<'id>) -> T,
-) -> T {
-    let (prefix, end) = match prefix {
-        Ok(prefix) => prefix,
-        Err(error) => {
-            drop(parsed);
-            state.reset();
-            return refuse(target, Refusal::Source(error));
-        }
-    };
-    let storage::Finished { nodes, lane } = match parsed {
-        Ok(finished) => finished,
-        Err(error) => {
-            state.reset();
-            return refuse(target, Refusal::Invalid(end, error));
-        }
-    };
-    match prefix.bind(keep).try_into() {
-        Ok(bytes) => frame(
-            target,
-            end,
-            Stored {
-                frame: bytes,
-                nodes,
-                storage: marker::PhantomData,
-            },
-            lane,
-        ),
-        Err(error) => {
-            drop(nodes);
+impl<'s, 'd, const ID: u8> crate::Port<'s, 'd, ID> {
+    pub(crate) fn receive<const EXPECTED: i64, const COUNT: usize, S>(
+        &self,
+        conn: conn::Id<'d, route::KeyTag<ID>>,
+        source: &mut S,
+        state: &mut parser::Parser<'s, 'd>,
+        budget: &resident::Budget<'d>,
+        limit: codec::staging::Limit,
+        ctx: &mut turns::Context<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+    ) -> codec::Step<response::Delivery<Pending<'s, 'd>>>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let (count, parsed) = match state.scan(source.as_ref(), self.codec.frame, self.codec.values)
+        {
+            parser::Scan::Pending => return codec::Step::wait(source, limit, None),
+            parser::Scan::Blocked => {
+                if let Some(target) = self.routes.target(conn) {
+                    match state.builder.wait(conn, target) {
+                        Ok(()) => return codec::Step::blocked(),
+                        Err(cause) => {
+                            self.activity.record_stop(port::Stop::ParserWait(cause));
+                        }
+                    }
+                }
+                return codec::Step::capacity_exhausted();
+            }
+            parser::Scan::RetainCapacity => return codec::Step::capacity_exhausted(),
+            parser::Scan::End(count, parsed) => (count, parsed),
+        };
+        let selected = match buffer::Input::from(source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(selected) => selected,
+            Err(cause) => {
+                drop(parsed);
+                state.reset();
+                if reply::accepts_frame(&ctx.close_status()) {
+                    self.fail_reply(client::Failure::Input(cause), ctx);
+                }
+                return codec::Step::rejected(response::Delivery::Committed);
+            }
+        };
+        let finished = match parsed {
+            Ok(finished) => finished,
+            Err(cause) => {
+                state.reset();
+                reply::reject(self, cause, ctx);
+                return codec::Step::item(selected, response::Delivery::Committed);
+            }
+        };
+        let (frame, lane) = match finished.retain(&selected, budget, cartel_core::memory::RETENTION)
+        {
+            Ok(retained) => retained,
+            Err(cause) => {
+                if reply::accepts_frame(&ctx.close_status()) {
+                    let cause = match ctx.state.phase() {
+                        protocol::Phase::Offline => client::Failure::UnexpectedResponse,
+                        _ => client::Failure::ResponseRetention(cause),
+                    };
+                    self.fail_reply(cause, ctx);
+                }
+                return codec::Step::item(selected, response::Delivery::Committed);
+            }
+        };
+        if !reply::accepts_frame(&ctx.close_status()) {
+            drop(frame);
             drop(lane);
-            refuse(target, Refusal::Retain(end, error))
+        } else {
+            match ctx.state.phase() {
+                protocol::Phase::Init(step) => {
+                    init::response::<ID, EXPECTED, COUNT>(self, step, frame, ctx);
+                    drop(lane);
+                }
+                protocol::Phase::Offline
+                | protocol::Phase::Advance(_)
+                | protocol::Phase::Unsolicited => {
+                    self.fail_reply(client::Failure::UnexpectedResponse, ctx);
+                    drop(frame);
+                    drop(lane);
+                }
+                protocol::Phase::Ready => {
+                    if let Some(pending) = self.publish_reply(frame, lane, ctx) {
+                        return codec::Step::item(selected, response::Delivery::Prepared(pending));
+                    }
+                }
+            }
         }
+        codec::Step::item(selected, response::Delivery::Committed)
     }
 }
 
 impl<'s, 'g> protocol::Codec<'s, 'g> {
-    pub(crate) fn receive<'d, S, T, A>(
-        &self,
-        source: &mut S,
-        state: &mut parser::Parser<'s, 'g>,
-        budget: &resident::Budget<'d>,
-        limit: codec::staging::Limit,
-        target: A,
-        frame: impl for<'id> FnOnce(
-            A,
-            End<'id>,
-            Stored<'s, 'd>,
-            storage::Lane<'s, 'g>,
-        ) -> Result<codec::Parse<'id, T>, T>,
-        refuse: impl for<'id> FnOnce(A, Refusal<'id>) -> Result<codec::Parse<'id, T>, T>,
-    ) -> codec::Step<T>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-        T: response::Outcome,
-    {
-        codec::Input::commit(source, budget, limit, |input| {
-            match state.scan(input.as_slice(), self.frame, self.values) {
-                parser::Scan::Pending => Ok(input
-                    .need_more(None)
-                    .map_or(codec::Parse::CapacityExhausted, codec::Parse::More)),
-                parser::Scan::Blocked => Ok(codec::Parse::Blocked),
-                parser::Scan::RetainCapacity => Ok(codec::Parse::CapacityExhausted),
-                parser::Scan::End(count, parsed) => complete(
-                    state,
-                    parsed,
-                    input.try_prefix(0, count),
-                    cartel_core::memory::RETENTION,
-                    target,
-                    frame,
-                    refuse,
-                ),
-            }
-        })
-    }
-
     pub fn decoder<S>(&self, source: S) -> Decoder<'s, 'g, S> {
         Decoder {
             source,
@@ -161,26 +195,38 @@ impl<'s, 'g, S> Decoder<'s, 'g, S> {
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
         use protocol::Decoded;
-        hold::scope::Input::consume(&mut self.source, budget, |input| {
-            match self.state.scan(input.as_slice(), self.frame, self.values) {
-                parser::Scan::Pending => (None, Ok(Decoded::More)),
-                parser::Scan::Blocked => (None, Ok(Decoded::Blocked)),
-                parser::Scan::RetainCapacity => (None, Ok(Decoded::Capacity)),
-                parser::Scan::End(count, parsed) => complete(
-                    &mut self.state,
-                    parsed,
-                    input.try_prefix(0, count),
-                    keep,
-                    (),
-                    |(), end, frame, lane| (Some(end), Ok(Decoded::Frame(frame, lane))),
-                    |(), error| match error {
-                        Refusal::Source(error) => (None, Err(error)),
-                        Refusal::Invalid(end, error) => (Some(end), Ok(Decoded::Rejected(error))),
-                        Refusal::Retain(end, error) => (Some(end), Ok(Decoded::Retain(error))),
-                    },
-                ),
+
+        let (count, parsed) = match self
+            .state
+            .scan(self.source.as_ref(), self.frame, self.values)
+        {
+            parser::Scan::Pending => return Ok(Decoded::More),
+            parser::Scan::Blocked => return Ok(Decoded::Blocked),
+            parser::Scan::RetainCapacity => return Ok(Decoded::Capacity),
+            parser::Scan::End(count, parsed) => (count, parsed),
+        };
+        let selected = match buffer::Input::from(&mut self.source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(selected) => selected,
+            Err(cause) => {
+                drop(parsed);
+                self.state.reset();
+                return Err(cause);
             }
-        })
+        };
+        let decoded = match parsed {
+            Ok(finished) => match finished.retain(&selected, budget, keep) {
+                Ok((frame, lane)) => Decoded::Frame(frame, lane),
+                Err(cause) => Decoded::Retain(cause),
+            },
+            Err(cause) => {
+                self.state.reset();
+                Decoded::Rejected(cause)
+            }
+        };
+        selected.commit();
+        Ok(decoded)
     }
 }
 
@@ -195,13 +241,15 @@ impl<'a, 'd, N> Stored<'a, 'd, N> {
         self.frame.as_slice()
     }
 
-    pub(crate) fn with<T>(
-        self,
-        run: impl for<'id> FnOnce(Owner<'id, 'd>, Nodes<'id, 'a, N>) -> T,
-    ) -> T {
-        scope::Owner::with(self.frame, |owner| {
-            run(Owner { owner }, Nodes::new(self.nodes))
-        })
+    fn into_bulks(self) -> Stored<'a, 'd, storage::Region<'a, storage::Bulk<1>>>
+    where
+        N: storage::Flat<'a>,
+    {
+        Stored {
+            frame: self.frame,
+            nodes: self.nodes.into_bulks(),
+            storage: self.storage,
+        }
     }
 }
 
@@ -265,14 +313,6 @@ impl<'s, 'd, const N: usize> Stored<'s, 'd, storage::Exact<'s, N>> {
                 .map(|span| owner.borrow().get(Selection::new(span)).0)
         })
     }
-
-    pub(crate) fn into_bulks(self) -> Stored<'s, 'd, storage::Region<'s, storage::Bulk<1>>> {
-        Stored {
-            frame: self.frame,
-            nodes: self.nodes.into_bulks(),
-            storage: self.storage,
-        }
-    }
 }
 
 pub(crate) struct Iter<'a, 's, 'd, K> {
@@ -297,7 +337,15 @@ impl<'a, const W: usize> Iterator for Iter<'a, '_, '_, storage::Bulk<W>> {
                 .map(|span| owner.borrow().get(Selection::new(span)).0)
         }))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining() as usize / W;
+        (len, Some(len))
+    }
 }
+
+impl<const W: usize> ExactSizeIterator for Iter<'_, '_, '_, storage::Bulk<W>> {}
+impl<const W: usize> iter::FusedIterator for Iter<'_, '_, '_, storage::Bulk<W>> {}
 
 impl<'a> Iterator for Iter<'a, '_, '_, storage::Maybe> {
     type Item = Option<&'a [u8]>;
@@ -370,10 +418,8 @@ pub struct Reader<'a, 'b> {
     cursor: storage::Cursor,
 }
 
-impl source::Sealed for Reader<'_, '_> {}
-
-impl<'a> source::Reader<'a> for Reader<'a, '_> {
-    fn next_event(&mut self) -> Option<crate::value::Event<'a>> {
+impl<'a> Reader<'a, '_> {
+    pub fn next_event(&mut self) -> Option<crate::value::Event<'a>> {
         let read = self.nodes.event(self.cursor)?;
         self.cursor = read.cursor;
         Some(scope::Owner::with(self.frame, |owner| {
@@ -396,11 +442,11 @@ impl<'a> source::Reader<'a> for Reader<'a, '_> {
         }))
     }
 
-    fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.cursor.remaining() as usize
     }
 
-    fn finish(self) -> Result<(), protocol::Error> {
+    pub fn finish(self) -> Result<(), protocol::Error> {
         match num::NonZero::<u32>::new(self.cursor.remaining()) {
             None => Ok(()),
             Some(left) => Err(protocol::Error::Values { remaining: left }),

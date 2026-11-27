@@ -59,6 +59,10 @@ pub(crate) struct Exact<'a, const N: usize> {
     batch: Batch<N, Bulk<1>>,
 }
 
+pub(in crate::protocol::parser) trait Flat<'a> {
+    fn into_bulks(self) -> Region<'a, Bulk<1>>;
+}
+
 /// An array length that does not satisfy the requested width.
 #[derive(Debug)]
 pub struct Length {
@@ -69,25 +73,6 @@ pub struct Length {
 pub(crate) enum Mismatch<S = parser::Span> {
     Server(S),
     Value(parser::Value<S>),
-}
-
-pub(crate) enum CoordError<E, S = parser::Span> {
-    Array(Mismatch<S>),
-    Member(Mismatch<S>),
-    Length { actual: usize },
-    Number(E),
-}
-
-pub(crate) enum Group<S = parser::Span> {
-    Length { width: usize, actual: usize },
-    Mismatch(Mismatch<S>),
-}
-
-pub(crate) enum Score<E, S = parser::Span> {
-    Length { width: usize, actual: usize },
-    Server(S),
-    Member(parser::Value<S>),
-    Number(E),
 }
 
 impl<'d> Storage<'d> {
@@ -101,79 +86,6 @@ impl<'d> Storage<'d> {
     }
 
     pub(crate) const NODE_SIZE: usize = mem::size_of::<cell::Cell<parser::Node>>();
-}
-
-impl<'a> Region<'a, Raw> {
-    pub(in crate::protocol::parser) fn bulks<const W: usize>(
-        self,
-    ) -> Result<Region<'a, Bulk<W>>, Group> {
-        let () = Batch::<W>::VALID;
-        let actual = self.len as usize;
-        if !actual.is_multiple_of(W) {
-            return Err(Group::Length { width: W, actual });
-        }
-        let mut cursor = self.start;
-        while let Some(batch) = cursor.batch::<1>() {
-            let read = self
-                .tape
-                .take(batch)
-                .map_err(|span| Group::Mismatch(Mismatch::Server(span)))?;
-            if !matches!(read.value, parser::Value::Bulk(_)) {
-                return Err(Group::Mismatch(Mismatch::Value(read.value)));
-            }
-            cursor = read.cursor;
-        }
-        Ok(Region {
-            tape: self.tape,
-            start: self.start.cast(),
-            len: (actual / W) as u32,
-        })
-    }
-
-    pub(in crate::protocol::parser) fn optional(self) -> Result<Region<'a, Maybe>, Mismatch> {
-        let mut cursor = self.start;
-        while let Some(batch) = cursor.batch::<1>() {
-            let read = self.tape.take(batch).map_err(Mismatch::Server)?;
-            if !matches!(read.value, parser::Value::Nil | parser::Value::Bulk(_)) {
-                return Err(Mismatch::Value(read.value));
-            }
-            cursor = read.cursor;
-        }
-        Ok(Region {
-            tape: self.tape,
-            start: self.start.cast(),
-            len: self.len,
-        })
-    }
-
-    pub(in crate::protocol::parser) fn scored<E>(
-        self,
-        mut number: impl FnMut(parser::Value) -> Result<f64, E>,
-    ) -> Result<Region<'a, Scored>, Score<E>> {
-        let actual = self.len as usize;
-        if !actual.is_multiple_of(2) {
-            return Err(Score::Length { width: 2, actual });
-        }
-        let mut cursor = self.start;
-        while let Some(batch) = cursor.batch::<2>() {
-            let member = self.tape.pool.read(batch.next);
-            let value = member.try_value().map_err(Score::Server)?;
-            if !matches!(value, parser::Value::Bulk(_)) {
-                return Err(Score::Member(value));
-            }
-            let key = member.next();
-            let score = self.tape.pool.read(key);
-            let value = score.try_value().map_err(Score::Server)?;
-            let value = number(value).map_err(Score::Number)?;
-            self.tape.pool.write(key, score.with_float(value));
-            cursor = batch.finish(score.next());
-        }
-        Ok(Region {
-            tape: self.tape,
-            start: self.start.cast(),
-            len: (actual / 2) as u32,
-        })
-    }
 }
 
 impl<K> Region<'_, K> {
@@ -228,12 +140,24 @@ impl<const W: usize> Region<'_, Bulk<W>> {
     }
 }
 
+impl<'a, const W: usize> Flat<'a> for Region<'a, Bulk<W>> {
+    fn into_bulks(self) -> Region<'a, Bulk<1>> {
+        Region {
+            tape: self.tape,
+            len: self.start.remaining(),
+            start: self.start.cast(),
+        }
+    }
+}
+
 impl<'a, const N: usize> Exact<'a, N> {
     pub(in crate::protocol::parser) fn bulks(&self) -> [parser::Span; N] {
         self.tape.bulks(self.batch).value
     }
+}
 
-    pub(in crate::protocol::parser) fn into_bulks(self) -> Region<'a, Bulk<1>> {
+impl<'a, const N: usize> Flat<'a> for Exact<'a, N> {
+    fn into_bulks(self) -> Region<'a, Bulk<1>> {
         Region {
             tape: self.tape,
             start: Cursor {
@@ -300,7 +224,7 @@ impl<'a, 's> CoordinateIter<'a, 's, '_, '_> {
 impl Iterator for CoordinateIter<'_, '_, '_, '_> {
     type Item = Option<GeoCoord>;
 
-    /// Reads only shapes and float payloads established by `Tape::coordinates`.
+    /// Reads only validated shapes and float payloads.
     fn next(&mut self) -> Option<Self::Item> {
         let batch = self.cursor.batch::<1>()?;
         let member = self.source.tape.pool.read(batch.next);

@@ -1,7 +1,7 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use common::wal::*;
-use dope_runtime::{process::lifecycle, topology};
+use dope_runtime::process::lifecycle;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
 use std::{env, num::NonZero, path::Path};
@@ -44,11 +44,11 @@ fn checkpoint_pages_fit_native_range(runtime: Runtime) -> Result<(), plan::Error
         } else {
             assert!(matches!(
                 result,
-                Err(plan::Failure::Install(topology::InstallError::Install(
+                Err(plan::Failure::Install(
                     cartel_sqlite::open::Error::Step(cartel_sqlite::Error::CheckpointPages {
                         value: actual,
                     })
-                ))) if actual == value
+                )) if actual == value
             ));
         }
     }
@@ -102,7 +102,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
             let before = fibers::TEST
                 .try_run(
                     driver,
-                    WalDatabase::COUNT_ITEMS.fetch_one::<i64>(&mut reader, ()),
+                    WalDatabase::COUNT_ITEMS.fetch_one::<i64, _>(&mut reader, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
@@ -129,7 +129,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
             let after = fibers::TEST
                 .try_run(
                     driver,
-                    WalDatabase::COUNT_ITEMS.fetch_one::<i64>(&mut reader, ()),
+                    WalDatabase::COUNT_ITEMS.fetch_one::<i64, _>(&mut reader, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;

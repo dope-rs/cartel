@@ -7,7 +7,7 @@ pub mod notice;
 pub mod retire;
 pub mod startup;
 
-use dope::runtime::executor::root;
+use dope::core::executor::root;
 use dope_fiber::{
     abi::{Fiber, Task},
     context::{Context, PollResult},
@@ -46,9 +46,11 @@ impl<'d, F: Fiber<'d>, C: FnOnce() + Unpin> root::Root<'d> for Quarantine<F, C> 
         let this = this.get_mut();
         if !this.admitted {
             let query = this.query.as_mut().ok_or(RetireError::Consumed)?;
-            this.admitted = match Context::with_target(wake, work, driver, |context| {
-                context.try_poll(query.as_mut())
-            }) {
+            let polled = {
+                let mut context = std::pin::pin!(Context::new(wake, work, driver));
+                context.as_mut().try_poll(query.as_mut())
+            };
+            this.admitted = match polled {
                 PollResult::Exhausted => false,
                 PollResult::Polled(Poll::Pending) => true,
                 PollResult::Polled(Poll::Ready(_)) => {

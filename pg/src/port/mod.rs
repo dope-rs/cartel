@@ -2,13 +2,12 @@ use std::num;
 
 use cartel_core::{deadline, queue, reply};
 use dope::{
+    core::client,
     core::driver::{route::KeyTag, schedule::app::Work},
     manifold::{
         client::{app, close, conn, side::registry},
         network::connection::egress,
-        service::bindings::endpoint,
     },
-    runtime::client,
 };
 use o3::{
     alloc,
@@ -84,25 +83,28 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(crate) diagnostics: Option<groups::Access<'d>>,
 }
 
-impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8>
-    endpoint::Provider<'port, 'd, KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }>
-    for Port<'d, I, ID>
+impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
+    for &'port Port<'d, I, ID>
 {
-    type Client<'app, B: ?Sized + 'app>
-        = api::Client<api::Context<'app, 'port, 'd, B, I, ID>>
+    type Client<'app>
+        = api::Client<api::Context<'app, 'port, 'd, Self, I, ID>>
     where
-        'port: 'app,
+        Self: 'app,
         'd: 'app;
 
-    fn provide<'app, B: ?Sized + 'app>(
-        &'port self,
-        bound: client::Bound<'app, 'd, B>,
-    ) -> Self::Client<'app, B>
+    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
-        'port: 'app,
+        Self: 'app,
         'd: 'app,
     {
-        api::Client::from_parts(api::Context { port: self, bound }, api::Pooled)
+        let (source, bound) = context.into_parts();
+        api::Client::from_parts(
+            api::Context {
+                port: *source.get_ref(),
+                bound,
+            },
+            api::Pooled,
+        )
     }
 }
 
@@ -175,13 +177,12 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
 mod raw {
     use o3::depot;
 
-    use super::{Port, Instance, KeyTag, conn, Work, region, egress, order, reply, replies, queue, requests};
+    use super::{
+        Instance, KeyTag, Port, Work, conn, egress, order, queue, region, replies, reply, requests,
+    };
 
     impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
-        pub(crate) fn lane(
-            &self,
-            lane: conn::Lane<'d, KeyTag<ID>>,
-        ) -> replies::Orders<'_, 'd> {
+        pub(crate) fn lane(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> replies::Orders<'_, 'd> {
             let index = reply::LaneIndex::from_conn(lane);
             // SAFETY: this Port admitted and privately retains both physical lane extents.
             reply::Arena::lane(unsafe { depot::raw::Proof::new((&self.responses, index)) })
@@ -192,7 +193,9 @@ mod raw {
             index: reply::LaneIndex,
         ) -> queue::Lane<'_, 'd, requests::Frame<'d>> {
             // SAFETY: private callers use a lane admitted by this Port's response or connection owner.
-            queue::Arena::from_source(unsafe { depot::raw::Proof::new((&self.request_queue, index)) })
+            queue::Arena::from_source(unsafe {
+                depot::raw::Proof::new((&self.request_queue, index))
+            })
         }
 
         pub(crate) fn retire_replies(
@@ -240,9 +243,10 @@ mod raw {
                         }
                         signal.notify();
                     }
-                    reply::raw::End::Complete | reply::raw::End::Failed(_)
-                        | reply::raw::End::Draining | reply::raw::End::DrainingFailed(_) =>
-                    {
+                    reply::raw::End::Complete
+                    | reply::raw::End::Failed(_)
+                    | reply::raw::End::Draining
+                    | reply::raw::End::DrainingFailed(_) => {
                         let (_, tag) = entry.take();
                         if let Some(tag) = tag {
                             replies::groups::Access::release_tag(tag, lane);

@@ -1,5 +1,4 @@
-use cartel_redis::api::{Client as _, Commands as _};
-use cartel_redis::value::source::{Bulks as _, Bytes as _, Scan as _};
+use cartel_redis::value::list::Scan;
 
 use cartel_redis::value::reply;
 use common::{
@@ -28,11 +27,11 @@ fn unsigned_domain() {
                 let redis = runtime.root_client();
                 assert!(matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))));
                 assert!(matches!(
-                    runtime.block_on(redis.scan(0, None, None)),
+                    runtime.block_on(redis.scan::<Scan<'_, '_, '_>, _>(&[b"SCAN"], 0, None, None)),
                     Ok(Ok(scan)) if scan.cursor() == u64::MAX && scan.keys().is_empty()
                 ));
                 assert!(matches!(
-                    runtime.block_on(redis.scan(0, None, None)),
+                    runtime.block_on(redis.scan::<Scan<'_, '_, '_>, _>(&[b"SCAN"], 0, None, None)),
                     Ok(Err(reply::Failure::Decode(reply::Decode::NegativeCursor(-1))))
                 ));
                 assert!(matches!(
@@ -48,7 +47,7 @@ fn unsigned_domain() {
                     Ok(Err(reply::Failure::Number(reply::Number::Integer {
                         value,
                         cause: reply::Invalid::Overflow { offset: 19 },
-                    }))) if value.as_slice() == b"18446744073709551616"
+                    }))) if value.as_ref() == b"18446744073709551616"
                 ));
                 assert!(matches!(
                     runtime.block_on(redis.eval::<Option<u64>, &[u8], &[u8]>(b"0", &[], &[])),
@@ -60,12 +59,15 @@ fn unsigned_domain() {
                 ));
                 for by in [i64::MIN, i64::MAX] {
                     assert!(matches!(
-                        runtime.block_on(redis.incr_by(b"key", by)),
+                        runtime.block_on({
+                            let mut number = core::fmt::NumBuffer::new();
+                            redis.command::<i64, _>(&[b"INCRBY", b"key", by.format_into(&mut number).as_bytes()])
+                        }),
                         Ok(Ok(value)) if value == by
                     ));
                 }
                 assert!(matches!(
-                    runtime.block_on(redis.scan(u64::MAX, None, None)),
+                    runtime.block_on(redis.scan::<Scan<'_, '_, '_>, _>(&[b"SCAN"], u64::MAX, None, None)),
                     Ok(Ok(scan)) if scan.cursor() == 0 && scan.keys().is_empty()
                 ));
             },

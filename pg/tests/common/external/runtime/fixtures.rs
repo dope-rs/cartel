@@ -7,9 +7,8 @@ use crate::common::{
     },
     port::{Queries, Reply},
 };
-use cartel_pg::api::traits::Query as _;
+use dope::core::executor::drive;
 use dope::core::random::Seed;
-use dope::runtime::executor::drive;
 use dope_fiber::BlockOn as _;
 use std::{ffi::OsString, iter, marker::PhantomData, num::NonZero};
 
@@ -18,10 +17,7 @@ pub fn run(
     limits: Limits,
     f: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
         &mut Harness<'app, 'life, 'port, 'w, 'd, Db>,
-    ) -> Result<
-        (),
-        drive::Error,
-    >,
+    ) -> Result<(), drive::Error>,
 ) {
     let input = env::Env::try_load(values).expect("PostgreSQL environment");
     let config = input.try_config().expect("PostgreSQL config");

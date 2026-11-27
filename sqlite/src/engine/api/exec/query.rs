@@ -4,43 +4,36 @@ use dope_fiber::abi;
 use row::modes::Kind as _;
 use std::{ops, result};
 
-pub struct Query<
-    'query,
-    'connection: 'query,
-    'd: 'connection,
-    I: catalogs::Catalog = catalogs::Empty,
-> {
-    start: exec::Start<'query, 'connection, 'd, I>,
+pub struct Query<'query, 'd: 'query, I: catalogs::Catalog = catalogs::Empty, const N: usize = 0> {
+    start: exec::Start<'query, 'd, I, N>,
     arena: &'query mut runtime::raw::Span,
 }
 
-impl<'query, 'connection: 'query, 'd: 'connection, I: catalogs::Catalog>
-    Query<'query, 'connection, 'd, I>
-{
+impl<'query, 'd: 'query, I: catalogs::Catalog, const N: usize> Query<'query, 'd, I, N> {
     pub(crate) const fn new(
-        start: exec::Start<'query, 'connection, 'd, I>,
+        start: exec::Start<'query, 'd, I, N>,
         arena: &'query mut runtime::raw::Span,
     ) -> Self {
         Self { start, arena }
     }
 }
 
-impl<'query, 'connection: 'query, 'd: 'connection, I, Q> catalogs::Statement<I, Q>
+impl<'query, 'd: 'query, I, Q> catalogs::Statement<I, Q>
 where
     I: catalogs::HasQuery<Q> + 'query,
     Q: catalogs::TypedQuery,
 {
-    pub fn execute(
+    pub fn execute<const N: usize>(
         self,
-        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        source: &'query mut impl api::QuerySource<'d, N, Catalog = I>,
         params: impl api::Bind,
     ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>> {
         exec::Execute::new(source.borrow_query().start, self, params, exec::Command)
     }
 
-    pub fn fetch_one<R: row::raw::Decode + 'query>(
+    pub fn fetch_one<R: row::raw::Decode + 'query, const N: usize>(
         self,
-        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        source: &'query mut impl api::QuerySource<'d, N, Catalog = I>,
         params: impl api::Bind,
     ) -> impl abi::Fiber<'d, Output = result::Result<R::Borrowed<'query>, crate::Error>> {
         let query = source.borrow_query();
@@ -49,9 +42,9 @@ where
         exec::Execute::new(query.start, self, params, rows)
     }
 
-    pub fn fetch_optional<R: row::raw::Decode + 'query>(
+    pub fn fetch_optional<R: row::raw::Decode + 'query, const N: usize>(
         self,
-        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        source: &'query mut impl api::QuerySource<'d, N, Catalog = I>,
         params: impl api::Bind,
     ) -> impl abi::Fiber<'d, Output = result::Result<Option<R::Borrowed<'query>>, crate::Error>>
     {
@@ -61,9 +54,9 @@ where
         exec::Execute::new(query.start, self, params, rows)
     }
 
-    pub fn fetch_all<R: row::raw::Decode + 'query>(
+    pub fn fetch_all<R: row::raw::Decode + 'query, const N: usize>(
         self,
-        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        source: &'query mut impl api::QuerySource<'d, N, Catalog = I>,
         params: impl api::Bind,
     ) -> impl abi::Fiber<'d, Output = result::Result<&'query [R::Borrowed<'query>], crate::Error>>
     {
@@ -72,9 +65,9 @@ where
         exec::Execute::new(query.start, self, params, rows)
     }
 
-    pub fn stream<R: row::raw::Decode>(
+    pub fn stream<R: row::raw::Decode, const N: usize>(
         self,
-        source: &'query mut impl api::QuerySource<'connection, 'd, Catalog = I>,
+        source: &'query mut impl api::QuerySource<'d, N, Catalog = I>,
         params: impl api::Bind,
         visit: impl for<'row> FnMut(R::Borrowed<'row>) -> ops::ControlFlow<()>,
     ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>> {

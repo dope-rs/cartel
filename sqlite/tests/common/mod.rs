@@ -2,8 +2,8 @@ use cartel_sqlite::{
     Budget, Busy, Cache, Limits, Lookaside, Memory, Parameters, Program, Progress, Results, Scan,
     Work,
 };
-use dope_core::{ io};
-use std::{ num::NonZero, time::Duration};
+use dope_core::io;
+use std::{num::NonZero, time::Duration};
 
 pub const LIMITS: Limits = Limits {
     parameters: Parameters {
@@ -56,10 +56,13 @@ pub mod plan;
 
 pub mod forget;
 
-pub fn assert_reclaimed(event: io::Reclaimed) {
-    assert!(
-        matches!(event, io::Reclaimed::Shutdown),
-        "unexpected SQLite reclaim: {event:?}"
-    );
-}
+pub struct AssertReclaimed;
 
+impl io::Report for AssertReclaimed {
+    fn report(&mut self, event: io::Reclaimed) {
+        assert!(
+            matches!(event, io::Reclaimed::Shutdown),
+            "unexpected SQLite reclaim: {event:?}"
+        );
+    }
+}

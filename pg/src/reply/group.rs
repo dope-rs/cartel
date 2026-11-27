@@ -4,7 +4,7 @@ use std::{mem::MaybeUninit, num::NonZero, ptr::NonNull, slice};
 
 use o3::{buffer::storage, depot::arena::pool};
 
-use crate::api::results::group::{self, Diagnostic, Position};
+use crate::api::results::group::{Diagnostic, Position};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Record {
@@ -49,7 +49,12 @@ impl Records {
     pub(crate) fn as_slice(&self) -> &[Record] {
         // SAFETY: only an admitted vacancy can extend this same backing's
         // published prefix, and it writes the complete record before extending.
-        unsafe { slice::from_raw_parts(self.slots.as_ptr().cast::<MaybeUninit<Record>>().cast(), self.len) }
+        unsafe {
+            slice::from_raw_parts(
+                self.slots.as_ptr().cast::<MaybeUninit<Record>>().cast(),
+                self.len,
+            )
+        }
     }
 
     pub(crate) fn vacancy(&mut self) -> Option<Vacant<'_>> {
@@ -68,7 +73,13 @@ impl Records {
         // SAFETY: commit alone records this prefix length, after writing this exact
         // backing's next record. No operation removes records before clear,
         // which clears the unknown position along with the published length.
-        unsafe { self.slots.as_mut().get_unchecked_mut(index).assume_init_mut() }.position = position;
+        unsafe {
+            self.slots
+                .as_mut()
+                .get_unchecked_mut(index)
+                .assume_init_mut()
+        }
+        .position = position;
         true
     }
 }
@@ -111,13 +122,8 @@ pub struct Iter<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-impl group::Diagnostics for Ledger<'_> {
-    type Iter<'a>
-        = Iter<'a>
-    where
-        Self: 'a;
-
-    fn iter(&self) -> Self::Iter<'_> {
+impl Ledger<'_> {
+    pub fn iter(&self) -> Iter<'_> {
         match &self.inner {
             None => Iter {
                 records: [].iter(),
@@ -133,10 +139,14 @@ impl group::Diagnostics for Ledger<'_> {
         }
     }
 
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.inner
             .as_ref()
             .map_or(0, |retained| retained.records.get().get_ref().len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

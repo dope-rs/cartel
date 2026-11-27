@@ -1,9 +1,8 @@
-use crate::common::external::Seed as _;
 use crate::common::external::runtime::fixtures;
+use crate::common::external::seed_types;
 use crate::{
     common::external::own, common::external::own::Convert as _, common::external::row::AllTypes,
 };
-use cartel_pg::api::traits::Query as _;
 use common::env;
 use dope_fiber::BlockOn as _;
 use std::env::var_os;
@@ -123,7 +122,7 @@ fn type_param_binding_each() {
                 .command("DELETE FROM cartel_pg_types")
                 .await
                 .map_err(own::Error::Query)?;
-            client.seed_types()
+            seed_types(client)
                 .await
                 .map_err(own::Error::Query)?;
             let uuid = Uuid::from_bytes([0x31; 16]);

@@ -1,5 +1,5 @@
 use crate::{api, catalogs, row};
-use api::{exec, stmt::access::Access};
+use api::{exec, stmt};
 use exec::rows;
 use row::modes::{self, Kind as _};
 use std::{convert, ops};
@@ -40,8 +40,9 @@ where
         <R::Retention as modes::Kind>::State<'query, ()>,
         Option<R::Borrowed<'query>>,
     )>;
-    type Output = <Single<<R::Retention as modes::Kind>::Init<'query>, REQUIRED>
-        as Cardinality<R::Borrowed<'query>>>::Output;
+    type Output = <Single<<R::Retention as modes::Kind>::Init<'query>, REQUIRED> as Cardinality<
+        R::Borrowed<'query>,
+    >>::Output;
     type Break = convert::Infallible;
 
     fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error> {
@@ -50,11 +51,12 @@ where
         Ok(((R::Retention::start(init, 1)?, None), remaining, bytes))
     }
 
-    fn row<P, A: Access>(
-        active: &mut exec::Active<'_, '_, '_, P, A>,
+    fn row(
+        statement: &mut stmt::Prepared<'_>,
         ((retention, first), remaining, bytes): &mut Self::State,
+        config: &crate::config::Config,
     ) -> Result<ops::ControlFlow<Self::Break>, crate::Error> {
-        let mut reader = rows::reader::<R, _, _>(active, remaining, *bytes)?;
+        let mut reader = rows::reader::<R>(statement, config, remaining, *bytes)?;
         let value = R::borrow(&mut reader)?;
         if first.is_none() {
             *first = Some(R::retain(value, retention)?);

@@ -90,12 +90,12 @@ impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
     }
 }
 
-impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog> api::QuerySource<'connection, 'd>
+impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog> api::QuerySource<'d, 1>
     for Transaction<'db, 'connection, 'd, I>
 {
     type Catalog = I;
 
-    fn borrow_query(&mut self) -> exec::Query<'_, 'connection, 'd, I> {
+    fn borrow_query(&mut self) -> exec::Query<'_, 'd, I, 1> {
         let (live, state) = self.scope.parts_mut();
         state.query_in(exec::Tx::new(&live.failed))
     }

@@ -1,6 +1,5 @@
-use cartel_pg::api::traits::{Client as _, Status as _};
 use cartel_pg::{
-    api::{Client, traits},
+    api::Client,
     port,
     protocol::{Reason, Wire},
     schema::array::Element as _,
@@ -60,7 +59,9 @@ fn collects_multiple_rows() {
         |server| {
             let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
                 .expect("database credentials");
-            let mut caps = Database::config().expect("bounded PostgreSQL config").capacities();
+            let mut caps = Database::config()
+                .expect("bounded PostgreSQL config")
+                .capacities();
             caps.responses.items = 2;
             caps.responses.bytes = 65536;
             let config = port::config::Config::new(caps).expect("two retained rows");
@@ -72,7 +73,7 @@ fn collects_multiple_rows() {
                     .expect("driver ready")
                     .ok()
                     .expect("PostgreSQL ready");
-                let held = traits::Query::command(client, "SELECT 1");
+                let held = client.command("SELECT 1");
                 let mut query =
                     std::pin::pin!(dope_fiber::abi::Task::new(MixedRow::all_rows(client)));
                 assert!(
@@ -131,6 +132,7 @@ fn collects_multiple_rows() {
                     (7, 8, true, "{}", 9)
                 );
                 assert!(rows.next().is_none());
+                drop(rows);
                 drop(retained);
                 for expected in [
                     Ok(Some((1, Some("value")))),
@@ -139,10 +141,7 @@ fn collects_multiple_rows() {
                     Err(()),
                 ] {
                     let row = app
-                        .block_on(traits::Query::run_first::<ArrayQuery<true>, _>(
-                            client,
-                            (),
-                        ))
+                        .block_on(client.run_first::<ArrayQuery<true>, true>(()))
                         .expect("driver scalar")
                         .map_err(|error| format!("{:?}", Reply::from(&error)))
                         .expect("scalar query")
@@ -156,10 +155,9 @@ fn collects_multiple_rows() {
                             );
                             let owned = row.into_owned().expect("owned scalar");
                             assert_eq!(
-                                owned.as_ref().map(|array| (
-                                    array.len(),
-                                    array.first().map(String::as_str),
-                                )),
+                                owned
+                                    .as_ref()
+                                    .map(|array| (array.len(), array.first().map(String::as_str),)),
                                 expected,
                             );
                         }
@@ -174,9 +172,10 @@ fn collects_multiple_rows() {
                         }
                     }
                 }
-                let (row, allocations) = Tracker::count(|| app
-                    .block_on(traits::Query::run_one::<TextQuery>(client, ())));
-                let row = row.expect("driver tiny row")
+                let (row, allocations) =
+                    Tracker::count(|| app.block_on(client.run_one::<TextQuery>(())));
+                let row = row
+                    .expect("driver tiny row")
                     .unwrap_or_else(|error| panic!("{:?}", Reply::from(&error)));
                 assert_eq!(allocations, 0);
                 assert!(matches!(
@@ -209,25 +208,15 @@ fn owned_batch_failure() {
             let config = Database::config().expect("bounded PostgreSQL config");
             let plan = port::Port::<Database>::plan(login, config);
             topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut app| {
-                let client: Client<
-                    cartel_pg::api::Context<
-                        '_,
-                        '_,
-                        '_,
-                        _,
-                        Database,
-                    >,
-                > = app.root_client();
+                let client: Client<cartel_pg::api::Context<'_, '_, '_, _, Database>> =
+                    app.root_client();
                 app.block_on(client.status().wait_ready())
                     .expect("driver ready")
                     .ok()
                     .expect("PostgreSQL ready");
                 let (rows, receive) = Tracker::measure(|| {
-                    app.block_on(traits::Query::run_all::<TextQuery>(
-                        client,
-                        (),
-                    ))
-                    .expect("driver query")
+                    app.block_on(client.run_all::<TextQuery>(()))
+                        .expect("driver query")
                 });
                 let rows = rows.ok().expect("query rows");
                 {

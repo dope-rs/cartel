@@ -7,7 +7,6 @@ use dope_core::driver::{
     settings::{self, demands, demands::slots::Slots},
     storage,
 };
-use dope_runtime::topology;
 use heap::layout;
 use std::marker;
 
@@ -47,7 +46,7 @@ impl<'sql> database::Target<'sql> {
         self,
         limits: crate::Limits,
         memory: crate::Memory,
-    ) -> Result<topology::Plan<Layout<'sql, I>, ()>, database::Error> {
+    ) -> Result<Layout<'sql, I>, database::Error> {
         catalogs::validate::<I>().map_err(database::Error::Catalog)?;
         let config = config::Config::from_parts(limits, memory)?;
         let (plan, sqlite) = memory.admit::<I>().map_err(database::Error::Runtime)?;
@@ -79,7 +78,7 @@ impl<'sql> database::Target<'sql> {
             lookaside: memory.lookaside,
             marker: marker::PhantomData,
         };
-        Ok(topology::Plan::new(layout, ()))
+        Ok(layout)
     }
 }
 

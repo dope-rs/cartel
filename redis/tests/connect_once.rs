@@ -1,9 +1,13 @@
 use cartel_redis::{
-    api::Commands as _,
     client::{connect, settings::init},
     protocol::parser::storage::Storage,
+    value::Bytes,
 };
 use dope::{
+    core::{
+        client::Pair,
+        executor::{self, Build as _, session::Completion},
+    },
     core::{
         driver::{
             life::{creation::Attempt, domain as generation},
@@ -14,7 +18,10 @@ use dope::{
     },
     manifold::{
         app::receive,
-        client::{attempt::{ConnectFault, StreamTarget}, close},
+        client::{
+            attempt::{ConnectFault, StreamTarget},
+            close,
+        },
         network::listener,
         timing::Balanced,
     },
@@ -22,10 +29,6 @@ use dope::{
         link::event::ConnectError,
         tcp::Tcp,
         wire::{Identity, domain},
-    },
-    runtime::{
-        client::Pair,
-        executor::{self, Build as _, session::Completion},
     },
 };
 use dope_fiber::{abi::Join, net::server};
@@ -40,47 +43,72 @@ fn native_refusal_retains_exact_first_attempt_before_starting_second_source() {
     let plan = connect::Plan::<0>::new(config, init::Plan::new()).expect("one connection");
     let second = connect::Plan::<1>::new(config, init::Plan::new()).expect("second source");
     let layout = claim::Needs::from_tree(&(&plan, &second))
-        .and_then(|needs| needs.resolve::<Balanced>()).expect("topology");
+        .and_then(|needs| needs.resolve::<Balanced>())
+        .expect("topology");
     let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut report = Completion::new();
     let mut attempt = Attempt::new();
     let source = ().try_build(&mut attempt, layout).expect("driver");
     let mut teardown = generation::Teardown::default();
     executor::enter(
-        source, &mut teardown, (),
+        source,
+        &mut teardown,
+        (),
         dope_test::scope::Run::new(|_, mut session| {
-            let connect::Plan { config, init, layout } = plan;
+            let connect::Plan {
+                config,
+                init,
+                layout,
+            } = plan;
             let parser = Storage::try_new(config.parser()).expect("first parser");
             let first = connect::Endpoint::try_new(config, &parser, &mut session.driver())
                 .expect("first endpoint");
-            let first = first.try_bind(&config, init, layout, &mut session.driver())
+            let first = first
+                .try_bind(&config, init, layout, &mut session.driver())
                 .expect("first connector");
-            let connect::Plan { config, init, layout } = second;
+            let connect::Plan {
+                config,
+                init,
+                layout,
+            } = second;
             let parser = Storage::try_new(config.parser()).expect("second parser");
             let second = connect::Endpoint::try_new(config, &parser, &mut session.driver())
                 .expect("second endpoint");
-            let second = second.try_bind(&config, init, layout, &mut session.driver())
+            let second = second
+                .try_bind(&config, init, layout, &mut session.driver())
                 .expect("second connector");
-            assert!(session.with_quiesce(
-                &mut report, Pair::new(first, second), GUARD, |mut runtime| {
-                    let target = StreamTarget::new(
-                        ([127, 0, 0, 1], 0).into(), socket::option::Set::EMPTY,
-                    );
-                    let (contact, _) = runtime.root_client();
-                    let result = fibers::TEST.try_run(&mut runtime, contact.connect(target))
-                        .expect("first attempt must settle");
-                    assert!(matches!(
-                        result,
-                        Err(connect::Error::Attempt {
-                            cause: ConnectFault::Transport(ConnectError::Connect(cause)),
-                            ..
-                        }) if cause.is_refused()
-                    ));
-                },
-            ).is_ok());
+            assert!(
+                session
+                    .with_quiesce(
+                        &mut report,
+                        Pair::new(first, second),
+                        GUARD,
+                        |mut runtime| {
+                            let target = StreamTarget::new(
+                                ([127, 0, 0, 1], 0).into(),
+                                socket::option::Set::EMPTY,
+                            );
+                            let (contact, _) = runtime.root_client();
+                            let result = fibers::TEST
+                                .try_run(&mut runtime, contact.connect(target))
+                                .expect("first attempt must settle");
+                            assert!(matches!(
+                                result,
+                                Err(connect::Error::Attempt {
+                                    cause: ConnectFault::Transport(ConnectError::Connect(cause)),
+                                    ..
+                                }) if cause.is_refused()
+                            ));
+                        },
+                    )
+                    .is_ok()
+            );
         }),
         |event| reports.push(event),
-    ).as_ref().map_err(|error| error.cause()).expect("executor completion");
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(reports.events().expect("native reclamation").is_empty());
 }
 
@@ -96,13 +124,17 @@ fn initialization_is_terminal_and_success_keeps_connection_until_drop() {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let addr = bound.local_addr();
         let config = common::session::config(Positive::from_secs::<1>()).expect("Redis config");
-        let init = init::Plan::new().user(b"user", b"secret").expect("ACL auth").select(3);
+        let init = init::Plan::new()
+            .user(b"user", b"secret")
+            .expect("ACL auth")
+            .select(3);
         let plan = connect::Plan::<0>::new(config, init).expect("one connection");
         let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<1>(), Identity);
         let listener_layout =
             listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<1>());
         let layout = claim::Needs::from_tree(&(&plan, &listener_layout))
-            .and_then(|needs| needs.resolve::<Balanced>()).expect("topology");
+            .and_then(|needs| needs.resolve::<Balanced>())
+            .expect("topology");
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
         let mut report = Completion::new();
         let mut attempt = Attempt::new();
@@ -149,8 +181,8 @@ fn initialization_is_terminal_and_success_keeps_connection_until_drop() {
                         Some(_) => {
                             let connected = result.ok().expect("AUTH and SELECT ready");
                             let redis = connected.redis();
-                            assert!(redis.ping().await.is_ok());
-                            let value = redis.get(b"key").await.ok().expect("GET reply").expect("present value");
+                            assert!(redis.command::<(), _>(&[b"PING"]).await.is_ok());
+                            let value = redis.command::<Option<Bytes<'_, '_>>, _>(&[b"GET", b"key"]).await.ok().expect("GET reply").expect("present value");
                             assert_eq!(value.as_ref(), b"foo");
                         }
                     }

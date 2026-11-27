@@ -12,8 +12,8 @@ pub use bind::Bound;
 pub(crate) use state::{Open, State};
 
 #[doc(hidden)]
-pub trait QuerySource<'connection, 'd: 'connection> {
+pub trait QuerySource<'d, const N: usize> {
     type Catalog: catalogs::Catalog;
 
-    fn borrow_query(&mut self) -> exec::Query<'_, 'connection, 'd, Self::Catalog>;
+    fn borrow_query(&mut self) -> exec::Query<'_, 'd, Self::Catalog, N>;
 }

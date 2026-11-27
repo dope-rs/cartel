@@ -1,6 +1,10 @@
 //! Admission-owned diagnostic storage for explicitly synchronized groups.
 
-use std::{mem::MaybeUninit, num::NonZero, slice};
+use crate::{
+    api::results::group::Position,
+    port::config::{Error, Groups},
+    reply::{self, group},
+};
 use cartel_core::reply::usage;
 use o3::{
     alloc::array,
@@ -11,11 +15,7 @@ use o3::{
         capacity,
     },
 };
-use crate::{
-    api::results::group::Position,
-    port::config::{Error, Groups},
-    reply::{self, group},
-};
+use std::{mem::MaybeUninit, num::NonZero, slice};
 
 pub(crate) struct Access<'d> {
     bytes: pool::Pool,
@@ -44,39 +44,56 @@ impl<'d> Access<'d> {
         layout: Layout,
         region: region::Identity<'d, 1>,
     ) -> Result<Self, crate::port::Build> {
-        let mut backing = layout.records.try_allocate(())
+        let mut backing = layout
+            .records
+            .try_allocate(())
             .map_err(crate::port::Build::GroupRecords)?;
         let records = backing.as_mut_ptr();
         let width = layout.limits.records.get();
         let records = recycle::Store::try_from_fn(layout.groups, |index| {
-            let chunk = unsafe {
-                slice::from_raw_parts_mut(records.add(index as usize * width), width)
-            };
+            let chunk =
+                unsafe { slice::from_raw_parts_mut(records.add(index as usize * width), width) };
             unsafe { group::Records::new(std::ptr::NonNull::from(chunk)) }
-        }).map_err(crate::port::Build::GroupRecordPool)?;
-        let owners = shared::Store::try_new(layout.groups)
-            .map_err(crate::port::Build::GroupOwners)?;
-        let bytes = pool::Pool::try_from(layout.bytes)
-            .map_err(crate::port::Build::GroupBytes)?;
+        })
+        .map_err(crate::port::Build::GroupRecordPool)?;
+        let owners =
+            shared::Store::try_new(layout.groups).map_err(crate::port::Build::GroupOwners)?;
+        let bytes = pool::Pool::try_from(layout.bytes).map_err(crate::port::Build::GroupBytes)?;
         Ok(Self {
-            bytes, owners, records, _backing: backing, region,
+            bytes,
+            owners,
+            records,
+            _backing: backing,
+            region,
             limits: (layout.limits.records, layout.limits.bytes),
         })
     }
 
     pub(crate) fn prepare(
         &self,
-    ) -> Result<Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>, crate::Error> {
-        let owner = self.owners.vacancies().vacancy()
+    ) -> Result<Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>, crate::Error>
+    {
+        let owner = self
+            .owners
+            .vacancies()
+            .vacancy()
             .ok_or(crate::Error::GroupOwnerCapacity)?;
-        let mut records = self.records.vacancies().take()
+        let mut records = self
+            .records
+            .vacancies()
+            .take()
             .ok_or(crate::Error::GroupRecordCapacity)?;
-        let bytes = self.bytes.acquire()
+        let bytes = self
+            .bytes
+            .acquire()
             .ok_or(crate::Error::GroupBytesCapacity)?;
         records.get_mut().get_mut().clear();
         Ok(owner.reserve().begin(self.region.bind(Collector {
             limits: self.limits,
-            active: Some(Active { records: records.into_raw(), bytes }),
+            active: Some(Active {
+                records: records.into_raw(),
+                bytes,
+            }),
         })))
     }
 }
@@ -105,9 +122,7 @@ impl Collector {
         };
         let Active { records, bytes } = active;
         // SAFETY: this active collector exclusively owns the admitted record entry.
-        let records = unsafe {
-            o3::depot::arena::pool::Entry::value_ptr(*records).as_mut()
-        };
+        let records = unsafe { o3::depot::arena::pool::Entry::value_ptr(*records).as_mut() };
         let Some(record) = records.vacancy() else {
             return Err(crate::Error::GroupDiagnosticRecords {
                 capacity: self.limits.0,
@@ -131,10 +146,8 @@ impl Collector {
             return false;
         };
         // SAFETY: this active collector exclusively owns the admitted record entry.
-        unsafe {
-            o3::depot::arena::pool::Entry::value_ptr(active.records).as_mut()
-        }
-        .resolve(position)
+        unsafe { o3::depot::arena::pool::Entry::value_ptr(active.records).as_mut() }
+            .resolve(position)
     }
 }
 
@@ -166,10 +179,7 @@ impl<'d> Access<'d> {
         }
     }
 
-    pub(crate) fn release<'a>(
-        owner: Owner<'a, 'd>,
-        lane: super::Orders<'a, 'd>,
-    ) {
+    pub(crate) fn release<'a>(owner: Owner<'a, 'd>, lane: super::Orders<'a, 'd>) {
         let Some(mut owner) = owner.into_unique() else {
             return;
         };
@@ -189,7 +199,6 @@ pub(crate) struct Layout {
     records: array::Plan<group::Record, NonZero<usize>>,
     bytes: pool::Layout,
 }
-
 
 impl Layout {
     pub(crate) const fn limits(self) -> Groups {

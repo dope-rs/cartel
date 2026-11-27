@@ -1,8 +1,7 @@
-use crate::client::ReplyError;
 use crate::port::schedule;
-use crate::{api, client};
-use crate::{request::encode, value};
-use client::dispatch::command;
+use crate::request::encode;
+use crate::{client, value};
+use client::Command;
 use dope_fiber::abi;
 
 pub(super) mod acquire;
@@ -17,48 +16,21 @@ pub struct Connection<'app, 's, 'd: 'app, B: ?Sized, const ID: u8 = 0> {
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID> {
-    fn dispatch<'lease, R, const N: usize>(
+    pub fn command<'lease, R, const N: usize>(
         &'lease mut self,
         args: &[&[u8]; N],
-    ) -> command::Command<
-        'app, 's, 'd, &'lease mut schedule::Lease<'app, 's, 'd, B, ID>, R, ID,
-    >
+    ) -> impl abi::Fiber<'d, Output = Result<R, client::ReplyError<'app, 'd, ID>>>
+    + use<'lease, 'app, 's, 'd, B, R, ID, N>
     where
-        R: api::decode::Decode<client::Redis<'app, 's, 'd, B, ID>> + 'lease,
+        R: for<'id, 'out> TryFrom<value::Input<'id, 'out, 's, 'app, 'd, ID>>,
+        for<'id, 'out> <R as TryFrom<value::Input<'id, 'out, 's, 'app, 'd, ID>>>::Error:
+            Into<client::ReplyError<'app, 'd, ID>>,
     {
         let redis = self.lease.redis();
         let frame = match redis.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame).command(args),
-            Err(cause) => return command::Command::<_, R, ID>::rejected(&mut self.lease, cause),
+            Err(cause) => return Command::<_, R, ID>::rejected(&mut self.lease, cause),
         };
-        command::Command::<_, R, ID>::new(&mut self.lease, frame, redis.port.deadline)
-    }
-}
-
-impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> api::Connection<'d, ID>
-    for Connection<'app, 's, 'd, B, ID>
-{
-    type Error = ReplyError<'app, 'd, ID>;
-    type Bytes = value::Bytes<'app, 'd>;
-
-    fn ping(
-        &mut self,
-    ) -> impl abi::Fiber<'d, Output = Result<(), ReplyError<'app, 'd, ID>>> + '_ {
-        self.dispatch::<(), _>(&[b"PING"])
-    }
-
-    fn client_id(
-        &mut self,
-    ) -> impl abi::Fiber<'d, Output = Result<i64, ReplyError<'app, 'd, ID>>> + '_ {
-        self.dispatch::<i64, _>(&[b"CLIENT".as_slice(), b"ID"])
-    }
-
-    fn client_name(
-        &mut self,
-    ) -> impl abi::Fiber<
-        'd,
-        Output = Result<Option<value::Bytes<'app, 'd>>, ReplyError<'app, 'd, ID>>,
-    > + '_ {
-        self.dispatch::<api::decode::MaybeBytes, _>(&[b"CLIENT".as_slice(), b"GETNAME"])
+        Command::<_, R, ID>::new(&mut self.lease, frame, redis.port.deadline)
     }
 }

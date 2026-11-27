@@ -1,8 +1,4 @@
-use cartel_redis::api::{Client as _, Commands as _};
-use cartel_redis::value::source::Bytes as _;
-use cartel_redis::{
-    value, value::list::pair::ScoredBulks, value::reply,
-};
+use cartel_redis::{value, value::list::pair::ScoredBulks, value::reply};
 use common::{
     command::{list, scored::*},
     topology,
@@ -10,7 +6,6 @@ use common::{
 use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
-use value::source::{self, ScoredText as _};
 
 type Failure<'b, 'd> = reply::Failure<cartel_redis::Error<'d>, value::Bytes<'b, 'd>>;
 
@@ -34,12 +29,15 @@ fn exercise(case: Scored) {
                 let reports = topology::run(config, addr, |mut runtime| {
                     let redis = runtime.root_client();
 
-                    assert!(matches!(
-                        runtime.block_on(redis.wait_active()),
-                        Ok(Ok(()))
-                    ));
+                    assert!(matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))));
                     let result = runtime
-                        .block_on(redis.zrevrange(b"board", 0, -1))
+                        .block_on(redis.range::<ScoredBulks<'_, '_, '_>, _>(
+                            b"ZREVRANGE",
+                            &[b"WITHSCORES"],
+                            b"board",
+                            0,
+                            -1,
+                        ))
                         .expect("drive scored reply");
                     check(case, result);
                 });
@@ -51,7 +49,7 @@ fn exercise(case: Scored) {
     .expect("spawn Redis peer");
 }
 
-fn check_valid<S: source::Scored, E: source::Error>(result: Result<S, E>) {
+fn check_valid(result: Result<ScoredBulks<'_, '_, '_>, Failure<'_, '_>>) {
     let values = result
         .map_err(|error| format!("{:?}", error.diagnostic()))
         .expect("valid scored reply");
@@ -73,7 +71,7 @@ fn check_valid<S: source::Scored, E: source::Error>(result: Result<S, E>) {
     assert!(text.iter().eq([("alice", 42.5), ("bob", -7.0)]));
 }
 
-fn check_text<S: source::Scored, E: source::Error>(result: Result<S, E>) {
+fn check_text(result: Result<ScoredBulks<'_, '_, '_>, Failure<'_, '_>>) {
     let values = result
         .map_err(|error| format!("{:?}", error.diagnostic()))
         .expect("valid binary scored reply");
@@ -88,7 +86,7 @@ fn check_text<S: source::Scored, E: source::Error>(result: Result<S, E>) {
     assert_eq!(member.as_ptr(), before);
 }
 
-fn check_odd(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
+fn check_odd(result: Result<ScoredBulks<'_, '_, '_>, Failure<'_, '_>>) {
     assert!(matches!(
         result,
         Err(value::reply::Failure::Decode(
@@ -100,22 +98,22 @@ fn check_odd(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
     ));
 }
 
-fn check_member(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
+fn check_member(result: Result<ScoredBulks<'_, '_, '_>, Failure<'_, '_>>) {
     let error = result.err().expect("status member was accepted");
     assert!(
         matches!(&error,
             value::reply::Failure::Decode(value::reply::Decode::Expected {
                 expected: value::reply::Expectation::Bulk,
                 actual: value::reply::Actual::Status(bytes),
-            }) if bytes.as_slice() == b"alice"
+            }) if bytes.as_ref() == b"alice"
         ),
         "wrong member failure"
     );
 }
 
-fn check_score(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
+fn check_score(result: Result<ScoredBulks<'_, '_, '_>, Failure<'_, '_>>) {
     let error = result.err().expect("invalid score was accepted");
-    assert_eq!(source::Error::kind(&error), reply::Kind::Number);
+    assert_eq!(error.kind(), reply::Kind::Number);
     assert!(
         matches!(&error,
             value::reply::Failure::Number(value::reply::Number::Float {
@@ -127,20 +125,20 @@ fn check_score(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
                         actual: b'x',
                     }),
                 },
-            }) if bytes.as_slice() == b"x.y"
+            }) if bytes.as_ref() == b"x.y"
                 && *error == "x.y".parse::<f64>().expect_err("invalid float")
         ),
         "wrong score failure"
     );
 }
 
-fn check_score_encoding(result: Result<ScoredBulks<'_, '_, '_, '_>, Failure<'_, '_>>) {
+fn check_score_encoding(result: Result<ScoredBulks<'_, '_, '_>, Failure<'_, '_>>) {
     assert!(matches!(
         result,
         Err(reply::Failure::Number(reply::Number::Float {
             value,
             cause: reply::Float::Invalid(reply::Invalid::Byte { offset: 1, actual: 0xff }),
-        })) if value.as_slice() == b"+\xff"
+        })) if value.as_ref() == b"+\xff"
     ));
 }
 
@@ -174,10 +172,7 @@ fn invalid_text_keeps_owner() {
     exercise(Scored::Text);
 }
 
-fn check<'s, 'b, 'c, 'd>(
-    case: Scored,
-    result: Result<ScoredBulks<'s, 'b, 'c, 'd>, Failure<'b, 'd>>,
-) {
+fn check<'s, 'b, 'd>(case: Scored, result: Result<ScoredBulks<'s, 'b, 'd>, Failure<'b, 'd>>) {
     match case {
         Scored::Valid => check_valid(result),
         Scored::Odd => check_odd(result),

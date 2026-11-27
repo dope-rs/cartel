@@ -4,7 +4,6 @@ use common::{
     engine::memory::settings,
     plan,
 };
-use dope_runtime::topology;
 use std::path;
 
 pub mod common;
@@ -116,9 +115,9 @@ fn native_profile() -> Result<(), plan::Error> {
         plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install();
     assert!(matches!(result,
         Err(plan::Failure::Install(
-            topology::InstallError::Install(open::Error::Step(Error::Sqlite {
+            open::Error::Step(Error::Sqlite {
                 action: Action::Open, code
-            }))
+            })
         )) if code.primary() == libsqlite3_sys::SQLITE_CANTOPEN
     ));
     Ok(())

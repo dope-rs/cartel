@@ -1,5 +1,4 @@
 use cartel_redis::{
-    api::{Storage, decode::Decode},
     client::{
         ops::scripts,
         settings::{self, Builder, Bulk},
@@ -7,8 +6,6 @@ use cartel_redis::{
     request,
 };
 use o3::base::time::Positive;
-
-pub struct Retain;
 
 const NESTED_PAIR: &[u8] = b"*2\r\n$1\r\n1\r\n*3\r\n$-1\r\n$-1\r\n$-1\r\n";
 pub const PAIR_REPLIES: [&[u8]; 4] = [
@@ -20,14 +17,6 @@ pub const PAIR_REPLIES: [&[u8]; 4] = [
 pub const EMPTY_REPLIES: [&[u8]; 2] = [b"$0\r\n\r\n", b":17\r\n"];
 pub const ACK: &[u8] =
     b"*5\r\n$4\r\nXACK\r\n$3\r\nkey\r\n$5\r\ngroup\r\n$3\r\n1-0\r\n$3\r\n2-0\r\n";
-
-impl<S: Storage> Decode<S> for Retain {
-    type Output = S::Reply;
-
-    fn decode(reply: S::Reply) -> Result<Self::Output, S::Error> {
-        Ok(reply)
-    }
-}
 
 pub struct Owned {
     pub(crate) args: [Vec<u8>; 1],

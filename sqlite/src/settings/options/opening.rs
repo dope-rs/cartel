@@ -1,20 +1,28 @@
 use crate::options::{Checkpoint, Journal, OpenOptions};
-use crate::{database, open::journal, runtime::slot::Call, sys};
+use crate::{api::work, database, open::journal, sys};
 
 impl OpenOptions {
-    pub(crate) fn set_journal(&self, call: &Call<'_>) -> Result<(), sys::Failure> {
+    pub(crate) fn set_journal(
+        &self,
+        db: &sys::Connection,
+        work: &work::Work,
+    ) -> Result<(), sys::Failure> {
         let (sql, expected) = match self.journal {
             Journal::Rollback => ("PRAGMA journal_mode=DELETE", journal::Mode::Delete),
             Journal::Wal(_) => ("PRAGMA journal_mode=WAL", journal::Mode::Wal),
         };
-        let actual = call.journal(sql)?;
+        let actual = db.journal(work, sql)?;
         if actual != expected {
             return Err(crate::Error::Journal { expected, actual }.into());
         }
         Ok(())
     }
 
-    pub(crate) fn retain(&self, call: &Call<'_>) -> Result<(), sys::Failure> {
+    pub(crate) fn retain(
+        &self,
+        db: &sys::Connection,
+        work: &work::Work,
+    ) -> Result<(), sys::Failure> {
         if let Journal::Wal(wal) = self.journal
             && let Some(value) = wal.retained_bytes
         {
@@ -22,24 +30,25 @@ impl OpenOptions {
                 return Err(crate::Error::JournalBytes { value }.into());
             }
             let bytes = value as i64;
-            call.pragma("journal_size_limit", bytes)?;
+            db.pragma(work, "journal_size_limit", bytes)?;
         }
         Ok(())
     }
 
     pub(crate) fn set_mapped(
         &self,
-        call: &Call<'_>,
+        db: &sys::Connection,
+        work: &work::Work,
         kind: database::Kind,
     ) -> Result<(), sys::Failure> {
-        call.pragma("mmap_size", self.mapped(kind)?)
+        db.pragma(work, "mmap_size", self.mapped(kind)?)
     }
 
-    pub(crate) fn sync(&self, call: &Call<'_>) -> Result<(), sys::Failure> {
-        call.pragma("synchronous", i64::from(self.synchronous.value()))
+    pub(crate) fn sync(&self, db: &sys::Connection, work: &work::Work) -> Result<(), sys::Failure> {
+        db.pragma(work, "synchronous", i64::from(self.synchronous.value()))
     }
 
-    pub(crate) fn checkpoint(&self, call: &Call<'_>) -> Result<(), crate::Error> {
+    pub(crate) fn checkpoint(&self, db: &sys::Connection) -> Result<(), crate::Error> {
         if let Journal::Wal(wal) = self.journal {
             let pages = match wal.checkpoint {
                 Checkpoint::Auto => 1_000,
@@ -49,7 +58,7 @@ impl OpenOptions {
             if pages > i32::MAX as u32 {
                 return Err(crate::Error::CheckpointPages { value: pages });
             }
-            call.inner().autocheckpoint(pages as i32);
+            db.autocheckpoint(pages as i32);
         }
         Ok(())
     }

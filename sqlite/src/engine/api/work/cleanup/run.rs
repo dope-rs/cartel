@@ -1,4 +1,4 @@
-use crate::{api, catalogs, limits};
+use crate::{api, limits};
 use api::{stmt, work};
 use dope_fiber::context;
 use std::{pin, result, task};
@@ -11,13 +11,13 @@ pub(crate) struct Run<'a, 'connection> {
 }
 
 impl<'a, 'connection> Run<'a, 'connection> {
-    pub(crate) fn new<I: catalogs::Catalog>(
-        engine: &'a mut stmt::Engine<'connection, I>,
+    pub(crate) fn new(
+        controls: &'a mut stmt::Controls<'connection>,
         work: &'a work::Work,
         progress: limits::Progress,
     ) -> Self {
         Self {
-            controls: engine.controls(),
+            controls,
             progress,
             work,
         }

@@ -44,17 +44,3 @@ pub struct Diagnostic<'a> {
     pub position: Position,
     pub fields: server::Fields<'a>,
 }
-
-/// Retained diagnostic storage associated with one query capability.
-pub trait Diagnostics {
-    type Iter<'a>: Iterator<Item = Diagnostic<'a>>
-    where
-        Self: 'a;
-
-    fn iter(&self) -> Self::Iter<'_>;
-    fn len(&self) -> usize;
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}

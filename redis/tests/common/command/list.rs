@@ -13,14 +13,10 @@ pub enum List {
     Optional,
     ArrayLate,
     ArrayVisit,
-    ArrayVisitAt,
     Pairs,
     PairsOdd,
     PairsLate,
-    PairsVisit,
 }
-
-pub const DRAINS: [List; 3] = [List::Array, List::ArrayVisitAt, List::Pairs];
 
 pub const REPLIES: [&[u8]; 2] = [
     List::Pairs.reply(),
@@ -43,22 +39,21 @@ impl List {
             | Self::ArrayProof
             | Self::ArrayEmpty
             | Self::ArrayLate
-            | Self::ArrayVisit
-            | Self::ArrayVisitAt => MEMBERS,
-            Self::Pairs | Self::PairsOdd | Self::PairsLate | Self::PairsVisit => ENTRIES,
+            | Self::ArrayVisit => MEMBERS,
+            Self::Pairs | Self::PairsOdd | Self::PairsLate => ENTRIES,
         }
     }
 
     pub const fn reply<'a>(self) -> &'a [u8] {
         match self {
             Self::Optional => b"*2\r\n$0\r\n\r\n$-1\r\n",
-            Self::Array | Self::ArrayVisit | Self::ArrayVisitAt => {
+            Self::Array | Self::ArrayVisit => {
                 b"*3\r\n$3\r\none\r\n$3\r\ntwo\r\n$5\r\nthree\r\n"
             }
             Self::ArrayProof => b"*6\r\n$3\r\none\r\n$3\r\ntwo\r\n$5\r\nthree\r\n$4\r\nfour\r\n$4\r\nfive\r\n$3\r\nsix\r\n",
             Self::ArrayEmpty => b"*0\r\n",
             Self::ArrayLate => b"*3\r\n$3\r\none\r\n$3\r\ntwo\r\n+last\r\n",
-            Self::Pairs | Self::PairsVisit => b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n",
+            Self::Pairs => b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n",
             Self::PairsOdd => b"*3\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n",
             Self::PairsLate => b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n+last\r\n",
         }

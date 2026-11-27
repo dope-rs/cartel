@@ -1,9 +1,8 @@
 use cartel_sqlite::{open, runtime};
 use common::{engine::heap::*, forget, plan};
-use dope_core::{ io};
+use dope_core::{driver::settings, io};
 use dope_manifold::timing::Throughput;
-use dope_runtime::topology;
-use dope_test::fibers;
+use dope_test::{fibers, scope};
 
 pub mod common;
 
@@ -25,32 +24,31 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
                 .map_err(plan::Error::Client)?,
             forget::Stage::Installed => open(runtime)?,
         };
-        target
+        let layout = target
             .plan::<HeapDatabase>(limits, memory)
-            .map_err(plan::Error::Plan)?
-            .for_profile::<Throughput>()
-            .map_err(plan::Error::Claim)?
-            .try_scoped(
-                |worker| {
-                    let mut cleanup = open::Completion::new();
-                    let result = worker.install_with(|(), stage| {
-                        let root = stage.pinned().install(&mut cleanup);
-                        forget::Forgotten {
-                            root,
-                            stage: expected,
-                        }
-                    });
-                    assert!(matches!(
-                        result,
-                        Err(topology::InstallError::Install(forget::Error::Forgotten(stage)))
-                            if stage == expected
-                    ));
-                    drop(result);
-                    assert!(cleanup.take().is_ok());
-                },
-                report(),
-                |result| assert!(result.is_ok()),
-            );
+            .map_err(plan::Error::Plan)?;
+        let config = settings::claim::Needs::from_tree(&layout)
+            .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
+            .map_err(plan::Error::Claim)?;
+        scope::Driver::new(config).try_run(
+            layout,
+            scope::Run::new::<runtime::Layout<'_, HeapDatabase>, (), _>(|stage, mut session| {
+                let mut cleanup = open::Completion::new();
+                let root = stage.pinned().install(&mut cleanup);
+                let result = session.drive(forget::Forgotten {
+                    root,
+                    stage: expected,
+                });
+                assert!(matches!(
+                    result,
+                    Ok(Err(forget::Error::Forgotten(stage))) if stage == expected
+                ));
+                drop(result);
+                assert!(cleanup.take().is_ok());
+            }),
+            report(),
+            |result| assert!(result.is_ok()),
+        );
     }
 
     let (limits, memory) = (LIMITS, MEMORY);
@@ -58,7 +56,7 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
         |driver| {
             let mut conn = driver.root_client().map_err(plan::Error::Client)?;
             fibers::TEST
-                .try_run(driver, HeapDatabase::CHECK.fetch_one::<i64>(&mut conn, ()))
+                .try_run(driver, HeapDatabase::CHECK.fetch_one::<i64, _>(&mut conn, ()))
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)
         },

@@ -3,9 +3,26 @@ pub(in crate::api) mod group;
 pub(crate) mod lease;
 pub(super) mod stream;
 
-pub(in crate::api) use dispatch::Budget;
+pub(crate) use dispatch::Budget;
 
-pub(in crate::api) mod raw {
+pub(crate) mod raw {
+    use super::lease;
+    use crate::{
+        api::{self, results},
+        port::pool::slot::{
+            Route,
+            raw::{self as admission, Start},
+        },
+        port::{Instance, replies, requests},
+        reply::Error,
+        schema,
+    };
+    use cartel_core::deadline;
+    use dope::{
+        core::driver::{route::KeyTag, schedule::clock::timer},
+        manifold::client::conn,
+    };
+    use dope_fiber::{abi, context, wait};
     use std::{
         convert::Infallible,
         marker::PhantomData,
@@ -14,50 +31,66 @@ pub(in crate::api) mod raw {
         ptr,
         task::{Poll, ready},
     };
-    use crate::{
-        api::{self, results},
-        port::{Instance, replies, requests},
-        protocol::runtime::ready::Grant,
-        reply::Error,
-        schema,
-    };
-    use cartel_core::{deadline, reply::recv::Accepted};
-    use dope::{
-        core::driver::{route::KeyTag, schedule::clock::timer},
-        manifold::client::conn,
-    };
-    use dope_fiber::{abi, context, wait};
-    use super::lease;
 
     #[repr(u8)]
-    enum Phase { Empty = 0, Parameters = Active::Parameters as u8, Encoded = Active::Encoded as u8, Receiving = Active::Receiving as u8, Failed = Active::Failed as u8 }
+    enum Phase {
+        Empty = 0,
+        Parameters = Active::Parameters as u8,
+        Encoded = Active::Encoded as u8,
+        Receiving = Active::Receiving as u8,
+        Failed = Active::Failed as u8,
+    }
     #[repr(u8)]
-    enum Active { Parameters = 1, Encoded = 2, Receiving = 3, Failed = 4 }
+    enum Active {
+        Parameters = 1,
+        Encoded = 2,
+        Receiving = 3,
+        Failed = 4,
+    }
     #[repr(u8)]
-    enum EagerPhase { Empty = 0, Encoded = EagerActive::Encoded as u8, Receiving = EagerActive::Receiving as u8, Failed = EagerActive::Failed as u8 }
+    enum EagerPhase {
+        Empty = 0,
+        Encoded = EagerActive::Encoded as u8,
+        Receiving = EagerActive::Receiving as u8,
+        Failed = EagerActive::Failed as u8,
+    }
     #[repr(u8)]
-    enum EagerActive { Encoded = 1, Receiving = 2, Failed = 3 }
-
-    pub(super) union Values<P, F, R, E: Copy> {
-        pub(super) parameters: ManuallyDrop<P>,
-        pub(super) encoded: ManuallyDrop<F>,
-        pub(super) receiving: ManuallyDrop<R>,
-        pub(super) failed: E,
+    enum EagerActive {
+        Encoded = 1,
+        Receiving = 2,
+        Failed = 3,
     }
 
-    pub(super) type Received<'port, 'd, T> = (T, replies::Registration<'port, 'd>);
+    pub(crate) union Values<P, F, R, E: Copy> {
+        pub(crate) parameters: ManuallyDrop<P>,
+        pub(crate) encoded: ManuallyDrop<F>,
+        pub(crate) receiving: ManuallyDrop<R>,
+        pub(crate) failed: E,
+    }
+
+    pub(super) type Received<'port, 'd, T> = admission::Receiving<'port, 'd, T, (), 0>;
 
     #[pin_project::pin_project(PinnedDrop)]
     pub(in crate::api) struct Collect<
-        'p, 'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, Q: schema::TypedQuery,
-        D: Copy, const ID: u8,
+        'p,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        Q: schema::TypedQuery,
+        D: Route<'d, ID>,
+        const ID: u8,
     > {
         client: api::Context<'app, 'port, 'd, B, I, ID>,
         phase: Phase,
         value: Values<
             (D, Q::Params<'p>),
-            (D, requests::Complete<'d>),
+            (
+                D,
+                requests::Complete<'d>,
+                PhantomData<fn() -> api::ExtractAll<Q::Row, ID>>,
+            ),
             Received<'port, 'd, conn::Id<'d, KeyTag<ID>>>,
             timer::Exhausted,
         >,
@@ -66,9 +99,17 @@ pub(in crate::api) mod raw {
         waiter: wait::Waiter<'app, 'd>,
     }
 
-    impl<'p, 'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, Q: schema::TypedQuery, D: Copy, const ID: u8>
-        Collect<'p, 'app, 'port, 'd, B, I, Q, D, ID>
+    impl<
+        'p,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        Q: schema::TypedQuery,
+        D: Route<'d, ID>,
+        const ID: u8,
+    > Collect<'p, 'app, 'port, 'd, B, I, Q, D, ID>
     {
         pub(in crate::api) fn new(
             client: api::Context<'app, 'port, 'd, B, I, ID>,
@@ -77,16 +118,22 @@ pub(in crate::api) mod raw {
         ) -> Self {
             match client.port.deadline.into_parts().0.try_alarm() {
                 Ok(alarm) => Self {
-                    client, phase: Phase::Parameters,
-                    value: Values { parameters: ManuallyDrop::new((target, params)) },
-                    alarm: MaybeUninit::new(alarm), waiter: wait::Waiter::new(),
+                    client,
+                    phase: Phase::Parameters,
+                    value: Values {
+                        parameters: ManuallyDrop::new((target, params)),
+                    },
+                    alarm: MaybeUninit::new(alarm),
+                    waiter: wait::Waiter::new(),
                 },
                 Err(cause) => {
                     drop(params);
                     Self {
-                        client, phase: Phase::Failed,
+                        client,
+                        phase: Phase::Failed,
                         value: Values { failed: cause },
-                        alarm: MaybeUninit::uninit(), waiter: wait::Waiter::new(),
+                        alarm: MaybeUninit::uninit(),
+                        waiter: wait::Waiter::new(),
                     }
                 }
             }
@@ -94,9 +141,17 @@ pub(in crate::api) mod raw {
     }
 
     #[pin_project::pinned_drop]
-    impl<'p, 'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, Q: schema::TypedQuery, D: Copy, const ID: u8>
-        PinnedDrop for Collect<'p, 'app, 'port, 'd, B, I, Q, D, ID>
+    impl<
+        'p,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        Q: schema::TypedQuery,
+        D: Route<'d, ID>,
+        const ID: u8,
+    > PinnedDrop for Collect<'p, 'app, 'port, 'd, B, I, Q, D, ID>
     {
         fn drop(self: Pin<&mut Self>) {
             let this = self.project();
@@ -110,7 +165,7 @@ pub(in crate::api) mod raw {
                     this.alarm.assume_init_drop();
                 },
                 Phase::Receiving => unsafe {
-                    ptr::read(&this.value.receiving.1).retire();
+                    ptr::read(&this.value.receiving.3).retire();
                     this.alarm.assume_init_drop();
                 },
                 Phase::Failed | Phase::Empty => {}
@@ -120,24 +175,42 @@ pub(in crate::api) mod raw {
 
     #[pin_project::pin_project(PinnedDrop)]
     pub(in crate::api) struct Eager<
-        'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy, X,
-        G: Grant<'port, 'd, ID, I::Policy>, const RECOVER: bool, const ID: u8,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        X,
+        G: Start<'port, 'd, ID, I::Policy, D>,
+        const RECOVER: bool,
+        const ID: u8,
     > {
         client: api::Context<'app, 'port, 'd, B, I, ID>,
         phase: EagerPhase,
-        value: Values<Infallible, (D, requests::Complete<'d>),
-            Received<'port, 'd, G::Target>, crate::Error>,
+        value: Values<
+            Infallible,
+            (D, requests::Complete<'d>, PhantomData<fn() -> X>),
+            Received<'port, 'd, G::Target>,
+            crate::Error,
+        >,
         alarm: MaybeUninit<timer::Alarm<'d>>,
-        output: PhantomData<fn() -> X>,
         #[pin]
         waiter: wait::Waiter<'app, 'd>,
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy, X,
-        G: Grant<'port, 'd, ID, I::Policy>, const RECOVER: bool, const ID: u8>
-        Eager<'app, 'port, 'd, B, I, D, X, G, RECOVER, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        X,
+        G: Start<'port, 'd, ID, I::Policy, D>,
+        const RECOVER: bool,
+        const ID: u8,
+    > Eager<'app, 'port, 'd, B, I, D, X, G, RECOVER, ID>
     {
         pub(in crate::api) fn new(
             client: api::Context<'app, 'port, 'd, B, I, ID>,
@@ -147,23 +220,36 @@ pub(in crate::api) mod raw {
         ) -> Self {
             let frame = match next {
                 Ok(frame) => frame,
-                Err(error) => return Self {
-                    client, phase: EagerPhase::Failed, value: Values { failed: error },
-                    alarm: MaybeUninit::uninit(), output: PhantomData, waiter: wait::Waiter::new(),
-                },
+                Err(error) => {
+                    return Self {
+                        client,
+                        phase: EagerPhase::Failed,
+                        value: Values { failed: error },
+                        alarm: MaybeUninit::uninit(),
+                        waiter: wait::Waiter::new(),
+                    };
+                }
             };
             match clock.reserve() {
                 Ok(alarm) => Self {
-                    client, phase: EagerPhase::Encoded,
-                    value: Values { encoded: ManuallyDrop::new((target, frame)) },
-                    alarm: MaybeUninit::new(alarm), output: PhantomData, waiter: wait::Waiter::new(),
+                    client,
+                    phase: EagerPhase::Encoded,
+                    value: Values {
+                        encoded: ManuallyDrop::new((target, frame, PhantomData)),
+                    },
+                    alarm: MaybeUninit::new(alarm),
+                    waiter: wait::Waiter::new(),
                 },
                 Err(cause) => {
                     drop(frame);
                     Self {
-                        client, phase: EagerPhase::Failed,
-                        value: Values { failed: crate::Error::Deadline(cause) },
-                        alarm: MaybeUninit::uninit(), output: PhantomData, waiter: wait::Waiter::new(),
+                        client,
+                        phase: EagerPhase::Failed,
+                        value: Values {
+                            failed: crate::Error::Deadline(cause),
+                        },
+                        alarm: MaybeUninit::uninit(),
+                        waiter: wait::Waiter::new(),
                     }
                 }
             }
@@ -171,10 +257,18 @@ pub(in crate::api) mod raw {
     }
 
     #[pin_project::pinned_drop]
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy, X,
-        G: Grant<'port, 'd, ID, I::Policy>, const RECOVER: bool, const ID: u8>
-        PinnedDrop for Eager<'app, 'port, 'd, B, I, D, X, G, RECOVER, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        X,
+        G: Start<'port, 'd, ID, I::Policy, D>,
+        const RECOVER: bool,
+        const ID: u8,
+    > PinnedDrop for Eager<'app, 'port, 'd, B, I, D, X, G, RECOVER, ID>
     {
         fn drop(self: Pin<&mut Self>) {
             use lease::Target as _;
@@ -187,9 +281,11 @@ pub(in crate::api) mod raw {
                 EagerPhase::Receiving => unsafe {
                     let receiving = &mut *this.value.receiving;
                     if RECOVER {
-                        receiving.0.abort(&this.client.port.shared, crate::Error::Closed);
+                        receiving
+                            .0
+                            .abort(this.client.port, crate::Error::Closed);
                     }
-                    ptr::read(&receiving.1).retire();
+                    ptr::read(&receiving.3).retire();
                     this.alarm.assume_init_drop();
                 },
                 EagerPhase::Failed | EagerPhase::Empty => {}
@@ -197,67 +293,19 @@ pub(in crate::api) mod raw {
         }
     }
 
-    pub(super) unsafe fn single<
-        'slot, 'target, 'port: 'target + 'slot, 'd: 'port,
-        I: Instance<Queries: 'd> + 'd, P,
-        D: Copy + Into<Option<api::Target<'d, ID>>>, E: Copy,
-        G: Grant<'port, 'd, ID, I::Policy>, const ID: u8,
-    >(
-        port: &'port crate::port::Port<'d, I, ID>,
-        value: &'slot mut Values<P, (D, requests::Complete<'d>),
-            Received<'port, 'd, G::Target>, E>,
-        boundary: requests::Boundary,
-        accepted: Accepted,
-        mut cx: Pin<&mut context::Context<'_, 'd>>,
-        waiter: Pin<&wait::Waiter<'target, 'd>>,
-    ) -> Poll<Result<&'slot mut Received<'port, 'd, G::Target>, Error<'d, ID>>> {
-        // Encoded is the sole initialized variant; failure preserves it.
-        // Ready success initializes Receiving and requires immediate caller tag commit.
-        let encoded = unsafe { &mut *value.encoded };
-        let mut admission = port.admission(encoded.0.into(), cx.as_mut(), waiter)?;
-        loop {
-            let (id, source, grant, permit, reserved) = ready!(
-                port.poll_candidate::<G>(&mut admission, boundary, cx.as_mut(), waiter)
-            )?;
-            let lane = port.lane(id.lane());
-            let token = cx.as_mut().region_token();
-            let registration = match lane.register(token, accepted,
-                replies::Tag::new(permit.batch(), boundary))
-            {
-                Ok(registration) => registration,
-                Err(cause) => {
-                    drop(reserved);
-                    drop(permit);
-                    admission.reject(id, source, grant, cause, waiter)?;
-                    continue;
-                }
-            };
-            let depth = lane.depth(token);
-            let target = grant.commit(id);
-            // No rejection remains; transfer this exact unpinned Frame to its FIFO.
-            let frame = unsafe {
-                o3::mem::slot::Vacant::new(
-                    &mut *ptr::from_mut(&mut encoded.1).cast::<MaybeUninit<requests::Complete<'d>>>(),
-                ).assume_init()
-            };
-            port.publish_request(source, permit, reserved, frame, depth, token, waiter);
-            unsafe {
-                ptr::addr_of_mut!(value.receiving).write(ManuallyDrop::new((target, registration)));
-            }
-            return Poll::Ready(Ok(unsafe { &mut *value.receiving }));
-        }
-    }
-
-    impl<'p, 'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, Q: schema::TypedQuery,
-        D: Copy + Into<Option<api::Target<'d, ID>>>, const ID: u8>
-        abi::Fiber<'d> for Collect<'p, 'app, 'port, 'd, B, I, Q, D, ID>
+    impl<
+        'p,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        Q: schema::TypedQuery,
+        D: Route<'d, ID>,
+        const ID: u8,
+    > abi::Fiber<'d> for Collect<'p, 'app, 'port, 'd, B, I, Q, D, ID>
     {
-        type Output = Result<
-            results::Collection<cartel_core::reply::Batch<'port, 'd,
-                replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>, Q::Row>,
-            Error<'d, ID>,
-        >;
+        type Output = Result<results::Collection<'port, 'd, Q::Row>, Error<'d, ID>>;
 
         fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
             let (this, mut cx) = call.into_parts();
@@ -277,10 +325,16 @@ pub(in crate::api) mod raw {
                     }
                     Active::Receiving => {
                         let receiving = unsafe { &mut *(*storage).receiving };
-                        if deadline::poll(unsafe { this.alarm.assume_init_ref() }, None, cx.as_mut()).is_ready() {
+                        if deadline::poll(
+                            unsafe { this.alarm.assume_init_ref() },
+                            None,
+                            cx.as_mut(),
+                        )
+                        .is_ready()
+                        {
                             waiter.unregister();
                             let target = receiving.0;
-                            let registration = unsafe { ptr::read(&receiving.1) };
+                            let registration = unsafe { ptr::read(&receiving.3) };
                             let order = registration.retire_order(cx.as_mut().region_token());
                             *this.phase = Phase::Empty;
                             unsafe { this.alarm.assume_init_drop() };
@@ -296,8 +350,12 @@ pub(in crate::api) mod raw {
                     }
                     Active::Encoded => {
                         let encoded = unsafe { &mut *(*storage).encoded };
-                        if deadline::poll(unsafe { this.alarm.assume_init_ref() },
-                            Some(&port.deadline.window), cx.as_mut()).is_ready()
+                        if deadline::poll(
+                            unsafe { this.alarm.assume_init_ref() },
+                            Some(&port.deadline.window),
+                            cx.as_mut(),
+                        )
+                        .is_ready()
                         {
                             waiter.unregister();
                             *this.phase = Phase::Empty;
@@ -305,15 +363,20 @@ pub(in crate::api) mod raw {
                                 ptr::drop_in_place(&mut encoded.1);
                                 this.alarm.assume_init_drop();
                             }
-                            return Poll::Ready(Err(crate::Error::RequestTimeout(deadline::Elapsed::new(
-                                deadline::RequestPhase::Admission,
-                            )).into()));
+                            return Poll::Ready(Err(crate::Error::RequestTimeout(
+                                deadline::Elapsed::new(deadline::RequestPhase::Admission),
+                            )
+                            .into()));
                         }
                     }
                     Active::Parameters => {
                         let (target, params) = unsafe { &mut *(*storage).parameters };
-                        if deadline::poll(unsafe { this.alarm.assume_init_ref() },
-                            Some(&port.deadline.window), cx.as_mut()).is_ready()
+                        if deadline::poll(
+                            unsafe { this.alarm.assume_init_ref() },
+                            Some(&port.deadline.window),
+                            cx.as_mut(),
+                        )
+                        .is_ready()
                         {
                             waiter.unregister();
                             *this.phase = Phase::Empty;
@@ -321,9 +384,10 @@ pub(in crate::api) mod raw {
                                 ptr::drop_in_place(params);
                                 this.alarm.assume_init_drop();
                             }
-                            return Poll::Ready(Err(crate::Error::RequestTimeout(deadline::Elapsed::new(
-                                deadline::RequestPhase::Admission,
-                            )).into()));
+                            return Poll::Ready(Err(crate::Error::RequestTimeout(
+                                deadline::Elapsed::new(deadline::RequestPhase::Admission),
+                            )
+                            .into()));
                         }
                         let encoded: Result<requests::Complete<'d>, Error<'d, ID>> = 'encode: {
                             let mut span = match client.poll_frame(cx.as_ref(), waiter) {
@@ -344,7 +408,9 @@ pub(in crate::api) mod raw {
                             if let Err(error) = query.write::<true, 1, _>(&mut span, [&*params]) {
                                 break 'encode Err(crate::Error::from(error).into());
                             }
-                            requests::Body::from(span).try_complete().map_err(Error::from)
+                            requests::Body::from(span)
+                                .try_complete()
+                                .map_err(Error::from)
                         };
                         let frame = match encoded {
                             Ok(frame) => frame,
@@ -361,16 +427,27 @@ pub(in crate::api) mod raw {
                         *this.phase = Phase::Empty;
                         unsafe {
                             ptr::drop_in_place(params);
-                            ptr::addr_of_mut!((*storage).encoded).write(ManuallyDrop::new((target, frame)));
+                            ptr::addr_of_mut!((*storage).encoded).write(ManuallyDrop::new((
+                                target,
+                                frame,
+                                PhantomData,
+                            )));
                         }
                         *this.phase = Phase::Encoded;
                     }
                 }
                 let result = ready!(unsafe {
-                    single::<I, _, D, timer::Exhausted, (), ID>(
-                        port, &mut *storage, requests::Boundary::Close, Accepted::Complete,
-                        cx.as_mut(), waiter,
-                    )
+                    admission::register::<
+                        B,
+                        I,
+                        _,
+                        D,
+                        PhantomData<fn() -> api::ExtractAll<Q::Row, ID>>,
+                        (),
+                        timer::Exhausted,
+                        ID,
+                        0,
+                    >(&client, &mut *storage, cx.as_mut(), waiter)
                 });
                 match result {
                     Ok(receiving) => {
@@ -388,15 +465,11 @@ pub(in crate::api) mod raw {
                 }
             };
             let wake = cx.as_ref().completion();
-            let result = ready!(unsafe {
-                receiving.1.poll_all(cx.as_mut().region_token(), Some(wake))
-            });
+            let result =
+                ready!(unsafe { receiving.3.poll_all(cx.as_mut().region_token(), Some(wake)) });
             let result = match result {
                 Ok(batch) => Ok(results::Collection::new(batch)),
-                Err(cause) => {
-                    unsafe { ptr::read(&receiving.1) }.retire();
-                    Err(cause.into())
-                }
+                Err(cause) => Err(cause.into()),
             };
             *this.phase = Phase::Empty;
             unsafe { this.alarm.assume_init_drop() };
@@ -404,18 +477,29 @@ pub(in crate::api) mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy + Into<Option<api::Target<'d, ID>>>,
-        X: api::Sync, G: Grant<'port, 'd, ID, I::Policy>,
-        const RECOVER: bool, const ID: u8>
-        Eager<'app, 'port, 'd, B, I, D, X, G, RECOVER, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        X: api::Sync,
+        G: Start<'port, 'd, ID, I::Policy, D>,
+        const RECOVER: bool,
+        const ID: u8,
+    > Eager<'app, 'port, 'd, B, I, D, X, G, RECOVER, ID>
     {
         // Called only from this private one-shot owner's Fiber implementation.
         unsafe fn receive<'slot>(
             client: api::Context<'app, 'port, 'd, B, I, ID>,
             phase: &mut EagerPhase,
-            value: &'slot mut Values<Infallible, (D, requests::Complete<'d>),
-                Received<'port, 'd, G::Target>, crate::Error>,
+            value: &'slot mut Values<
+                Infallible,
+                (D, requests::Complete<'d>, PhantomData<fn() -> X>),
+                Received<'port, 'd, G::Target>,
+                crate::Error,
+            >,
             alarm: &mut MaybeUninit<timer::Alarm<'d>>,
             waiter: Pin<&wait::Waiter<'app, 'd>>,
             mut cx: Pin<&mut context::Context<'_, 'd>>,
@@ -432,10 +516,12 @@ pub(in crate::api) mod raw {
                 }
                 EagerActive::Receiving => {
                     let receiving = unsafe { &mut *(*storage).receiving };
-                    if deadline::poll(unsafe { alarm.assume_init_ref() }, None, cx.as_mut()).is_ready() {
+                    if deadline::poll(unsafe { alarm.assume_init_ref() }, None, cx.as_mut())
+                        .is_ready()
+                    {
                         waiter.unregister();
                         let target = receiving.0;
-                        let registration = unsafe { ptr::read(&receiving.1) };
+                        let registration = unsafe { ptr::read(&receiving.3) };
                         let cause = crate::Error::RequestTimeout(deadline::Elapsed::new(
                             deadline::RequestPhase::Response,
                         ));
@@ -443,12 +529,12 @@ pub(in crate::api) mod raw {
                         if RECOVER {
                             unsafe { alarm.assume_init_drop() };
                             registration.retire();
-                            target.abort(&port.shared, cause);
+                            target.abort(port, cause);
                         } else {
                             let order = registration.retire_order(cx.as_mut().region_token());
                             unsafe { alarm.assume_init_drop() };
                             if order == cartel_core::reply::order::State::Linked {
-                                target.abort(&port.shared, cause);
+                                target.abort(port, cause);
                             }
                         }
                         return Poll::Ready(Err(cause.into()));
@@ -457,8 +543,12 @@ pub(in crate::api) mod raw {
                 }
                 EagerActive::Encoded => {
                     let encoded = unsafe { &mut *(*storage).encoded };
-                    if deadline::poll(unsafe { alarm.assume_init_ref() },
-                        Some(&port.deadline.window), cx.as_mut()).is_ready()
+                    if deadline::poll(
+                        unsafe { alarm.assume_init_ref() },
+                        Some(&port.deadline.window),
+                        cx.as_mut(),
+                    )
+                    .is_ready()
                     {
                         waiter.unregister();
                         *phase = EagerPhase::Empty;
@@ -466,17 +556,25 @@ pub(in crate::api) mod raw {
                             ptr::drop_in_place(&mut encoded.1);
                             alarm.assume_init_drop();
                         }
-                        return Poll::Ready(Err(crate::Error::RequestTimeout(deadline::Elapsed::new(
-                            deadline::RequestPhase::Admission,
-                        )).into()));
+                        return Poll::Ready(Err(crate::Error::RequestTimeout(
+                            deadline::Elapsed::new(deadline::RequestPhase::Admission),
+                        )
+                        .into()));
                     }
                 }
             }
-            let boundary = if G::TRANSACTION { requests::Boundary::Begin } else { X::BOUNDARY };
             match ready!(unsafe {
-                single::<I, Infallible, D, crate::Error, G, ID>(
-                    port, &mut *storage, boundary, X::ACCEPTED, cx.as_mut(), waiter,
-                )
+                admission::register::<
+                    B,
+                    I,
+                    Infallible,
+                    D,
+                    PhantomData<fn() -> X>,
+                    G,
+                    crate::Error,
+                    ID,
+                    0,
+                >(&client, &mut *storage, cx.as_mut(), waiter)
             }) {
                 Ok(receiving) => {
                     *phase = EagerPhase::Receiving;
@@ -494,34 +592,38 @@ pub(in crate::api) mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy + Into<Option<api::Target<'d, ID>>>,
-        T: schema::Project, const ID: u8>
-        abi::Fiber<'d> for Eager<'app, 'port, 'd, B, I, D, api::ExtractAll<T, ID>, (), false, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        T: schema::Project,
+        const ID: u8,
+    > abi::Fiber<'d> for Eager<'app, 'port, 'd, B, I, D, api::ExtractAll<T, ID>, (), false, ID>
     {
-        type Output = Result<
-            results::Collection<cartel_core::reply::Batch<'port, 'd,
-                replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>, T>,
-            Error<'d, ID>,
-        >;
+        type Output = Result<results::Collection<'port, 'd, T>, Error<'d, ID>>;
 
         fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
             let (this, mut cx) = call.into_parts();
             let this = this.project();
             let receiving = ready!(unsafe {
-                Self::receive(*this.client, this.phase, this.value, this.alarm,
-                    this.waiter.as_ref(), cx.as_mut())
+                Self::receive(
+                    *this.client,
+                    this.phase,
+                    this.value,
+                    this.alarm,
+                    this.waiter.as_ref(),
+                    cx.as_mut(),
+                )
             })?;
             let wake = cx.as_ref().completion();
-            let result = ready!(unsafe {
-                receiving.1.poll_all(cx.as_mut().region_token(), Some(wake))
-            });
+            let result =
+                ready!(unsafe { receiving.3.poll_all(cx.as_mut().region_token(), Some(wake)) });
             let result = match result {
                 Ok(batch) => Ok(results::Collection::new(batch)),
-                Err(cause) => {
-                    unsafe { ptr::read(&receiving.1) }.retire();
-                    Err(cause.into())
-                }
+                Err(cause) => Err(cause.into()),
             };
             *this.phase = EagerPhase::Empty;
             unsafe { this.alarm.assume_init_drop() };
@@ -529,11 +631,28 @@ pub(in crate::api) mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy + Into<Option<api::Target<'d, ID>>>,
-        T: results::First<replies::Payload<'port, 'd>>, const ID: u8>
-        abi::Fiber<'d> for Eager<'app, 'port, 'd, B, I, D,
-            api::ExtractFirst<Result<T, Error<'d, ID>>>, (), false, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        T: results::First<'port, 'd>,
+        const ID: u8,
+    > abi::Fiber<'d>
+        for Eager<
+            'app,
+            'port,
+            'd,
+            B,
+            I,
+            D,
+            api::ExtractFirst<Result<T, Error<'d, ID>>>,
+            (),
+            false,
+            ID,
+        >
     {
         type Output = Result<T, Error<'d, ID>>;
 
@@ -541,17 +660,27 @@ pub(in crate::api) mod raw {
             let (this, mut cx) = call.into_parts();
             let this = this.project();
             let receiving = ready!(unsafe {
-                Self::receive(*this.client, this.phase, this.value, this.alarm,
-                    this.waiter.as_ref(), cx.as_mut())
+                Self::receive(
+                    *this.client,
+                    this.phase,
+                    this.value,
+                    this.alarm,
+                    this.waiter.as_ref(),
+                    cx.as_mut(),
+                )
             })?;
             let wake = cx.as_ref().completion();
-            let result = match ready!(receiving.1.poll_first::<Error<'d, ID>>(
-                cx.as_mut().region_token(), Some(wake),
-            )) {
-                Ok(node) => T::from_first(node.map(replies::Payload::from_node)).map_err(Into::into),
+            let result = match ready!(
+                receiving
+                    .3
+                    .poll_first::<Error<'d, ID>>(cx.as_mut().region_token(), Some(wake),)
+            ) {
+                Ok(node) => {
+                    T::from_first(node.map(replies::Payload::from_node)).map_err(Into::into)
+                }
                 Err(error) => Err(error),
             };
-            let registration = unsafe { ptr::read(&receiving.1) };
+            let registration = unsafe { ptr::read(&receiving.3) };
             registration.retire();
             *this.phase = EagerPhase::Empty;
             unsafe { this.alarm.assume_init_drop() };
@@ -559,11 +688,17 @@ pub(in crate::api) mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy + Into<Option<api::Target<'d, ID>>>,
-        const ID: u8, const REQUIRED: bool>
-        abi::Fiber<'d> for Eager<'app, 'port, 'd, B, I, D,
-            api::ExtractUnit<ID, REQUIRED>, (), false, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        const ID: u8,
+        const REQUIRED: bool,
+    > abi::Fiber<'d>
+        for Eager<'app, 'port, 'd, B, I, D, api::ExtractUnit<ID, REQUIRED>, (), false, ID>
     {
         type Output = Result<(), Error<'d, ID>>;
 
@@ -571,14 +706,23 @@ pub(in crate::api) mod raw {
             let (this, mut cx) = call.into_parts();
             let this = this.project();
             let receiving = ready!(unsafe {
-                Self::receive(*this.client, this.phase, this.value, this.alarm,
-                    this.waiter.as_ref(), cx.as_mut())
+                Self::receive(
+                    *this.client,
+                    this.phase,
+                    this.value,
+                    this.alarm,
+                    this.waiter.as_ref(),
+                    cx.as_mut(),
+                )
             })?;
             let wake = cx.as_ref().completion();
-            let result = ready!(receiving.1.poll_unit(
-                cx.as_mut().region_token(), Some(wake),
-            )).map_err(Into::into);
-            let registration = unsafe { ptr::read(&receiving.1) };
+            let result = ready!(
+                receiving
+                    .3
+                    .poll_unit(cx.as_mut().region_token(), Some(wake),)
+            )
+            .map_err(Into::into);
+            let registration = unsafe { ptr::read(&receiving.3) };
             registration.retire();
             *this.phase = EagerPhase::Empty;
             unsafe { this.alarm.assume_init_drop() };
@@ -586,10 +730,16 @@ pub(in crate::api) mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy + Into<Option<api::Target<'d, ID>>>,
-        G: Grant<'port, 'd, ID, I::Policy>, const ID: u8>
-        abi::Fiber<'d> for Eager<'app, 'port, 'd, B, I, D, api::ExtractUnit<ID>, G, true, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Route<'d, ID>,
+        G: Start<'port, 'd, ID, I::Policy, D>,
+        const ID: u8,
+    > abi::Fiber<'d> for Eager<'app, 'port, 'd, B, I, D, api::ExtractUnit<ID>, G, true, ID>
     {
         type Output = Result<lease::Lease<'app, 'port, 'd, B, I, G::Target, ID>, Error<'d, ID>>;
 
@@ -599,23 +749,32 @@ pub(in crate::api) mod raw {
             let this = this.project();
             let client = *this.client;
             let receiving = ready!(unsafe {
-                Self::receive(client, this.phase, this.value, this.alarm,
-                    this.waiter.as_ref(), cx.as_mut())
+                Self::receive(
+                    client,
+                    this.phase,
+                    this.value,
+                    this.alarm,
+                    this.waiter.as_ref(),
+                    cx.as_mut(),
+                )
             })?;
             let wake = cx.as_ref().completion();
-            let result: Result<(), Error<'d, ID>> = ready!(receiving.1.poll_unit(
-                cx.as_mut().region_token(), Some(wake),
-            )).map_err(Into::into);
+            let result: Result<(), Error<'d, ID>> = ready!(
+                receiving
+                    .3
+                    .poll_unit(cx.as_mut().region_token(), Some(wake),)
+            )
+            .map_err(Into::into);
             let target = receiving.0;
-            let registration = unsafe { ptr::read(&receiving.1) };
+            let registration = unsafe { ptr::read(&receiving.3) };
             registration.retire();
             *this.phase = EagerPhase::Empty;
             unsafe { this.alarm.assume_init_drop() };
             Poll::Ready(match result {
                 Ok(()) => Ok(lease::Lease::new(client, target)),
                 Err(error) => {
-                    if G::TRANSACTION {
-                        target.abort(&client.port.shared, crate::Error::Closed);
+                    if G::BEGIN {
+                        target.abort(client.port, crate::Error::Closed);
                     }
                     Err(error)
                 }
@@ -624,9 +783,16 @@ pub(in crate::api) mod raw {
     }
 
     #[repr(u8)]
-    enum AcquirePhase { Empty = 0, Waiting = AcquireActive::Waiting as u8, Failed = AcquireActive::Failed as u8 }
+    enum AcquirePhase {
+        Empty = 0,
+        Waiting = AcquireActive::Waiting as u8,
+        Failed = AcquireActive::Failed as u8,
+    }
     #[repr(u8)]
-    enum AcquireActive { Waiting = 1, Failed = 2 }
+    enum AcquireActive {
+        Waiting = 1,
+        Failed = 2,
+    }
 
     union AcquireValue<'d> {
         alarm: ManuallyDrop<timer::Alarm<'d>>,
@@ -650,8 +816,13 @@ pub(in crate::api) mod raw {
 
     #[pin_project::pin_project]
     pub(in crate::api) struct Acquire<
-        'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy, const ID: u8,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Copy,
+        const ID: u8,
     > {
         #[pin]
         waiter: wait::Waiter<'app, 'd>,
@@ -660,9 +831,15 @@ pub(in crate::api) mod raw {
         pending: Acquisition<'d>,
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy, const ID: u8>
-        Acquire<'app, 'port, 'd, B, I, D, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Copy,
+        const ID: u8,
+    > Acquire<'app, 'port, 'd, B, I, D, ID>
     {
         pub(in crate::api) fn new(
             client: api::Context<'app, 'port, 'd, B, I, ID>,
@@ -670,14 +847,20 @@ pub(in crate::api) mod raw {
         ) -> Self {
             match client.port.deadline.into_parts().0.try_alarm() {
                 Ok(alarm) => Self {
-                    waiter: wait::Waiter::new(), client, target,
+                    waiter: wait::Waiter::new(),
+                    client,
+                    target,
                     pending: Acquisition {
                         phase: AcquirePhase::Waiting,
-                        value: AcquireValue { alarm: ManuallyDrop::new(alarm) },
+                        value: AcquireValue {
+                            alarm: ManuallyDrop::new(alarm),
+                        },
                     },
                 },
                 Err(cause) => Self {
-                    waiter: wait::Waiter::new(), client, target,
+                    waiter: wait::Waiter::new(),
+                    client,
+                    target,
                     pending: Acquisition {
                         phase: AcquirePhase::Failed,
                         value: AcquireValue { failed: cause },
@@ -687,9 +870,15 @@ pub(in crate::api) mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized,
-        I: Instance<Queries: 'd> + 'd, D: Copy, const ID: u8>
-        abi::Fiber<'d> for Acquire<'app, 'port, 'd, B, I, D, ID>
+    impl<
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I: Instance<Queries: 'd> + 'd,
+        D: Copy,
+        const ID: u8,
+    > abi::Fiber<'d> for Acquire<'app, 'port, 'd, B, I, D, ID>
     {
         type Output = Result<
             api::ops::Query<api::Context<'app, 'port, 'd, B, I, ID>, D, api::request::Acquired<'d>>,
@@ -702,9 +891,8 @@ pub(in crate::api) mod raw {
             let this = this.project();
             let client = *this.client;
             let waiter = this.waiter.as_ref();
-            let active = unsafe {
-                ptr::read(ptr::from_ref(&this.pending.phase).cast::<AcquireActive>())
-            };
+            let active =
+                unsafe { ptr::read(ptr::from_ref(&this.pending.phase).cast::<AcquireActive>()) };
             match active {
                 AcquireActive::Failed => {
                     let cause = unsafe { this.pending.value.failed };
@@ -716,11 +904,14 @@ pub(in crate::api) mod raw {
                     this.pending.phase = AcquirePhase::Empty;
                     let wake = cx.as_ref().completion();
                     let now = cx.as_mut().driver().driver_ref().clock().now();
-                    let Some(alarm) = alarm.pending_after(client.port.deadline.window.borrow(), now, wake) else {
+                    let Some(alarm) =
+                        alarm.pending_after(client.port.deadline.window.borrow(), now, wake)
+                    else {
                         waiter.unregister();
-                        return Poll::Ready(Err(crate::Error::RequestTimeout(deadline::Elapsed::new(
-                            deadline::RequestPhase::Admission,
-                        )).into()));
+                        return Poll::Ready(Err(crate::Error::RequestTimeout(
+                            deadline::Elapsed::new(deadline::RequestPhase::Admission),
+                        )
+                        .into()));
                     };
                     match client.poll_frame(cx.as_ref(), waiter) {
                         Poll::Pending => {

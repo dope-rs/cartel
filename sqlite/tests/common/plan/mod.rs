@@ -1,17 +1,16 @@
-use crate::common::{assert_reclaimed};
+use crate::common::AssertReclaimed;
 use cartel_sqlite::{
     Catalog, Connection, HasQuery, Installed, Limits, Memory, Statement, TypedQuery,
 };
 use cartel_sqlite::{database, open, runtime};
 use dope_core::driver::{
-    settings::{self, demands::slots, errors},
+    life::domain,
+    result,
+    settings::{self, claim, demands::slots, errors},
 };
+use dope_core::executor::{boot, drive, session};
 use dope_manifold::timing::Throughput;
-use dope_runtime::{
-    executor::{boot, session},
-    topology::{self, error},
-};
-use dope_test::fibers;
+use dope_test::{fibers, scope};
 use std::fmt;
 
 pub mod late;
@@ -25,12 +24,14 @@ pub enum Error {
     Client(cartel_sqlite::Error),
     Call(cartel_sqlite::Error),
     Run(fibers::Run),
+    Install(Failure),
 }
 
 #[derive(Debug)]
 pub enum Failure {
     Enter(runtime::Error),
-    Install(topology::InstallError<open::Error>),
+    Boot(drive::Error),
+    Install(open::Error),
 }
 
 #[derive(Debug)]
@@ -99,7 +100,8 @@ impl SchemaAttempt {
 
 #[derive(Debug)]
 pub enum Cause<'a, R> {
-    Enter(error::Kind<'a, runtime::Error, &'a Output<'a, R>>),
+    Create(result::CreateKind<'a>),
+    Close(domain::Cause<&'a runtime::Error>),
     Session(session::Error<'a, R>),
     Cleanup {
         output: Result<Result<R, session::Error<'a, R>>, Failure>,
@@ -111,7 +113,8 @@ pub enum Cause<'a, R> {
 type Output<'a, R> = Result<Result<R, Failure>, Cause<'a, R>>;
 
 pub struct Plan<'sql, I: Catalog> {
-    ready: topology::Prepared<runtime::Layout<'sql, I>, ()>,
+    storage: runtime::Layout<'sql, I>,
+    layout: settings::Config,
 }
 
 pub struct Polls<'a, R> {
@@ -164,13 +167,13 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     }
 
     pub const fn layout(&self) -> settings::Config {
-        self.ready.layout()
+        self.layout
     }
 
     pub fn try_run<F, R: fmt::Debug>(self, op: F) -> Result<Result<R, Error>, Failure>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
-            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>>,
+            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, AssertReclaimed>,
             Connection<'app, 'local, 'd, I>,
         ) -> Result<R, Error>,
     {
@@ -179,32 +182,33 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                 let conn = app.root_client().map_err(Error::Client)?;
                 op(app, conn)
             },
-            assert_reclaimed,
+            &mut AssertReclaimed,
             |result| result.expect("SQLite scope"),
         )
     }
 
-    pub fn try_app<F, R, Done>(
+    pub fn try_app<F, R, Done, Report: dope_core::io::Report>(
         self,
         op: F,
-        report: impl FnMut(dope_core::io::Reclaimed),
+        report: &mut Report,
         finish: impl for<'a> FnOnce(Output<'a, R>) -> Done,
     ) -> Done
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
-            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>>,
+            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, Report>,
         ) -> R,
     {
         let mut complete = session::Completion::new();
         let complete = &mut complete;
-        self.ready.try_scoped(
-            move |worker| {
+        scope::Driver::new(self.layout).try_run(
+            self.storage,
+            scope::Run::new::<runtime::Layout<'sql, I>, (), _, _>(move |storage, mut session| {
                 let mut cleanup = open::Completion::new();
-                let output =
-                    match worker.install_with(|(), stage| stage.pinned().install(&mut cleanup)) {
-                        Ok(live) => Ok(live.with_app(complete, |mut app| op(&mut app))),
-                        Err(error) => Err(Failure::Install(error)),
-                    };
+                let output = match session.drive(storage.pinned().install(&mut cleanup)) {
+                    Ok(Ok(live)) => Ok(session.with_app(complete, live, |mut app| op(&mut app))),
+                    Ok(Err(error)) => Err(Failure::Install(error)),
+                    Err(error) => Err(Failure::Boot(error)),
+                };
                 match (output, cleanup.take()) {
                     (output, Err((first, second))) => Err(Cause::Cleanup {
                         output,
@@ -215,14 +219,17 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                     (Ok(Err(error)), Ok(())) => Err(Cause::Session(error)),
                     (Err(error), Ok(())) => Ok(Err(error)),
                 }
-            },
+            }),
             report,
             |outcome| match outcome {
                 Ok(output) => finish(output),
-                Err(topology::EnterError::Storage(error)) => {
+                Err(scope::Error::Close(domain::Error::Storage(error))) => {
                     finish(Ok(Err(Failure::Enter(error.cause))))
                 }
-                Err(error) => finish(Err(Cause::Enter(error.kind()))),
+                Err(scope::Error::Create(error)) => finish(Err(Cause::Create(error.kind()))),
+                Err(scope::Error::Close(error)) => finish(Err(Cause::Close(
+                    error.cause().map_storage(|error| &error.cause),
+                ))),
             },
         )
     }
@@ -230,7 +237,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     pub fn try_install(self) -> Result<(), Failure> {
         self.try_app(
             |_| (),
-            assert_reclaimed,
+            &mut AssertReclaimed,
             |result| result.expect("SQLite scope"),
         )
     }
@@ -244,7 +251,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     {
         self.try_run(move |driver, mut conn| {
             fibers::TEST
-                .try_run(driver, stmt.fetch_one::<i64>(&mut conn, ()))
+                .try_run(driver, stmt.fetch_one::<i64, _>(&mut conn, ()))
                 .map_err(Error::Run)?
                 .map_err(Error::Call)
         })
@@ -256,8 +263,10 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         memory: Memory,
         layout: settings::Config,
     ) -> Result<Self, Error> {
-        let plan = db.plan::<I>(limits, memory).map_err(Error::Plan)?;
-        let ready = plan.with_config(layout).map_err(Error::Claim)?;
-        Ok(Self { ready })
+        let storage = db.plan::<I>(limits, memory).map_err(Error::Plan)?;
+        let layout = claim::Needs::from_tree(&storage)
+            .and_then(|needs| needs.apply_to(layout))
+            .map_err(Error::Claim)?;
+        Ok(Self { storage, layout })
     }
 }

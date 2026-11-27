@@ -5,21 +5,13 @@
 
 use dope::core::driver::route::KeyTag;
 
-use crate::port::{pool::access, runtime::Shared};
+use crate::port::pool::access;
 use crate::reply;
 use dope::manifold::client::conn;
-use std::{marker, mem};
-
-use task::lease;
+use std::marker;
 
 #[derive(Clone, Copy)]
 pub struct Pooled;
-
-impl<'d, const ID: u8> From<Pooled> for Option<Target<'d, ID>> {
-    fn from(_: Pooled) -> Self {
-        None
-    }
-}
 
 /// Exact owner-bound destination of one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,10 +27,6 @@ impl<'d, const ID: u8> Target<'d, ID> {
             generation: None,
         }
     }
-
-    pub(crate) const fn generation(self) -> Option<access::Generation> {
-        self.generation
-    }
 }
 
 impl<'d, const ID: u8> From<access::Transaction<'d, ID>> for Target<'d, ID> {
@@ -46,19 +34,6 @@ impl<'d, const ID: u8> From<access::Transaction<'d, ID>> for Target<'d, ID> {
         Self {
             conn: tx.conn,
             generation: Some(tx.generation),
-        }
-    }
-}
-
-impl<'d, const ID: u8> lease::Target<'d, ID> for Target<'d, ID> {
-    fn connection(self) -> conn::Id<'d, KeyTag<ID>> {
-        self.conn
-    }
-
-    fn abort<P: crate::port::ready::Policy>(self, shared: &Shared<'d, ID, P>, cause: crate::Error) {
-        match self.generation {
-            Some(generation) => shared.abort_transaction::<false>(self.conn, generation, &cause),
-            None => shared.reconnect(self.conn, cause),
         }
     }
 }
@@ -73,8 +48,18 @@ pub mod traits;
 pub mod tx;
 
 #[doc(hidden)]
+pub use crate::port::pool::slot::Route;
+#[doc(hidden)]
 pub use client::Context;
 pub use ops::Query as Client;
+#[doc(hidden)]
+pub use request::{Acquired, Input};
+
+impl traits::sealed::Sealed for Pooled {}
+impl traits::sealed::Sealed for () {}
+impl traits::sealed::Sealed for Acquired<'_> {}
+impl<'d, const ID: u8> traits::sealed::Sealed for conn::Id<'d, KeyTag<ID>> {}
+impl<'d, const ID: u8> traits::sealed::Sealed for access::Transaction<'d, ID> {}
 
 fn check_open<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: crate::port::Instance, const ID: u8>(
     client: Context<'app, 'port, 'd, B, I, ID>,
@@ -86,12 +71,13 @@ pub(super) struct ExtractAll<T, const ID: u8 = 0>(marker::PhantomData<fn() -> T>
 struct ExtractUnit<const ID: u8 = 0, const REQUIRED: bool = false>;
 pub(super) struct ExtractFirst<T>(marker::PhantomData<fn() -> T>);
 
-pub(in crate::api) trait Sync {
+pub(crate) trait Sync {
     const BOUNDARY: crate::port::requests::Boundary = crate::port::requests::Boundary::Close;
     const ACCEPTED: cartel_core::reply::recv::Accepted;
 }
 impl<T, const ID: u8> Sync for ExtractAll<T, ID> {
-    const ACCEPTED: cartel_core::reply::recv::Accepted = cartel_core::reply::recv::Accepted::Complete;
+    const ACCEPTED: cartel_core::reply::recv::Accepted =
+        cartel_core::reply::recv::Accepted::Complete;
 }
 impl<const ID: u8, const REQUIRED: bool> Sync for ExtractUnit<ID, REQUIRED> {
     const BOUNDARY: crate::port::requests::Boundary = if REQUIRED {
@@ -104,12 +90,3 @@ impl<const ID: u8, const REQUIRED: bool> Sync for ExtractUnit<ID, REQUIRED> {
 impl<T, const ID: u8> Sync for ExtractFirst<Result<T, reply::Error<'_, ID>>> {
     const ACCEPTED: cartel_core::reply::recv::Accepted = cartel_core::reply::recv::Accepted::First;
 }
-
-const _: () = assert!(
-    mem::size_of::<Target<'static, 0>>() == mem::size_of::<access::Transaction<'static, 0>>()
-);
-const _: () = assert!(
-    mem::align_of::<Target<'static, 0>>() == mem::align_of::<access::Transaction<'static, 0>>()
-);
-const _: () =
-    assert!(mem::size_of::<Option<Target<'static, 0>>>() == mem::size_of::<Target<'static, 0>>());

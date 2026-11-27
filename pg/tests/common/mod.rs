@@ -11,9 +11,6 @@ pub mod transaction;
 pub mod types;
 pub mod wire;
 
-
-pub fn entry_error<O>(
-    error: dope_test::scope::Error<'_, O>,
-) -> String {
+pub fn entry_error<O>(error: dope_test::scope::Error<'_, O>) -> String {
     format!("{:?}", error.cause())
 }

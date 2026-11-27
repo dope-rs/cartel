@@ -52,7 +52,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
 
-            let plain = LayoutDatabase::SELECT_ITEM.fetch_one::<i64>(&mut database, ());
+            let plain = LayoutDatabase::SELECT_ITEM.fetch_one::<i64, _>(&mut database, ());
             let row_size = mem::size_of_val(&plain);
             assert!(row_size <= PLAIN_WORDS * mem::size_of::<usize>());
             assert_eq!(
@@ -63,7 +63,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
                 1
             );
 
-            let first = LayoutDatabase::SELECT_ITEM.fetch_optional::<i64>(&mut database, ());
+            let first = LayoutDatabase::SELECT_ITEM.fetch_optional::<i64, _>(&mut database, ());
             let one_size = mem::size_of_val(&first);
             assert!(one_size <= PLAIN_WORDS * mem::size_of::<usize>());
             assert_eq!(
@@ -74,7 +74,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
                 Some(1)
             );
 
-            let borrowed = LayoutDatabase::SELECT_TEXT.fetch_one::<String>(&mut database, ());
+            let borrowed = LayoutDatabase::SELECT_TEXT.fetch_one::<String, _>(&mut database, ());
             let ref_size = mem::size_of_val(&borrowed);
             assert!(ref_size <= ARENA_WORDS * mem::size_of::<usize>());
             assert_eq!(
@@ -85,7 +85,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
                 "value"
             );
 
-            let pair = LayoutDatabase::SELECT_PAIR.fetch_one::<(i64, String)>(&mut database, ());
+            let pair = LayoutDatabase::SELECT_PAIR.fetch_one::<(i64, String), _>(&mut database, ());
             let two_size = mem::size_of_val(&pair);
             assert!(two_size <= ARENA_WORDS * mem::size_of::<usize>());
             assert_eq!(
@@ -96,7 +96,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
                 (7, "value")
             );
 
-            let rows = LayoutDatabase::SELECT_ITEM.fetch_all::<i64>(&mut database, ());
+            let rows = LayoutDatabase::SELECT_ITEM.fetch_all::<i64, _>(&mut database, ());
             let all_size = mem::size_of_val(&rows);
             assert!(all_size <= COLLECT_WORDS * mem::size_of::<usize>());
             assert_eq!(
@@ -107,7 +107,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
                 &[1]
             );
 
-            let views = LayoutDatabase::SELECT_TEXT.fetch_all::<String>(&mut database, ());
+            let views = LayoutDatabase::SELECT_TEXT.fetch_all::<String, _>(&mut database, ());
             let view_len = mem::size_of_val(&views);
             assert!(view_len <= COLLECT_WORDS * mem::size_of::<usize>());
             assert_eq!(
@@ -119,7 +119,7 @@ fn bounded_fiber_state() -> Result<(), plan::Error> {
             );
 
             let scan = LayoutDatabase::SELECT_ITEM
-                .stream::<i64>(&mut database, (), |_| ops::ControlFlow::Continue(()));
+                .stream::<i64, _>(&mut database, (), |_| ops::ControlFlow::Continue(()));
             let scan_len = mem::size_of_val(&scan);
             assert!(scan_len <= SCAN_WORDS * mem::size_of::<usize>());
             fibers::TEST

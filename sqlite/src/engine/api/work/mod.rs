@@ -2,22 +2,20 @@ use crate::{api, config, limits, runtime::heap, sys};
 use api::work;
 use cleanup::Pending;
 pub(crate) use depth::{Count, Depth, Permit};
-use guard::Guard;
 use health::Health;
-use std::{mem, ptr, result};
+use std::{mem, ptr};
 use work::meter::{Meter, Tick};
 
 pub(crate) mod cleanup;
 mod depth;
-pub(crate) mod guard;
 mod health;
 mod meter;
 pub(crate) mod raw;
 
 pub(crate) struct Work {
     pub(crate) heap: heap::raw::Retained,
-    pub(in crate::engine::api) meter: Meter,
-    health: Health,
+    pub(in crate::engine) meter: Meter,
+    pub(crate) health: Health,
     pub(crate) pending: Pending,
     pub(crate) depth: Depth,
 }
@@ -72,18 +70,14 @@ impl Work {
         }
     }
 
-    pub(crate) fn begin<R>(
-        &self,
-        primary: limits::Progress,
-    ) -> result::Result<Guard<'_, R>, crate::Error> {
-        self.health.check()?;
-        self.meter.begin_call(primary)?;
-        Ok(Guard::new(self))
+    pub(crate) fn charge(&self) -> &Self {
+        self.meter.tick();
+        self
     }
 
-    /// The owning native lease delivers retained errors only after all work has stopped.
-    pub(crate) fn take_errors(&self) -> Option<(crate::Error, Option<crate::Error>)> {
-        self.health.take()
+    pub(crate) fn admit(&self, primary: limits::Progress) -> Result<(), crate::Error> {
+        self.health.check()?;
+        self.meter.begin_call(primary)
     }
 
     pub(crate) fn progress(&self, db: &sys::Connection, interval: i32) {

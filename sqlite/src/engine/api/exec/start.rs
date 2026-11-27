@@ -1,66 +1,45 @@
 use crate::{api, catalogs, retry};
-use api::{exec, stmt, work};
+use api::{exec, stmt, work::cleanup};
 use dope_fiber::context;
 use std::{mem, pin, result, task};
-use stmt::target::Target;
-use work::cleanup;
 
-pub(crate) struct Start<'query, 'connection, 'd, I: catalogs::Catalog> {
-    engine: &'query mut stmt::Engine<'connection, I>,
-    pub(super) work: &'query work::Work,
-    retry: retry::raw::Loan<'query, 'd>,
-    txn: exec::Tx<'query>,
+pub(crate) struct Start<'query, 'd, I: catalogs::Catalog, const N: usize> {
+    pub(super) statements: &'query mut stmt::Storage<I>,
+    pub(super) retry: retry::raw::Loan<'query, 'd>,
+    pub(super) txn: exec::Tx<'query, N>,
 }
 
-impl<'query, 'connection, 'd, I: catalogs::Catalog> Start<'query, 'connection, 'd, I> {
+impl<'query, 'd, I: catalogs::Catalog, const N: usize> Start<'query, 'd, I, N> {
     pub(crate) const fn new(
-        engine: &'query mut stmt::Engine<'connection, I>,
-        work: &'query work::Work,
+        statements: &'query mut stmt::Storage<I>,
         retry: retry::raw::Loan<'query, 'd>,
-        txn: exec::Tx<'query>,
+        txn: exec::Tx<'query, N>,
     ) -> Self {
         Self {
-            engine,
-            work,
+            statements,
             retry,
             txn,
         }
     }
+}
 
-    pub(super) fn poll(
-        &mut self,
-        context: pin::Pin<&mut context::Context<'_, 'd>>,
-    ) -> task::Poll<result::Result<(), crate::Error>> {
-        if matches!(self.work.pending.status(), cleanup::Status::Pending) {
-            cleanup::Run::new(self.engine, self.work, self.retry.config().work.cleanup)
-                .poll(context)
-        } else {
-            task::Poll::Ready(Ok(()))
-        }
-    }
-
-    pub(super) fn prepare<P: api::Bind, T: Target<I>>(
-        self,
-        cleaned: result::Result<(), crate::Error>,
-        params: P,
-        target: T,
-    ) -> result::Result<exec::Active<'query, 'connection, 'd, P, T::Access>, crate::Error> {
-        cleaned?;
-        self.txn.check()?;
-        let retry = self.retry.call();
-        let guard = self.work.begin(retry.config().work.call.progress)?;
-        let (bound, access) = target.bind(self.engine, params, retry.config(), &guard)?;
-        Ok(exec::Active {
-            bound,
-            guard,
-            retry,
-            transaction: self.txn,
-            access,
-        })
+pub(super) fn poll<I: catalogs::Catalog>(
+    statements: &mut stmt::Storage<I>,
+    retry: &retry::raw::Loan<'_, '_>,
+    context: pin::Pin<&mut context::Context<'_, '_>>,
+) -> task::Poll<result::Result<(), crate::Error>> {
+    let work = retry.work();
+    if matches!(work.pending.status(), cleanup::Status::Pending) {
+        cleanup::Run::new(statements.controls(), work, retry.config().work.cleanup).poll(context)
+    } else {
+        task::Poll::Ready(Ok(()))
     }
 }
 
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Start<'static, 'static, 'static, catalogs::Empty>>() == 4 * word);
+    assert!(
+        mem::size_of::<Start<'static, 'static, catalogs::Empty, 0>>() == 2 * word
+            && mem::size_of::<Start<'static, 'static, catalogs::Empty, 1>>() == 3 * word
+    );
 };

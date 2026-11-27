@@ -1,5 +1,4 @@
 pub mod protocol;
-pub mod rejected;
 
 pub mod topology;
 
@@ -11,4 +10,3 @@ pub mod session;
 pub mod command;
 pub mod connect;
 pub mod counted;
-

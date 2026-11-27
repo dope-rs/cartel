@@ -1,8 +1,6 @@
 use crate::{api, port::Instance, reply::Error};
-use api::traits;
 use dope_fiber::{abi, context, wait};
 use std::task;
-use traits::sealed::Sealed;
 
 pub struct Status<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>(
     pub(in crate::api) api::Context<'app, 'port, 'd, B, I, ID>,
@@ -11,14 +9,7 @@ where
     I: Instance<Queries: 'd> + 'd;
 
 #[pin_project::pin_project]
-struct Wait<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    B: ?Sized,
-    I: Instance<Queries: 'd> + 'd,
-    const ID: u8,
-> {
+struct Wait<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8> {
     client: api::Context<'app, 'port, 'd, B, I, ID>,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
@@ -60,24 +51,22 @@ impl<B: ?Sized, I: Instance, const ID: u8> Clone for Status<'_, '_, '_, B, I, ID
     }
 }
 
-impl<B: ?Sized, I: Instance, const ID: u8> Sealed for Status<'_, '_, '_, B, I, ID> {}
-
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Status<'d, ID> for Status<'app, 'port, 'd, B, I, ID>
+    Status<'app, 'port, 'd, B, I, ID>
 {
-    fn is_failed(self) -> bool {
+    pub fn is_failed(self) -> bool {
         self.0.port.shared.signals.is_failed()
     }
 
-    fn is_ready(self) -> bool {
+    pub fn is_ready(self) -> bool {
         self.0.port.shared.count() != 0
     }
 
-    fn live_count(self) -> usize {
+    pub fn live_count(self) -> usize {
         self.0.port.shared.count()
     }
 
-    fn wait_ready(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
+    pub fn wait_ready(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
         Wait {
             client: self.0,
             waiter: wait::Waiter::new(),

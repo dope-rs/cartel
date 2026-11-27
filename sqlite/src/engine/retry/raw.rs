@@ -1,11 +1,11 @@
 use crate::{config, retry};
-use dope_core::driver::schedule::clock::timer;
 use std::{cell, marker, mem};
 
 /// Retains the exact settings that selected this owner's timer resources.
 pub(crate) struct Configured<'d> {
     config: config::Config,
     slot: cell::UnsafeCell<retry::Slot<'d>>,
+    work: crate::api::work::Work,
 }
 
 /// Exclusive retry authority; the owner's configuration remains independently shared.
@@ -15,18 +15,22 @@ pub(crate) struct Loan<'slot, 'd> {
 }
 
 impl<'d> Configured<'d> {
-    pub(crate) fn new<E>(
+    pub(crate) fn new(
         config: config::Config,
-        alarm: impl FnOnce() -> Result<timer::Alarm<'d>, E>,
-    ) -> Result<Self, E> {
-        let slot = match config.work.alarm() {
-            config::Alarm::Omit => retry::Slot::yielding(),
-            config::Alarm::Reserve => retry::Slot::timed(alarm()?),
-        };
-        Ok(Self {
+        slot: retry::Slot<'d>,
+        work: crate::api::work::Work,
+    ) -> Self {
+        Self {
             config,
             slot: cell::UnsafeCell::new(slot),
-        })
+            work,
+        }
+    }
+    pub(crate) fn finish(&mut self) {
+        self.slot.get_mut().finish();
+    }
+    pub(crate) fn work(&self) -> &crate::api::work::Work {
+        &self.work
     }
 
     pub(crate) const fn config(&self) -> &config::Config {
@@ -44,13 +48,11 @@ impl<'d> Configured<'d> {
     }
 }
 
-impl Drop for Configured<'_> {
-    fn drop(&mut self) {
-        self.slot.get_mut().finish();
-    }
-}
-
 impl<'slot, 'd> Loan<'slot, 'd> {
+    pub(crate) const fn work(&self) -> &'slot crate::api::work::Work {
+        &self.source.work
+    }
+
     pub(crate) const fn config(&self) -> &'slot config::Config {
         &self.source.config
     }
@@ -82,6 +84,9 @@ const _: () = {
     assert!(mem::size_of::<Loan<'static, 'static>>() == mem::size_of::<usize>());
     assert!(
         mem::size_of::<Configured<'static>>()
-            == mem::size_of::<config::Config>() + mem::size_of::<retry::Slot<'static>>()
+            == (mem::size_of::<config::Config>()
+                + mem::size_of::<retry::Slot<'static>>()
+                + mem::size_of::<crate::api::work::Work>())
+            .next_multiple_of(mem::align_of::<Configured<'static>>())
     );
 };

@@ -10,7 +10,7 @@ use dope::{
     },
     manifold::timing::Throughput,
     manifold::client::open as opening,
-    runtime::executor::Executor,
+    core::executor::Executor,
 };
 use dope_test::alloc::Tracker;
 use o3::depot::capacity;

@@ -19,8 +19,10 @@ use dope_fiber::reply::{
     order::{Cutoff, Depth},
 };
 pub(crate) use lease::Lease;
-use o3::{base::cell::region, depot::{capacity::Physical, raw::Proof}};
-pub(crate) use plan::Reject;
+use o3::{
+    base::cell::region,
+    depot::{capacity::Physical, raw::Proof},
+};
 pub(crate) use routes::Routes;
 use routes::{Access, Acquire, Bind};
 
@@ -28,7 +30,7 @@ use crate::{client, port, protocol::parser::frame};
 use routes::slot;
 
 mod lease;
-mod plan;
+pub(crate) mod plan;
 mod routes;
 
 pub(crate) const RESPONSE_TIMEOUT: Elapsed = Elapsed::new(RequestPhase::Response);
@@ -61,7 +63,10 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
             return Err(activation_rejected());
         };
         let index = LaneIndex::from_conn(lane);
-        let response = self.responses.try_lane(index).map_err(|_| activation_rejected())?;
+        let response = self
+            .responses
+            .try_lane(index)
+            .map_err(|_| activation_rejected())?;
         if matches!(conn.bind(token, ready), Bind::Occupied) {
             return Err(activation_rejected());
         }
@@ -116,9 +121,7 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
             && self
                 .routes
                 .bound(token)
-                .is_some_and(|(_, frontier)| {
-                    frontier.is_some_and(|[first, _]| first.is_empty())
-                })
+                .is_some_and(|(_, frontier)| frontier.is_some_and(|[first, _]| first.is_empty()))
         {
             return Err(client::Failure::UnexpectedResponse);
         }
@@ -230,10 +233,7 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
         result.map_err(client::Failure::RequestReserve)
     }
 
-    pub(super) fn release(
-        &self,
-        conn: &slot::Bound<'_, 'd, ID>,
-    ) {
+    pub(super) fn release(&self, conn: &slot::Bound<'_, 'd, ID>) {
         if let Release::Shared = conn.release(conn.connection()) {
             conn.schedule::<1>(conn.connection());
             self.activity.wake_all();
@@ -275,8 +275,7 @@ fn refresh<'s, 'd, const ID: u8>(
             return;
         };
         let token = conn.connection();
-        if !matches!(conn.access(), Some((connection, Access::Shared)) if connection == token)
-        {
+        if !matches!(conn.access(), Some((connection, Access::Shared)) if connection == token) {
             continue;
         }
         let reps = state.lane(conn.connection());
@@ -297,7 +296,9 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
         connection: Id<'d, route::KeyTag<ID>>,
     ) -> reply::Lane<'_, 'd, frame::Stored<'s, 'd>, client::Failure<'d>> {
         // SAFETY: this Port's routes yield only IDs admitted by activate into these responses.
-        let physical = unsafe { Proof::<_, Physical>::new((&self.responses, LaneIndex::from_conn(connection.lane()))) };
+        let physical = unsafe {
+            Proof::<_, Physical>::new((&self.responses, LaneIndex::from_conn(connection.lane())))
+        };
         reply::Arena::lane(physical)
     }
 
@@ -306,7 +307,9 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
         connection: Id<'d, route::KeyTag<ID>>,
     ) -> queue::Lane<'_, 'd, Buffer, ()> {
         // SAFETY: this same Port binds this queue extent once; the ID came from its admitted routes.
-        let physical = unsafe { Proof::<_, Physical>::new((&self.queue, LaneIndex::from_conn(connection.lane()))) };
+        let physical = unsafe {
+            Proof::<_, Physical>::new((&self.queue, LaneIndex::from_conn(connection.lane())))
+        };
         queue::Arena::from_source(physical)
     }
 
@@ -335,10 +338,7 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
         ctx: &mut turns::Context<'_, 'd, crate::protocol::ConnState, Buffer, route::KeyTag<ID>>,
     ) -> Option<client::Pending<'s, 'd>> {
         let token = ctx.conn_id;
-        let Some((conn, frontier)) = self
-            .routes
-            .bound(token)
-        else {
+        let Some((conn, frontier)) = self.routes.bound(token) else {
             self.fail_reply(client::Failure::UnexpectedResponse, ctx);
             drop(frame);
             return None;

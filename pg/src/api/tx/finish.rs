@@ -2,11 +2,11 @@ use super::Held;
 use crate::{
     api,
     api::task::lease::Target as _,
-    port::{Instance, pool::access, replies, requests, runtime::Shared},
-    protocol::runtime::{ready, tx::poll},
+    port::{Instance, Port, pool::access, requests},
+    protocol::runtime::tx::poll,
     reply::Error,
 };
-use cartel_core::{deadline, reply::recv};
+use cartel_core::deadline;
 use dope::core::driver::schedule::clock::timer;
 use dope_fiber::{abi, context, wait};
 use std::{
@@ -47,14 +47,20 @@ enum Active {
 
 union Values<'port, 'd, const ID: u8> {
     holding: ManuallyDrop<(access::Transaction<'d, ID>, End)>,
-    encoded: ManuallyDrop<(
-        access::Transaction<'d, ID>, requests::Complete<'d>, requests::Boundary,
-    )>,
-    receiving: ManuallyDrop<(
-        access::Finalization<'d, ID>, replies::Registration<'port, 'd>,
-    )>,
-    succeeded: access::Finalization<'d, ID>,
-    failed: ManuallyDrop<(access::Finalization<'d, ID>, Error<'d, ID>)>,
+    request: ManuallyDrop<
+        api::task::raw::Values<
+            std::convert::Infallible,
+            (
+                access::Transaction<'d, ID>,
+                requests::Complete<'d>,
+                requests::Boundary,
+            ),
+            crate::port::pool::slot::raw::Receiving<'port, 'd, access::Finalizing<'d, ID>, (), 0>,
+            std::convert::Infallible,
+        >,
+    >,
+    succeeded: access::Finalizing<'d, ID>,
+    failed: ManuallyDrop<(access::Finalizing<'d, ID>, Error<'d, ID>)>,
     rejected: (access::Transaction<'d, ID>, timer::Exhausted),
 }
 
@@ -71,8 +77,7 @@ where
     waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8>
-    Finish<'app, 'port, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8> Finish<'app, 'port, 'd, B, I, ID>
 where
     I: Instance<Queries: 'd> + 'd,
 {
@@ -84,14 +89,18 @@ where
             Ok(alarm) => Self {
                 client,
                 phase: Phase::Fresh,
-                value: Values { holding: ManuallyDrop::new((target, end)) },
+                value: Values {
+                    holding: ManuallyDrop::new((target, end)),
+                },
                 alarm: MaybeUninit::new(alarm),
                 waiter: wait::Waiter::new(),
             },
             Err(error) => Self {
                 client,
                 phase: Phase::Rejected,
-                value: Values { rejected: (target, error) },
+                value: Values {
+                    rejected: (target, error),
+                },
                 alarm: MaybeUninit::uninit(),
                 waiter: wait::Waiter::new(),
             },
@@ -104,35 +113,31 @@ mod raw {
 
     impl<'port, 'd, const ID: u8> Values<'port, 'd, ID> {
         // The consumed tag selects the sole live value in this exclusive loan.
-        unsafe fn cancel<P: ready::Policy>(
-            &mut self,
-            phase: Phase,
-            shared: &Shared<'d, ID, P>,
-        ) {
+        unsafe fn cancel<I: Instance>(&mut self, phase: Phase, port: &Port<'d, I, ID>) {
             match phase {
                 Phase::Fresh | Phase::Holding => {
-                    unsafe { self.holding.0.abort(shared, crate::Error::Closed) };
+                    unsafe { self.holding.0.abort(port, crate::Error::Closed) };
                 }
                 Phase::Encoded => {
-                    let (target, frame, _) = unsafe { &mut *self.encoded };
+                    let (target, frame, _) = unsafe { &mut *self.request.encoded };
                     unsafe { ptr::drop_in_place(frame) };
-                    target.abort(shared, crate::Error::Closed);
+                    target.abort(port, crate::Error::Closed);
                 }
                 Phase::Receiving => {
-                    let (target, registration) = unsafe { &mut *self.receiving };
-                    target.abort(shared, crate::Error::Closed);
+                    let (target, _, _, registration) = unsafe { &mut *self.request.receiving };
+                    target.abort(port, crate::Error::Closed);
                     unsafe { ptr::read(registration) }.retire();
                 }
                 Phase::Succeeded => {
-                    unsafe { self.succeeded.abort(shared, crate::Error::Closed) };
+                    unsafe { self.succeeded.abort(port, crate::Error::Closed) };
                 }
                 Phase::Failed => {
                     let (target, error) = unsafe { &mut *self.failed };
-                    target.abort(shared, crate::Error::Closed);
+                    target.abort(port, crate::Error::Closed);
                     unsafe { ptr::drop_in_place(error) };
                 }
                 Phase::Rejected => {
-                    unsafe { self.rejected.0.abort(shared, crate::Error::Closed) };
+                    unsafe { self.rejected.0.abort(port, crate::Error::Closed) };
                 }
                 Phase::Empty => {}
             }
@@ -148,7 +153,7 @@ mod raw {
         fn drop(self: Pin<&mut Self>) {
             let this = self.project();
             let phase = mem::replace(this.phase, Phase::Empty);
-            unsafe { this.value.cancel(phase, &this.client.port.shared) };
+            unsafe { this.value.cancel(phase, this.client.port) };
             match phase {
                 Phase::Rejected | Phase::Empty => {}
                 _ => unsafe { this.alarm.assume_init_drop() },
@@ -174,7 +179,7 @@ mod raw {
                 let (target, error) = unsafe { this.value.rejected };
                 *this.phase = Phase::Empty;
                 let cause = crate::Error::Deadline(error);
-                target.abort(&port.shared, cause);
+                target.abort(port, cause);
                 waiter.unregister();
                 return Poll::Ready(Err(cause.into()));
             }
@@ -206,28 +211,29 @@ mod raw {
                     unsafe { this.alarm.assume_init_drop() };
                     let failure = match active {
                         Active::Fresh | Active::Holding => {
-                            unsafe { this.value.holding.0.abort(&port.shared, cause) };
+                            unsafe { this.value.holding.0.abort(port, cause) };
                             cause.into()
                         }
                         Active::Encoded => {
-                            let (target, frame, _) = unsafe { &mut *this.value.encoded };
+                            let (target, frame, _) = unsafe { &mut *this.value.request.encoded };
                             unsafe { ptr::drop_in_place(frame) };
-                            target.abort(&port.shared, crate::Error::Closed);
+                            target.abort(port, crate::Error::Closed);
                             cause.into()
                         }
                         Active::Receiving => {
-                            let (target, registration) = unsafe { &mut *this.value.receiving };
+                            let (target, _, _, registration) =
+                                unsafe { &mut *this.value.request.receiving };
                             unsafe { ptr::read(registration) }.retire();
-                            target.abort(&port.shared, cause);
+                            target.abort(port, cause);
                             cause.into()
                         }
                         Active::Succeeded => {
-                            unsafe { this.value.succeeded.abort(&port.shared, cause) };
+                            unsafe { this.value.succeeded.abort(port, cause) };
                             cause.into()
                         }
                         Active::Failed => {
                             let (target, error) = unsafe { &mut *this.value.failed };
-                            target.abort(&port.shared, cause);
+                            target.abort(port, cause);
                             unsafe { ptr::read(error) }
                         }
                     };
@@ -239,7 +245,8 @@ mod raw {
                     let receiving = match active {
                         Active::Fresh | Active::Holding => {
                             let (target, end) = unsafe { &*this.value.holding };
-                            if let Err(error) = ready!(port.poll_idle(*target, waiter, cx.as_mut())) {
+                            if let Err(error) = ready!(port.poll_idle(*target, waiter, cx.as_mut()))
+                            {
                                 break 'failed error;
                             }
                             let (request, boundary) = match end {
@@ -256,63 +263,36 @@ mod raw {
                                 Ok(frame) => frame,
                                 Err(error) => break 'failed error.into(),
                             };
-                            this.value.encoded = ManuallyDrop::new((*target, frame, boundary));
+                            this.value.request = ManuallyDrop::new(api::task::raw::Values {
+                                encoded: ManuallyDrop::new((*target, frame, boundary)),
+                            });
                             *this.phase = Phase::Encoded;
                             active = Active::Encoded;
                             continue 'failed;
                         }
                         Active::Encoded => {
-                            let (target, frame, boundary) = unsafe { &mut *this.value.encoded };
-                            let mut admission = match port.admission(
-                                Some((*target).into()), cx.as_mut(), waiter,
-                            ) {
-                                Ok(admission) => admission,
+                            let receiving = match ready!(unsafe {
+                                crate::port::pool::slot::raw::register::<
+                                    B,
+                                    I,
+                                    std::convert::Infallible,
+                                    access::Transaction<'d, ID>,
+                                    requests::Boundary,
+                                    access::Finalizing<'d, ID>,
+                                    std::convert::Infallible,
+                                    ID,
+                                    0,
+                                >(
+                                    &client, &mut *this.value.request, cx.as_mut(), waiter
+                                )
+                            }) {
+                                Ok(receiving) => receiving,
                                 Err(error) => break 'failed error,
                             };
-                            loop {
-                                let (id, source, grant, permit, reserved) =
-                                    match ready!(port.poll_candidate::<()>(
-                                        &mut admission, *boundary, cx.as_mut(), waiter,
-                                    )) {
-                                        Ok(candidate) => candidate,
-                                        Err(error) => break 'failed error,
-                                    };
-                                let region = cx.as_mut().region_token();
-                                let lane = port.lane(id.lane());
-                                let registration = match lane.register(
-                                    region,
-                                    recv::Accepted::Unit,
-                                    replies::Tag::new(permit.batch(), *boundary),
-                                ) {
-                                    Ok(registration) => registration,
-                                    Err(cause) => {
-                                        drop(reserved);
-                                        drop(permit);
-                                        if let Err(error) = admission.reject(
-                                            id, source, grant, cause, waiter,
-                                        ) {
-                                            break 'failed error;
-                                        }
-                                        continue;
-                                    }
-                                };
-                                let depth = lane.depth(region);
-                                let finalization = port.shared.finalize(*target);
-                                *this.phase = Phase::Empty;
-                                let frame = unsafe {
-                                    o3::mem::slot::Vacant::new(
-                                        &mut *(ptr::from_mut(frame).cast::<MaybeUninit<requests::Complete<'d>>>()),
-                                    ).assume_init()
-                                };
-                                port.publish_request(
-                                    source, permit, reserved, frame, depth, region, waiter,
-                                );
-                                this.value.receiving = ManuallyDrop::new((finalization, registration));
-                                *this.phase = Phase::Receiving;
-                                break unsafe { &mut *this.value.receiving };
-                            }
+                            *this.phase = Phase::Receiving;
+                            receiving
                         }
-                        Active::Receiving => unsafe { &mut *this.value.receiving },
+                        Active::Receiving => unsafe { &mut *this.value.request.receiving },
                         Active::Succeeded => {
                             break 'settlement (unsafe { this.value.succeeded }, None);
                         }
@@ -321,11 +301,11 @@ mod raw {
                             break 'settlement (*target, Some(error));
                         }
                     };
-                    let (target, registration) = receiving;
+                    let (target, _, _, registration) = receiving;
                     let wake = cx.as_ref().completion();
-                    let outcome = ready!(registration.poll_unit(
-                        cx.as_mut().region_token(), Some(wake)
-                    )).map_err(Error::from);
+                    let outcome =
+                        ready!(registration.poll_unit(cx.as_mut().region_token(), Some(wake)))
+                            .map_err(Error::from);
                     let target = *target;
                     unsafe { ptr::read(registration) }.retire();
                     *this.phase = Phase::Empty;
@@ -344,13 +324,7 @@ mod raw {
                     continue 'failed;
                 };
 
-                let disposition = match target {
-                    access::Finalization::Pending(transaction) => {
-                        ready!(port.shared.poll_settled(transaction, waiter, cx.as_ref()))
-                    }
-                    access::Finalization::Reusable(_) => Ok(poll::Disposition::Reusable),
-                    access::Finalization::Lost(_) => Ok(poll::Disposition::Lost),
-                };
+                let disposition = ready!(port.shared.poll_settled(target.0, waiter, cx.as_ref()));
                 *this.phase = Phase::Empty;
                 let result = match disposition {
                     Ok(mode) => {
@@ -364,7 +338,7 @@ mod raw {
                     Err(error) => {
                         waiter.unregister();
                         unsafe { this.alarm.assume_init_drop() };
-                        target.abort(&port.shared, crate::Error::Closed);
+                        target.abort(port, crate::Error::Closed);
                         Err(Error::Wait(error))
                     }
                 };
@@ -377,7 +351,7 @@ mod raw {
             waiter.unregister();
             unsafe { this.alarm.assume_init_drop() };
             let phase = mem::replace(this.phase, Phase::Empty);
-            unsafe { this.value.cancel(phase, &port.shared) };
+            unsafe { this.value.cancel(phase, port) };
             Poll::Ready(Err(failure))
         }
     }

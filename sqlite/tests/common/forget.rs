@@ -1,5 +1,5 @@
 use dope_core::driver::schedule;
-use dope_runtime::executor::boot;
+use dope_core::executor::boot;
 use std::mem;
 
 pub const COMMANDS: &[&str] =

@@ -3,7 +3,7 @@ use cartel_core::reply::retain;
 use crate::protocol::parser::{self, frame, storage};
 use crate::value::{self, reply};
 
-pub(in crate::value) enum Fault<'id> {
+pub(crate) enum Fault<'id> {
     NegativeInteger(i64),
     NegativeCursor(i64),
     ArrayLength {
@@ -26,14 +26,14 @@ pub(in crate::value) enum Fault<'id> {
 }
 
 impl<'id> Fault<'id> {
-    pub(in crate::value) const fn expected(
+    pub(crate) const fn expected(
         expected: reply::Expectation,
         actual: parser::Value<frame::Selection<'id>>,
     ) -> Self {
         Self::Expected { expected, actual }
     }
 
-    pub(in crate::value) const fn mismatch(
+    pub(crate) const fn mismatch(
         expected: reply::Expectation,
         mismatch: storage::Mismatch<frame::Selection<'id>>,
     ) -> Self {
@@ -43,7 +43,7 @@ impl<'id> Fault<'id> {
         }
     }
 
-    pub(in crate::value) fn into_reply<'arena, 'region, const ID: u8>(
+    pub(crate) fn into_reply<'arena, 'region, const ID: u8>(
         self,
         frame: frame::Owner<'id, 'region>,
         keep: retain::Held<'arena, 'region>,

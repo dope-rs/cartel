@@ -1,7 +1,6 @@
 use crate::port::Instance;
 use bindings::endpoint;
 use cartel_core::frame::Sensitivity;
-use codec::mode;
 use dope::{
     core::{Errno, driver, driver::route::KeyTag, io::socket},
     manifold::{
@@ -22,7 +21,12 @@ use o3::{
 use policy::admit;
 use port::{CONNECTOR_CONNECTION_LIMIT, Port, requests};
 
-use crate::{api::sql, port, port::Disposition, protocol::{Codec, encode}};
+use crate::{
+    api::sql,
+    port,
+    port::Disposition,
+    protocol::{Codec, encode},
+};
 
 mod drain;
 mod failure;
@@ -39,59 +43,26 @@ pub(super) use state::State;
 #[repr(transparent)]
 pub struct Session(pub(crate) Codec);
 
-pub(crate) type Owner<'life, 'd, I, const ID: u8> = endpoint::State<
-    'life,
-    'd,
-    Port<'d, I, ID>,
-    Session,
-    KeyTag<ID>,
-    CONNECTOR_CONNECTION_LIMIT,
->;
+pub(crate) type Owner<'life, 'd, I, const ID: u8> =
+    endpoint::State<'life, 'd, Port<'d, I, ID>, Session, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>;
 
 type Context<'turn, 'd, I, const ID: u8> =
     turns::Context<'turn, 'd, State<I>, requests::Frame<'d>, KeyTag<ID>>;
 
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    protocol::Spec<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    protocol::Spec<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT> for Session
 {
     type Codec = crate::protocol::Codec;
     type Connect = Full;
     type ConnState = State<I>;
     type Failure = Observed;
-    type Mode = mode::Stored;
     type Requests = request::Enabled;
     type Response = response::Resume<Pending<'d>, Pending<'d>>;
     type Receipt = ();
     type Send = requests::Frame<'d>;
-    fn codec<'a>(
-        owner: &'a Owner<'life, 'd, I, ID>,
-    ) -> &'a crate::protocol::Codec {
+    fn codec<'a>(owner: &'a Owner<'life, 'd, I, ID>) -> &'a crate::protocol::Codec {
         &owner.logic().0
     }
-}
-impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    protocol::Stored<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
-{
-    fn blocked(
-        _: &Owner<'life, 'd, I, ID>,
-        _: conn::Id<'d, KeyTag<ID>>,
-        _: &mut (),
-    ) -> session::Blocking {
-        session::Blocking::Unsupported
-    }
-
     fn decode<S>(
         owner: &mut Owner<'life, 'd, I, ID>,
         _: conn::Id<'d, KeyTag<ID>>,
@@ -104,49 +75,18 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let port = owner.root();
-        let codec = &owner.logic().0;
-        codec::Input::commit(storage, budget, limit, |input| {
-            let parsed = 'frame: {
-                let bytes = input.as_slice();
-                let len = match Codec::required(codec.max_frame_bytes, bytes) {
-                    Ok(len) => len as usize,
-                    Err((reason, discard)) => {
-                        let consumed = match input.try_consumed(
-                            std::num::NonZero::<usize>::MIN.saturating_add(discard - 1),
-                        ) {
-                            Ok(consumed) => consumed,
-                            Err(error) => break 'frame Err(error),
-                        };
-                        break 'frame Ok(codec::Parse::Item {
-                            head: port.deliver(ctx, Err(crate::Error::Protocol(reason))),
-                            consumed,
-                        });
-                    }
-                };
-                if len > bytes.len() {
-                    break 'frame Ok(match input.need_to(len) {
-                        Some(need) => codec::Parse::More(need),
-                        None => codec::Parse::CapacityExhausted,
-                    });
-                }
-                // SAFETY: required is at least five; the complete input contains this tag.
-                let typ = unsafe { *bytes.get_unchecked(0) };
-                match port.receive(ctx, crate::protocol::frame::Complete {
-                    input,
-                    len,
-                    typ,
-                    max_frame_bytes: codec.max_frame_bytes,
-                }) {
-                    Ok((head, consumed)) => Ok(codec::Parse::Item { head, consumed }),
-                    Err(error) => Err(error),
-                }
-            };
-            parsed.map_err(|error| port.deliver(ctx, Err(crate::Error::Input(error))))
-        })
+        match owner
+            .root()
+            .receive(ctx, &owner.logic().0, storage, budget, limit)
+        {
+            Ok(step) => step,
+            Err(error) => {
+                codec::Step::rejected(owner.root().deliver(ctx, Err(crate::Error::Input(error))))
+            }
+        }
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         owner: &mut Owner<'life, 'd, I, ID>,
         input: &mut (S, ()),
         _: &resident::Budget<'d>,
@@ -176,19 +116,8 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
         Ok(codec::Finish::Item(owner.root().deliver(ctx, Err(error))))
     }
 }
-impl<
-    'life,
-    'd: 'life,
-    I: Instance + 'life,
-    const ID: u8,
->
-    policy::Output<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+impl<'life, 'd: 'life, I: Instance + 'life, const ID: u8>
+    policy::Output<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT> for Session
 {
     fn flush<'w, W: dope::manifold::network::wire::Spec + 'w>(
         owner: &mut Owner<'life, 'd, I, ID>,
@@ -202,13 +131,8 @@ impl<
     }
 }
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    policy::Requests<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    policy::Requests<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+    for Session
 {
     fn drain(
         owner: &Owner<'life, 'd, I, ID>,
@@ -219,13 +143,8 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
     }
 }
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    admit::Register<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    admit::Register<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+    for Session
 {
     fn register(
         owner: &Owner<'life, 'd, I, ID>,
@@ -236,13 +155,8 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
 }
 
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    policy::Connected<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    policy::Connected<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+    for Session
 {
     type Activation = Registered;
 
@@ -268,7 +182,7 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
             requests::Body::Owned(frame).try_complete()
         })();
         let conn = ctx.connection();
-        let regions = ctx.driver.into_regions();
+        let regions = ctx.driver.regions_mut();
         if let Err(error) =
             frame.and_then(|frame| requests::try_insert(&ctx.sink, &mut regions.0, frame))
         {
@@ -277,19 +191,13 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
     }
 }
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    policy::Failed<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    policy::Failed<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT> for Session
 {
     fn failed(
         owner: &mut Owner<'life, 'd, I, ID>,
         key: attempt::Completion<'_, 'd, KeyTag<ID>>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         let shared = &owner.root().shared;
         shared.signals.failed(key.id(), cause);
@@ -297,19 +205,14 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
     }
 }
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    policy::Exhausted<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    policy::Exhausted<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+    for Session
 {
     fn exhaust(
         owner: &mut Owner<'life, 'd, I, ID>,
         key: attempt::Completion<'_, 'd, KeyTag<ID>>,
         cause: open::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         let shared = &owner.root().shared;
         shared.signals.exhaust(key.id(), cause);
@@ -317,13 +220,8 @@ impl<'life, 'd: 'life, I: Instance, const ID: u8>
     }
 }
 impl<'life, 'd: 'life, I: Instance + 'life, const ID: u8>
-    policy::Lifecycle<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    policy::Lifecycle<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+    for Session
 {
     type Drain = session::app::drain::Ready;
 
@@ -360,13 +258,7 @@ impl<'life, 'd: 'life, I: Instance + 'life, const ID: u8>
     }
     fn disconnect(
         owner: &mut Owner<'life, 'd, I, ID>,
-        ctx: turns::Retired<
-            '_,
-            'd,
-            Self::ConnState,
-            KeyTag<ID>,
-            Owner<'life, 'd, I, ID>,
-        >,
+        ctx: turns::Retired<'_, 'd, Self::ConnState, KeyTag<ID>, Owner<'life, 'd, I, ID>>,
     ) {
         let (link, state, region) = ctx.into_parts();
         if let Some(wake) = state.cancel(&owner.root().shared, region) {
@@ -428,13 +320,8 @@ impl<'life, 'd: 'life, I: Instance + 'life, const ID: u8>
     }
 }
 impl<'life, 'd: 'life, I: Instance, const ID: u8>
-    policy::Scheduling<
-        'life,
-        'd,
-        Port<'d, I, ID>,
-        KeyTag<ID>,
-        CONNECTOR_CONNECTION_LIMIT,
-    > for Session
+    policy::Scheduling<'life, 'd, Port<'d, I, ID>, KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT>
+    for Session
 {
     fn park<'turn>(
         owner: &mut Owner<'life, 'd, I, ID>,

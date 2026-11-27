@@ -1,17 +1,15 @@
 use std::{cell, mem, ops, pin};
 
 use cartel_sqlite::{Connection, Error, Installed};
-use dope_core::driver::{self, schedule, settings};
-use dope_fiber::abi::{Pending, Task};
-use dope_runtime::{
+use dope_core::driver::settings;
+use dope_core::{
     executor::{self, session},
     topology::lending,
 };
+use dope_fiber::abi::{Pending, Task};
 use dope_test::fibers;
 
 use crate::common::database::IntegrationDatabase;
-
-pub struct Create<'mark>(pub &'mark cell::Cell<bool>);
 
 #[derive(Debug)]
 pub enum Failure {
@@ -25,6 +23,7 @@ pub struct Held<'app, 'local: 'app, 'd: 'local> {
 }
 
 impl<'app, 'local: 'app, 'd: 'local> executor::raw::Layout<'d> for Held<'app, 'local, 'd> {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -32,139 +31,78 @@ impl<'app, 'local: 'app, 'd: 'local> executor::raw::Layout<'d> for Held<'app, 'l
 // pending task remains owned until this dependent application is destroyed.
 unsafe impl<'app, 'local: 'app, 'd: 'local> executor::raw::App<'d> for Held<'app, 'local, 'd> {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
-    const COORDS: usize = 0;
-    const PARK: bool = false;
+}
 
-    fn select_park() -> Self::ParkPlan {}
-
-    /// # Safety
-    /// This dependent owns no pre-park work.
-    unsafe fn park<'loan, 'driver, 'turn>(
-        _: pin::Pin<&'loan mut Self>,
-        _: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-    }
-
-    fn progress(
-        _: pin::Pin<&Self>,
-        _: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(
-        _: pin::Pin<&Self>,
-        _: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
+impl<'app, 'local: 'app, 'd: 'local> Held<'app, 'local, 'd> {
+    pub fn new(conn: Connection<'app, 'local, 'd, IntegrationDatabase>) -> Self {
+        Self {
+            conn: cell::RefCell::new(Some(conn)),
+            pending: cell::RefCell::new(None),
+        }
     }
 }
 
-impl<'mark, 'local, 'd: 'local> lending::Build<'d, Installed<'local, 'd, IntegrationDatabase>>
-    for Create<'mark>
-{
-    type App<'app>
-        = Held<'app, 'local, 'd>
-    where
-        Self: 'app,
-        Installed<'local, 'd, IntegrationDatabase>: 'app,
-        'd: 'app;
-    type Data = &'mark cell::Cell<bool>;
-    type Error = Error;
-
-    fn build<'app>(
-        self,
-        conn: Result<Connection<'app, 'local, 'd, IntegrationDatabase>, Error>,
-        _: driver::Context<'_, 'd>,
-    ) -> Result<(Self::App<'app>, Self::Data), Self::Error>
-    where
-        Self: 'app,
-        Installed<'local, 'd, IntegrationDatabase>: 'app,
-        'd: 'app,
-    {
-        Ok((
-            Held {
-                conn: cell::RefCell::new(Some(conn?)),
-                pending: cell::RefCell::new(None),
-            },
-            self.0,
-        ))
-    }
-}
-
-impl<'mark, 'local, 'life, 'd: 'local + 'life, Q: executor::Startup>
-    lending::Execute<'life, 'd, Installed<'local, 'd, IntegrationDatabase>, Q> for Create<'mark>
-{
-    type Output = Result<(), Failure>;
-
-    fn run<'app, 'run>(
-        entered: Self::Data,
-        mut app: session::App<
-            'run,
-            'life,
+pub fn run<'app, 'run, 'local: 'app, 'life: 'run, 'd: 'local + 'life, Q: executor::Startup>(
+    entered: &'app cell::Cell<bool>,
+    mut app: session::App<
+        'run,
+        'life,
+        'd,
+        lending::raw::Bound<
+            'app,
             'd,
-            lending::raw::Bound<
-                'app,
-                'd,
-                Installed<'local, 'd, IntegrationDatabase>,
-                Self::App<'app>,
-            >,
-            Q,
+            Installed<'local, 'd, IntegrationDatabase>,
+            Held<'app, 'local, 'd>,
         >,
-    ) -> Self::Output
-    where
-        Self: 'app,
-        Installed<'local, 'd, IntegrationDatabase>: 'app,
-        'd: 'app,
-        'app: 'run,
-        'life: 'run,
-    {
-        let mut conn = app.inspect(
-            |app| app.tail(),
-            |tail| tail.conn.borrow_mut().take().ok_or(Failure::Missing),
-        )?;
-        let waiting = dope_fiber::fiber!('_ => async move {
-            let mut tx = conn.transaction().await?;
-            fibers::Yield::new().await;
-            let seen = cell::Cell::new(false);
-            let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut tx, (), |_| {
-                    seen.set(true);
-                    ops::ControlFlow::Continue(())
-                });
-            let mut task = Task::new(scan);
-            assert!(fibers::TEST.poll_once(pin::Pin::new(&mut task)).await.is_none());
-            assert!(seen.get());
-            mem::forget(task);
-            entered.set(true);
-            Pending::<()>::new().await;
-            drop(tx);
-            Ok::<(), Error>(())
+        impl dope_core::io::Report,
+        Q,
+    >,
+) -> Result<(), Failure>
+where
+    'app: 'run,
+{
+    let mut conn = app
+        .inspect()
+        .tail()
+        .conn
+        .borrow_mut()
+        .take()
+        .ok_or(Failure::Missing)?;
+    let waiting = dope_fiber::fiber!('_ => async move {
+        let mut tx = conn.transaction().await?;
+        fibers::Yield::new().await;
+        let seen = cell::Cell::new(false);
+        let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64, _>(&mut tx, (), |_| {
+            seen.set(true);
+            ops::ControlFlow::Continue(())
         });
-        let mut task = Box::pin(Task::new(waiting));
-        let pending = &mut task;
-        fibers::TEST
-            .try_run(
-                &mut app,
-                dope_fiber::fiber!('_ => async move {
-                    while !entered.get() {
-                        assert!(fibers::TEST.poll_once(pending.as_mut()).await.is_none());
-                    }
-                }),
-            )
-            .map_err(Failure::Run)?;
-        app.inspect(
-            |app| app.tail(),
-            |tail| {
-                assert!(
-                    tail.pending
-                        .replace(Some(Box::new(move || drop(task))))
-                        .is_none()
-                );
-            },
-        );
-        Ok(())
-    }
+        let mut task = Task::new(scan);
+        assert!(fibers::TEST.poll_once(pin::Pin::new(&mut task)).await.is_none());
+        assert!(seen.get());
+        mem::forget(task);
+        entered.set(true);
+        Pending::<()>::new().await;
+        drop(tx);
+        Ok::<(), Error>(())
+    });
+    let mut task = Box::pin(Task::new(waiting));
+    let pending = &mut task;
+    fibers::TEST
+        .try_run(
+            &mut app,
+            dope_fiber::fiber!('_ => async move {
+                while !entered.get() {
+                    assert!(fibers::TEST.poll_once(pending.as_mut()).await.is_none());
+                }
+            }),
+        )
+        .map_err(Failure::Run)?;
+    assert!(
+        app.inspect()
+            .tail()
+            .pending
+            .replace(Some(Box::new(move || drop(task))))
+            .is_none()
+    );
+    Ok(())
 }

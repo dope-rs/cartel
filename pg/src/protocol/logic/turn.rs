@@ -1,23 +1,32 @@
 use crate::port::Instance;
-use cartel_core::{frame::Sensitivity, reply::order};
+use cartel_core::{
+    frame::Sensitivity,
+    reply::{
+        input::Target,
+        order::{self, Front},
+        usage,
+    },
+};
+use dope::core::io::transfer;
 use dope::manifold::client::session::{
-    Input,
+    Input, codec,
     response::{Delivery, Outcome as _},
 };
 use o3::{
     base::cell::region,
+    buffer::{self, hold, resident, write::consume::scope},
     depot::raw::Proof,
-    buffer::{self, hold},
 };
 
 use crate::{
     port::{
-        self, replies,
+        self,
+        replies::{self, Kind, Tag},
         requests::{self, Body},
     },
     protocol::{
         Reason, Wire, encode, frame,
-        logic::{Context, Pending, payloads, state},
+        logic::{self, Context, Pending, payloads, state},
         messages,
         runtime::{ready::Entry, tx::poll},
         scram,
@@ -26,6 +35,8 @@ use crate::{
     schema,
 };
 
+use std::num;
+
 impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
     pub(super) fn try_flush(
         &self,
@@ -33,13 +44,18 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
         input: Input,
     ) -> Result<(), crate::Error> {
         let parts = ctx.parts();
-        let region = &mut parts.driver.into_regions().0;
+        let region = parts.driver.region_token();
         match &mut parts.state.phase {
             state::Phase::Sasl { scram } => self.drive_scram(&parts.sink, region, scram)?,
             state::Phase::Ready(entry)
             | state::Phase::CopyInActive(entry)
             | state::Phase::CopyOutActive(entry) => {
-                let mut lane = replies::Lane::new(self, parts.conn_id, Entry::from_source(unsafe { Proof::new((&self.shared, *entry)) }), region);
+                let mut lane = replies::Lane::new(
+                    self,
+                    parts.conn_id,
+                    Entry::from_source(unsafe { Proof::new((&self.shared, *entry)) }),
+                    region,
+                );
                 let receiving = match input {
                     Input::Empty => false,
                     Input::Partial => lane.current(parts.state.batch)?.is_none(),
@@ -66,7 +82,7 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
         parts.state.fail(
             &self.shared,
             parts.conn_id,
-            &mut parts.driver.into_regions().0,
+            parts.driver.region_token(),
             error,
         );
     }
@@ -80,7 +96,7 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
         parts.state.retire(
             &self.shared,
             parts.conn_id,
-            &mut parts.driver.into_regions().0,
+            parts.driver.region_token(),
             &mut crate::Error::Closed,
             disposition,
         );
@@ -109,41 +125,191 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
     }
 
     #[inline(always)]
-    pub(super) fn receive<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    pub(super) fn receive<R>(
         &self,
         ctx: &mut Context<'_, 'd, I, ID>,
-        frame: frame::Complete<'id, 'input, 'd, R>,
-    ) -> frame::Item<'id, Delivery<Pending<'d>>>
+        codec: &frame::Codec,
+        storage: &mut R,
+        budget: &resident::Budget<'d>,
+        limit: codec::staging::Limit,
+    ) -> Result<codec::Step<Delivery<Pending<'d>>>, scope::Error>
     where
-        'd: 'input,
+        R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
         use messages::Be;
         use state::Phase;
 
-        let (result, end) = match (frame.tag(), &ctx.state.phase) {
+        let bytes = storage.as_ref();
+        let len = match frame::Codec::required(codec.max_frame_bytes, bytes) {
+            Ok(len) => len as usize,
+            Err((reason, discard)) => {
+                let selected = buffer::Input::from(storage)
+                    .try_prefix::<{ transfer::MAX_BYTES as u32 }>(
+                        0,
+                        num::NonZero::<usize>::MIN.saturating_add(discard - 1),
+                    )?;
+                let delivery = self.deliver(ctx, Err(crate::Error::Protocol(reason)));
+                return Ok(codec::Step::item(selected, delivery));
+            }
+        };
+        if len > bytes.len() {
+            return Ok(codec::Step::wait(storage, limit, Some(len)));
+        }
+        // SAFETY: required is at least five; the complete input contains this tag.
+        let typ = unsafe { *bytes.get_unchecked(0) };
+        let input = buffer::Input::from(storage);
+        match (typ, &ctx.state.phase) {
             (Be::DATA_ROW, Phase::Ready(entry)) | (Be::COPY_DATA, Phase::CopyOutActive(entry))
                 if matches!(ctx.state.progress, state::Progress::Running) =>
             {
-                self.push(frame, Entry::from_source(unsafe { Proof::new((&self.shared, *entry)) }), ctx)?
+                let entry = Entry::from_source(unsafe { Proof::new((&self.shared, *entry)) });
+                let batch = ctx.state.batch;
+                let mut queue = replies::Lane::new(self, ctx.conn_id, entry, ctx.region());
+                let current = queue.ordered();
+                let result = match Tag::current(current.tag(), batch) {
+                    Err(error) => Err(error),
+                    Ok(None) => Err(crate::Error::Protocol(Reason::RowEmpty)),
+                    Ok(Some(tag)) if matches!(tag.kind(), Kind::Sync(_)) => match current.front() {
+                        Front::Detached => Ok(None),
+                        Front::Open | Front::Denied => {
+                            Err(crate::Error::Protocol(Reason::CommandData))
+                        }
+                        Front::Empty => Err(crate::Error::Protocol(Reason::ReadyUnknown)),
+                    },
+                    Ok(Some(_)) => match current.input() {
+                        Ok(Target::Collected(target)) => {
+                            let (end, rows) = if typ == Be::DATA_ROW {
+                                let bytes = input.as_slice();
+                                let bytes = match bytes.get(..transfer::MAX_BYTES) {
+                                    Some(prefix) => prefix,
+                                    None => bytes,
+                                };
+                                // SAFETY: the complete first frame was admitted within MAX_BYTES.
+                                let tail = unsafe { bytes.get_unchecked(len..) };
+                                // SAFETY: this suffix retains the admitted native input extent.
+                                let tail = Wire::from_raw(unsafe {
+                                    buffer::bytes::bounded::raw::Input::new(tail)
+                                });
+                                let (remaining, rows) =
+                                    frame::Codec::following_rows(codec.max_frame_bytes, tail);
+                                (bytes.len() - remaining, rows)
+                            } else {
+                                (len, num::NonZero::<u32>::MIN)
+                            };
+                            let selected = input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(
+                                0,
+                                num::NonZero::<usize>::MIN.saturating_add(end - 1),
+                            )?;
+                            let result = Self::row_result::<_, _, true>(target.try_build(
+                                replies::Run::new(
+                                    frame::Payload(selected.defer(budget)),
+                                    rows,
+                                    self.retention_headroom,
+                                ),
+                            ));
+                            return Ok(codec::Step::item(selected, self.deliver(ctx, result)));
+                        }
+                        Ok(Target::Single(target)) => {
+                            let selected = input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(
+                                port::config::FRAME_HEADER_BYTES,
+                                num::NonZero::<usize>::MIN.saturating_add(len - 1),
+                            )?;
+                            let result = Self::row_result::<_, _, false>(target.try_build(
+                                replies::RowPlan::row(
+                                    frame::Payload(selected.defer(budget)),
+                                    self.retention_headroom,
+                                ),
+                            ));
+                            return Ok(codec::Step::item(selected, self.deliver(ctx, result)));
+                        }
+                        Ok(Target::Discard) => Ok(None),
+                        Err(front) => Self::row_front(front),
+                    },
+                };
+                let selected = input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(
+                    port::config::FRAME_HEADER_BYTES,
+                    num::NonZero::<usize>::MIN.saturating_add(len - 1),
+                )?;
+                Ok(codec::Step::item(selected, self.deliver(ctx, result)))
             }
             (typ, phase) => {
-                let (data, end) = frame.try_payload()?;
-                let result = match (typ, phase) {
-                    (Be::ERROR_RESPONSE, _) => self.server_error(ctx, data),
-                    (
-                        Be::NOTIFICATION_RESPONSE,
-                        Phase::Ready(_) | Phase::CopyInActive(_) | Phase::CopyOutActive(_),
-                    ) => payloads::notification(data, &self.shared.notifications, ctx.region())
-                        .map(|()| None),
-                    _ => {
-                        let ready = self.control_response(ctx, typ, data.wire());
-                        return Ok((Delivery::accept(ready.map(Pending::ready)), end));
+                let selected = input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(
+                    port::config::FRAME_HEADER_BYTES,
+                    num::NonZero::<usize>::MIN.saturating_add(len - 1),
+                )?;
+                let delivery = {
+                    let data = frame::Payload(selected.defer(budget));
+                    match (typ, phase) {
+                        (Be::ERROR_RESPONSE, _) => {
+                            let result = self.server_error(ctx, data);
+                            self.deliver(ctx, result)
+                        }
+                        (
+                            Be::NOTIFICATION_RESPONSE,
+                            Phase::Ready(_) | Phase::CopyInActive(_) | Phase::CopyOutActive(_),
+                        ) => {
+                            let result = payloads::notification(
+                                data,
+                                &self.shared.notifications,
+                                ctx.region(),
+                            )
+                            .map(|()| None);
+                            self.deliver(ctx, result)
+                        }
+                        _ => {
+                            let ready = self.control_response(ctx, typ, data.wire());
+                            Delivery::accept(ready.map(Pending::ready))
+                        }
                     }
                 };
-                (result, end)
+                Ok(codec::Step::item(selected, delivery))
             }
-        };
-        Ok((self.deliver(ctx, result), end))
+        }
+    }
+
+    fn row_front(front: Front) -> Result<Option<logic::Pending<'d>>, crate::Error> {
+        match front {
+            Front::Detached => Ok(None),
+            Front::Denied => Err(crate::Error::Protocol(Reason::CommandData)),
+            Front::Empty => Err(crate::Error::Protocol(Reason::ReadyUnknown)),
+            Front::Open => Err(crate::Error::ReplyFront(front)),
+        }
+    }
+
+    fn row_result<B, V, const COLLECTED: bool>(
+        result: Result<(), usage::PushError<B, (B, hold::Error), V>>,
+    ) -> Result<Option<logic::Pending<'d>>, crate::Error>
+    where
+        B: usage::Build<V, Error = (B, hold::Error)>,
+        V: usage::Footprint + Into<crate::port::replies::Row<'d>>,
+    {
+        match result {
+            Ok(()) => Ok(None),
+            Err(usage::PushError::Backpressure { builder, cause }) => {
+                if COLLECTED {
+                    Err(crate::Error::ReplyCapacity(usage::Capacity::Unavailable(
+                        cause,
+                    )))
+                } else {
+                    <B as usage::Build<V>>::try_build(builder)
+                        .map(|row| Some(logic::Pending::reply(Ok(row.into()))))
+                        .map_err(|(_, error)| crate::Error::ResponseRetention(error))
+                }
+            }
+            Err(usage::PushError::Capacity { cause, .. }) => {
+                Err(crate::Error::ReplyCapacity(cause))
+            }
+            Err(usage::PushError::Front { front, .. }) => Self::row_front(front),
+            Err(usage::PushError::Build((_, error))) => Err(crate::Error::ResponseRetention(error)),
+            Err(usage::PushError::Footprint {
+                declared: plan,
+                actual,
+                ..
+            }) => Err(crate::Error::ReplyFootprint {
+                declared: plan,
+                actual,
+            }),
+        }
     }
 
     #[inline(never)]
@@ -171,7 +337,12 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
                 }
                 state::Phase::Ready(entry)
                 | state::Phase::CopyInActive(entry)
-                | state::Phase::CopyOutActive(entry) => self.ready(ctx, typ, data, Entry::from_source(unsafe { Proof::new((&self.shared, entry)) })),
+                | state::Phase::CopyOutActive(entry) => self.ready(
+                    ctx,
+                    typ,
+                    data,
+                    Entry::from_source(unsafe { Proof::new((&self.shared, entry)) }),
+                ),
                 state::Phase::Retiring(_) | state::Phase::Failed => Ok(None),
             },
         };
@@ -202,7 +373,12 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
             }
             state::Phase::Ready(entry)
             | state::Phase::CopyInActive(entry)
-            | state::Phase::CopyOutActive(entry) => self.reply_error(ctx, plan, scope, Entry::from_source(unsafe { Proof::new((&self.shared, entry)) })),
+            | state::Phase::CopyOutActive(entry) => self.reply_error(
+                ctx,
+                plan,
+                scope,
+                Entry::from_source(unsafe { Proof::new((&self.shared, entry)) }),
+            ),
             state::Phase::Retiring(_) | state::Phase::Failed => Ok(None),
         }
     }
@@ -218,7 +394,7 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
         use state::Phase;
 
         let parts = ctx.parts();
-        let region = &mut parts.driver.into_regions().0;
+        let region = parts.driver.region_token();
         let phase = &mut parts.state.phase;
         match (typ, &mut *phase) {
             (Be::AUTH, Phase::Startup | Phase::Sasl { .. }) => {
@@ -231,7 +407,10 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
                     }
                     (AuthRequest::Sasl { mechanisms }, Phase::Startup) => {
                         let mode = mechanisms.pick()?;
-                        let slot = self.shared.scram.try_entry(parts.conn_id)
+                        let slot = self
+                            .shared
+                            .scram
+                            .try_entry(parts.conn_id)
                             .map_err(crate::Error::ScramSlot)?;
                         let nonce = scram::Scram::nonce()?;
                         let mut frame = self.control(Sensitivity::Plain)?;
@@ -240,7 +419,9 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
                         out.0.commit();
                         result?;
                         requests::try_insert(
-                            &parts.sink, region, Body::Owned(frame).try_complete()?,
+                            &parts.sink,
+                            region,
+                            Body::Owned(frame).try_complete()?,
                         )?;
                         let scram = scram::Scram::new(slot, nonce);
                         *phase = Phase::Sasl { scram };
@@ -299,7 +480,10 @@ impl<'d, I: Instance, const ID: u8> port::Port<'d, I, ID> {
         // SAFETY: the native connection retains this same Port's admitted SCRAM slot.
         let Some(keys) = scram::Runtime::poll(
             unsafe { Proof::new((&self.shared.scram, scram.slot)) },
-            derive.key(), self.shared.database.password().as_bytes(), region, &self.shared,
+            derive.key(),
+            self.shared.database.password().as_bytes(),
+            region,
+            &self.shared,
         ) else {
             return Ok(());
         };

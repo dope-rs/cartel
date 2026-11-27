@@ -1,12 +1,11 @@
 use cartel_redis::{
     protocol, protocol::parser, protocol::parser::capacity, protocol::parser::storage::Storage,
-    value, value::source::Reader as _,
+    value,
 };
 use common::{
     protocol::config, protocol::new_codec, protocol::try_with_budget, protocol::with_reply,
-    rejected,
 };
-use o3::buffer::{hold, resident, storage::Shared, storage::range, write::consume::scope};
+use o3::buffer::{hold, resident, storage::Shared};
 
 pub mod common;
 
@@ -15,23 +14,22 @@ fn source_reuse() {
     let bytes = b"$10\r\nabcdefghij\r\n";
     let next = b"$1\r\nx\r\n";
     let both = [bytes.as_slice(), next.as_slice()].concat();
-    let expected = scope::Error::Range(range::Error::new(0..bytes.len(), both.len()));
-    let input = rejected::Cursor::new(Shared::try_copy(&both).expect("input"));
+    let input = Shared::try_copy(&both).expect("input");
+    let remainder = input.as_slice()[bytes.len()..].as_ptr();
     let store =
         Storage::try_new(capacity::Capacity::try_new(1, 1, 0).expect("capacity")).expect("storage");
     let codec = new_codec(config(32, 1).expect("limits"), &store);
     let mut decoder = codec.decoder(input);
     try_with_budget(0, |budget| {
-        assert_eq!(decoder.read(&budget, hold::Policy::share()).err(), Some(expected));
-        assert_eq!(decoder.source().as_ref(), both);
-        assert!(matches!(decoder.read(&budget, hold::Policy::share()),
+        assert!(matches!(decoder.read(&budget, hold::Policy::compact()),
             Ok(protocol::Decoded::Retain(hold::Error::Resident(resident::AllocError::Budget(error))))
             if error.into_parts() == (bytes.len().try_into().expect("nonempty"), 0)));
         assert_eq!(decoder.source().as_ref(), next);
+        assert_eq!(decoder.source().as_slice().as_ptr(), remainder);
     }).expect("first budget");
     try_with_budget(next.len(), |budget| {
         let Ok(protocol::Decoded::Frame(frame, _lane)) =
-            decoder.read(&budget, hold::Policy::share())
+            decoder.read(&budget, hold::Policy::compact())
         else {
             panic!("second frame")
         };

@@ -1,14 +1,7 @@
 use crate::port::Instance;
-use crate::{
-    api,
-    port::replies,
-    reply::{Error, group::Ledger},
-};
+use crate::{api, reply::Error};
 use api::task::{self, lease};
-use api::{
-    ops, request, sql,
-    traits::{self, sealed},
-};
+use api::{ops, request, sql};
 use dope_fiber::abi;
 use finish::{End, Finish};
 use std::mem;
@@ -16,15 +9,8 @@ use std::mem;
 pub mod control;
 mod finish;
 
-type Held<'app, 'port, 'd, B, I, const ID: u8> = lease::Lease<
-    'app,
-    'port,
-    'd,
-    B,
-    I,
-    crate::port::pool::access::Transaction<'d, ID>,
-    ID,
->;
+type Held<'app, 'port, 'd, B, I, const ID: u8> =
+    lease::Lease<'app, 'port, 'd, B, I, crate::port::pool::access::Transaction<'d, ID>, ID>;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Isolation {
@@ -51,7 +37,7 @@ pub(super) enum Deferral {
     Deferred,
 }
 
-pub(super) struct Builder<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>
+pub struct Builder<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>
 where
     I: Instance<Queries: 'd> + 'd,
 {
@@ -62,43 +48,38 @@ where
     pub(super) timeout: Option<sql::Timeout>,
 }
 
-impl<B: ?Sized, I: Instance, const ID: u8> sealed::Sealed
-    for Builder<'_, '_, '_, B, I, ID>
-{
-}
-
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Begin<'d, ops::Query<api::Context<'app, 'port, 'd, B, I, ID>>, ID>
-    for Builder<'app, 'port, 'd, B, I, ID>
+    Builder<'app, 'port, 'd, B, I, ID>
 {
-    type Guard = Guard<Held<'app, 'port, 'd, B, I, ID>>;
-
-    fn isolation(mut self, level: Isolation) -> Self {
+    pub fn isolation(mut self, level: Isolation) -> Self {
         self.isolation = level;
         self
     }
 
-    fn read_only(mut self) -> Self {
+    pub fn read_only(mut self) -> Self {
         self.access_mode = AccessMode::ReadOnly;
         self
     }
 
-    fn read_write(mut self) -> Self {
+    pub fn read_write(mut self) -> Self {
         self.access_mode = AccessMode::ReadWrite;
         self
     }
 
-    fn deferrable(mut self) -> Self {
+    pub fn deferrable(mut self) -> Self {
         self.deferral = Deferral::Deferred;
         self
     }
 
-    fn timeout(mut self, time: sql::Timeout) -> Self {
+    pub fn timeout(mut self, time: sql::Timeout) -> Self {
         self.timeout = Some(time);
         self
     }
 
-    fn begin(self) -> impl abi::Fiber<'d, Output = Result<Self::Guard, Error<'d, ID>>> {
+    pub fn begin(
+        self,
+    ) -> impl abi::Fiber<'d, Output = Result<Guard<Held<'app, 'port, 'd, B, I, ID>>, Error<'d, ID>>>
+    {
         let client = self.client;
         let begin = request::Begin::new(self.isolation, self.access_mode, self.deferral);
         let timeout = self.timeout;
@@ -107,7 +88,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
             let request = begin.encode(&port.requests);
             let lease = task::raw::Eager::<
                 B, I, api::Pooled, api::ExtractUnit<ID>,
-                crate::protocol::runtime::ready::Reservation<'_, 'd, ID, I::Policy>,
+                crate::port::pool::access::Transaction<'d, ID>,
                 true, ID,
             >::new(client, api::Pooled, request, port.deadline).await?;
             if port.shared.held(lease.target()).is_none() {
@@ -118,7 +99,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
             let guard = Guard { lease, name: () };
             if let Some(time) = timeout {
                 let client = guard.lease.reborrow();
-                let target = api::Target::from(guard.lease.target());
+                let target = guard.lease.target();
                 let request = request::Request::timeout(time).encode(client.port, ());
                 task::raw::Eager::<B, I, _, api::ExtractUnit<ID>, (), false, ID>::new(
                     client, target, request, client.port.deadline,
@@ -130,7 +111,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
 }
 
 #[must_use = "finish the operation to preserve its connection"]
-pub(super) struct Guard<L, N = ()> {
+pub struct Guard<L, N = ()> {
     lease: L,
     name: N,
 }
@@ -147,55 +128,31 @@ pub enum FinishError<E, F> {
 const _: () = assert!(mem::size_of::<Deferral>() == mem::size_of::<bool>());
 const _: () = assert!(mem::align_of::<Deferral>() == mem::align_of::<bool>());
 
-impl<L, N> sealed::Sealed for Guard<L, N> {}
-
-impl<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    B: ?Sized,
-    I: Instance<Queries: 'd> + 'd,
-    const ID: u8,
-    T,
-    N,
-> traits::Connection<'d, ID>
-    for Guard<lease::Lease<'app, 'port, 'd, B, I, T, ID>, N>
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8, T, N>
+    Guard<lease::Lease<'app, 'port, 'd, B, I, T, ID>, N>
 where
-    T: lease::Target<'d, ID> + Into<api::Target<'d, ID>>,
+    T: lease::Target<'d, ID> + crate::api::Route<'d, ID>,
 {
-    type Schema = I::Queries;
-    type Payload = replies::Payload<'port, 'd>;
-    type Diagnostics = Ledger<'port>;
-    type Query<'tx>
-        = ops::Query<api::Context<'tx, 'port, 'd, B, I, ID>, api::Target<'d, ID>>
-    where
-        Self: 'tx;
-
-    fn query(&self) -> Self::Query<'_> {
-        ops::Query::from_parts(self.lease.reborrow(), self.lease.target().into())
+    pub fn query(&self) -> ops::Query<api::Context<'_, 'port, 'd, B, I, ID>, T> {
+        ops::Query::from_parts(self.lease.reborrow(), self.lease.target())
     }
 }
 
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Transaction<'d, ID> for Guard<Held<'app, 'port, 'd, B, I, ID>>
+    Guard<Held<'app, 'port, 'd, B, I, ID>>
 {
-    type Savepoint<'tx>
-        = Guard<Held<'tx, 'port, 'd, B, I, ID>, crate::Identifier>
-    where
-        Self: 'tx;
-
-    fn commit(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
+    pub fn commit(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
         Finish::new(self.lease, End::Commit)
     }
 
-    fn rollback(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
+    pub fn rollback(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
         Finish::new(self.lease, End::Rollback)
     }
 
     /// Commits success or rolls back failure after the operation releases its guard borrow.
     /// Shares `commit` and `rollback` settlement and cancellation, retaining both errors
     /// when an unsuccessful operation is followed by an unsuccessful rollback.
-    fn finish<T, E>(
+    pub fn finish<T, E>(
         self,
         outcome: Result<T, E>,
     ) -> impl abi::Fiber<'d, Output = Result<T, FinishError<E, Error<'d, ID>>>> {
@@ -216,22 +173,25 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
         })
     }
 
-    fn savepoint<'tx>(
+    pub fn savepoint<'tx>(
         &'tx mut self,
         name: crate::Identifier,
-    ) -> impl abi::Fiber<'d, Output = Result<Self::Savepoint<'tx>, Error<'d, ID>>> {
+    ) -> impl abi::Fiber<
+        'd,
+        Output = Result<Guard<Held<'tx, 'port, 'd, B, I, ID>, crate::Identifier>, Error<'d, ID>>,
+    > {
         let client = self.lease.reborrow();
         let target = self.lease.target();
         dope_fiber::fiber!('d => async move {
             let request = request::Quoted::Savepoint.request(&name).encode(client.port, ());
             let lease = task::raw::Eager::<B, I, _, api::ExtractUnit<ID>, (), true, ID>::new(
-                client, api::Target::from(target), request, client.port.deadline,
+                client, target, request, client.port.deadline,
             ).await?;
             Ok(Guard::named(lease.retarget(target)?, name))
         })
     }
 
-    fn cancel_token(&self) -> Option<control::CancelToken<'_, 'd, ID>> {
+    pub fn cancel_token(&self) -> Option<control::CancelToken<'_, 'd, ID>> {
         let client = self.lease.client();
         let target = self.lease.target().conn;
         let (backend, pid) = client.port.shared.cancel_key(target)?;

@@ -6,7 +6,7 @@ pub mod own;
 pub mod row;
 
 mod seed;
-pub use seed::Seed;
+pub use seed::seed_types;
 
 pub mod user;
 

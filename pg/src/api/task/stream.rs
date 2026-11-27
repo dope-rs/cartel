@@ -1,10 +1,13 @@
 use crate::{
     api::{self, task::Budget, traits},
-    port::{Instance, Port, replies, requests},
-    reply::Error,
+    port::{Instance, replies, requests},
     protocol::encode,
+    reply::Error,
 };
-use cartel_core::{deadline, reply::{self, recv::Accepted}};
+use cartel_core::{
+    deadline,
+    reply::{self, recv::Accepted},
+};
 use dope::{
     core::driver::{route::KeyTag, schedule::clock::timer},
     manifold::client::conn,
@@ -19,7 +22,25 @@ use std::{
     task::{Poll, ready},
 };
 
-use super::raw::{Received, Values, single};
+use super::raw::{Received, Values};
+use crate::port::pool::slot::raw::register;
+
+struct Mode<const COPY: bool, const OPEN: bool>;
+
+impl<const COPY: bool, const OPEN: bool> api::Sync for Mode<COPY, OPEN> {
+    const BOUNDARY: requests::Boundary = if COPY {
+        requests::Boundary::External
+    } else if OPEN {
+        requests::Boundary::Open
+    } else {
+        requests::Boundary::Close
+    };
+    const ACCEPTED: Accepted = if COPY {
+        Accepted::Unit
+    } else {
+        Accepted::Payload
+    };
+}
 
 #[repr(u8)]
 enum Phase {
@@ -40,7 +61,7 @@ pub(in crate::api) struct Stream<
     'd: 'port,
     B: ?Sized,
     I: Instance<Queries: 'd> + 'd,
-    D: Copy + Into<Option<api::Target<'d, ID>>>,
+    D: crate::api::Route<'d, ID>,
     T,
     const ID: u8,
     const COPY: bool,
@@ -50,7 +71,11 @@ pub(in crate::api) struct Stream<
     phase: Phase,
     value: Values<
         Infallible,
-        (D, requests::Complete<'d>),
+        (
+            D,
+            requests::Complete<'d>,
+            PhantomData<fn() -> Mode<COPY, OPEN>>,
+        ),
         Received<'port, 'd, conn::Id<'d, KeyTag<ID>>>,
         crate::Error,
     >,
@@ -59,12 +84,20 @@ pub(in crate::api) struct Stream<
 }
 
 impl<
-    'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, T,
-    const ID: u8, const COPY: bool, const OPEN: bool,
+    'app,
+    'port: 'app,
+    'd: 'port,
+    B: ?Sized,
+    I,
+    D,
+    T,
+    const ID: u8,
+    const COPY: bool,
+    const OPEN: bool,
 > Stream<'app, 'port, 'd, B, I, D, T, ID, COPY, OPEN>
 where
     I: Instance<Queries: 'd> + 'd,
-    D: Copy + Into<Option<api::Target<'d, ID>>>,
+    D: crate::api::Route<'d, ID>,
 {
     pub(in crate::api) fn new(
         client: api::Context<'app, 'port, 'd, B, I, ID>,
@@ -77,7 +110,9 @@ where
             Ok(frame) => Self {
                 client,
                 phase: Phase::Encoded,
-                value: Values { encoded: ManuallyDrop::new((target, frame)) },
+                value: Values {
+                    encoded: ManuallyDrop::new((target, frame, PhantomData)),
+                },
                 budget,
                 item: PhantomData,
             },
@@ -91,9 +126,7 @@ where
         }
     }
 
-    fn try_alarm<const EOF: bool>(
-        &self,
-    ) -> Result<Option<timer::Alarm<'d>>, timer::Exhausted> {
+    fn try_alarm<const EOF: bool>(&self) -> Result<Option<timer::Alarm<'d>>, timer::Exhausted> {
         match self.phase {
             Phase::Failed => Ok(None),
             Phase::Empty if EOF => Ok(None),
@@ -103,19 +136,28 @@ where
 }
 
 impl<
-    'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, T,
-    const ID: u8, const COPY: bool, const OPEN: bool,
+    'app,
+    'port: 'app,
+    'd: 'port,
+    B: ?Sized,
+    I,
+    D,
+    T,
+    const ID: u8,
+    const COPY: bool,
+    const OPEN: bool,
 > traits::sealed::Sealed for Stream<'app, 'port, 'd, B, I, D, T, ID, COPY, OPEN>
 where
     I: Instance<Queries: 'd> + 'd,
-    D: Copy + Into<Option<api::Target<'d, ID>>>,
-{}
+    D: crate::api::Route<'d, ID>,
+{
+}
 
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, T, const ID: u8, const OPEN: bool>
     traits::Stream<'d, ID> for Stream<'app, 'port, 'd, B, I, D, T, ID, false, OPEN>
 where
     I: Instance<Queries: 'd> + 'd,
-    D: Copy + Into<Option<api::Target<'d, ID>>>,
+    D: crate::api::Route<'d, ID>,
     T: From<replies::Payload<'port, 'd>>,
 {
     type Item = T;
@@ -140,7 +182,12 @@ impl<'target, 'd, S, A> Operation<'target, 'd, S, A> {
         stream: S,
         action: A,
     ) -> Self {
-        Self { stream, action, deadline, waiter: wait::Waiter::new() }
+        Self {
+            stream,
+            action,
+            deadline,
+            waiter: wait::Waiter::new(),
+        }
     }
 }
 
@@ -149,14 +196,26 @@ mod raw {
     use std::ptr;
 
     unsafe fn receive<
-        'slot, 'target, 'port: 'target + 'slot, 'd: 'port,
-        I, D, const ID: u8, const COPY: bool, const OPEN: bool,
+        'slot,
+        'target,
+        'port: 'target + 'slot,
+        'd: 'port,
+        B: ?Sized,
+        I,
+        D,
+        const ID: u8,
+        const COPY: bool,
+        const OPEN: bool,
     >(
-        port: &'port Port<'d, I, ID>,
+        client: &api::Context<'_, 'port, 'd, B, I, ID>,
         phase: &mut Phase,
         value: &'slot mut Values<
             Infallible,
-            (D, requests::Complete<'d>),
+            (
+                D,
+                requests::Complete<'d>,
+                PhantomData<fn() -> Mode<COPY, OPEN>>,
+            ),
             Received<'port, 'd, conn::Id<'d, KeyTag<ID>>>,
             crate::Error,
         >,
@@ -165,24 +224,24 @@ mod raw {
     ) -> Poll<Result<&'slot mut Received<'port, 'd, conn::Id<'d, KeyTag<ID>>>, Error<'d, ID>>>
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         let storage = ptr::from_mut(value);
         match *phase {
             Phase::Encoded => {
-                let boundary = if COPY {
-                    requests::Boundary::External
-                } else if OPEN {
-                    requests::Boundary::Open
-                } else {
-                    requests::Boundary::Close
-                };
-                let accepted = if COPY { Accepted::Unit } else { Accepted::Payload };
                 // SAFETY: phase and storage are disjoint fields of the same exclusively borrowed Stream.
                 match ready!(unsafe {
-                    single::<I, Infallible, D, crate::Error, (), ID>(
-                        port, &mut *storage, boundary, accepted, cx, waiter,
-                    )
+                    register::<
+                        B,
+                        I,
+                        Infallible,
+                        D,
+                        PhantomData<fn() -> Mode<COPY, OPEN>>,
+                        (),
+                        crate::Error,
+                        ID,
+                        0,
+                    >(client, &mut *storage, cx, waiter)
                 }) {
                     Ok(receiving) => {
                         *phase = Phase::Receiving;
@@ -211,12 +270,20 @@ mod raw {
     }
 
     impl<
-        'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, T,
-        const ID: u8, const COPY: bool, const OPEN: bool,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I,
+        D,
+        T,
+        const ID: u8,
+        const COPY: bool,
+        const OPEN: bool,
     > Stream<'app, 'port, 'd, B, I, D, T, ID, COPY, OPEN>
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         fn check_deadline(
             &mut self,
@@ -258,12 +325,13 @@ mod raw {
                     let receiving = unsafe { &mut *self.value.receiving };
                     let connection = receiving.0;
                     // SAFETY: this phase owns the one non-Copy registration.
-                    let registration = unsafe { ptr::read(&receiving.1) };
+                    let registration = unsafe { ptr::read(&receiving.3) };
                     let reconnect = if COPY {
                         registration.retire();
                         true
                     } else {
-                        registration.retire_order(cx.as_mut().region_token()) == reply::order::State::Linked
+                        registration.retire_order(cx.as_mut().region_token())
+                            == reply::order::State::Linked
                     };
                     self.phase = Phase::Empty;
                     if reconnect {
@@ -283,12 +351,20 @@ mod raw {
     }
 
     impl<
-        'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, T,
-        const ID: u8, const COPY: bool, const OPEN: bool,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        B: ?Sized,
+        I,
+        D,
+        T,
+        const ID: u8,
+        const COPY: bool,
+        const OPEN: bool,
     > Drop for Stream<'app, 'port, 'd, B, I, D, T, ID, COPY, OPEN>
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         fn drop(&mut self) {
             match self.phase {
@@ -300,10 +376,13 @@ mod raw {
                     // SAFETY: phase proves the exact original receiving field.
                     let receiving = unsafe { &mut *self.value.receiving };
                     if COPY {
-                        self.client.port.shared.reconnect(receiving.0, crate::Error::Closed);
+                        self.client
+                            .port
+                            .shared
+                            .reconnect(receiving.0, crate::Error::Closed);
                     }
                     // SAFETY: destruction consumes this registration once.
-                    let registration = unsafe { ptr::read(&receiving.1) };
+                    let registration = unsafe { ptr::read(&receiving.3) };
                     registration.retire();
                 }
                 Phase::Failed | Phase::Empty => {}
@@ -312,16 +391,25 @@ mod raw {
     }
 
     impl<
-        'borrow, 'app, 'port: 'app + 'borrow, 'd: 'port,
-        B: ?Sized, I, D, T, const ID: u8, const OPEN: bool,
+        'borrow,
+        'app,
+        'port: 'app + 'borrow,
+        'd: 'port,
+        B: ?Sized,
+        I,
+        D,
+        T,
+        const ID: u8,
+        const OPEN: bool,
     > abi::Fiber<'d>
         for Operation<
-            'borrow, 'd,
+            'borrow,
+            'd,
             &'borrow mut Stream<'app, 'port, 'd, B, I, D, T, ID, false, OPEN>,
         >
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
         T: From<replies::Payload<'port, 'd>>,
     {
         type Output = Result<Option<T>, Error<'d, ID>>;
@@ -330,15 +418,21 @@ mod raw {
             let (this, mut cx) = call.into_parts();
             let this = this.project();
             let waiter = this.waiter.as_ref();
-            if !this.stream.check_deadline(this.deadline, waiter, cx.as_mut())? {
+            if !this
+                .stream
+                .check_deadline(this.deadline, waiter, cx.as_mut())?
+            {
                 return Poll::Ready(Ok(None));
             }
-            let Stream { client, phase, value, .. } = &mut **this.stream;
+            let Stream {
+                client,
+                phase,
+                value,
+                ..
+            } = &mut **this.stream;
             // SAFETY: these disjoint fields are exclusively borrowed from the same Stream.
             let receiving = match ready!(unsafe {
-                receive::<I, D, ID, false, OPEN>(
-                    client.port, phase, value, cx.as_mut(), waiter,
-                )
+                receive::<B, I, D, ID, false, OPEN>(client, phase, value, cx.as_mut(), waiter)
             }) {
                 Ok(receiving) => receiving,
                 Err(error) => {
@@ -347,9 +441,11 @@ mod raw {
                 }
             };
             let wake = cx.as_ref().completion();
-            let result = match ready!(receiving.1.poll_stream::<Error<'d, ID>>(
-                cx.as_mut().region_token(), Some(wake),
-            )) {
+            let result = match ready!(
+                receiving
+                    .3
+                    .poll_stream::<Error<'d, ID>>(cx.as_mut().region_token(), Some(wake),)
+            ) {
                 Ok(Some(node)) => {
                     let item = T::from(replies::Payload::from_node(node));
                     *this.deadline = Ok(None);
@@ -359,7 +455,7 @@ mod raw {
                 Err(error) => Err(error),
             };
             // SAFETY: EOF or error consumes only this active registration; no Slot loan survives.
-            let registration = unsafe { ptr::read(&receiving.1) };
+            let registration = unsafe { ptr::read(&receiving.3) };
             registration.retire();
             *phase = Phase::Empty;
             *this.deadline = Ok(None);
@@ -367,11 +463,11 @@ mod raw {
         }
     }
 
-    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, const ID: u8>
-        traits::Sink<'d, ID> for Stream<'app, 'port, 'd, B, I, D, (), ID, true, false>
+    impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, const ID: u8> traits::Sink<'d, ID>
+        for Stream<'app, 'port, 'd, B, I, D, (), ID, true, false>
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         fn write<'a>(
             &'a mut self,
@@ -392,10 +488,13 @@ mod raw {
                     let receiving = unsafe { &mut *self.value.receiving };
                     let connection = receiving.0;
                     // SAFETY: cancellation consumes this registration once.
-                    let registration = unsafe { ptr::read(&receiving.1) };
+                    let registration = unsafe { ptr::read(&receiving.3) };
                     registration.retire();
                     self.phase = Phase::Empty;
-                    self.client.port.shared.reconnect(connection, crate::Error::Closed);
+                    self.client
+                        .port
+                        .shared
+                        .reconnect(connection, crate::Error::Closed);
                 }
                 Phase::Failed | Phase::Empty => {}
             }
@@ -406,18 +505,17 @@ mod raw {
         }
     }
 
-    impl<
-        'borrow, 'app, 'port: 'app + 'borrow, 'd: 'port,
-        B: ?Sized, I, D, const ID: u8,
-    > abi::Fiber<'d>
+    impl<'borrow, 'app, 'port: 'app + 'borrow, 'd: 'port, B: ?Sized, I, D, const ID: u8>
+        abi::Fiber<'d>
         for Operation<
-            'borrow, 'd,
+            'borrow,
+            'd,
             &'borrow mut Stream<'app, 'port, 'd, B, I, D, (), ID, true, false>,
             &'borrow [u8],
         >
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         type Output = Result<(), Error<'d, ID>>;
 
@@ -425,13 +523,17 @@ mod raw {
             let (this, mut cx) = call.into_parts();
             let this = this.project();
             let waiter = this.waiter.as_ref();
-            this.stream.check_deadline(this.deadline, waiter, cx.as_mut())?;
-            let Stream { client, phase, value, .. } = &mut **this.stream;
+            this.stream
+                .check_deadline(this.deadline, waiter, cx.as_mut())?;
+            let Stream {
+                client,
+                phase,
+                value,
+                ..
+            } = &mut **this.stream;
             // SAFETY: these disjoint fields retain the same exclusive Stream ownership.
             let receiving = match ready!(unsafe {
-                receive::<I, D, ID, true, false>(
-                    client.port, phase, value, cx.as_mut(), waiter,
-                )
+                receive::<B, I, D, ID, true, false>(client, phase, value, cx.as_mut(), waiter)
             }) {
                 Ok(receiving) => receiving,
                 Err(error) => {
@@ -440,16 +542,19 @@ mod raw {
                 }
             };
             let result = 'write: {
-                if let Poll::Ready(outcome) = receiving.1.poll_unit(
-                    cx.as_mut().region_token(), None,
-                ) {
+                if let Poll::Ready(outcome) =
+                    receiving.3.poll_unit(cx.as_mut().region_token(), None)
+                {
                     let outcome: Result<(), Error<'d, ID>> = outcome.map_err(Error::from);
                     let connection = receiving.0;
                     // SAFETY: terminal observation completed; no Slot loan survives.
-                    let registration = unsafe { ptr::read(&receiving.1) };
+                    let registration = unsafe { ptr::read(&receiving.3) };
                     registration.retire();
                     *phase = Phase::Empty;
-                    client.port.shared.reconnect(connection, crate::Error::Closed);
+                    client
+                        .port
+                        .shared
+                        .reconnect(connection, crate::Error::Closed);
                     break 'write match outcome {
                         Err(error) => Err(error),
                         Ok(()) => Err(crate::Error::Closed.into()),
@@ -472,9 +577,10 @@ mod raw {
                     Ok(frame) => frame,
                     Err(error) => break 'write Err(error.into()),
                 };
-                break 'write client.port.try_enqueue(
-                    receiving.0, frame, cx.as_mut().region_token(),
-                ).map_err(Error::from);
+                break 'write client
+                    .port
+                    .try_enqueue(receiving.0, frame, cx.as_mut().region_token())
+                    .map_err(Error::from);
             };
             *this.deadline = Ok(None);
             Poll::Ready(result)
@@ -482,14 +588,10 @@ mod raw {
     }
 
     impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, D, const ID: u8> abi::Fiber<'d>
-        for Operation<
-            'app, 'd,
-            Stream<'app, 'port, 'd, B, I, D, (), ID, true, false>,
-            Finishing,
-        >
+        for Operation<'app, 'd, Stream<'app, 'port, 'd, B, I, D, (), ID, true, false>, Finishing>
     where
         I: Instance<Queries: 'd> + 'd,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         type Output = Result<(), Error<'d, ID>>;
 
@@ -497,13 +599,17 @@ mod raw {
             let (this, mut cx) = call.into_parts();
             let this = this.project();
             let waiter = this.waiter.as_ref();
-            this.stream.check_deadline(this.deadline, waiter, cx.as_mut())?;
-            let Stream { client, phase, value, .. } = this.stream;
+            this.stream
+                .check_deadline(this.deadline, waiter, cx.as_mut())?;
+            let Stream {
+                client,
+                phase,
+                value,
+                ..
+            } = this.stream;
             // SAFETY: the owned Stream keeps these disjoint fields exclusively borrowed.
             let receiving = match ready!(unsafe {
-                receive::<I, D, ID, true, false>(
-                    client.port, phase, value, cx.as_mut(), waiter,
-                )
+                receive::<B, I, D, ID, true, false>(client, phase, value, cx.as_mut(), waiter)
             }) {
                 Ok(receiving) => receiving,
                 Err(error) => {
@@ -513,17 +619,21 @@ mod raw {
             };
             let result = 'finish: {
                 let wake = cx.as_ref().completion();
-                if let Poll::Ready(outcome) = receiving.1.poll_unit(
-                    cx.as_mut().region_token(), Some(wake),
-                ) {
+                if let Poll::Ready(outcome) = receiving
+                    .3
+                    .poll_unit(cx.as_mut().region_token(), Some(wake))
+                {
                     let outcome: Result<(), Error<'d, ID>> = outcome.map_err(Error::from);
                     let connection = receiving.0;
                     // SAFETY: terminal observation completed; no Slot loan survives.
-                    let registration = unsafe { ptr::read(&receiving.1) };
+                    let registration = unsafe { ptr::read(&receiving.3) };
                     registration.retire();
                     *phase = Phase::Empty;
                     if matches!(*this.action, Finishing::Opening) {
-                        client.port.shared.reconnect(connection, crate::Error::Closed);
+                        client
+                            .port
+                            .shared
+                            .reconnect(connection, crate::Error::Closed);
                     }
                     break 'finish outcome;
                 }
@@ -531,9 +641,10 @@ mod raw {
                     if let Err(error) = api::check_open(*client) {
                         break 'finish Err(error);
                     }
-                    if let Err(error) = client.port.try_sync(
-                        receiving.0, cx.as_mut().region_token(),
-                    ) {
+                    if let Err(error) = client
+                        .port
+                        .try_sync(receiving.0, cx.as_mut().region_token())
+                    {
                         break 'finish Err(error.into());
                     }
                     *this.action = Finishing::Response;

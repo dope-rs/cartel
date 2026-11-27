@@ -1,119 +1,58 @@
 use crate::runtime::slot::local::Owned;
 use crate::{api::work, catalogs, config, open, retry};
-use o3::mem::{self, lease::Open};
 use std::{marker, ptr};
 
-use retry::lease;
-
-pub(super) enum Ready {}
-
-pub(super) struct Lease<'slot, 'd, I: catalogs::Catalog, P> {
-    inner: mem::Lease<Delivery<'slot, 'd, I>, Open>,
-    phase: marker::PhantomData<P>,
-}
-
-struct Inner<'slot, 'd, I: catalogs::Catalog> {
-    work: &'slot work::Work,
+pub(crate) struct Lease<'slot, 'd, I: catalogs::Catalog> {
     retry: retry::raw::Loan<'slot, 'd>,
     conn: ptr::NonNull<Owned<I>>,
-    lifetime: marker::PhantomData<&'slot mut Owned<I>>,
+    report: &'slot mut open::Completion,
+    ownership: marker::PhantomData<&'slot mut Owned<I>>,
 }
 
-/// Delivers after borrowed statements, retry state, connection, and allocator scope are released.
-struct Delivery<'slot, 'd, I: catalogs::Catalog>(
-    &'slot mut open::Completion,
-    marker::PhantomData<Inner<'slot, 'd, I>>,
-);
-
-impl<'slot, 'd, I: catalogs::Catalog, P> Lease<'slot, 'd, I, P> {
-    pub(super) fn config(&self) -> &'slot config::Config {
-        self.inner.item().retry.config()
-    }
-
-    pub(super) fn work(&self) -> &'slot work::Work {
-        self.inner.item().work
-    }
-}
-
-impl<'slot, 'd, I: catalogs::Catalog> Lease<'slot, 'd, I, Open> {
+impl<'slot, 'd, I: catalogs::Catalog> Lease<'slot, 'd, I> {
     pub(super) fn new(
-        owned: ptr::NonNull<Owned<I>>,
+        conn: ptr::NonNull<Owned<I>>,
         retry: retry::raw::Loan<'slot, 'd>,
-        work: &'slot work::Work,
         report: &'slot mut open::Completion,
     ) -> Self {
         Self {
-            inner: mem::Lease::open(
-                Delivery(report, marker::PhantomData),
-                Inner {
-                    work,
-                    retry,
-                    conn: owned,
-                    lifetime: marker::PhantomData,
-                },
-            ),
-            phase: marker::PhantomData,
+            retry,
+            conn,
+            report,
+            ownership: marker::PhantomData,
         }
     }
 
-    pub(super) fn open(&mut self) -> lease::Open<'_, 'd> {
-        self.inner.item_mut().retry.open()
+    pub(crate) fn config(&self) -> &'slot config::Config {
+        self.retry.config()
     }
 
-    pub(super) fn ready(mut self) -> Lease<'slot, 'd, I, Ready> {
-        self.inner.item_mut().retry.finish();
-        Lease {
-            inner: self.inner,
-            phase: marker::PhantomData,
-        }
+    pub(crate) fn work(&self) -> &'slot work::Work {
+        self.retry.work()
+    }
+
+    pub(crate) fn open(&mut self) -> retry::raw::Loan<'_, 'd> {
+        self.retry.reborrow()
+    }
+
+    pub(crate) fn call(&mut self) -> retry::raw::Loan<'_, 'd> {
+        self.retry.reborrow()
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.retry.finish();
     }
 }
 
-impl<'d, I: catalogs::Catalog> Lease<'_, 'd, I, Ready> {
-    pub(super) fn call(&mut self) -> retry::raw::Loan<'_, 'd> {
-        self.inner.item_mut().retry.reborrow()
-    }
-}
-
-impl<'slot, 'd, I: catalogs::Catalog> mem::Return for Delivery<'slot, 'd, I> {
-    type Item = Inner<'slot, 'd, I>;
-
-    fn return_item(self, item: Self::Item) {
-        let Inner {
-            work,
-            mut retry,
-            mut conn,
-            lifetime: marker::PhantomData,
-        } = item;
-        retry.finish();
-        // SAFETY: this pinned slot outlives its lease and every statement loan has ended.
-        if let Some(db) = unsafe { conn.as_mut() }.connection.take() {
+impl<I: catalogs::Catalog> Drop for Lease<'_, '_, I> {
+    fn drop(&mut self) {
+        let work = self.retry.work();
+        self.retry.finish();
+        // SAFETY: Installed has finalized the original prefix and ended its loans.
+        if let Some(db) = unsafe { self.conn.as_mut() }.connection.take() {
             let _scope = work.heap.enter();
             drop(db);
         }
-        if let Some(errors) = work.take_errors() {
-            self.0.complete(errors);
-        }
+        work.health.complete(&mut self.report.errors);
     }
 }
-
-const _: () = {
-    use std::mem;
-
-    let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Delivery<'_, '_, catalogs::Empty>>() == word);
-    assert!(mem::size_of::<Inner<'_, '_, catalogs::Empty>>() == word * 3);
-    assert!(mem::size_of::<Lease<'_, '_, catalogs::Empty, Open>>() == word * 4);
-    assert!(
-        mem::align_of::<Lease<'_, '_, catalogs::Empty, Open>>()
-            == mem::align_of::<Inner<'_, '_, catalogs::Empty>>()
-    );
-    assert!(
-        mem::size_of::<Lease<'_, '_, catalogs::Empty, Open>>()
-            == mem::size_of::<Lease<'_, '_, catalogs::Empty, Ready>>()
-    );
-    assert!(
-        mem::align_of::<Lease<'_, '_, catalogs::Empty, Open>>()
-            == mem::align_of::<Lease<'_, '_, catalogs::Empty, Ready>>()
-    );
-};

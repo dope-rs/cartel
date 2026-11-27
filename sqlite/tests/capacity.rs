@@ -163,7 +163,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
             let stmt = NativeParams::VALUE;
             assert!(matches!(
                 fibers::TEST
-                    .try_run(driver, stmt.fetch_one::<i64>(&mut database, ()))
+                    .try_run(driver, stmt.fetch_one::<i64, _>(&mut database, ()))
                     .map_err(plan::Error::Run)?,
                 Err(Error::ParameterCount {
                     expected: 1,
@@ -174,7 +174,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                 fibers::TEST
                     .try_run(
                         driver,
-                        stmt.fetch_one::<i64>(&mut database, (1_i64, (2_i64, (3_i64, ())))),
+                        stmt.fetch_one::<i64, _>(&mut database, (1_i64, (2_i64, (3_i64, ())))),
                     )
                     .map_err(plan::Error::Run)?,
                 Err(Error::ParameterItems {
@@ -183,7 +183,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                 })
             ));
             let value = fibers::TEST
-                .try_run(driver, stmt.fetch_one::<i64>(&mut database, (7_i64, ())))
+                .try_run(driver, stmt.fetch_one::<i64, _>(&mut database, (7_i64, ())))
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!(value, 7);

@@ -1,5 +1,3 @@
-use cartel_pg::api::traits::{Client, Status as _};
-
 use cartel_pg::{
     protocol::value::encode::Arguments,
     schema::{self, result},
@@ -36,8 +34,8 @@ type Observed<'d> = Result<Option<Result<(), own::Error<'d, 1>>>, sleep::Error>;
 
 impl Observer {
     /// Each SELECT ends at Sync, so activity is read in a fresh transaction.
-    pub fn observe<'d>(
-        client: impl Client<'d, 1, Schema = Self>,
+    pub fn observe<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
+        client: cartel_pg::api::Client<cartel_pg::api::Context<'app, 'port, 'd, B, Self, 1>>,
         pid: i32,
         main_db: &str,
         observer_db: &str,

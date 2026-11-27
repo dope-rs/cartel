@@ -9,17 +9,23 @@ use std::{cell, mem, result};
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(crate) struct Tx<'transaction>(Option<&'transaction cell::Cell<Option<sys::Fault>>>);
+pub(crate) struct Tx<'transaction, const N: usize>(
+    [&'transaction cell::Cell<Option<sys::Fault>>; N],
+);
 
-impl<'transaction> Tx<'transaction> {
-    pub(crate) const NONE: Self = Self(None);
+impl Tx<'_, 0> {
+    pub(crate) const NONE: Self = Self([]);
+}
 
+impl<'transaction> Tx<'transaction, 1> {
     pub(crate) const fn new(failed: &'transaction cell::Cell<Option<sys::Fault>>) -> Self {
-        Self(Some(failed))
+        Self([failed])
     }
+}
 
+impl<const N: usize> Tx<'_, N> {
     pub(crate) fn check(self) -> result::Result<(), crate::Error> {
-        let Some(failed) = self.0 else {
+        let Some(failed) = self.0.first().copied() else {
             return Ok(());
         };
         match failed.get() {
@@ -29,7 +35,7 @@ impl<'transaction> Tx<'transaction> {
     }
 
     pub(crate) fn rollback(self) -> result::Result<(), crate::Error> {
-        if let Some(fault) = self.0.and_then(cell::Cell::get)
+        if let Some(fault) = self.0.first().copied().and_then(cell::Cell::get)
             && fault.is_aborted()
         {
             return Err(fault.error());
@@ -50,20 +56,20 @@ impl<'transaction> Tx<'transaction> {
         let busy = fault.is_busy();
         let control = !matches!(A::AUTHORIZATION, Authority::Plain);
         let commit = matches!(A::AUTHORIZATION, Authority::Commit);
-        if self.0.is_none() && ((!busy && !control) || (busy && commit)) {
+        if self.0.is_empty() && ((!busy && !control) || (busy && commit)) {
             return fault;
         }
         let step = action == sys::Action::Step;
         match (stmt.transaction(), busy) {
             (sys::Tx::Active, true) if commit => {
-                if step && let Some(first) = self.0.and_then(cell::Cell::get) {
+                if step && let Some(first) = self.0.first().copied().and_then(cell::Cell::get) {
                     return first;
                 }
                 return fault;
             }
             (sys::Tx::Active, true) => {
                 let failure = fault.transaction();
-                if let Some(state) = self.0 {
+                if let Some(state) = self.0.first().copied() {
                     state.set(Some(failure));
                 }
                 return failure;
@@ -72,7 +78,7 @@ impl<'transaction> Tx<'transaction> {
             (sys::Tx::Active, _) => return fault,
             (sys::Tx::Idle, _) => {}
         }
-        if let Some(state) = self.0 {
+        if let Some(state) = self.0.first().copied() {
             let aborted = fault.abort();
             state.set(Some(aborted));
             if busy && step {
@@ -84,6 +90,7 @@ impl<'transaction> Tx<'transaction> {
 }
 
 const _: () = assert!(
-    mem::size_of::<Tx<'static>>()
-        == mem::size_of::<Option<&'static cell::Cell<Option<sys::Fault>>>>()
+    mem::size_of::<Tx<'static, 0>>() == 0
+        && mem::size_of::<Tx<'static, 1>>()
+            == mem::size_of::<&'static cell::Cell<Option<sys::Fault>>>()
 );

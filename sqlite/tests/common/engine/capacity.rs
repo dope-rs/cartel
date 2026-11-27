@@ -3,7 +3,7 @@ use cartel_sqlite::{
     Budget, Busy, Connection, Limits, Memory, OpenOptions, Parameters, Program, Progress, Results,
     Scan, Table, Work, dsl::query, runtime::Runtime,
 };
-use dope_runtime::{executor, executor::session};
+use dope_core::{executor, executor::session};
 use dope_test::fibers;
 use std::{num::NonZero, time::Duration};
 
@@ -112,7 +112,7 @@ cartel_sqlite::catalog! {
 pub fn try_seed<'app, 'local: 'app, 'd: 'local, D>(
     database: &mut Connection<'app, 'local, 'd, CapacityDatabase>,
     names: &[String],
-    driver: &mut session::App<'app, '_, 'd, D>,
+    driver: &mut session::App<'app, '_, 'd, D, impl dope_core::io::Report>,
 ) -> Result<(), plan::Error>
 where
     D: executor::raw::App<'d>,

@@ -11,17 +11,14 @@ use crate::{init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::{
-    client::open as opening,
-    network::connection::egress::reserve::exact,
-};
+use dope::manifold::{client::open as opening, network::connection::egress::reserve::exact};
 use dope::net::link::egress;
 use dope_fiber::{
     reply::{order, usage},
     wait,
 };
 
-use crate::{Block, Diagnostic, value::source};
+use crate::{Block, Diagnostic};
 
 /// The originating driver and route identity remain invariant through reporting.
 pub enum Error<'d, const ID: u8 = 0> {
@@ -63,15 +60,8 @@ pub enum Error<'d, const ID: u8 = 0> {
     ResponseValueCapacity(limit::Exceeded<limit::Value>),
 }
 
-impl<const ID: u8> source::Sealed for Error<'_, ID> {}
-
-impl<'d, const ID: u8> source::Control for Error<'d, ID> {
-    type Diagnostic<'a>
-        = Diagnostic<'a, 'd, ID>
-    where
-        Self: 'a;
-
-    fn diagnostic(&self) -> Diagnostic<'_, 'd, ID> {
+impl<'d, const ID: u8> Error<'d, ID> {
+    pub fn diagnostic(&self) -> Diagnostic<'_, 'd, ID> {
         match self {
             Self::Input(error) => Diagnostic::Input(error),
             Self::ParserWait(error) => Diagnostic::ParserWait(error),

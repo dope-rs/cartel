@@ -12,12 +12,12 @@ use ready::storage::Order as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(crate) struct Sequence(u64);
+pub struct Sequence(u64);
 
 impl Sequence {
     pub(crate) const INITIAL: Self = Self(0);
 
-    const fn next(self) -> Option<Generation> {
+    pub(super) const fn next(self) -> Option<Generation> {
         match num::NonZero::<u64>::new(self.0.wrapping_add(1)) {
             Some(next) => Some(Generation(next)),
             None => None,
@@ -27,19 +27,17 @@ impl Sequence {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub(crate) struct Generation(num::NonZero<u64>);
+pub struct Generation(num::NonZero<u64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Transaction<'d, const ID: u8> {
+pub struct Transaction<'d, const ID: u8> {
     pub(crate) conn: conn::Id<'d, KeyTag<ID>>,
     pub(crate) generation: Generation,
 }
 
-/// A synchronous admission retains its original connection and next generation.
-pub(crate) struct Reservation<'a, 'd, const ID: u8> {
-    pub(in crate::port::runtime::ready::storage::pool) slot: &'a slot::Slot<'d, ID>,
-    id: Transaction<'d, ID>,
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct Finalizing<'d, const ID: u8>(pub(crate) Transaction<'d, ID>);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -60,68 +58,12 @@ pub(crate) enum State {
     Draining,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Finalization<'d, const ID: u8> {
-    Pending(Transaction<'d, ID>),
-    Reusable(Transaction<'d, ID>),
-    Lost(Transaction<'d, ID>),
-}
-
-impl<'d, const ID: u8> Finalization<'d, ID> {
-    pub(crate) const fn id(self) -> Transaction<'d, ID> {
-        match self {
-            Self::Pending(id) | Self::Reusable(id) | Self::Lost(id) => id,
-        }
-    }
-}
-
-impl<'a, 'd, const ID: u8> Reservation<'a, 'd, ID> {
-    pub(crate) fn commit(self) -> Transaction<'d, ID> {
-        // SAFETY: the selected Shared slot has no outstanding value borrow.
-        unsafe { (*self.slot.value.get()).generation = self.id.generation };
-        self.slot.set_access(Kind::Reserved);
-        self.id
-    }
-
-    pub(crate) fn reserve<P: ready::Policy>(
-        listed: &ready::Listed<'a, 'd, ID, P>,
-    ) -> Result<Self, conn::Id<'d, KeyTag<ID>>> {
-        let slot = listed.slot();
-        // SAFETY: Listed is issued only by this owner's Shared ready index.
-        // No callback or suspension occurs before admission commits or rejects it.
-        let seq = unsafe { (*slot.value.get()).sequence };
-        let bound = slot::Slot::bound(unsafe { depot::raw::Proof::new(slot) });
-        let Some(next) = seq.next() else {
-            slot.set_access(Kind::Draining);
-            return Err(bound.token);
-        };
-        Ok(Self {
-            slot,
-            id: Transaction {
-                conn: bound.token,
-                generation: next,
-            },
-        })
-    }
-}
-
 impl<'d, const ID: u8> slot::Slot<'d, ID> {
     pub(crate) fn access(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<State> {
         self.current(token)?;
         match self.phase.get() {
             Some(Lifecycle::Ready { access, .. }) => Some(self.access_value(access)),
             _ => None,
-        }
-    }
-
-    pub(crate) fn finalize(&self, id: Transaction<'d, ID>) -> Finalization<'d, ID> {
-        match self.access(id.conn) {
-            Some(State::Held(generation)) if generation == id.generation => {
-                self.set_access(Kind::Finalizing);
-                Finalization::Pending(id)
-            }
-            Some(_) => Finalization::Reusable(id),
-            None => Finalization::Lost(id),
         }
     }
 }
@@ -151,7 +93,7 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
         };
         if receiving {
             if let Some(listed) = entry.listed() {
-                listed.remove();
+                listed.remove(self.core);
             }
             return;
         }
@@ -253,14 +195,6 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
 const _: () = {
     assert!(std::mem::size_of::<Sequence>() == std::mem::size_of::<u64>());
     assert!(std::mem::size_of::<Generation>() == std::mem::size_of::<u64>());
-    assert!(
-        std::mem::size_of::<Reservation<'static, 'static, 0>>()
-            == std::mem::size_of::<(&(), Transaction<'static, 0>)>()
-    );
-    assert!(
-        std::mem::size_of::<Option<Reservation<'static, 'static, 0>>>()
-            == std::mem::size_of::<Reservation<'static, 'static, 0>>()
-    );
     assert!(
         std::mem::size_of::<Option<Transaction<'static, 0>>>()
             == std::mem::size_of::<Transaction<'static, 0>>()

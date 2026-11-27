@@ -1,4 +1,3 @@
-use cartel_pg::api::traits::Connection as _;
 use crate::common::external::runtime::fixtures;
 use crate::{
     common::external::own, common::external::own::Convert as _,
@@ -7,7 +6,6 @@ use crate::{
     common::external::row::WidgetSlim, common::external::search::Order,
     common::external::user::Lookup,
 };
-use cartel_pg::api::traits::{Begin as _, Client as _, Query as _, Transaction as _};
 use common::env;
 use dope_fiber::BlockOn as _;
 use std::env::var_os;

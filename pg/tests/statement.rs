@@ -1,6 +1,5 @@
 use cartel_pg::{
     api::sql::{Error, Timeout},
-    api::traits::{Client as _, Status as _},
     port,
     protocol::{self, Reason},
     reply,
@@ -100,7 +99,10 @@ fn probe_does_not_finish_preparation() {
                     )))
                 ));
             });
-            server.finish().expect("peer execution").expect("peer protocol");
+            server
+                .finish()
+                .expect("peer execution")
+                .expect("peer protocol");
         },
     )
     .expect("PostgreSQL peer");

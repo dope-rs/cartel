@@ -3,7 +3,7 @@ pub mod journal;
 pub(crate) mod schema;
 
 use crate::{api, catalogs, conn, runtime};
-use dope_runtime::executor::boot;
+use dope_core::executor::boot;
 use std::pin::Pin;
 
 pub use error::Error;
@@ -12,7 +12,7 @@ pub use schema::Schema;
 /// Owns cleanup errors delivered after an installation releases its native resources.
 #[derive(Debug, Default)]
 pub struct Completion {
-    errors: Option<(crate::Error, Option<crate::Error>)>,
+    pub(crate) errors: Option<(crate::Error, Option<crate::Error>)>,
 }
 
 impl Completion {
@@ -33,10 +33,6 @@ impl Completion {
             return Err(Error::Unobserved);
         }
         Ok(self)
-    }
-
-    pub(crate) fn complete(&mut self, errors: (crate::Error, Option<crate::Error>)) {
-        self.errors = Some(errors);
     }
 }
 

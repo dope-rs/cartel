@@ -1,4 +1,4 @@
-use cartel_core::reply::{input::Target, order::Front, usage};
+use cartel_core::reply::order::Front;
 use o3::buffer::{self, hold};
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
         replies::{Kind, Tag},
     },
     protocol::{
-        Reason, Wire, frame,
+        Reason, Wire,
         logic::{self, Context, payloads, state},
         messages::Be,
         runtime::{ready::Entry, tx::poll},
@@ -146,97 +146,6 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         Ok(None)
     }
 
-    pub(super) fn push<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &self,
-        frame: frame::Complete<'id, 'input, 'd, R>,
-        entry: Entry<'_, 'd, ID, I::Policy>,
-        ctx: &mut Context<'_, 'd, I, ID>,
-    ) -> frame::Item<'id, Result<Option<logic::Pending<'d>>, crate::Error>>
-    where
-        'd: 'input,
-    {
-        use crate::port::replies;
-
-        let batch = ctx.state.batch;
-        let mut queue = replies::Lane::new(self, ctx.conn_id, entry, ctx.region());
-        let selected = queue.ordered();
-        let result = match Tag::current(selected.tag(), batch) {
-            Err(error) => Err(error),
-            Ok(None) => Err(crate::Error::Protocol(Reason::RowEmpty)),
-            Ok(Some(tag)) if matches!(tag.kind(), Kind::Sync(_)) => {
-                match selected.front() {
-                    Front::Detached => Ok(None),
-                    Front::Open | Front::Denied => Err(crate::Error::Protocol(Reason::CommandData)),
-                    Front::Empty => Err(crate::Error::Protocol(Reason::ReadyUnknown)),
-                }
-            }
-            Ok(Some(_)) => match selected.input() {
-                Ok(Target::Collected(target)) => {
-                    let ((data, rows), end) = frame.collected()?;
-                    let result = Self::row_result::<_, _, true>(
-                        target.try_build(replies::Run::new(data, rows, self.retention_headroom)),
-                    );
-                    return Ok((result, end));
-                }
-                Ok(Target::Single(target)) => {
-                    let (data, end) = frame.try_payload()?;
-                    let result = Self::row_result::<_, _, false>(
-                        target.try_build(replies::RowPlan::row(data, self.retention_headroom)),
-                    );
-                    return Ok((result, end));
-                }
-                Ok(Target::Discard) => Ok(None),
-                Err(front) => Self::row_front(front),
-            },
-        };
-        Ok((result, frame.try_payload()?.1))
-    }
-
-    fn row_front(front: Front) -> Result<Option<logic::Pending<'d>>, crate::Error> {
-        match front {
-            Front::Detached => Ok(None),
-            Front::Denied => Err(crate::Error::Protocol(Reason::CommandData)),
-            Front::Empty => Err(crate::Error::Protocol(Reason::ReadyUnknown)),
-            Front::Open => Err(crate::Error::ReplyFront(front)),
-        }
-    }
-
-    fn row_result<B, V, const COLLECTED: bool>(
-        result: Result<(), usage::PushError<B, (B, hold::Error), V>>,
-    ) -> Result<Option<logic::Pending<'d>>, crate::Error>
-    where
-        B: usage::Build<V, Error = (B, hold::Error)>,
-        V: usage::Footprint + Into<crate::port::replies::Row<'d>>,
-    {
-        match result {
-            Ok(()) => Ok(None),
-            Err(usage::PushError::Backpressure { builder, cause }) => {
-                if COLLECTED {
-                    Err(crate::Error::ReplyCapacity(usage::Capacity::Unavailable(cause)))
-                } else {
-                    <B as usage::Build<V>>::try_build(builder)
-                        .map(|row| Some(logic::Pending::reply(Ok(row.into()))))
-                        .map_err(|(_, error)| crate::Error::ResponseRetention(error))
-                }
-            }
-            Err(usage::PushError::Capacity { cause, .. }) => {
-                Err(crate::Error::ReplyCapacity(cause))
-            }
-            Err(usage::PushError::Front { front, .. }) => Self::row_front(front),
-            Err(usage::PushError::Build((_, error))) => {
-                Err(crate::Error::ResponseRetention(error))
-            }
-            Err(usage::PushError::Footprint {
-                declared: plan,
-                actual,
-                ..
-            }) => Err(crate::Error::ReplyFootprint {
-                declared: plan,
-                actual,
-            }),
-        }
-    }
-
     pub(super) fn reply_error<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &self,
         ctx: &mut Context<'_, 'd, I, ID>,
@@ -250,7 +159,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         use crate::{api::results::group::Position, port::replies};
 
         let parts = ctx.parts();
-        let regions = parts.driver.into_regions();
+        let regions = parts.driver.regions_mut();
         if matches!(
             parts.state.phase,
             state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)

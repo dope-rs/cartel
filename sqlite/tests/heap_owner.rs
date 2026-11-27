@@ -99,7 +99,7 @@ fn roundup_keeps_owner() -> Result<(), plan::Error> {
             let value = fibers::TEST
                 .try_run(
                     driver,
-                    HeapDatabase::CHECK.fetch_one::<i64>(&mut database, ()),
+                    HeapDatabase::CHECK.fetch_one::<i64, _>(&mut database, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
@@ -149,7 +149,7 @@ fn roundup_keeps_owner() -> Result<(), plan::Error> {
             let value = fibers::TEST
                 .try_run(
                     driver,
-                    HeapDatabase::CHECK.fetch_one::<i64>(&mut database, ()),
+                    HeapDatabase::CHECK.fetch_one::<i64, _>(&mut database, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;

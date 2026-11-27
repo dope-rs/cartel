@@ -9,10 +9,7 @@ use o3::{
 };
 
 use crate::{
-    api::{
-        results::{group::Position, source},
-        traits::sealed::Sealed,
-    },
+    api::results::group::Position,
     port::{
         self,
         requests::{self, Boundary},
@@ -29,8 +26,7 @@ pub(crate) mod groups;
 
 pub(crate) use batch::Batch;
 
-pub(crate) type Orders<'port, 'd> =
-    reply::Lane<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
+pub(crate) type Orders<'port, 'd> = reply::Lane<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
 
 pub(crate) type Registration<'port, 'd> =
     reply::recv::Registration<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
@@ -48,9 +44,13 @@ pub(crate) enum Kind<'d> {
     Commit,
     Group(u32, NonNull<groups::State<'d>>),
     Last(u32, NonNull<groups::State<'d>>),
-    Sync(NonNull<o3::depot::arena::pool::Entry<
-        o3::depot::arena::pool::shared::Resident<groups::State<'d>>,
-    >>),
+    Sync(
+        NonNull<
+            o3::depot::arena::pool::Entry<
+                o3::depot::arena::pool::shared::Resident<groups::State<'d>>,
+            >,
+        >,
+    ),
 }
 
 impl<'d> Tag<'d> {
@@ -85,14 +85,17 @@ impl<'d> Tag<'d> {
 }
 
 mod raw {
-    use super::{Kind, Position, Tag, groups, Orders, Lane, reply, order, ready};
+    use super::{Kind, Lane, Orders, Position, Tag, groups, order, ready, reply};
 
     impl<'d> Tag<'d> {
         pub(crate) fn diagnostic(&self) -> Option<(&groups::State<'d>, Position)> {
             match &self.kind {
                 Kind::Group(index, group) | Kind::Last(index, group) => {
                     // SAFETY: this ordered command precedes its same collector's live Sync edge.
-                    Some((unsafe { group.as_ref() }, Position::Command(*index as usize)))
+                    Some((
+                        unsafe { group.as_ref() },
+                        Position::Command(*index as usize),
+                    ))
                 }
                 Kind::Sync(edge) => {
                     // SAFETY: this Tag owns the same initialized collector edge throughout the borrow.
@@ -105,7 +108,7 @@ mod raw {
             }
         }
     }
-    
+
     impl<'d> groups::Access<'d> {
         pub(crate) fn release_tag<'a>(tag: Tag<'d>, lane: Orders<'a, 'd>) {
             if let Kind::Sync(edge) = tag.kind {
@@ -199,23 +202,23 @@ mod raw {
     }
 }
 
-const _: [(); std::mem::size_of::<Tag<'static>>()] =
-    [(); 3 * std::mem::size_of::<usize>()];
+const _: [(); std::mem::size_of::<Tag<'static>>()] = [(); 3 * std::mem::size_of::<usize>()];
 
 #[doc(hidden)]
 pub struct Row<'d>(hold::Retained<'d>);
 
-impl Sealed for Row<'_> {}
-
-impl source::Payload for Row<'_> {
-    fn wire(&self) -> protocol::Wire<'_> {
+impl Row<'_> {
+    pub(crate) fn wire(&self) -> protocol::Wire<'_> {
         // SAFETY: RowPlan retains the admitted frame's unchanged bytes and u32 extent.
         protocol::Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_slice()) })
     }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
-const _: [(); size_of::<Row<'static>>()] =
-    [(); size_of::<buffer::resident::Shared<'static>>()];
+const _: [(); size_of::<Row<'static>>()] = [(); size_of::<buffer::resident::Shared<'static>>()];
 
 #[doc(hidden)]
 pub enum ReplyFailure<'d> {
@@ -355,17 +358,15 @@ impl<'port, 'd> Payload<'port, 'd> {
     }
 }
 
-impl Sealed for Payload<'_, '_> {}
-
-impl source::Payload for Payload<'_, '_> {
-    fn wire(&self) -> protocol::Wire<'_> {
+impl Payload<'_, '_> {
+    pub(crate) fn wire(&self) -> protocol::Wire<'_> {
         self.0.get().wire()
     }
 }
 
 impl AsRef<[u8]> for Payload<'_, '_> {
     fn as_ref(&self) -> &[u8] {
-        source::Payload::as_slice(self)
+        self.0.get().as_slice()
     }
 }
 
@@ -387,7 +388,6 @@ impl<'d> ReplyFailure<'d> {
             Self::Failed(error) => crate::reply::Kind::Driver(error),
         }
     }
-
 }
 
 impl<'d, const ID: u8> From<ReplyFailure<'d>> for Error<'d, ID> {
@@ -454,9 +454,7 @@ pub(crate) struct Lane<'life, 'd: 'life, const ID: u8, P: ready::Policy> {
     region: &'life mut region::Token<region::Identity<'d>>,
 }
 
-impl<'life, 'd: 'life, const ID: u8, P: ready::Policy>
-    Lane<'life, 'd, ID, P>
-{
+impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn new<I: port::Instance<Policy = P>>(
         port: &'life port::Port<'d, I, ID>,
         conn: conn::Id<'d, KeyTag<ID>>,
@@ -471,8 +469,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy>
     }
 
     pub(crate) fn set_receiving(&mut self, receiving: bool) {
-        self.entry
-            .set_receiving(receiving, self.lane, self.region);
+        self.entry.set_receiving(receiving, self.lane, self.region);
     }
 
     pub(crate) fn depth(&mut self) -> order::Depth {
@@ -511,17 +508,13 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy>
         self.reindex(depth);
     }
 
-    pub(crate) fn current(
-        &self,
-        expected: Batch,
-    ) -> Result<Option<&Tag<'d>>, crate::Error> {
+    pub(crate) fn current(&self, expected: Batch) -> Result<Option<&Tag<'d>>, crate::Error> {
         Tag::current(self.lane.front_tag(self.region), expected)
     }
 
     pub(crate) fn ordered(
         &mut self,
-    ) -> reply::Push<'_, 'life, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>
-    {
+    ) -> reply::Push<'_, 'life, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>> {
         self.lane.select(self.region)
     }
 }

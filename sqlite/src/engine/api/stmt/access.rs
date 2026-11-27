@@ -1,6 +1,5 @@
 use crate::api::work;
 use std::mem;
-use work::guard::{self, call};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Authority {
@@ -14,7 +13,7 @@ pub(crate) trait Access {
 
     const AUTHORIZATION: Authority;
 
-    fn complete<T>(self, guard: &guard::Guard<'_, call::Call>, value: T) -> Self::Output<T>;
+    fn complete<T>(self, source: &work::Work, value: T) -> Self::Output<T>;
 }
 
 pub(crate) struct Plain;
@@ -26,7 +25,7 @@ impl Access for Plain {
 
     const AUTHORIZATION: Authority = Authority::Plain;
 
-    fn complete<T>(self, _: &guard::Guard<'_, call::Call>, value: T) -> T {
+    fn complete<T>(self, _: &work::Work, value: T) -> T {
         value
     }
 }
@@ -40,7 +39,7 @@ impl<const RETRY: bool> Access for Control<RETRY> {
         Authority::Control
     };
 
-    fn complete<T>(self, _: &guard::Guard<'_, call::Call>, value: T) -> T {
+    fn complete<T>(self, _: &work::Work, value: T) -> T {
         value
     }
 }
@@ -50,8 +49,8 @@ impl Access for work::Permit {
 
     const AUTHORIZATION: Authority = Authority::Control;
 
-    fn complete<T>(self, guard: &guard::Guard<'_, call::Call>, _: T) -> work::Count {
-        guard.work().depth.open(self)
+    fn complete<T>(self, source: &work::Work, _: T) -> work::Count {
+        source.depth.open(self)
     }
 }
 

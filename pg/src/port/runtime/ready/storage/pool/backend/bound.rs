@@ -39,10 +39,7 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
                     observed: Inactive::Handshaking(bound.token),
                 });
             }
-            Some((
-                bound,
-                slot::Lifecycle::Closing { disposition: fate },
-            )) => {
+            Some((bound, slot::Lifecycle::Closing { disposition: fate })) => {
                 // SAFETY: the same synchronous snapshot proves this failure initialized.
                 let failure = slot::Slot::failure(unsafe { Proof::new(self.slot) });
                 return Err(Rejected::Inactive {

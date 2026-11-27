@@ -3,14 +3,14 @@ use std::{marker, mem, num};
 
 #[derive(Clone, Copy)]
 pub(in crate::protocol::parser) struct Cursor<K = Raw> {
-    pub(super) next: parser::Key<parser::Occupied>,
-    pub(super) remaining: u32,
-    pub(super) state: marker::PhantomData<K>,
+    pub(in crate::protocol::parser) next: parser::Key<parser::Occupied>,
+    pub(in crate::protocol::parser) remaining: u32,
+    pub(in crate::protocol::parser) state: marker::PhantomData<K>,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::protocol::parser) struct Batch<const N: usize, K = Raw> {
-    pub(super) next: parser::Key<parser::Occupied>,
+    pub(in crate::protocol::parser) next: parser::Key<parser::Occupied>,
     pub(super) left: num::NonZero<u32>,
     pub(super) state: marker::PhantomData<K>,
 }
@@ -21,9 +21,9 @@ pub(in crate::protocol::parser) struct Read<T, K = Raw> {
 }
 
 /// The children of one array header in a completed, retained parser tape.
-pub(in crate::protocol::parser) struct Array {
-    pub(super) cursor: Cursor,
-    pub(super) len: u32,
+pub(in crate::protocol::parser) struct Array<K = Raw> {
+    pub(in crate::protocol::parser) cursor: Cursor<K>,
+    pub(in crate::protocol::parser) len: u32,
 }
 
 impl Array {
@@ -40,7 +40,7 @@ impl Array {
 
 impl<K> Cursor<K> {
     /// The completed parent shape proves that this many following nodes exist.
-    pub(super) fn children<const N: usize>(self) -> Batch<N, K> {
+    pub(in crate::protocol::parser) fn children<const N: usize>(self) -> Batch<N, K> {
         let () = Batch::<N, K>::VALID;
         Batch {
             next: self.next,
@@ -69,7 +69,7 @@ impl<K> Cursor<K> {
         self.remaining
     }
 
-    pub(super) fn cast<L>(self) -> Cursor<L> {
+    pub(in crate::protocol::parser) fn cast<L>(self) -> Cursor<L> {
         Cursor {
             next: self.next,
             remaining: self.remaining,
@@ -79,9 +79,12 @@ impl<K> Cursor<K> {
 }
 
 impl<const N: usize, K> Batch<N, K> {
-    pub(super) const VALID: () = assert!(N != 0 && N <= u32::MAX as usize);
+    pub(in crate::protocol::parser) const VALID: () = assert!(N != 0 && N <= u32::MAX as usize);
 
-    pub(super) fn finish(self, next: parser::Key<parser::Occupied>) -> Cursor<K> {
+    pub(in crate::protocol::parser) fn finish(
+        self,
+        next: parser::Key<parser::Occupied>,
+    ) -> Cursor<K> {
         Cursor {
             next,
             remaining: self.left.get() - 1,

@@ -1,61 +1,54 @@
-use crate::port::Instance;
-use crate::protocol::value::decode;
-use crate::protocol::value::decode::checked;
-use crate::reply::{Error, server};
-use crate::{api, port::replies, schema};
-use cartel_core::reply::usage;
-use dope_fiber::abi;
-use dope_fiber::context;
-use dope_fiber::wait;
-use std::{marker, task::Poll};
-
+use crate::{
+    api,
+    port::Instance,
+    reply::{Error, server},
+};
+use dope_fiber::{abi, context, wait};
+use std::{marker::PhantomData, task::Poll};
 pub mod group;
-pub mod source;
+use crate::{
+    port::replies,
+    protocol::{
+        self,
+        value::decode::{self, checked},
+    },
+    schema,
+};
+use cartel_core::reply::{self, usage};
+use group::{Outcome, Position, Sync};
+use o3::buffer::bytes::bounded;
 
-use group::{Diagnostics, Outcome, Position, Sync};
-
-pub(super) trait First<P>: Sized {
-    fn from_first(payload: Option<P>) -> Result<Self, crate::Error>;
-}
-
-pub(in crate::api) type FirstResult<'d, P, T, const ID: u8, const SCALAR: bool = false> =
-    Result<Option<Row<P, T, SCALAR>>, Error<'d, ID>>;
-
-pub(in crate::api) type GroupResult<'d, T, D, const N: usize, const ID: u8> =
-    Result<[T; N], GroupFailure<'d, T, D, N, ID>>;
+type Storage<'port, 'd> =
+    reply::Batch<'port, 'd, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>;
 
 /// One row retaining its original immutable payload and reply credits.
-pub struct Row<P, T, const SCALAR: bool = false> {
-    payload: P,
-    marker: marker::PhantomData<fn() -> T>,
+pub struct Row<'port, 'd, T, const SCALAR: bool = false> {
+    payload: replies::Payload<'port, 'd>,
+    marker: PhantomData<fn() -> T>,
+}
+
+/// Completed rows retaining their original batch and retirement owner.
+pub struct Collection<'port, 'd, T> {
+    batch: Storage<'port, 'd>,
+    marker: PhantomData<fn() -> T>,
 }
 
 /// Owns immutable retained rows whose complete static field description was validated.
 #[repr(transparent)]
 pub struct Validated<T>(T);
 
-impl<P, T, const SCALAR: bool> From<P> for Row<P, T, SCALAR> {
-    fn from(data: P) -> Self {
+impl<'port, 'd, T, const SCALAR: bool> From<replies::Payload<'port, 'd>>
+    for Row<'port, 'd, T, SCALAR>
+{
+    fn from(payload: replies::Payload<'port, 'd>) -> Self {
         Self {
-            payload: data,
-            marker: marker::PhantomData,
+            payload,
+            marker: PhantomData,
         }
     }
 }
 
-impl<P, T, const SCALAR: bool> First<P> for Option<Row<P, T, SCALAR>> {
-    fn from_first(payload: Option<P>) -> Result<Self, crate::Error> {
-        Ok(payload.map(Row::from))
-    }
-}
-
-impl<P, T> First<P> for Row<P, T> {
-    fn from_first(payload: Option<P>) -> Result<Self, crate::Error> {
-        payload.map(Self::from).ok_or(crate::Error::NotFound)
-    }
-}
-
-impl<P: source::Payload, T: schema::Project> Row<P, T> {
+impl<T: schema::Project> Row<'_, '_, T> {
     pub fn decode(&self) -> Result<T::View<'_>, crate::Error> {
         decode::RowReader::for_row::<T>(self.payload.wire())?.view::<T>()
     }
@@ -65,7 +58,7 @@ impl<P: source::Payload, T: schema::Project> Row<P, T> {
     }
 }
 
-impl<P: source::Payload, T: schema::Project> Row<P, T, true> {
+impl<T: schema::Project> Row<'_, '_, T, true> {
     pub fn decode(&self) -> Result<Option<T::View<'_>>, crate::Error> {
         decode::RowReader::nullable(self.payload.wire())?
             .map(decode::RowReader::view::<T>)
@@ -79,7 +72,7 @@ impl<P: source::Payload, T: schema::Project> Row<P, T, true> {
     }
 }
 
-impl<P: source::Payload, T: schema::Project, const SCALAR: bool> Row<P, T, SCALAR> {
+impl<T: schema::Project, const SCALAR: bool> Row<'_, '_, T, SCALAR> {
     pub fn validate(self) -> Result<Validated<Self>, crate::Error>
     where
         T::Fields: checked::Fields,
@@ -89,30 +82,36 @@ impl<P: source::Payload, T: schema::Project, const SCALAR: bool> Row<P, T, SCALA
     }
 }
 
-impl<P: source::Payload, T, const SCALAR: bool> Validated<Row<P, T, SCALAR>>
-where
-    T: schema::Project<Fields: checked::Fields>,
+impl<T: schema::Project<Fields: checked::Fields>, const SCALAR: bool>
+    Validated<Row<'_, '_, T, SCALAR>>
 {
     pub fn view<'row>(&'row self) -> T::View<'row> {
         // SAFETY: this owner keeps the exact validated immutable payload retained.
-        unsafe { checked::read::<T>(self.0.payload.as_slice()) }
+        unsafe { checked::read::<T>(self.0.payload.as_ref()) }
     }
 
     pub fn payload_len(&self) -> usage::Bytes {
-        usage::Bytes::new(self.0.payload.as_slice().len())
+        usage::Bytes::new(self.0.payload.as_ref().len())
     }
 }
 
-/// Completed rows retaining their original batch and retirement owner.
-pub struct Collection<B, T> {
-    batch: B,
-    marker: marker::PhantomData<fn() -> T>,
-}
+impl<'port, 'd, T: schema::Project> Collection<'port, 'd, T> {
+    pub(in crate::api) const fn new(batch: Storage<'port, 'd>) -> Self {
+        Self {
+            batch,
+            marker: PhantomData,
+        }
+    }
 
-impl<B: source::Batch, T: schema::Project> Collection<B, T> {
+    fn frames(&self) -> Rows<'_, 'd> {
+        Rows {
+            groups: self.batch.iter(),
+            frames: Frames(&[]),
+        }
+    }
+
     pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = Result<T::View<'rows>, crate::Error>> {
-        self.batch
-            .iter()
+        self.frames()
             .map(|wire| decode::RowReader::for_row::<T>(wire)?.view::<T>())
     }
 
@@ -124,39 +123,50 @@ impl<B: source::Batch, T: schema::Project> Collection<B, T> {
         self.usage().values()
     }
 
-    pub(in crate::api) const fn new(batch: B) -> Self {
-        Self {
-            batch,
-            marker: marker::PhantomData,
+    pub fn into_owned(mut self) -> Result<Vec<T>, crate::Error> {
+        use o3::alloc::VecExt as _;
+        let mut rows =
+            Vec::try_new(self.usage().values().get()).map_err(crate::Error::Allocation)?;
+        while let Some(front) = self.batch.front() {
+            let result = 'decode: {
+                for row in Frames(front.as_ref().as_slice()) {
+                    let mut reader = match decode::RowReader::for_row::<T>(row) {
+                        Ok(reader) => reader,
+                        Err(error) => break 'decode Err(error),
+                    };
+                    let value = match reader.project_owned::<T>() {
+                        Ok(value) => value,
+                        Err(error) => break 'decode Err(error),
+                    };
+                    // SAFETY: the completed batch's value credits bound all initialized appends.
+                    let insert = unsafe { o3::alloc::raw::Vacant::new(&mut rows) };
+                    insert.insert(value);
+                    if let Err(error) = reader.finish() {
+                        break 'decode Err(error);
+                    }
+                }
+                Ok(())
+            };
+            drop(front);
+            result?;
         }
-    }
-
-    pub fn into_owned(self) -> Result<Vec<T>, crate::Error> {
-        self.batch.into_owned()
+        Ok(rows)
     }
 
     pub fn validate(self) -> Result<Validated<Self>, crate::Error>
     where
         T::Fields: checked::Fields,
     {
-        for row in self.batch.iter() {
+        for row in self.frames() {
             checked::validate::<T>(row)?;
         }
         Ok(Validated(self))
     }
 }
 
-impl<B: source::Batch, T> Validated<Collection<B, T>>
-where
-    T: schema::Project<Fields: checked::Fields>,
-{
-    pub fn iter<'rows>(
-        &'rows self,
-    ) -> std::iter::Map<
-        B::Iter<'rows>,
-        impl FnMut(crate::protocol::Wire<'rows>) -> T::View<'rows> + Copy,
-    > {
-        self.0.batch.iter().map(|row| {
+impl<T: schema::Project<Fields: checked::Fields>> Validated<Collection<'_, '_, T>> {
+    pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = T::View<'rows>> {
+        self.0.frames().map(|row| {
             // SAFETY: the iterator borrows only the validated owner's immutable batch.
             unsafe { checked::read::<T>(row.as_slice()) }
         })
@@ -168,6 +178,66 @@ where
 
     pub fn payload_len(&self) -> usage::Bytes {
         self.0.usage().bytes()
+    }
+}
+
+struct Frames<'a>(&'a [u8]);
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = protocol::Wire<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (header, tail) = self.0.split_first_chunk::<5>()?;
+        let length = protocol::frame::declared(header).wrapping_sub(4);
+        // SAFETY: Complete::collected admitted this entire frame in the same immutable
+        // run. Its body is within tail and inherits the run's u32 extent.
+        let row = unsafe {
+            let (body, next) = tail.split_at_unchecked(length as usize);
+            self.0 = next;
+            bounded::raw::Input::new(body)
+        };
+        Some(protocol::Wire::from_raw(row))
+    }
+}
+
+struct Rows<'a, 'd> {
+    groups: reply::BatchIter<'a, replies::Row<'d>>,
+    frames: Frames<'a>,
+}
+
+impl<'a, 'd> Iterator for Rows<'a, 'd> {
+    type Item = protocol::Wire<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(row) = self.frames.next() {
+                return Some(row);
+            }
+            self.frames = Frames(self.groups.next()?.as_slice());
+        }
+    }
+}
+
+pub(in crate::api) type FirstResult<'port, 'd, T, const ID: u8, const SCALAR: bool = false> =
+    Result<Option<Row<'port, 'd, T, SCALAR>>, Error<'d, ID>>;
+
+pub(in crate::api) type GroupResult<'port, 'd, T, const N: usize, const ID: u8> =
+    Result<[Row<'port, 'd, T>; N], GroupFailure<'port, 'd, T, N, ID>>;
+
+pub(super) trait First<'port, 'd>: Sized {
+    fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error>;
+}
+
+impl<'port, 'd, T, const SCALAR: bool> First<'port, 'd> for Option<Row<'port, 'd, T, SCALAR>> {
+    fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error> {
+        Ok(payload.map(Row::from))
+    }
+}
+
+impl<'port, 'd, T> First<'port, 'd> for Row<'port, 'd, T> {
+    fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error> {
+        payload.map(Self::from).ok_or(crate::Error::NotFound)
     }
 }
 
@@ -185,6 +255,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
     abi::Fiber<'d> for Next<'app, 'port, 'd, B, I, ID>
 {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
+
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, mut cx) = call.into_parts();
         let this = this.project();
@@ -212,19 +283,19 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
 ///
 /// `cause` retains admission, capacity, timeout or transport failures alongside
 /// command and server failures, even when all commands completed before timeout.
-pub struct GroupFailure<'d, T, D, const N: usize, const ID: u8 = 0> {
-    pub(crate) outcomes: [Outcome<T, replies::ReplyFailure<'d>>; N],
-    pub(crate) diagnostics: D,
+pub struct GroupFailure<'port, 'd, T, const N: usize, const ID: u8 = 0> {
+    pub(crate) outcomes: [Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>>; N],
+    pub(crate) diagnostics: crate::reply::group::Ledger<'port>,
     pub(crate) sync: Option<Result<(), Error<'d, ID>>>,
     pub(crate) cause: Option<Error<'d, ID>>,
 }
 
-impl<'d, T, D, const N: usize, const ID: u8> GroupFailure<'d, T, D, N, ID> {
-    pub fn outcomes(&self) -> &[Outcome<T, replies::ReplyFailure<'d>>; N] {
+impl<'port, 'd, T, const N: usize, const ID: u8> GroupFailure<'port, 'd, T, N, ID> {
+    pub fn outcomes(&self) -> &[Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>>; N] {
         &self.outcomes
     }
 
-    pub fn diagnostics(&self) -> &D {
+    pub fn diagnostics(&self) -> &crate::reply::group::Ledger<'port> {
         &self.diagnostics
     }
 
@@ -246,9 +317,7 @@ impl<'d, T, D, const N: usize, const ID: u8> GroupFailure<'d, T, D, N, ID> {
     pub fn sync_error(&self) -> Option<&Error<'d, ID>> {
         self.sync.as_ref()?.as_ref().err()
     }
-}
 
-impl<T, D: Diagnostics, const N: usize, const ID: u8> GroupFailure<'_, T, D, N, ID> {
     /// Borrows the first exact server diagnostic associated with this command.
     pub fn diagnostic(&self, index: usize) -> Option<server::Fields<'_>> {
         self.diagnostics

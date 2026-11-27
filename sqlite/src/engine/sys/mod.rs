@@ -8,7 +8,7 @@ pub(crate) use sql::{Commands, Sql};
 pub(crate) use step::{Step, step_result};
 pub(crate) use tx::Tx;
 
-use crate::{open::journal, row, runtime::slot::Call, sys};
+use crate::{api::work, open::journal, row, sys};
 
 mod action;
 mod code;
@@ -25,10 +25,10 @@ pub(crate) struct Connection {
 
 pub(crate) struct Filename(pub(in crate::engine) std::ffi::CString);
 
-/// The borrowed operation cannot retain this statement, which is finalized exactly once.
-struct Statement<'call> {
+/// Owns a checked native statement while its original connection remains borrowed.
+pub(crate) struct Statement<'call> {
     raw: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
-    _call: PhantomData<&'call Call<'call>>,
+    _call: PhantomData<&'call Connection>,
 }
 
 /// The exact error returned while consuming one native statement.
@@ -121,7 +121,8 @@ impl Connection {
                 slots,
             )
         };
-        self.result(sys::Action::Lookaside, code).map_err(Failure::Native)
+        self.result(sys::Action::Lookaside, code)
+            .map_err(Failure::Native)
     }
 
     fn configure(&self, policy: Policy) -> Result<(), crate::Error> {
@@ -239,118 +240,119 @@ pub(crate) unsafe fn statement_columns(stmt: ptr::NonNull<libsqlite3_sys::sqlite
     unsafe { libsqlite3_sys::sqlite3_column_count(stmt.as_ptr()) as u32 }
 }
 
-impl Call<'_> {
-    pub(crate) fn exec(&self, sql: &str) -> Result<(), Failure> {
-        self.drain(Sql::new(sql))
+impl Connection {
+    pub(crate) fn exec(&self, work: &work::Work, sql: &str) -> Result<(), Failure> {
+        let sql = Sql::new(sql).map_err(|error| failed(work, error.into(), None))?;
+        self.drain(work, sql)
     }
 
-    pub(crate) fn execute(&self, sql: Sql<'_>) -> Result<(), Failure> {
-        self.end::<false>(self.prepare(Ok(sql))?)
+    pub(crate) fn execute(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
+        let stmt = sql
+            .prepare(self, work, 0)
+            .map_err(|error| failed(work, error.into(), None))?;
+        end::<false>(work, stmt)
     }
 
-    pub(crate) fn pragma(&self, name: &str, value: i64) -> Result<(), Failure> {
+    pub(crate) fn pragma(&self, work: &work::Work, name: &str, value: i64) -> Result<(), Failure> {
         let mut buffer = [mem::MaybeUninit::uninit(); _];
-        self.drain(pragma::sql(&mut buffer, name, value))
+        let sql = pragma::sql(&mut buffer, name, value)
+            .map_err(|error| failed(work, error.into(), None))?;
+        self.drain(work, sql)
     }
 
-    fn drain(&self, sql: Result<Sql<'_>, crate::Error>) -> Result<(), Failure> {
-        let mut stmt = self.prepare(sql)?;
+    fn drain(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
+        let mut stmt = sql
+            .prepare(self, work, 0)
+            .map_err(|error| failed(work, error.into(), None))?;
         loop {
             match stmt.step() {
                 Ok(Step::Row) => {}
-                Ok(Step::Done) => return self.finish(stmt),
-                Err(fault) => return Err(self.reject(stmt, fault.into())),
+                Ok(Step::Done) => return finish(work, stmt),
+                Err(fault) => return Err(reject(work, stmt, fault.into())),
             }
         }
     }
 
-    pub(crate) fn query_i64(&self, sql: &str) -> Result<i64, Failure> {
-        let mut stmt = self.prepare(Sql::new(sql))?;
+    pub(crate) fn query_i64(&self, work: &work::Work, sql: &str) -> Result<i64, Failure> {
+        let sql = Sql::new(sql).map_err(|error| failed(work, error.into(), None))?;
+        let mut stmt = sql
+            .prepare(self, work, 0)
+            .map_err(|error| failed(work, error.into(), None))?;
         let value = match stmt.integer() {
             Ok(value) => value,
-            Err(error) => return Err(self.reject(stmt, error)),
+            Err(error) => return Err(reject(work, stmt, error)),
         };
-        self.end::<true>(stmt)?;
+        end::<true>(work, stmt)?;
         Ok(value)
     }
 
-    pub(crate) fn journal(&self, sql: &str) -> Result<journal::Mode, Failure> {
-        let mut stmt = self.prepare(Sql::new(sql))?;
+    pub(crate) fn journal(&self, work: &work::Work, sql: &str) -> Result<journal::Mode, Failure> {
+        let sql = Sql::new(sql).map_err(|error| failed(work, error.into(), None))?;
+        let mut stmt = sql
+            .prepare(self, work, 0)
+            .map_err(|error| failed(work, error.into(), None))?;
         let value = match stmt.journal() {
             Ok(value) => value,
-            Err(error) => return Err(self.reject(stmt, error)),
+            Err(error) => return Err(reject(work, stmt, error)),
         };
-        self.end::<true>(stmt)?;
+        end::<true>(work, stmt)?;
         Ok(value)
     }
+}
 
-    fn prepare(&self, sql: Result<Sql<'_>, crate::Error>) -> Result<Statement<'_>, Failure> {
-        let prepared = match sql {
-            Ok(sql) => sql.prepare(self.inner(), 0),
-            Err(error) => Err(error.into()),
-        };
-        let (raw, tail) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return Err(self.failed(error, None)),
-        };
-        match tail.check() {
-            Ok(()) => Ok(Statement { raw, _call: PhantomData }),
-            Err(error) => Err(self.failed(error.into(), finalize(raw))),
+fn failed(work: &work::Work, error: Failure, cleanup: Option<Finalized>) -> Failure {
+    let work = work.charge();
+    if let Some(finalized) = cleanup
+        && !finalized.0.is_repeated(&error)
+    {
+        work.finalized(finalized);
+    }
+    error.charged(work.charge())
+}
+
+fn reject(work: &work::Work, stmt: Statement<'_>, error: Failure) -> Failure {
+    failed(work, error, finalize(stmt.raw))
+}
+
+fn finish(work: &work::Work, stmt: Statement<'_>) -> Result<(), Failure> {
+    match finalize(stmt.raw) {
+        None => {
+            work.charge();
+            work.charge().output(())
+        }
+        Some(finalized) => Err(failed(work, Failure::Native(finalized.0), None)),
+    }
+}
+
+fn end<const ROW: bool>(work: &work::Work, mut stmt: Statement<'_>) -> Result<(), Failure> {
+    if !ROW {
+        // SAFETY: this statement keeps its original native connection live.
+        if let Err(error) = unsafe { statement_parameters(stmt.raw, 0) } {
+            return Err(reject(work, stmt, error.into()));
+        }
+        if let Err(error) = stmt.columns(0) {
+            return Err(reject(work, stmt, error.into()));
         }
     }
-
-    fn failed(&self, error: Failure, cleanup: Option<Finalized>) -> Failure {
-        // Executed startup statements also have an independent VM interval.
-        let work = self.guard.charge();
-        if let Some(finalized) = cleanup && !finalized.0.is_repeated(&error) {
-            work.finalized(finalized);
+    match stmt.step() {
+        Ok(Step::Done) => finish(work, stmt),
+        Ok(Step::Row) => {
+            let expected = usize::from(ROW);
+            let error = crate::Error::UnexpectedRows {
+                expected,
+                minimum: expected + 1,
+            };
+            Err(reject(work, stmt, error.into()))
         }
-        error.charged(self.guard.charge())
-    }
-
-    fn reject<'call>(&'call self, stmt: Statement<'call>, error: Failure) -> Failure {
-        self.failed(error, finalize(stmt.raw))
-    }
-
-    fn finish<'call>(&'call self, stmt: Statement<'call>) -> Result<(), Failure> {
-        match finalize(stmt.raw) {
-            None => {
-                self.guard.charge();
-                self.guard.charge().output(())
-            }
-            Some(finalized) => Err(self.failed(Failure::Native(finalized.0), None)),
-        }
-    }
-
-    fn end<'call, const ROW: bool>(
-        &'call self,
-        mut stmt: Statement<'call>,
-    ) -> Result<(), Failure> {
-        if !ROW {
-            // SAFETY: this owner retains its live statement and original connection.
-            if let Err(error) = unsafe { statement_parameters(stmt.raw, 0) } {
-                return Err(self.reject(stmt, error.into()));
-            }
-            if let Err(error) = stmt.columns(0) {
-                return Err(self.reject(stmt, error.into()));
-            }
-        }
-        match stmt.step() {
-            Ok(Step::Done) => self.finish(stmt),
-            Ok(Step::Row) => {
-                let expected = usize::from(ROW);
-                let error = crate::Error::UnexpectedRows {
-                    expected,
-                    minimum: expected + 1,
-                };
-                Err(self.reject(stmt, error.into()))
-            }
-            Err(fault) => Err(self.reject(stmt, fault.into())),
-        }
+        Err(fault) => Err(reject(work, stmt, fault.into())),
     }
 }
 
 impl Statement<'_> {
+    pub(crate) fn into_raw(self) -> ptr::NonNull<libsqlite3_sys::sqlite3_stmt> {
+        self.raw
+    }
+
     fn step(&mut self) -> Result<sys::Step, Fault> {
         let code = unsafe { libsqlite3_sys::sqlite3_step(self.raw.as_ptr()) };
         match step_result(code) {

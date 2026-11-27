@@ -1,28 +1,43 @@
+use crate::{port, protocol::logic};
 use dope::{
-    core::driver::{self, route::KeyTag, settings, settings::{claim, errors}},
+    core::driver::{
+        self,
+        route::KeyTag,
+        settings,
+        settings::{claim, errors},
+    },
     manifold::{
-        app::{self, creation, env},
+        app::{creation, env},
         client::{session, side, side::registry},
-        network::{client, client::topology::plan, wire::{Identity, domain}},
+        network::{
+            client,
+            client::topology::plan,
+            wire::{Identity, domain},
+        },
         service::{bindings, health, sync},
     },
     net,
     runtime::random,
 };
-use crate::{port, protocol::logic};
 
-pub type Host<'port, 'w, 'd, I, const ID: u8, E> = app::Host<
-    client::Pool<
-        'w, 'd, KeyTag<ID>, { port::CONNECTOR_CONNECTION_LIMIT },
-        bindings::Bound<
-            'port, 'd, port::Port<'d, I, ID>, logic::Session,
-            KeyTag<ID>, { port::CONNECTOR_CONNECTION_LIMIT },
-        >,
-        sync::Replace,
-        <<E as env::Spec>::Transport as net::Transport>::Addr,
-        E, 16,
-        side::Enabled<&'port registry::Registry<'d, port::Backend<'d, ID>, KeyTag<ID>>>,
+pub type Host<'port, 'w, 'd, I, const ID: u8, E> = client::Pool<
+    'w,
+    'd,
+    KeyTag<ID>,
+    { port::CONNECTOR_CONNECTION_LIMIT },
+    bindings::Bound<
+        'port,
+        'd,
+        port::Port<'d, I, ID>,
+        logic::Session,
+        KeyTag<ID>,
+        { port::CONNECTOR_CONNECTION_LIMIT },
     >,
+    sync::Replace,
+    <<E as env::Spec>::Transport as net::Transport>::Addr,
+    E,
+    16,
+    side::Enabled<&'port registry::Registry<'d, port::Backend<'d, ID>, KeyTag<ID>>>,
 >;
 
 pub struct Node<I: port::Instance, const ID: u8, E: env::Spec> {
@@ -37,7 +52,11 @@ impl<I: port::Instance, const ID: u8, E: env::Spec> Node<I, ID, E> {
         set: port::Snapshot<E>,
         plan: plan::Plan<KeyTag<ID>, { port::CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
     ) -> Self {
-        Self { settings, set, plan }
+        Self {
+            settings,
+            set,
+            plan,
+        }
     }
 }
 
@@ -54,7 +73,7 @@ impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
         ingress: session::ingress::Plan<session::ingress::Local>,
         plan: plan::Plan<KeyTag<ID>, { port::CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
         set: port::Snapshot<E>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Host<'port, 'd, 'd, I, ID, E>, creation::Error>
     where
         I: 'port,
@@ -63,10 +82,14 @@ impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
     {
         let setup = session::Setup::new(bindings::Bound::bind(self, protocol), ingress);
         let hash = random::HashState::new(driver, health::Domain::for_id(ID));
-        let pool = plan.bind(domain::Local::new(Identity), hash)
+        let pool = plan
+            .bind(domain::Local::new(Identity), hash)
             .prepare::<_, _, _, sync::Replace, _, E, 16>(
-                setup, side::Enabled::new(&self.lifecycle.cancel), set, driver,
+                setup,
+                side::Enabled::new(&self.lifecycle.cancel),
+                set,
+                driver,
             )?;
-        Ok(app::Host::new(pool))
+        Ok(pool)
     }
 }

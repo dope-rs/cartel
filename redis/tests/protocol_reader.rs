@@ -1,4 +1,3 @@
-use cartel_redis::value::source::Reader as _;
 use cartel_redis::{
     protocol, protocol::parser::capacity, protocol::parser::storage::Storage, value,
 };

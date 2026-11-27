@@ -1,5 +1,5 @@
 use crate::{api, catalogs, row};
-use api::{exec, stmt::access::Access};
+use api::{exec, stmt};
 use exec::rows;
 use row::modes::{self, Kind as _};
 use std::{convert, ops};
@@ -13,14 +13,19 @@ impl<'query, R: row::raw::Decode + 'query, Q: catalogs::TypedQuery> exec::Mode<'
 
     fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error> {
         let (remaining, bytes) = rows::limits(config);
-        Ok((modes::Arena::start(self.0, config.result_rows())?, remaining, bytes))
+        Ok((
+            modes::Arena::start(self.0, config.result_rows())?,
+            remaining,
+            bytes,
+        ))
     }
 
-    fn row<P, A: Access>(
-        active: &mut exec::Active<'_, '_, '_, P, A>,
+    fn row(
+        statement: &mut stmt::Prepared<'_>,
         (arena, remaining, bytes): &mut Self::State,
+        config: &crate::config::Config,
     ) -> Result<ops::ControlFlow<Self::Break>, crate::Error> {
-        let mut reader = rows::reader::<R, _, _>(active, remaining, *bytes)?;
+        let mut reader = rows::reader::<R>(statement, config, remaining, *bytes)?;
         let value = R::borrow(&mut reader)?;
         let retained = R::retain(value, R::Retention::from_arena(arena))?;
         arena.push(retained)?;

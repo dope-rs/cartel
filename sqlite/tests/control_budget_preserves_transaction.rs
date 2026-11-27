@@ -66,7 +66,7 @@ fn control_budget_preserves_transaction() -> Result<(), plan::Error> {
                             }
                         }
                         assert_eq!(
-                            LayoutDatabase::SELECT_ITEM.fetch_one::<i64>(&mut conn, ())
+                            LayoutDatabase::SELECT_ITEM.fetch_one::<i64, _>(&mut conn, ())
                                 .await?,
                             1
                         );

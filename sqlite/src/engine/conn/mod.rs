@@ -1,8 +1,8 @@
 use crate::{api, catalogs};
 use api::{exec, tx};
+use dope_core::client;
 use dope_fiber::abi;
-use dope_runtime::client;
-use phase::{Borrow, Live, Phase};
+use phase::{Borrow, Phase};
 use std::{marker, mem, ptr};
 
 mod phase;
@@ -12,7 +12,7 @@ pub(crate) mod raw;
 ///
 #[repr(transparent)]
 pub struct Connection<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog = catalogs::Empty> {
-    app: client::Bound<'app, 'd, Installed<'local, 'd, I>, ptr::NonNull<Live<'local, 'd, I>>>,
+    app: client::Bound<'app, 'd, Installed<'local, 'd, I>, ptr::NonNull<Phase<'local, 'd, I>>>,
 }
 
 impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> Connection<'app, 'local, 'd, I> {
@@ -29,20 +29,16 @@ impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> Connection<'app, 'loc
         let (app, bound) = context.into_parts();
         // SAFETY: the provider context retains this exact pinned application.
         let phase = unsafe { &*app.get_ref().phase.as_ptr() };
-        let live = match phase {
-            Phase::Live(live) => live,
-            Phase::Closing(_) | Phase::Retiring(_) | Phase::Empty => {
-                return Err(crate::Error::LocalConnectionClosed);
-            }
-        };
-        match live.borrow.get() {
+        match phase.borrow.get() {
             Borrow::Vacant => {}
             Borrow::Borrowed => return Err(crate::Error::LocalConnectionBorrowed),
-            Borrow::Closed | Borrow::Closing => return Err(crate::Error::LocalConnectionClosed),
+            Borrow::Closed | Borrow::Closing | Borrow::Released | Borrow::Retiring => {
+                return Err(crate::Error::LocalConnectionClosed);
+            }
         }
-        live.borrow.set(Borrow::Borrowed);
+        phase.borrow.set(Borrow::Borrowed);
         Ok(Self {
-            app: bound.bind(ptr::NonNull::from(live)),
+            app: bound.bind(ptr::NonNull::from(phase)),
         })
     }
 
@@ -67,18 +63,18 @@ impl<I: catalogs::Catalog> Drop for Connection<'_, '_, '_, I> {
     }
 }
 
-impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> api::QuerySource<'local, 'd>
+impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> api::QuerySource<'d, 0>
     for Connection<'app, 'local, 'd, I>
 {
     type Catalog = I;
 
-    fn borrow_query(&mut self) -> exec::Query<'_, 'local, 'd, I> {
-        self.state().query_in(exec::Tx::NONE)
+    fn borrow_query(&mut self) -> exec::Query<'_, 'd, I, 0> {
+        self.state().query_in(exec::Tx::<0>::NONE)
     }
 }
 
 /// Installed database application owned by one executor generation.
-pub struct Installed<'local, 'd: 'local, I: catalogs::Catalog> {
+pub struct Installed<'local, 'd: 'local, I: catalogs::Catalog, const OPEN: bool = false> {
     phase: ptr::NonNull<Phase<'local, 'd, I>>,
     ownership: marker::PhantomData<(Phase<'local, 'd, I>, marker::PhantomPinned)>,
 }

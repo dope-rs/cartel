@@ -1,10 +1,9 @@
-use crate::{api, catalogs, config, sys};
+use crate::{api, catalogs, sys};
 use api::{exec, stmt, work};
 use dope_fiber::abi;
 use o3::mem::{self, lease};
 use release::Release;
 use std::{cell, marker, result};
-use work::guard::{self, call};
 
 /// A savepoint capability whose queries cannot outlive the savepoint.
 pub struct Savepoint<
@@ -66,7 +65,7 @@ impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Cata
             loop {
                 let (live, state) = self.scope.parts_mut();
                 let txn = exec::Tx::new(live.failed);
-                if state.control(Release::new(live, false), txn).await? {
+                if state.control(Release::<false>::new(live), txn).await? {
                     break;
                 }
             }
@@ -83,7 +82,7 @@ impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Cata
             loop {
                 let (live, state) = self.scope.parts_mut();
                 let txn = exec::Tx::new(live.failed);
-                if state.control(Release::new(live, true), txn).await? {
+                if state.control(Release::<true>::new(live), txn).await? {
                     break;
                 }
             }
@@ -93,11 +92,11 @@ impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Cata
 }
 
 impl<'transaction, 'connection: 'transaction, 'd: 'connection, I: catalogs::Catalog>
-    api::QuerySource<'connection, 'd> for Savepoint<'transaction, 'connection, 'd, I>
+    api::QuerySource<'d, 1> for Savepoint<'transaction, 'connection, 'd, I>
 {
     type Catalog = I;
 
-    fn borrow_query(&mut self) -> exec::Query<'_, 'connection, 'd, I> {
+    fn borrow_query(&mut self) -> exec::Query<'_, 'd, I, 1> {
         let (live, state) = self.scope.parts_mut();
         state.query_in(exec::Tx::new(live.failed))
     }
@@ -125,19 +124,23 @@ struct Open;
 
 impl<I: catalogs::Catalog> stmt::target::Target<I> for Open {
     type Access = work::Permit;
+    type Error = crate::Error;
+    const PARAMETERS: usize = 0;
 
-    fn bind<'query, 'connection, P: api::Bind>(
+    fn access(
+        &self,
+        source: &work::Work,
+        config: &crate::config::Config,
+    ) -> result::Result<Self::Access, crate::Error> {
+        source.depth.check(config.work.savepoints)
+    }
+
+    fn statement<'query>(
         self,
-        engine: &'query mut stmt::Engine<'connection, I>,
-        params: P,
-        config: &config::Config,
-        guard: &guard::Guard<'_, call::Call>,
-    ) -> result::Result<(stmt::Bound<'query, 'connection, P>, Self::Access), crate::Error> {
-        let permit = guard.work().depth.check(config.work.savepoints)?;
-        Ok((
-            stmt::Slot::Savepoint.bind(engine.controls(), params, config)?,
-            permit,
-        ))
+        statements: &'query mut stmt::Storage<I>,
+        _: &Self::Access,
+    ) -> &'query mut stmt::Prepared<'query> {
+        &mut statements.controls()[stmt::Slot::Savepoint as usize]
     }
 }
 

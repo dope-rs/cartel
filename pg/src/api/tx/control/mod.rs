@@ -4,7 +4,6 @@ use crate::port::Instance;
 use crate::{api, reply};
 use api::request::Quoted;
 use api::task::lease::{Lease, Target};
-use api::traits;
 use dope::core::driver::{route::KeyTag, schedule::ready};
 use dope::manifold::client::conn;
 use dope_fiber::{abi, context};
@@ -112,7 +111,7 @@ impl<const ID: u8> Drop for Cancel<'_, '_, ID> {
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, T, const ID: u8>
     Guard<Lease<'app, 'port, 'd, B, I, T, ID>, crate::Identifier>
 where
-    T: Target<'d, ID> + Into<api::Target<'d, ID>>,
+    T: Target<'d, ID> + crate::api::Route<'d, ID>,
 {
     pub(in crate::api) fn named(
         lease: Lease<'app, 'port, 'd, B, I, T, ID>,
@@ -124,13 +123,16 @@ where
     fn dispatch(
         &self,
         request: api::request::Request<'_>,
-    ) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>>
-    + use<'app, 'port, 'd, B, I, T, ID> {
-        let target: api::Target<'d, ID> = self.lease.target().into();
+    ) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> + use<'app, 'port, 'd, B, I, T, ID>
+    {
+        let target = self.lease.target();
         let client = self.lease.client();
         let request = request.encode(client.port, ());
         api::task::raw::Eager::<B, I, _, api::ExtractUnit<ID>, (), false, ID>::new(
-            client, target, request, client.port.deadline,
+            client,
+            target,
+            request,
+            client.port.deadline,
         )
     }
 
@@ -147,24 +149,18 @@ where
 }
 
 impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Savepoint<'d, ID>
-    for Guard<Held<'app, 'port, 'd, B, I, ID>, crate::Identifier>
+    Guard<Held<'app, 'port, 'd, B, I, ID>, crate::Identifier>
 {
-    type Savepoint<'parent>
-        = Guard<Held<'parent, 'port, 'd, B, I, ID>, crate::Identifier>
-    where
-        Self: 'parent;
-
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 
-    fn release(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> {
+    pub fn release(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> {
         let closing = self.dispatch(Quoted::ReleaseSavepoint.request(&self.name));
         Self::close(self.lease, closing)
     }
 
-    fn rollback(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> {
+    pub fn rollback(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> {
         let rollback = self.dispatch(Quoted::RollbackToSavepoint.request(&self.name));
         dope_fiber::fiber!('d => async move {
             rollback.await?;
@@ -174,15 +170,24 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
         })
     }
 
-    fn savepoint<'parent>(
+    pub fn savepoint<'parent>(
         &'parent mut self,
         name: crate::Identifier,
-    ) -> impl abi::Fiber<'d, Output = Result<Self::Savepoint<'parent>, reply::Error<'d, ID>>> {
+    ) -> impl abi::Fiber<
+        'd,
+        Output = Result<
+            Guard<Held<'parent, 'port, 'd, B, I, ID>, crate::Identifier>,
+            reply::Error<'d, ID>,
+        >,
+    > {
         let client = self.lease.reborrow();
         let target = self.lease.target();
         let request = Quoted::Savepoint.request(&name).encode(client.port, ());
         let opening = api::task::raw::Eager::<B, I, _, api::ExtractUnit<ID>, (), true, ID>::new(
-            client, api::Target::from(target), request, client.port.deadline,
+            client,
+            target,
+            request,
+            client.port.deadline,
         );
         dope_fiber::fiber!('d => async move {
             Ok(Guard::named(opening.await?.retarget(target)?, name))
@@ -190,18 +195,16 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    traits::Listener<'d, ID>
-    for Guard<
-        Lease<'app, 'port, 'd, B, I, api::Target<'d, ID>, ID>,
-        crate::Identifier,
-    >
+impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, T, const ID: u8>
+    Guard<Lease<'app, 'port, 'd, B, I, T, ID>, crate::Identifier>
+where
+    T: Target<'d, ID> + crate::api::Route<'d, ID>,
 {
-    fn channel(&self) -> &str {
+    pub fn channel(&self) -> &str {
         &self.name
     }
 
-    fn unlisten(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> {
+    pub fn unlisten(self) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d, ID>>> {
         let closing = self.dispatch(Quoted::Unlisten.request(&self.name));
         Self::close(self.lease, closing)
     }

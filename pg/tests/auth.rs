@@ -1,4 +1,3 @@
-use cartel_pg::api::traits::{Client as _, Status as _};
 use cartel_pg::{Error::ServerFinal, protocol::Reason::SignatureMismatch, reply::Error::Driver};
 use cartel_pg::{api, port, port::config};
 use common::{port::Queries, topology, wire::auth};
@@ -38,24 +37,26 @@ fn authenticates_peers() {
                     .expect("valid PostgreSQL credentials");
                 {
                     let plan = port::Port::<Queries>::plan(login, limits);
-                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |mut runtime| {
-                        let client: api::Client<
-                            api::Context<'_, '_, '_, _, _>,
-                        > = runtime.root_client();
+                    topology::run(
+                        plan,
+                        server.addr(),
+                        (1, 1_024),
+                        Throughput,
+                        |mut runtime| {
+                            let client: api::Client<api::Context<'_, '_, '_, _, _>> =
+                                runtime.root_client();
 
-                        let result = runtime
-                            .block_on(client.status().wait_ready())
-                            .expect("SCRAM driver");
-                        assert!(matches!(
-                            (valid, result),
-                            (true, Ok(()))
-                                | (
-                                    false,
-                                    Err(Driver(ServerFinal(SignatureMismatch)))
-                                )
-                        ));
-                        assert!(valid || !client.status().is_ready());
-                    });
+                            let result = runtime
+                                .block_on(client.status().wait_ready())
+                                .expect("SCRAM driver");
+                            assert!(matches!(
+                                (valid, result),
+                                (true, Ok(()))
+                                    | (false, Err(Driver(ServerFinal(SignatureMismatch))))
+                            ));
+                            assert!(valid || !client.status().is_ready());
+                        },
+                    );
                 }
                 server.finish().expect("SCRAM peer server");
             },

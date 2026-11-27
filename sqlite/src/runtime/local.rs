@@ -34,16 +34,21 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
             value_bytes: values,
             statement_sql_bytes: sql,
         } = settings;
-        let retry = retry::raw::Configured::new(config, || {
-            context
-                .timer()
-                .try_alarm()
-                .map_err(runtime::Error::TimerCapacity)
-        })?;
+        let retry_slot = match config.work.alarm() {
+            config::Alarm::Omit => retry::Slot::yielding(),
+            config::Alarm::Reserve => retry::Slot::timed(
+                context
+                    .timer()
+                    .try_alarm()
+                    .map_err(runtime::Error::TimerCapacity)?,
+            ),
+        };
+        let work = crate::api::work::Work::new(runtime::heap::raw::Retained::new(sqlite, memory));
+        let retry = retry::raw::Configured::new(config, retry_slot, work);
         // SAFETY: the same Layout<I> reserved the aligned header and every
         // statement for I above. The slot retains that allocation until retirement.
         let stmts = unsafe { crate::api::stmt::Storage::new(stmts) };
-        let slot = slot::Local::new(memory, sqlite, collect, stmts, storage, aside);
+        let slot = slot::Local::new(collect, stmts, storage, aside);
         Ok(Self {
             retry,
             slot: cell::UnsafeCell::new(slot),
@@ -98,6 +103,13 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         // target grants its only initialization, and local retains the backing.
         let phase = unsafe { conn::raw::Vacant::new(&local.phase) };
         Ok((database, lease, phase))
+    }
+}
+
+impl<I: catalogs::Catalog> Drop for State<'_, I> {
+    fn drop(&mut self) {
+        self.retry.finish();
+        self.slot.get_mut().finish(self.retry.work());
     }
 }
 

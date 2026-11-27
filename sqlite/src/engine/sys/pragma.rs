@@ -22,8 +22,8 @@ pub(super) fn sql<'a>(
         output.write_byte(b'-').map_err(failure)?;
     }
     let mut digits = [0; 20];
-    let start = cartel_core::write_digits(&mut digits, value.unsigned_abs());
-    output.write_slice(&digits[start..]).map_err(failure)?;
+    let digits = cartel_core::raw::write_digits(&mut digits, value.unsigned_abs());
+    output.write_slice(digits).map_err(failure)?;
     // SAFETY: the initialized prefix contains the UTF-8 name and ASCII syntax and digits.
     super::Sql::new(unsafe { str::from_utf8_unchecked(output.into_mut()) })
 }

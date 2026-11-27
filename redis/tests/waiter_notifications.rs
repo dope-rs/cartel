@@ -1,14 +1,11 @@
-use cartel_redis::{
-    api::{Client as _, Connection as _},
-    client::settings::init::Plan,
-};
+use cartel_redis::client::settings::init::Plan;
 use common::{counted::Counted, session, topology};
 use dope::{
-    core::driver::{ route::Id},
+    core::driver::route::Id,
+    core::executor::session::Completion,
+    manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
-    manifold::network::wire::Identity,
-    runtime::executor::session::Completion,
 };
 use dope_fiber::{abi::Join, task::time::sleep::Sleep};
 use dope_test::{
@@ -56,12 +53,11 @@ fn blocked_lease_waiters_finish_each_notification_round() {
                     let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
                     let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
                     let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                    let pool = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
+                    let host = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
                         .prepare::<_, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
                             setup, set, &mut stage.driver(),
                         )
                         .map_err(dope::manifold::BuildError::Create)?;
-                    let host = dope::manifold::app::Host::new(pool);
                     Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
                         let timer = stage.driver().driver_ref().timer();
                         stage.with_quiesce(&mut report, host, GUARD, |mut runtime| {
@@ -77,7 +73,7 @@ fn blocked_lease_waiters_finish_each_notification_round() {
                             }), &polls[1]);
                             let observed = &polls;
                             let release = dope_fiber::fiber!('_ => async move {
-                                assert!(held.ping().await.is_ok());
+                                assert!(held.command::<(), _>(&[b"PING"]).await.is_ok());
                                 Sleep::new(timer, Duration::from_millis(20)).expect("settle timer").await;
                                 let before = observed.each_ref().map(Cell::get);
                                 Sleep::new(timer, Duration::from_millis(20)).expect("observe timer").await;

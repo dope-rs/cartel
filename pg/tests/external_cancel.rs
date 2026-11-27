@@ -3,21 +3,17 @@ use crate::{
     common::external::own::Convert as _, common::external::user::Lookup,
     common::external::user::Write,
 };
-use cartel_pg::api::traits::Connection as _;
-use cartel_pg::api::traits::{
-    Begin as _, Client as _, Query as _, Status as _, Transaction as _,
-};
 use cartel_pg::api::tx::control::error::Kind;
 use cartel_pg::port;
 use common::env::{self, Env};
+use common::external::runtime::limits::Limits;
 use common::external::{Observer, own};
-use common::{external::runtime::limits::Limits};
 use dope::{
-    core::driver::{ route::Id},
+    core::driver::route::Id,
+    core::{client::Pair, executor::session::Completion, topology},
+    manifold::network::wire::Identity,
     manifold::{app::env::Bundle, service, timing::Throughput},
     net::tcp::Tcp,
-    manifold::network::wire::Identity,
-    runtime::{client::Pair, executor::session::Completion, topology},
 };
 use dope_fiber::BlockOn as _;
 use dope_fiber::abi::Join;
@@ -39,7 +35,8 @@ fn quarantines_transaction() {
             .expect("tx begins");
         assert!(
             matches!(
-                rt.runtime.block_on(Write::rename(tx.query(), 1, "outer".into()))?,
+                rt.runtime
+                    .block_on(Write::rename(tx.query(), 1, "outer".into()))?,
                 Ok(())
             ),
             "outer update succeeds"
@@ -203,7 +200,7 @@ fn bounded_cancel_slots() {
                                             "query must be cancelled"
                                         );
                                         assert!(matches!(rollback, Ok(())), "tx rolls back");
-                                        Ok::<(), dope::runtime::executor::drive::Error>(())
+                                        Ok::<(), dope::core::executor::drive::Error>(())
                                     },
                                 )
                             })

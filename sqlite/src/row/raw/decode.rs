@@ -1,4 +1,4 @@
-use super::reader::{Presence, Value};
+use super::reader::Presence;
 use crate::row::{self, modes};
 use std::{result, str};
 
@@ -20,34 +20,18 @@ pub unsafe trait Decode: Sized {
     ) -> result::Result<Self::Borrowed<'arena>, crate::Error>;
 }
 
-fn reject(column: i32, expected: row::Class, actual: &Value<'_>) -> crate::Error {
-    crate::Error::ColumnType {
-        column,
-        expected,
-        actual: actual.kind(),
-    }
-}
-
-fn integer(value: Value<'_>, column: i32) -> result::Result<i64, crate::Error> {
-    match value {
-        Value::Integer(value) => Ok(value),
-        actual => Err(reject(column, row::Class::Integer, &actual)),
-    }
-}
-
 trait Scalar: Copy + 'static {
-    fn read(value: Value<'_>, column: i32) -> result::Result<Self, crate::Error>;
+    fn read(row: &mut row::raw::Reader<'_>) -> result::Result<Self, crate::Error>;
 }
 
-// SAFETY: read receives one admitted value and returns a scalar independent of the row.
+// SAFETY: read consumes one admitted column and returns a scalar independent of the row.
 unsafe impl<S: Scalar> Decode for S {
     const N_COLS: usize = 1;
     type Borrowed<'row> = Self;
     type Retention = modes::Plain;
 
     fn borrow<'row>(row: &mut row::raw::Reader<'row>) -> result::Result<Self, crate::Error> {
-        let column = row.column();
-        S::read(row.value()?, column)
+        S::read(row)
     }
 
     fn retain<'source, 'arena, T: Copy + 'arena>(
@@ -59,31 +43,28 @@ unsafe impl<S: Scalar> Decode for S {
 }
 
 impl Scalar for i32 {
-    fn read(value: Value<'_>, column: i32) -> result::Result<Self, crate::Error> {
-        let value = integer(value, column)?;
+    fn read(row: &mut row::raw::Reader<'_>) -> result::Result<Self, crate::Error> {
+        let column = row.column();
+        let value = row.integer()?;
         Self::try_from(value).map_err(|_| crate::Error::ColumnI32 { column, value })
     }
 }
 
 impl Scalar for i64 {
-    fn read(value: Value<'_>, column: i32) -> result::Result<Self, crate::Error> {
-        integer(value, column)
+    fn read(row: &mut row::raw::Reader<'_>) -> result::Result<Self, crate::Error> {
+        row.integer()
     }
 }
 
 impl Scalar for f64 {
-    fn read(value: Value<'_>, column: i32) -> result::Result<Self, crate::Error> {
-        match value {
-            Value::Integer(value) => Ok(value as Self),
-            Value::Real(value) => Ok(value),
-            actual => Err(reject(column, row::Class::Number, &actual)),
-        }
+    fn read(row: &mut row::raw::Reader<'_>) -> result::Result<Self, crate::Error> {
+        row.number()
     }
 }
 
 impl Scalar for bool {
-    fn read(value: Value<'_>, column: i32) -> result::Result<Self, crate::Error> {
-        Ok(integer(value, column)? != 0)
+    fn read(row: &mut row::raw::Reader<'_>) -> result::Result<Self, crate::Error> {
+        Ok(row.integer()? != 0)
     }
 }
 
@@ -96,12 +77,7 @@ unsafe impl Decode for String {
         row: &mut row::raw::Reader<'row>,
     ) -> result::Result<Self::Borrowed<'row>, crate::Error> {
         let column = row.column();
-        match row.value()? {
-            Value::Text(bytes) => {
-                str::from_utf8(bytes).map_err(|error| crate::Error::ColumnUtf8 { column, error })
-            }
-            actual => Err(reject(column, row::Class::Text, &actual)),
-        }
+        str::from_utf8(row.text()?).map_err(|error| crate::Error::ColumnUtf8 { column, error })
     }
 
     fn retain<'source, 'arena, T: Copy + 'arena>(
@@ -120,11 +96,7 @@ unsafe impl Decode for Vec<u8> {
     fn borrow<'row>(
         row: &mut row::raw::Reader<'row>,
     ) -> result::Result<Self::Borrowed<'row>, crate::Error> {
-        let column = row.column();
-        match row.value()? {
-            Value::Blob(bytes) => Ok(bytes),
-            actual => Err(reject(column, row::Class::Blob, &actual)),
-        }
+        row.blob()
     }
 
     fn retain<'source, 'arena, T: Copy + 'arena>(

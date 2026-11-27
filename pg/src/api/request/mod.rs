@@ -3,7 +3,10 @@ use crate::port::Instance;
 use crate::{api, port, protocol, schema};
 use cartel_core::deadline;
 use dope::core::driver::schedule::clock::timer;
-use o3::buffer::{pool, write::{Sink as _, SpareExt as _}};
+use o3::buffer::{
+    pool,
+    write::{Sink as _, SpareExt as _},
+};
 use port::requests;
 use protocol::encode;
 use std::borrow::Borrow;
@@ -228,15 +231,18 @@ pub(in crate::api) fn group<'port, 'd: 'port, Q, I, const ID: u8, const N: usize
     port: &'port port::Port<'d, I, ID>,
     params: [Q::Params<'_>; N],
     frame: impl Frame,
-) -> Result<(
-    requests::Complete<'d>,
-    o3::depot::arena::pool::Unique<
-        'port,
-        o3::depot::arena::pool::shared::Resident<port::replies::groups::State<'d>>,
-        (),
-        o3::depot::arena::pool::shared::Initialized,
-    >,
-), crate::Error>
+) -> Result<
+    (
+        requests::Complete<'d>,
+        o3::depot::arena::pool::Unique<
+            'port,
+            o3::depot::arena::pool::shared::Resident<port::replies::groups::State<'d>>,
+            (),
+            o3::depot::arena::pool::shared::Initialized,
+        >,
+    ),
+    crate::Error,
+>
 where
     Q: schema::TypedQuery,
     I: Instance,
@@ -244,7 +250,10 @@ where
     if !schema::contains::<I::Queries, Q>() {
         return Err(crate::Error::QueryMetadata);
     }
-    let access = port.diagnostics.as_ref().ok_or(crate::Error::GroupDisabled)?;
+    let access = port
+        .diagnostics
+        .as_ref()
+        .ok_or(crate::Error::GroupDisabled)?;
     let collector = access.prepare()?;
     let mut span = frame.try_acquire(&port.requests)?;
     schema::QueryMeta::validate::<Q>()?.write::<true, N, _>(&mut span, params)?;
@@ -257,7 +266,7 @@ pub struct Acquired<'d> {
     pub(in crate::api) alarm: timer::Alarm<'d, true>,
 }
 
-pub(super) trait Input<'d>: Sized {
+pub trait Input<'d>: api::traits::sealed::Sealed + Sized {
     type Frame: Frame;
     type Clock: Into<task::Budget<'d>> + deadline::Start<'d>;
 
@@ -270,23 +279,14 @@ pub(super) trait Input<'d>: Sized {
         params: Q::Params<'p>,
     ) -> impl dope_fiber::abi::Fiber<
         'd,
-        Output = Result<
-            api::results::Collection<
-                cartel_core::reply::Batch<
-                    'port, 'd, port::replies::Row<'d>,
-                    port::replies::ReplyFailure<'d>, port::replies::Tag<'d>,
-                >,
-                Q::Row,
-            >,
-            crate::reply::Error<'d, ID>,
-        >,
+        Output = Result<api::results::Collection<'port, 'd, Q::Row>, crate::reply::Error<'d, ID>>,
     >
     where
         'd: 'port,
         I: Instance<Queries: 'd> + 'd,
         Q: schema::TypedQuery<Result = schema::result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
-        D: Copy + Into<Option<api::Target<'d, ID>>>;
+        D: crate::api::Route<'d, ID>;
 }
 
 impl<'d> Input<'d> for () {
@@ -304,23 +304,14 @@ impl<'d> Input<'d> for () {
         params: Q::Params<'p>,
     ) -> impl dope_fiber::abi::Fiber<
         'd,
-        Output = Result<
-            api::results::Collection<
-                cartel_core::reply::Batch<
-                    'port, 'd, port::replies::Row<'d>,
-                    port::replies::ReplyFailure<'d>, port::replies::Tag<'d>,
-                >,
-                Q::Row,
-            >,
-            crate::reply::Error<'d, ID>,
-        >,
+        Output = Result<api::results::Collection<'port, 'd, Q::Row>, crate::reply::Error<'d, ID>>,
     >
     where
         'd: 'port,
         I: Instance<Queries: 'd> + 'd,
         Q: schema::TypedQuery<Result = schema::result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         task::raw::Collect::<B, I, Q, D, ID>::new(client, target, params)
     }
@@ -341,23 +332,14 @@ impl<'d> Input<'d> for Acquired<'d> {
         params: Q::Params<'p>,
     ) -> impl dope_fiber::abi::Fiber<
         'd,
-        Output = Result<
-            api::results::Collection<
-                cartel_core::reply::Batch<
-                    'port, 'd, port::replies::Row<'d>,
-                    port::replies::ReplyFailure<'d>, port::replies::Tag<'d>,
-                >,
-                Q::Row,
-            >,
-            crate::reply::Error<'d, ID>,
-        >,
+        Output = Result<api::results::Collection<'port, 'd, Q::Row>, crate::reply::Error<'d, ID>>,
     >
     where
         'd: 'port,
         I: Instance<Queries: 'd> + 'd,
         Q: schema::TypedQuery<Result = schema::result::Rows>,
         I::Queries: schema::HasGroup<Q::Group>,
-        D: Copy + Into<Option<api::Target<'d, ID>>>,
+        D: crate::api::Route<'d, ID>,
     {
         let next = typed::<Q, I, true, ID>(client.port, &params, self.frame);
         drop(params);
@@ -367,7 +349,7 @@ impl<'d> Input<'d> for Acquired<'d> {
     }
 }
 
-pub(super) trait Frame {
+pub trait Frame {
     fn try_acquire(self, pool: &pool::Pool) -> Result<pool::Span, crate::Error>;
 }
 

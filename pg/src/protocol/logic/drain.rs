@@ -29,7 +29,7 @@ pub(super) fn try_settle<'life, 'd: 'life, I: Instance, const ID: u8>(
     let progress = ctx.state.progress;
     let batch = ctx.state.batch;
     let conn = ctx.conn_id;
-    let regions = ctx.parts().driver.into_regions();
+    let regions = ctx.parts().driver.regions_mut();
     let mut lane = replies::Lane::new(port, conn, entry, &mut regions.0);
     let orders = lane.lane;
     let depth = match progress {

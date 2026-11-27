@@ -1,14 +1,12 @@
 use std::{marker, mem, num};
 
 use crate::protocol::parser;
-use crate::protocol::parser::storage::{
-    Array, Batch, Bulk, CoordError, Coordinate, Cursor, Mismatch, Raw, Read, Region,
-};
+use crate::protocol::parser::storage::{Array, Batch, Bulk, Cursor, Mismatch, Read, Region};
 
 /// One retained parser tape branded by its port-owned storage.
 #[doc(hidden)]
 pub struct Tape<'a> {
-    pub(super) pool: &'a parser::Pool,
+    pub(in crate::protocol::parser) pool: &'a parser::Pool,
     pub(super) tail: parser::Key<parser::Occupied>,
     pub(super) len: num::NonZero<u32>,
 }
@@ -102,64 +100,12 @@ impl<'a> Tape<'a> {
         }
     }
 
-    pub(in crate::protocol::parser) fn region(self, array: Array) -> Region<'a, Raw> {
-        let Array { cursor: start, len } = array;
+    pub(in crate::protocol::parser) fn region<K>(self, array: Array<K>) -> Region<'a, K> {
         Region {
             tape: self,
-            start: Cursor {
-                remaining: len,
-                ..start
-            },
-            len,
+            start: array.cursor,
+            len: array.len,
         }
-    }
-
-    /// Validates each optional pair once and stores its numbers in the same tape.
-    pub(in crate::protocol::parser) fn coordinates<E>(
-        self,
-        mut number: impl FnMut(parser::Value) -> Result<f64, E>,
-    ) -> Result<Region<'a, Coordinate>, CoordError<E>> {
-        let outer = self.array(self.root()).map_err(CoordError::Array)?;
-        let len = outer.len;
-        let mut cursor = outer.cursor;
-        for _ in 0..len {
-            let member = self
-                .take(cursor.children::<1>())
-                .map_err(Mismatch::Server)
-                .map_err(CoordError::Member)?;
-            cursor = member.cursor;
-            match member.value {
-                parser::Value::Nil => continue,
-                parser::Value::Array { len: 2 } => {}
-                parser::Value::Array { len } => {
-                    return Err(CoordError::Length {
-                        actual: len as usize,
-                    });
-                }
-                actual => return Err(CoordError::Member(Mismatch::Value(actual))),
-            }
-            let batch = cursor.children::<2>();
-            let mut next = batch.next;
-            for _ in 0..2 {
-                let node = self.pool.read(next);
-                let value = node
-                    .try_value()
-                    .map_err(|span| CoordError::Member(Mismatch::Server(span)))?;
-                let value = number(value).map_err(CoordError::Number)?;
-                self.pool.write(next, node.with_float(value));
-                next = node.next();
-            }
-            cursor = batch.finish(next);
-        }
-        Ok(Region {
-            tape: self,
-            start: Cursor {
-                next: outer.cursor.next,
-                remaining: len,
-                state: marker::PhantomData,
-            },
-            len,
-        })
     }
 }
 

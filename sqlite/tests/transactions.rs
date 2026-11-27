@@ -10,8 +10,8 @@ use cartel_sqlite::{
 use common::{assert_reclaimed, schema};
 use dope_core::driver::{ settings};
 use dope_manifold::timing::Throughput;
-use dope_runtime::executor::session;
-use dope_test::fibers;
+use dope_core::executor::session;
+use dope_test::{fibers, scope};
 use std::{cell, mem, ops, pin};
 
 pub mod common;
@@ -254,7 +254,7 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
                     fibers::Yield::new().await;
 
                     let seen = cell::Cell::new(false);
-                    let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut inner, (), |_| {
+                    let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64, _>(&mut inner, (), |_| {
                             seen.set(true);
                             ops::ControlFlow::Continue(())
                         });
@@ -300,7 +300,7 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
                         let mut tx = conn.transaction().await?;
                         fibers::Yield::new().await;
                         let seen = cell::Cell::new(false);
-                        let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64>(&mut tx, (), |_| {
+                        let scan = IntegrationDatabase::ROWS_OVER_LIMIT.stream::<i64, _>(&mut tx, (), |_| {
                                 seen.set(true);
                                 ops::ControlFlow::Continue(())
                             });
@@ -336,20 +336,37 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
 
 fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
     let (limits, memory) = (schema::LIMITS, schema::MEMORY);
-    let plan = schema::open(runtime)?
+    let layout = schema::open(runtime)?
         .plan::<IntegrationDatabase>(limits, memory)
-        .map_err(plan::Error::Plan)?
-        .with_config(settings::Config::for_profile::<Throughput>())
-        .map_err(plan::Error::Claim)?;
+        .map_err(plan::Error::Plan)?;
     let entered = cell::Cell::new(false);
-    plan.try_scoped(
-        |worker| {
+    let config = settings::claim::Needs::from_tree(&layout)
+        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
+        .map_err(plan::Error::Claim)?;
+    scope::Driver::new(config).try_run(
+        layout,
+        scope::Run::new::<runtime::Layout<'_, IntegrationDatabase>, (), _>(|stage, mut session| {
             let mut cleanup = open::Completion::new();
             let mut complete = session::Completion::new();
-            worker
-                .install_with(|(), stage| stage.pinned().install(&mut cleanup))
-                .expect("tail database installation")
-                .with_lent(&mut complete, late::Create(&entered))
+            let installed = session
+                .drive(stage.pinned().install(&mut cleanup))
+                .map_err(plan::Failure::Boot)
+                .and_then(|result| result.map_err(plan::Failure::Install))
+                .expect("tail database installation");
+            let (output, ()) = session.with_provider(&mut complete, installed, |scope| {
+                let conn = match scope.root_client() {
+                    Ok(conn) => conn,
+                    Err(error) => return (scope.reject(error), ()),
+                };
+                let completed = match scope.admit(None) {
+                    Ok(scope) => {
+                        scope.with_app(late::Held::new(conn), |app| late::run(&entered, app))
+                    }
+                    Err(scope) => scope.complete(),
+                };
+                (completed, ())
+            });
+            output
                 .expect("tail application scope")
                 .expect("tail reaches its active transaction");
             assert!(entered.get());
@@ -357,7 +374,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
                 cleanup.take(),
                 Err((cartel_sqlite::Error::ReentrantQuery, None))
             ));
-        },
+        }),
         assert_reclaimed,
         |result| assert!(result.is_ok(), "tail driver scope"),
     );

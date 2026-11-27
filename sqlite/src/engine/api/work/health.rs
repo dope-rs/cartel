@@ -2,7 +2,7 @@ use crate::sys;
 use std::{cell, mem};
 
 /// Retains independently owned native and terminal cleanup failures in their delivery order.
-pub(super) struct Health {
+pub(crate) struct Health {
     mode: cell::Cell<Mode>,
     native: cell::Cell<Option<crate::Error>>,
     cleanup: cell::Cell<Option<crate::Error>>,
@@ -41,7 +41,7 @@ impl Health {
     }
 
     /// The consumed call guard owns this vacant slot until its reset has completed.
-    pub(super) fn defer(&self, error: crate::Error) {
+    pub(in crate::engine) fn defer(&self, error: crate::Error) {
         self.native.set(Some(error));
         self.mode.set(Mode::Recoverable);
     }
@@ -69,17 +69,23 @@ impl Health {
         self.cleanup.set(Some(error));
     }
 
-    pub(super) fn take(&self) -> Option<(crate::Error, Option<crate::Error>)> {
-        let order = self.mode.replace(Mode::NativeFirst);
-        let native = self.native.take();
-        let cleanup = self.cleanup.take();
-        let (first, second) = match order {
-            Mode::Healthy | Mode::Recoverable | Mode::NativeFirst => (native, cleanup),
-            Mode::CleanupFirst => (cleanup, native),
+    pub(crate) fn complete(&self, output: &mut Option<(crate::Error, Option<crate::Error>)>) {
+        let (first, second) = match self.mode.replace(Mode::NativeFirst) {
+            Mode::Healthy => return,
+            Mode::Recoverable | Mode::NativeFirst => (&self.native, &self.cleanup),
+            Mode::CleanupFirst => (&self.cleanup, &self.native),
         };
-        match first {
-            Some(first) => Some((first, second)),
-            None => second.map(|second| (second, None)),
+        match first.take() {
+            Some(first) => {
+                let output = output.insert((first, None));
+                output.1 = second.take();
+            }
+            None => match second.take() {
+                Some(second) => {
+                    let _ = output.insert((second, None));
+                }
+                None => *output = None,
+            },
         }
     }
 

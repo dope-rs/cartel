@@ -6,12 +6,10 @@ mod rows;
 mod start;
 mod tx;
 
-use crate::{api, catalogs};
+use crate::{api, catalogs, retry};
 use api::stmt::{access::Access, target::Target};
-use o3::mem;
 use std::ops;
 
-pub(crate) use active::Active;
 pub(crate) use command::Command;
 pub(crate) use policy::single::Single;
 pub use query::Query;
@@ -20,9 +18,7 @@ pub(crate) use start::Start;
 pub(crate) use tx::Tx;
 
 pub(crate) trait Columns<T> {
-    fn columns<const CURRENT: bool, P>(
-        _: &api::stmt::Bound<'_, '_, P>,
-    ) -> Result<(), crate::Error> {
+    fn columns<const CURRENT: bool>(_: &api::stmt::Prepared<'_>) -> Result<(), crate::Error> {
         Ok(())
     }
 }
@@ -33,33 +29,36 @@ pub(crate) trait Mode<'query>: Sized {
     type Break: policy::Break<Self::Output>;
 
     fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error>;
-    fn row<P, A: Access>(
-        active: &mut Active<'_, '_, '_, P, A>,
+    fn row(
+        statement: &mut api::stmt::Prepared<'_>,
         state: &mut Self::State,
+        config: &crate::config::Config,
     ) -> Result<ops::ControlFlow<Self::Break>, crate::Error>;
     fn done(state: Self::State) -> Result<Self::Output, crate::Error>;
 }
 
-type Lease<'query, 'connection, 'd, P, A> =
-    mem::Lease<Active<'query, 'connection, 'd, P, A>, mem::lease::Open>;
-
 #[must_use = "a SQLite request does nothing unless it is driven"]
-pub(crate) enum Execute<
+pub(crate) struct Execute<
     'query,
-    'connection: 'query,
-    'd: 'connection,
+    'd: 'query,
     I: catalogs::Catalog,
     P,
     T: Target<I>,
     M: Mode<'query> + Columns<T>,
+    const N: usize,
 > {
-    Start((Start<'query, 'connection, 'd, I>, P, T, M)),
-    Active(Lease<'query, 'connection, 'd, P, T::Access>, M::State),
+    retry: retry::raw::Loan<'query, 'd>,
+    transaction: Tx<'query, N>,
+    phase: Phase<'query, I, P, T, M>,
+}
+
+enum Phase<'query, I: catalogs::Catalog, P, T: Target<I>, M: Mode<'query> + Columns<T>> {
+    Start((&'query mut api::stmt::Storage<I>, P, T, M)),
+    Active(&'query mut api::stmt::Prepared<'query>, T::Access, M::State),
     Done,
 }
 
-impl<'query, 'connection: 'query, 'd: 'connection, I, P, T, M>
-    Execute<'query, 'connection, 'd, I, P, T, M>
+impl<'query, 'd: 'query, I, P, T, M, const N: usize> Execute<'query, 'd, I, P, T, M, N>
 where
     I: catalogs::Catalog,
     P: api::Bind,
@@ -67,20 +66,46 @@ where
     M: Mode<'query> + Columns<T>,
 {
     pub(crate) const fn new(
-        start: Start<'query, 'connection, 'd, I>,
+        start: Start<'query, 'd, I, N>,
         target: T,
         params: P,
         factory: M,
     ) -> Self {
-        Self::Start((start, params, target, factory))
+        Self {
+            retry: start.retry,
+            transaction: start.txn,
+            phase: Phase::Start((start.statements, params, target, factory)),
+        }
+    }
+}
+
+impl<'query, I, P, T, M, const N: usize> Drop for Execute<'query, '_, I, P, T, M, N>
+where
+    I: catalogs::Catalog,
+    T: Target<I>,
+    M: Mode<'query> + Columns<T>,
+{
+    fn drop(&mut self) {
+        if let Phase::Active(statement, access, _) = &mut self.phase {
+            let work = self.retry.work();
+            let scope = work.heap.enter();
+            if matches!(self.retry.wait(), retry::Wait::Pending) {
+                statement.clear_for(access);
+                drop(scope);
+                active::finish(&mut self.retry);
+            } else {
+                active::reject(statement, access, self.transaction, work);
+                active::finish(&mut self.retry);
+                drop(scope);
+            }
+        }
     }
 }
 
 mod raw {
-    use super::{Access, Columns, Execute, Mode, Target, policy::Break as _};
-    use crate::{api, catalogs};
+    use super::{Access, Columns, Execute, Mode, Phase, Target, active, policy::Break as _, start};
+    use crate::{api, catalogs, retry};
     use dope_fiber::{abi, context};
-    use o3::mem;
     use std::{mem::MaybeUninit, ops::ControlFlow, ptr, task};
 
     enum End<B> {
@@ -90,7 +115,7 @@ mod raw {
         Failed(crate::Error),
     }
 
-    impl<'query, 'd, I, P, T, M> abi::Fiber<'d> for Execute<'query, '_, 'd, I, P, T, M>
+    impl<'query, 'd, I, P, T, M, const N: usize> abi::Fiber<'d> for Execute<'query, 'd, I, P, T, M, N>
     where
         I: catalogs::Catalog,
         P: api::Bind,
@@ -101,80 +126,138 @@ mod raw {
 
         fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
             let (this, mut context) = call.into_parts();
-            let this = this.get_mut();
+            let Self {
+                retry,
+                transaction,
+                phase,
+            } = this.get_mut();
+            let transaction = *transaction;
             let _scope;
-            let mut fresh_lease = MaybeUninit::uninit();
+            let mut fresh_statement = MaybeUninit::uninit();
+            let mut fresh_access = MaybeUninit::uninit();
             let mut fresh_state = MaybeUninit::uninit();
-            let (active, state, first) = match this {
-                Self::Start(input) => {
-                    _scope = input.0.work.heap.enter();
-                    let cleaned = task::ready!(input.0.poll(context.as_mut()));
-                    // SAFETY: the exclusive match identifies the whole movable payload.
-                    // Install Done before using it or running any user or native cleanup.
-                    let (start, params, target, factory) = unsafe {
-                        let input = ptr::read(input);
-                        ptr::write(this, Self::Done);
-                        input
-                    };
-                    let mut active = start.prepare(cleaned, params, target)?;
-                    let state = match <M as Columns<T>>::columns::<false, _>(&active.bound) {
-                        Ok(()) => factory.start(active.config()),
-                        Err(error) => Err(error),
-                    };
-                    let state = match state {
-                        Ok(state) => state,
-                        Err(error) => {
-                            active.guard.reject(
-                                active.bound.prepared(),
-                                active.transaction,
-                                &active.access,
-                            );
-                            return task::Poll::Ready(Err(error));
-                        }
-                    };
-                    let lease = fresh_lease.write(mem::Lease::open(active, ()));
-                    (lease.parts_mut().0, fresh_state.write(state), Some(Ok(())))
-                }
-                Self::Active(lease, state) => {
-                    let active = lease.parts_mut().0;
-                    // Only pre-row contention parks the native retry slot. A scheduler
-                    // yield follows a consumed row whose live native shape is already checked.
-                    let first = if active.waiting() {
-                        Some(task::ready!(active.poll_retry(context.as_mut())))
-                    } else {
-                        None
-                    };
-                    _scope = active.guard.work().heap.enter();
-                    (active, state, first)
-                }
-                Self::Done => return task::Poll::Pending,
-            };
+            let statement;
+            let access;
+            let state;
             let end = 'ended: {
                 'suspend: {
-                    let mut step = match first {
-                        Some(resumed) => {
-                            if let Err(error) = resumed {
-                                break 'ended End::Failed(error);
+                    let mut step;
+                    'first: {
+                        match phase {
+                            Phase::Start(input) => {
+                                _scope = retry.work().heap.enter();
+                                match start::poll(input.0, retry, context.as_mut()) {
+                                    task::Poll::Pending => return task::Poll::Pending,
+                                    task::Poll::Ready(Err(error)) => {
+                                        // SAFETY: the exclusive match owns the entire movable input.
+                                        let (_, params, target, factory) =
+                                            unsafe { ptr::read(input) };
+                                        // SAFETY: the input was consumed; Done has no payload to drop.
+                                        unsafe { ptr::write(phase, Phase::Done) };
+                                        drop((factory, target, params));
+                                        return task::Poll::Ready(Err(error));
+                                    }
+                                    task::Poll::Ready(Ok(())) => {}
+                                }
+                                // SAFETY: the exclusive match owns the input. Done precedes user cleanup.
+                                let (statements, params, target, factory) = unsafe {
+                                    let input = ptr::read(input);
+                                    ptr::write(phase, Phase::Done);
+                                    input
+                                };
+                                transaction.check()?;
+                                if let Err(error) =
+                                    retry.work().admit(retry.config().work.call.progress)
+                                {
+                                    retry.finish();
+                                    return task::Poll::Ready(Err(error));
+                                }
+                                let permission = match target.access(retry.work(), retry.config()) {
+                                    Ok(access) => access,
+                                    Err(error) => {
+                                        active::finish(retry);
+                                        return task::Poll::Ready(Err(error.into()));
+                                    }
+                                };
+                                let selected = target.statement(statements, &permission);
+                                if let Err(error) =
+                                    selected.bind(params, retry.config(), T::PARAMETERS)
+                                {
+                                    active::finish(retry);
+                                    return task::Poll::Ready(Err(error));
+                                }
+                                let mode = match <M as Columns<T>>::columns::<false>(selected) {
+                                    Ok(()) => factory.start(retry.config()),
+                                    Err(error) => Err(error),
+                                };
+                                let mode = match mode {
+                                    Ok(mode) => mode,
+                                    Err(error) => {
+                                        active::reject(
+                                            selected,
+                                            &permission,
+                                            transaction,
+                                            retry.work(),
+                                        );
+                                        active::finish(retry);
+                                        return task::Poll::Ready(Err(error));
+                                    }
+                                };
+                                statement = &mut **fresh_statement.write(selected);
+                                access = fresh_access.write(permission);
+                                state = fresh_state.write(mode);
                             }
-                            let step = match active.step::<true>(context.as_mut()) {
-                                task::Poll::Ready(Ok(step)) => step,
-                                task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
-                                task::Poll::Pending => break 'suspend,
-                            };
-                            if let Err(error) = <M as Columns<T>>::columns::<true, _>(&active.bound)
-                            {
-                                break 'ended End::Rejected(error);
+                            Phase::Active(selected, permission, mode) => {
+                                statement = &mut **selected;
+                                access = permission;
+                                state = mode;
+                                if !matches!(retry.wait(), retry::Wait::Pending) {
+                                    _scope = retry.work().heap.enter();
+                                    step = match active::step::<false, _, N>(
+                                        statement,
+                                        access,
+                                        transaction,
+                                        retry,
+                                        context.as_mut(),
+                                    ) {
+                                        task::Poll::Ready(Ok(step)) => step,
+                                        task::Poll::Ready(Err(error)) => {
+                                            break 'ended End::Failed(error);
+                                        }
+                                        task::Poll::Pending => break 'suspend,
+                                    };
+                                    break 'first;
+                                }
+                                let (now, wake) = active::sample(context.as_mut());
+                                match retry.poll(now, wake) {
+                                    task::Poll::Pending => return task::Poll::Pending,
+                                    task::Poll::Ready(Err(error)) => {
+                                        _scope = retry.work().heap.enter();
+                                        break 'ended End::Failed(error);
+                                    }
+                                    task::Poll::Ready(Ok(())) => {}
+                                }
+                                _scope = retry.work().heap.enter();
                             }
-                            step
+                            Phase::Done => return task::Poll::Pending,
                         }
-                        None => match active.step::<false>(context.as_mut()) {
+                        step = match active::step::<true, _, N>(
+                            statement,
+                            access,
+                            transaction,
+                            retry,
+                            context.as_mut(),
+                        ) {
                             task::Poll::Ready(Ok(step)) => step,
                             task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
                             task::Poll::Pending => break 'suspend,
-                        },
-                    };
+                        };
+                        if let Err(error) = <M as Columns<T>>::columns::<true>(statement) {
+                            break 'ended End::Rejected(error);
+                        }
+                    }
                     while matches!(step, api::stmt::Step::Row) {
-                        match M::row(active, state) {
+                        match M::row(statement, state, retry.config()) {
                             Ok(ControlFlow::Break(output)) => break 'ended End::Break(output),
                             Err(error) => break 'ended End::Rejected(error),
                             Ok(ControlFlow::Continue(())) => {}
@@ -183,7 +266,13 @@ mod raw {
                         else {
                             break 'suspend;
                         };
-                        step = match active.step::<false>(context.as_mut()) {
+                        step = match active::step::<false, _, N>(
+                            statement,
+                            access,
+                            transaction,
+                            retry,
+                            context.as_mut(),
+                        ) {
                             task::Poll::Ready(Ok(step)) => step,
                             task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
                             task::Poll::Pending => break 'suspend,
@@ -191,38 +280,38 @@ mod raw {
                     }
                     break 'ended End::Done;
                 }
-                if matches!(this, Self::Done) {
-                    // SAFETY: only the consumed Start owns local fields to park in its Done slot.
+                if matches!(phase, Phase::Done) {
+                    // SAFETY: only consumed Start owns these initialized local fields.
                     unsafe {
-                        let lease = fresh_lease.assume_init();
-                        let state = fresh_state.assume_init();
-                        ptr::write(this, Self::Active(lease, state));
+                        ptr::write(
+                            phase,
+                            Phase::Active(
+                                fresh_statement.assume_init(),
+                                fresh_access.assume_init(),
+                                fresh_state.assume_init(),
+                            ),
+                        );
                     }
                 }
                 return task::Poll::Pending;
             };
-            let active = ptr::from_mut(active);
-            let state = ptr::from_mut(state);
+            let statement_ptr = ptr::from_mut(statement);
+            let access_ptr = ptr::from_mut(access);
+            let state_ptr = ptr::from_mut(state);
             let mode;
-            let _retry;
-            let guard;
             let access;
-            let transaction;
-            let mut bound;
-            // SAFETY: the local slots or the parked lease exclusively own these fields.
-            // The local slots have no destructor. Read each live field once.
+            let statement;
+            // SAFETY: local fields or the suspended arm own each value exactly once.
+            // Done is installed before reset, completion, or any value destructor.
             unsafe {
-                mode = ptr::read(state);
-                _retry = ptr::read(&raw const (*active).retry);
-                guard = ptr::read(&raw const (*active).guard);
-                access = ptr::read(&raw const (*active).access);
-                transaction = (*active).transaction;
-                bound = ptr::read(&raw const (*active).bound);
-                if matches!(this, Self::Active(..)) {
-                    // SAFETY: these addresses belong to the exclusively polled suspended variant.
-                    // The lease item is unit. Replace the arm before running any destructor.
-                    ptr::write(this, Self::Done);
+                mode = ptr::read(state_ptr);
+                access = ptr::read(access_ptr);
+                if matches!(phase, Phase::Active(..)) {
+                    ptr::write(phase, Phase::Done);
                 }
+                // SAFETY: the exclusive target borrow points into the original statement
+                // storage, outside Phase. No operation touched it while replacing Phase.
+                statement = &mut *statement_ptr;
             }
             let result = match end {
                 End::Done => M::done(mode),
@@ -230,30 +319,30 @@ mod raw {
                 End::Rejected(error) => Err(error),
                 End::Failed(error) => {
                     if !matches!(error, crate::Error::WorkExhausted) {
-                        bound.prepared().clear_for(&access);
+                        statement.clear_for(&access);
+                        active::finish(retry);
                         return task::Poll::Ready(Err(error));
                     }
                     Err(error)
                 }
             };
-            task::Poll::Ready(match result {
-                Ok(value) => {
-                    let work = guard.work();
-                    if let Err(fault) = bound.prepared().reset(&access, transaction, work) {
-                        return task::Poll::Ready(Err(fault.charged(work).error()));
-                    }
-                    Ok(access.complete(&guard, value))
-                }
+            let result = match result {
+                Ok(value) => match statement.reset(&access, transaction, retry.work()) {
+                    Ok(()) => Ok(access.complete(retry.work(), value)),
+                    Err(fault) => Err(fault.charged(retry.work()).error()),
+                },
                 Err(error) => {
-                    guard.reject(bound.prepared(), transaction, &access);
+                    active::reject(statement, &access, transaction, retry.work());
                     Err(error)
                 }
-            })
+            };
+            active::finish(retry);
+            task::Poll::Ready(result)
         }
     }
 }
 
-impl<'query, I, P, T, M> Unpin for Execute<'query, '_, '_, I, P, T, M>
+impl<'query, I, P, T, M, const N: usize> Unpin for Execute<'query, '_, I, P, T, M, N>
 where
     I: catalogs::Catalog,
     T: Target<I>,

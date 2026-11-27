@@ -1,7 +1,4 @@
-use cartel_pg::{
-    api::traits::{Client as _, Notify as _, Query as _, Status as _},
-    port::{self, config},
-};
+use cartel_pg::port::{self, config};
 use common::{
     counted::Counted,
     port::Queries,
@@ -9,11 +6,11 @@ use common::{
     topology,
 };
 use dope::{
-    core::driver::{ route::Id},
+    core::driver::route::Id,
+    core::executor::session::Completion,
+    manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
-    manifold::network::wire::Identity,
-    runtime::executor::session::Completion,
 };
 use dope_fiber::{abi::Join, task::time::sleep::Sleep};
 use dope_test::{
@@ -62,12 +59,11 @@ fn notification_waiters_finish_each_wake_round() {
                     let mode = dope::manifold::client::side::Enabled::new(port.cancellations());
                     let wire = dope::manifold::network::wire::domain::Local::new(Identity);
                     let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                    let pool = plan.bind(wire, hash)
+                    let host = plan.bind(wire, hash)
                         .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
                             pg_setup, mode, set, &mut stage.driver(),
                         )
                         .map_err(dope::manifold::BuildError::Create)?;
-                    let host = dope::manifold::app::Host::new(pool);
                     Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
                         stage.with_quiesce(&mut report, host, GUARD, |mut runtime| {

@@ -2,7 +2,6 @@ use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, database, open};
 use common::{catalog, engine::foreign::*};
-use dope_runtime::topology;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
 use libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY;
@@ -48,7 +47,7 @@ fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
             let children = fibers::TEST
                 .try_run(
                     driver,
-                    Relations::COUNT_CHILDREN.fetch_one::<i64>(&mut conn, ()),
+                    Relations::COUNT_CHILDREN.fetch_one::<i64, _>(&mut conn, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
@@ -89,7 +88,7 @@ fn orphans_are_rejected(runtime: Runtime) -> Result<(), plan::Error> {
             let children = fibers::TEST
                 .try_run(
                     driver,
-                    Relations::COUNT_CHILDREN.fetch_one::<i64>(&mut conn, ()),
+                    Relations::COUNT_CHILDREN.fetch_one::<i64, _>(&mut conn, ()),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
@@ -112,9 +111,9 @@ fn enforce_foreign_keys(runtime: Runtime) -> Result<(), plan::Error> {
     assert!(matches!(
         plan::Plan::<Relations>::try_new(target, LIMITS, MEMORY)?.try_install(),
         Err(plan::Failure::Install(
-            topology::InstallError::Install(open::Error::Step(
+            open::Error::Step(
                 Error::Sqlite { action: Action::Step, code }
-            ))
+            )
         )) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
     ));
     assert_eq!(

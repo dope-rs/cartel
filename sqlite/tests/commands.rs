@@ -2,7 +2,6 @@ use crate::common::{assert_reclaimed, plan};
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, open};
 use common::catalog::*;
-use dope_runtime::topology;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
 use std::path::Path;
@@ -60,15 +59,15 @@ fn commands_before_queries(runtime: Runtime) -> Result<(), plan::Error> {
     plan::Plan::<Staged>::try_new(target, LIMITS, MEMORY)?
         .try_run(|driver, mut conn| {
             let count = fibers::TEST
-                .try_run(driver, Staged::COUNT.fetch_one::<i64>(&mut conn, ()))
+                .try_run(driver, Staged::COUNT.fetch_one::<i64, _>(&mut conn, ()))
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             let sum = fibers::TEST
-                .try_run(driver, Staged::SUM.fetch_one::<i64>(&mut conn, ()))
+                .try_run(driver, Staged::SUM.fetch_one::<i64, _>(&mut conn, ()))
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             let max = fibers::TEST
-                .try_run(driver, Staged::MAX.fetch_one::<i64>(&mut conn, ()))
+                .try_run(driver, Staged::MAX.fetch_one::<i64, _>(&mut conn, ()))
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)?;
             assert_eq!((count, sum, max), (2, 5, 3));
@@ -107,9 +106,9 @@ fn failed_command_releases(runtime: Runtime) -> Result<(), plan::Error> {
         assert!(matches!(
             plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
                 .try_install(),
-            Err(plan::Failure::Install(topology::InstallError::Install(
+            Err(plan::Failure::Install(
                 open::Error::Step(Error::Sqlite { action, code })
-            ))) if action == expected && code.get() == native
+            )) if action == expected && code.get() == native
         ));
         assert_eq!(
             plan::Plan::try_new(open(runtime, &path)?, LIMITS, MEMORY)?
@@ -137,9 +136,9 @@ fn sql_errors_keep_offsets(runtime: Runtime) -> Result<(), plan::Error> {
         assert!(matches!(
             plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
                 .try_install(),
-            Err(plan::Failure::Install(topology::InstallError::Install(
+            Err(plan::Failure::Install(
                 open::Error::Step(Error::StatementTail { offset })
-            ))) if offset == expected
+            )) if offset == expected
         ));
     }
     for expected in [Some(10), Some(14), None] {
@@ -168,18 +167,18 @@ fn sql_errors_keep_offsets(runtime: Runtime) -> Result<(), plan::Error> {
         assert!(match (expected, result) {
             (
                 Some(expected),
-                Err(plan::Failure::Install(topology::InstallError::Install(open::Error::Step(
+                Err(plan::Failure::Install(open::Error::Step(
                     Error::StatementTail { offset },
-                )))),
+                ))),
             ) => offset == expected,
             (
                 None,
-                Err(plan::Failure::Install(topology::InstallError::Install(open::Error::Step(
+                Err(plan::Failure::Install(open::Error::Step(
                     Error::ParameterCount {
                         expected: 0,
                         actual: 1,
                     },
-                )))),
+                ))),
             ) => true,
             _ => false,
         });
@@ -217,9 +216,9 @@ fn require_statement(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     assert!(matches!(
         plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
-        Err(plan::Failure::Install(topology::InstallError::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::StatementMissing { bytes: 3 })
-        )))
+        ))
     ));
     Ok(())
 }
@@ -235,12 +234,12 @@ fn reject_parameters(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     assert!(matches!(
         plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
-        Err(plan::Failure::Install(topology::InstallError::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::ParameterCount {
                 expected: 0,
                 actual: 1
             })
-        )))
+        ))
     ));
     Ok(())
 }
@@ -256,12 +255,12 @@ fn reject_result_columns(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     assert!(matches!(
         plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
-        Err(plan::Failure::Install(topology::InstallError::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::ColumnCount {
                 expected: 0,
                 actual: 1
             })
-        )))
+        ))
     ));
     Ok(())
 }
@@ -279,7 +278,7 @@ fn preserve_authorization(runtime: Runtime) -> Result<(), plan::Error> {
         assert!(matches!(
             plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
             Err(plan::Failure::Install(
-                topology::InstallError::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code }))
+                open::Error::Step(Error::Sqlite { action: Action::Prepare, code })
             )) if code.primary() == libsqlite3_sys::SQLITE_AUTH
         ));
     }
@@ -308,10 +307,10 @@ fn catalog_preserves_authorization(runtime: Runtime) -> Result<(), plan::Error> 
         assert!(matches!(
             result,
             Err(plan::Failure::Install(
-                topology::InstallError::Install(open::Error::Step(Error::Sqlite {
+                open::Error::Step(Error::Sqlite {
                     action: Action::Prepare,
                     code,
-                }))
+                })
             )) if code.get() == libsqlite3_sys::SQLITE_AUTH
         ));
     }

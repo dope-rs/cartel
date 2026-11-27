@@ -1,4 +1,4 @@
-use o3::buffer::{resident, storage};
+use o3::buffer::{bytes::scope, resident, storage};
 use o3::mem::rc;
 
 use std::ops;
@@ -6,8 +6,8 @@ use std::ops;
 use cartel_core::reply::retain;
 
 use crate::{
-    protocol::parser,
-    value::{self, reply, source, wire},
+    protocol::parser::frame,
+    value::{self, reply},
 };
 
 /// Driver-retained Redis bytes whose clones and slices remain zero-copy.
@@ -17,7 +17,7 @@ pub struct Bytes<'arena, 'region> {
 }
 
 impl<'arena, 'region> Bytes<'arena, 'region> {
-    pub(super) fn new(
+    pub(crate) fn new(
         inner: resident::Shared<'region>,
         credit: Option<retain::Bytes<'arena, 'region>>,
     ) -> Self {
@@ -25,39 +25,15 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
         Self { inner, credit }
     }
 
-    pub(crate) fn try_decode<'s, const TYPE_NAME: bool, const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'region>,
+    pub fn try_decode<'s, const TYPE_NAME: bool, const ID: u8>(
+        reply: value::Reply<'s, 'arena, 'region, ID>,
     ) -> Result<Self, reply::Failure<crate::Error<'region, ID>, Self>> {
-        wire::Wire::with(reply, |wire| {
-            let value = match wire.try_next() {
-                Ok(value) => value,
-                Err(error) => return Err(wire.failure(error)),
-            };
-            let span = match value {
-                parser::Value::Bulk(span) => span,
-                parser::Value::Status(span) if TYPE_NAME => span,
-                actual => {
-                    let expected = if TYPE_NAME {
-                        reply::Expectation::TypeName
-                    } else {
-                        reply::Expectation::Bulk
-                    };
-                    return Err(wire.failure(reply::Fault::expected(expected, actual)));
-                }
-            };
-            Ok(wire.project(span))
+        scope::Owner::with((), |token| {
+            frame::Wire::new(reply, token).bytes::<TYPE_NAME>()
         })
     }
-}
 
-impl source::Sealed for Bytes<'_, '_> {}
-
-impl source::Bytes for Bytes<'_, '_> {
-    fn as_slice(&self) -> &[u8] {
-        self.inner.as_slice()
-    }
-
-    fn try_clone(&self) -> Result<Self, rc::Error> {
+    pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
             inner: self.inner.try_clone()?,
             credit: self
@@ -69,7 +45,7 @@ impl source::Bytes for Bytes<'_, '_> {
     }
 
     #[inline]
-    fn try_owned(self) -> Result<storage::Shared, Self> {
+    pub fn try_owned(self) -> Result<storage::Shared, Self> {
         match self.inner.try_owned() {
             Ok(bytes) => Ok(bytes),
             Err(inner) => Err(Self { inner, ..self }),

@@ -4,24 +4,24 @@ use std::{
     io::{self, Write as _},
     net::{AddrParseError, IpAddr, SocketAddr},
     num::ParseIntError,
-    process::{ ExitCode},
+    process::ExitCode,
     time::Duration,
 };
 
 use cartel_pg::{
     PgRow, PgTable,
-    api::traits::{self, Stream as _},
+    api::traits::Stream as _,
     dsl::query,
     pg_instance,
     port::{self, config},
     query_group, reply,
 };
 use dope::{
-    core::driver::{ settings},
+    core::driver::settings,
+    core::executor::{drive, session},
+    manifold::network::wire::Identity,
     manifold::{app::env::Bundle, service, timing::Throughput},
     net::tcp::Tcp,
-    manifold::network::wire::Identity,
-    runtime::executor::{drive, session},
 };
 use dope_fiber::BlockOn;
 
@@ -55,7 +55,6 @@ struct Input {
 }
 
 impl Input {
-
     fn from_env() -> Result<Self, InputError> {
         let host = read_env("PG_HOST", "127.0.0.1")?;
         let host = match host.parse::<IpAddr>() {
@@ -99,62 +98,64 @@ impl Input {
             .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
             .map_err(|cause| fail(format_args!("PostgreSQL resource layout: {cause:?}")))?;
         let mut attempt = dope::core::driver::life::creation::Attempt::new();
-        let generation = match dope::runtime::executor::Build::try_build((), &mut attempt, layout) {
+        let generation = match dope::core::executor::Build::try_build((), &mut attempt, layout) {
             Ok(generation) => generation,
             Err(error) => return Err(fail(format_args!("PostgreSQL runtime: {:?}", error.kind()))),
         };
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
         let mut failed = false;
         let mut done = session::Completion::new();
-        let outcome = dope::runtime::executor::enter(
+        let outcome = dope::core::executor::enter(
             generation,
             &mut teardown,
             (),
-            Startup { node: assembly, report: &mut done },
+            Startup {
+                node: assembly,
+                report: &mut done,
+            },
             |report| {
-                    failed |= fail(format_args!("pg reclaimed completion: {report:?}"))
-                        == ExitCode::from(2);
-                }
+                failed |=
+                    fail(format_args!("pg reclaimed completion: {report:?}")) == ExitCode::from(2);
+            },
         );
         let result = match outcome {
-                Ok(Ok(Ok(Ok(result)))) => result,
-                Ok(Ok(Ok(Err(cause)))) => {
-                    Err(fail(format_args!("PostgreSQL query drive: {cause:?}")))
+            Ok(Ok(Ok(Ok(result)))) => result,
+            Ok(Ok(Ok(Err(cause)))) => Err(fail(format_args!("PostgreSQL query drive: {cause:?}"))),
+            Ok(Ok(Err(error))) => {
+                let code = fail(format_args!("PostgreSQL session: {:?}", error.cause()));
+                if code == ExitCode::from(2) {
+                    return Err(code);
                 }
-                Ok(Ok(Err(error))) => {
-                    let code = fail(format_args!("PostgreSQL session: {:?}", error.cause()));
+                match error.output() {
+                    Some(Ok(Ok(value))) => Err(fail(format_args!(
+                        "retained PostgreSQL setting: {}={}",
+                        value.name, value.setting
+                    ))),
+                    Some(Ok(Err(code))) => Err(*code),
+                    Some(Err(_)) | None => Err(ExitCode::FAILURE),
+                }
+            }
+            Ok(Err(cause)) => Err(fail(format_args!("PostgreSQL installation: {cause:?}"))),
+            Err(error) => {
+                let code = fail(format_args!("PostgreSQL runtime: {:?}", error.cause()));
+                let output = match &error {
+                    dope::core::driver::life::domain::Error::Storage(never) => match *never {},
+                    dope::core::driver::life::domain::Error::Close(closing) => {
+                        closing.result().as_ref().ok()
+                    }
+                };
+                if let Some(Ok(Ok(Ok(Ok(value))))) = output {
+                    let code = fail(format_args!(
+                        "retained PostgreSQL setting: {}={}",
+                        value.name, value.setting
+                    ));
                     if code == ExitCode::from(2) {
                         return Err(code);
                     }
-                    match error.output() {
-                        Some(Ok(Ok(value))) => Err(fail(format_args!(
-                            "retained PostgreSQL setting: {}={}",
-                            value.name, value.setting
-                        ))),
-                        Some(Ok(Err(code))) => Err(*code),
-                        Some(Err(_)) | None => Err(ExitCode::FAILURE),
-                    }
                 }
-                Ok(Err(cause)) => Err(fail(format_args!("PostgreSQL installation: {cause:?}"))),
-                Err(error) => {
-                    let code = fail(format_args!("PostgreSQL runtime: {:?}", error.cause()));
-                    let output = match &error {
-                        dope::core::driver::life::domain::Error::Storage(never) => match *never {},
-                        dope::core::driver::life::domain::Error::Close(closing) =>
-                            closing.result().as_ref().ok(),
-                    };
-                    if let Some(Ok(Ok(Ok(Ok(value))))) = output {
-                        let code = fail(format_args!(
-                            "retained PostgreSQL setting: {}={}",
-                            value.name, value.setting
-                        ));
-                        if code == ExitCode::from(2) {
-                            return Err(code);
-                        }
-                    }
-                    Err(code)
-                }
-            };
+                Err(code)
+            }
+        };
         if failed {
             Err(ExitCode::from(2))
         } else {
@@ -168,7 +169,7 @@ struct Startup<'report> {
     report: &'report mut session::Completion,
 }
 
-impl<'report> dope::runtime::executor::Op<(), ()> for Startup<'report> {
+impl<'report> dope::core::executor::Op<(), ()> for Startup<'report> {
     type Output = Result<
         session::Result<'report, Result<Result<Setting, ExitCode>, drive::Error>>,
         dope::manifold::BuildError<port::Build>,
@@ -186,8 +187,13 @@ impl<'report> dope::runtime::executor::Op<(), ()> for Startup<'report> {
         Self: 'd,
     {
         let Self { node, report } = self;
-        let cartel_pg::port::Node { settings, set, plan } = node;
-        let (port, logic, ingress) = settings.prepare(&mut stage.driver())
+        let cartel_pg::port::Node {
+            settings,
+            set,
+            plan,
+        } = node;
+        let (port, logic, ingress) = settings
+            .prepare(&mut stage.driver())
             .map_err(dope::manifold::BuildError::Factory)?;
         let port = std::pin::pin!(port);
         let port = port.as_ref().get_ref();
@@ -195,13 +201,15 @@ impl<'report> dope::runtime::executor::Op<(), ()> for Startup<'report> {
         let pg_setup = dope::manifold::client::session::Setup::new(pg_bound, ingress);
         let mode = dope::manifold::client::side::Enabled::new(port.cancellations());
         let wire = dope::manifold::network::wire::domain::Local::new(Identity);
-        let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-        let pool = plan.bind(wire, hash)
+        let hash = dope::runtime::random::HashState::new(
+            &mut stage.driver(),
+            dope::manifold::service::health::Domain::for_id(0),
+        );
+        let host = plan.bind(wire, hash)
             .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
                 pg_setup, mode, set, &mut stage.driver(),
             )
             .map_err(dope::manifold::BuildError::Create)?;
-        let host = dope::manifold::app::Host::new(pool);
         Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
             stage.with_app(report, host, |mut app| {
                 let client = app.root_client();
@@ -233,8 +241,8 @@ impl Setting {
 }
 
 impl Setting {
-    fn read<'d, C: traits::Query<'d, Schema = Database>>(
-        query: C,
+    fn read<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
+        query: cartel_pg::api::Client<cartel_pg::api::Context<'app, 'port, 'd, B, Database>>,
         app: &mut impl BlockOn<'d>,
     ) -> Result<Result<Self, ExitCode>, drive::Error> {
         let mut rows = Self::by_name(query, "server_version");

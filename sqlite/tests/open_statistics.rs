@@ -2,7 +2,6 @@ use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Error, Progress, open};
 use common::catalog::{LIMITS, MEMORY, Stable, open};
 use common::{database, plan};
-use dope_runtime::topology;
 use dope_test::harness::support::file::Directory;
 use std::{num::NonZero, path::Path};
 
@@ -29,9 +28,9 @@ fn statistics_exhaust_open() -> Result<(), plan::Error> {
         plan::Plan::<Stable>::try_new(open(runtime, &path)?, limits, MEMORY)?.try_install();
     assert!(matches!(
         result,
-        Err(plan::Failure::Install(topology::InstallError::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::WorkExhausted)
-        )))
+        ))
     ));
     let count = plan::Plan::try_new(open(runtime, &path)?, LIMITS, MEMORY)?
         .try_count(Stable::COUNT)

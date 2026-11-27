@@ -1,5 +1,5 @@
 use crate::{api, catalogs, row};
-use api::{exec, stmt::access::Access};
+use api::{exec, stmt};
 use exec::rows;
 use std::ops;
 
@@ -18,11 +18,12 @@ where
         Ok((self.0, remaining, bytes))
     }
 
-    fn row<P, A: Access>(
-        active: &mut exec::Active<'_, '_, '_, P, A>,
+    fn row(
+        statement: &mut stmt::Prepared<'_>,
         (visit, remaining, bytes): &mut Self::State,
+        config: &crate::config::Config,
     ) -> Result<ops::ControlFlow<()>, crate::Error> {
-        let mut reader = rows::reader::<R, _, _>(active, remaining, *bytes)?;
+        let mut reader = rows::reader::<R>(statement, config, remaining, *bytes)?;
         Ok(visit(R::borrow(&mut reader)?))
     }
 

@@ -1,4 +1,4 @@
-use crate::api::{self, exec, stmt, work::guard};
+use crate::api::{self, exec, stmt, work};
 use crate::{config, open, row, sys};
 use o3::alloc::BoxSliceExt as _;
 use std::{marker, mem};
@@ -6,7 +6,7 @@ use std::{marker, mem};
 /// Exclusive initialization transaction, returned on each successful operation.
 pub struct Schema<'transaction> {
     db: &'transaction sys::Connection,
-    guard: &'transaction guard::Guard<'transaction, guard::open::Open>,
+    work: &'transaction work::Work,
     config: &'transaction config::Config,
     brand: marker::PhantomData<fn(&'transaction ()) -> &'transaction ()>,
 }
@@ -14,12 +14,12 @@ pub struct Schema<'transaction> {
 impl<'t> Schema<'t> {
     pub(crate) fn new(
         db: &'t sys::Connection,
-        guard: &'t guard::Guard<'t, guard::open::Open>,
+        work: &'t work::Work,
         config: &'t config::Config,
     ) -> Self {
         Self {
             db,
-            guard,
+            work,
             config,
             brand: marker::PhantomData,
         }
@@ -27,10 +27,10 @@ impl<'t> Schema<'t> {
 
     /// Executes one columnless statement with borrowed parameters.
     pub fn execute<P: api::Bind>(self, sql: &str, params: P) -> Result<Self, crate::Error> {
-        let _scope = self.guard.work().heap.enter();
+        let _scope = self.work.heap.enter();
         let mut stmt = self.statement(sql, P::COUNT, 0)?;
-        let mut bound = stmt::Bound::new(&mut stmt.prepared, params, self.config, P::COUNT)?;
-        match self.step(bound.prepared())? {
+        stmt.prepared.bind(params, self.config, P::COUNT)?;
+        match self.step(&mut stmt.prepared)? {
             sys::Step::Done => {}
             sys::Step::Row => {
                 return Err(crate::Error::UnexpectedRows {
@@ -66,7 +66,7 @@ impl<'t> Schema<'t> {
         sql: &str,
         own: impl for<'r> FnOnce(R::Borrowed<'r>) -> Result<T, crate::Error>,
     ) -> Result<Option<T>, crate::Error> {
-        let _scope = self.guard.work().heap.enter();
+        let _scope = self.work.heap.enter();
         let mut stmt = self.statement(sql, 0, R::N_COLS)?;
         let value = match self.step(&mut stmt.prepared)? {
             sys::Step::Done => None,
@@ -84,8 +84,8 @@ impl<'t> Schema<'t> {
     }
 
     fn step(&self, stmt: &mut stmt::Prepared<'_>) -> Result<sys::Step, crate::Error> {
-        let result = stmt.step(&stmt::access::Plain, exec::Tx::NONE, self.guard.work());
-        self.guard.charge().native(result)
+        let result = stmt.step(&stmt::access::Plain, exec::Tx::<0>::NONE, self.work);
+        self.work.charge().native(result)
     }
 
     fn statement(
@@ -101,14 +101,8 @@ impl<'t> Schema<'t> {
                 available,
             });
         }
-        let prepared = stmt::Prepared::new::<0>(
-            self.db,
-            self.guard.work(),
-            sql,
-            parameters,
-            columns,
-        );
-        let work = self.guard.charge();
+        let prepared = stmt::Prepared::new::<0>(self.db, self.work, sql, parameters, columns);
+        let work = self.work.charge();
         let prepared = prepared.map_err(|error| error.charged(work).finish())?;
         work.output(prepared).map_err(sys::Failure::finish)
     }

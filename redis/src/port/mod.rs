@@ -4,16 +4,19 @@ use cartel_core::reply::LaneIndex;
 use cartel_core::{deadline, reply};
 use client::{plan, settings};
 use dope::{
+    core::client as runtime,
     core::driver::{self, route, schedule::app},
+    manifold::client::open as opening,
     manifold::{
         client::{attempt, close, conn},
-        service::bindings::{self, endpoint, failures::External},
+        service::bindings::{self, failures::External},
     },
-    manifold::client::open as opening,
-    runtime::client::Bound,
 };
 use dope_fiber::{context, wait};
-use o3::{base::cell::region, depot::{capacity::Physical, raw::Proof, queue::indexed::shared}};
+use o3::{
+    base::cell::region,
+    depot::{capacity::Physical, queue::indexed::shared, raw::Proof},
+};
 use parser::storage;
 
 use crate::{
@@ -157,7 +160,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     pub fn try_new(
         config: settings::Config,
         parser: &'s storage::Storage<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, plan::Error> {
         let proof = driver.region_token().proof();
         let replies = reply::Storage::try_new(config.arena(), proof)?
@@ -206,7 +209,8 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     ) {
         let owner = region.borrow_mut(&self.activity.failures);
         // SAFETY: this Port admitted connection against responses; failures has that same extent.
-        let physical = unsafe { Proof::<_, Physical>::new((owner, LaneIndex::from_conn(connection.lane()))) };
+        let physical =
+            unsafe { Proof::<_, Physical>::new((owner, LaneIndex::from_conn(connection.lane()))) };
         drop(failures::Failures::clear(physical));
     }
 
@@ -218,13 +222,10 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     ) {
         let owner = region.borrow_mut(&self.activity.failures);
         // SAFETY: this Port's routes returned the admitted connection before this projection.
-        let physical = unsafe { Proof::<_, Physical>::new((owner, LaneIndex::from_conn(connection.lane()))) };
+        let physical =
+            unsafe { Proof::<_, Physical>::new((owner, LaneIndex::from_conn(connection.lane()))) };
         drop(failures::Failures::record(physical, failure));
     }
-
-    
-
-    
 
     pub(super) fn discard<T>(&self, value: T) {
         drop(value);
@@ -232,28 +233,24 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     }
 }
 
-impl<'life, 's, 'd: 'life, const ID: u8>
-    endpoint::Provider<'life, 'd, route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>
-    for Port<'s, 'd, ID>
+impl<'life, 's, 'd: 'life, const ID: u8> runtime::Provider<'d> for &'life Port<'s, 'd, ID>
 where
     Self: 'life,
 {
-    type Client<'app, B: ?Sized + 'app>
-        = client::Redis<'app, 's, 'd, B, ID>
+    type Client<'app>
+        = client::Redis<'app, 's, 'd, Self, ID>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app;
 
-    fn provide<'app, B: ?Sized + 'app>(
-        &'life self,
-        bound: Bound<'app, 'd, B>,
-    ) -> Self::Client<'app, B>
+    fn provide<'app>(context: runtime::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
     where
-        'life: 'app,
+        Self: 'app,
         'd: 'app,
     {
+        let (source, bound) = context.into_parts();
         client::Redis {
-            port: bound.bind(self),
+            port: bound.bind(*source.get_ref()),
         }
     }
 }

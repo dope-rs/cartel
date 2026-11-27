@@ -4,7 +4,7 @@ use cartel_sqlite::{
     Budget, Cache, Limits, Lookaside, Memory, OpenOptions, Parameters, Program, Progress, Results,
     Scan, Table, Work, database, runtime::Runtime,
 };
-use dope_runtime::executor::session::App;
+use dope_core::executor::session::App;
 use dope_test::fibers;
 use std::num::NonZero;
 
@@ -15,7 +15,13 @@ pub use keyword::Keyword;
 pub fn run(
     runtime: Runtime,
     query: impl for<'app, 'owner, 'local, 'd> FnOnce(
-        &mut App<'app, 'owner, 'd, cartel_sqlite::Installed<'local, 'd, IntegrationDatabase>>,
+        &mut App<
+            'app,
+            'owner,
+            'd,
+            cartel_sqlite::Installed<'local, 'd, IntegrationDatabase>,
+            common::AssertReclaimed,
+        >,
         cartel_sqlite::Connection<'app, 'local, 'd, IntegrationDatabase>,
     ) -> Result<
         Result<(), cartel_sqlite::Error>,

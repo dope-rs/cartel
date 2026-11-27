@@ -1,28 +1,12 @@
-use crate::{
-    protocol::parser::{self, frame},
-    value::reply,
-};
+use crate::value::reply;
 use std::str;
-
-pub(super) fn float<'id>(
-    value: parser::Value<frame::Selection<'id>>,
-    frame: &frame::Owner<'id, '_>,
-) -> Result<f64, reply::Fault<'id>> {
-    match value {
-        parser::Value::Bulk(span) | parser::Value::Status(span) => {
-            parse_float(frame.slice(span)).map_err(|reason| reply::Fault::Float { span, reason })
-        }
-        parser::Value::Integer(value) => Ok(value as f64),
-        actual => Err(reply::Fault::expected(reply::Expectation::Float, actual)),
-    }
-}
 
 pub(super) enum Error {
     Invalid(reply::Invalid),
     Negative(i64),
 }
 
-fn parse_float(bytes: &[u8]) -> Result<f64, reply::Float> {
+pub(super) fn parse_float(bytes: &[u8]) -> Result<f64, reply::Float> {
     let Some((&first, tail)) = bytes.split_first() else {
         return Err(reply::Float::Invalid(reply::Invalid::Empty));
     };

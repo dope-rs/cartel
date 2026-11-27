@@ -166,11 +166,7 @@ impl Encoder {
         out.finish()
     }
 
-    pub(crate) fn admit(
-        self,
-        length: Length,
-        kind: Sensitivity,
-    ) -> Result<Writer, request::Error> {
+    pub(crate) fn admit(self, length: Length, kind: Sensitivity) -> Result<Writer, request::Error> {
         let out = pool::Limit::try_from(self.frame, length.get(), kind)
             .map_err(|(_, _, cause)| request::Error::Capacity(cause))?;
         Ok(Writer::new(out))
@@ -179,7 +175,9 @@ impl Encoder {
 
 impl Writer {
     pub(crate) const fn new(out: pool::Limit<pool::Span, Sensitivity>) -> Self {
-        Self { out: ManuallyDrop::new(out) }
+        Self {
+            out: ManuallyDrop::new(out),
+        }
     }
 
     pub(crate) fn finish(self) -> Result<Complete, request::Error> {
@@ -294,7 +292,7 @@ fn format_header_into(buffer: &mut [u8; 23], marker: u8, value: u64) -> &[u8] {
     }
 }
 
-pub(crate) fn format_float(buffer: &mut ryu::Buffer, value: f64) -> &[u8] {
+pub fn format_float(buffer: &mut ryu::Buffer, value: f64) -> &[u8] {
     if value == 0.0 {
         return b"0";
     }

@@ -1,17 +1,15 @@
-use cartel_redis::{
-    Error, api::Commands as _, client::settings::init::Plan, request, value::reply::Failure,
-};
+use cartel_redis::{Error, client::settings::init::Plan, request, value::reply::Failure};
 use dope::{
-    core::driver::{ route::Id, schedule::clock::timer::Exhausted},
+    core::driver::{route::Id, schedule::clock::timer::Exhausted},
+    core::executor::session::Completion,
+    manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
-    manifold::network::wire::Identity,
-    runtime::executor::session::Completion,
 };
 use dope_fiber::BlockOn as _;
 use dope_test::{harness::GUARD, reclaim::Reports};
 use o3::base::time::Positive;
-use std::{net::SocketAddr, num::NonZero};
+use std::net::SocketAddr;
 
 pub mod common;
 
@@ -46,12 +44,11 @@ fn encoding_failure_precedes_timer_exhaustion() {
                 let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
                 let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
                 let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                let pool = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
+                let host = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
                     .prepare::<_, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
                         setup, set, &mut stage.driver(),
                     )
                     .map_err(dope::manifold::BuildError::Create)?;
-                let host = dope::manifold::app::Host::new(pool);
                 Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
                     let timer = stage.driver().driver_ref().timer();
                     stage.with_quiesce(&mut report, host, GUARD, |mut runtime| {
@@ -60,9 +57,9 @@ fn encoding_failure_precedes_timer_exhaustion() {
                         while let Ok(alarm) = timer.try_alarm() {
                             alarms.push(alarm);
                         }
-                        let invalid = redis.hset_iter(
-                            b"key",
-                            NonZero::new(2).expect("declared count"),
+                        let invalid = redis.pairs::<u64, _, _, _, _>(
+                            &[b"HSET", b"key"],
+                            2,
                             [(b"field", b"value")].into_iter(),
                         );
                         assert!(matches!(
@@ -75,14 +72,14 @@ fn encoding_failure_precedes_timer_exhaustion() {
                             ))))
                         ));
                         assert!(matches!(
-                            runtime.block_on(redis.ping()),
+                            runtime.block_on(redis.command::<(), _>(&[b"PING"])),
                             Ok(Err(Failure::Control(Error::Deadline(Exhausted::Slots))))
                         ));
                     })
                 })
             }
         }),
-        |event| reports.push(event),
+        &mut reports,
         |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
     );
     assert!(reports.events().expect("reclamation events").is_empty());
