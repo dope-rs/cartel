@@ -11,7 +11,7 @@ pub(crate) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn try_new(config: settings::Config) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(config: &settings::Config) -> Result<Self, alloc::Error> {
         let direct = pool::Pool::try_from(config.request_pool())?;
         let bulk = config.bulk_pool().map(pool::Pool::try_from).transpose()?;
         Ok(Self { direct, bulk })
@@ -37,6 +37,20 @@ impl Requests {
         consume::Error::check(required.get(), pool.capacity().get() as usize)
             .map_err(request::Error::Capacity)?;
         Ok(pool)
+    }
+
+    pub(crate) fn bind_bulk(
+        &self,
+        length: encode::Length,
+    ) -> Result<pool::Limit<&pool::Pool, Sensitivity>, request::Error> {
+        use o3::buffer::write::consume;
+
+        let pool = self
+            .bulk
+            .as_ref()
+            .ok_or_else(|| request::Error::Capacity(consume::Error::empty(length.nonzero())))?;
+        pool::Limit::try_bind(pool, length.get(), Sensitivity::Plain)
+            .map_err(|(_, cause)| request::Error::Capacity(cause))
     }
 
     pub(crate) fn sized(

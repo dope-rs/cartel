@@ -2,13 +2,18 @@ use dope::{core::driver::route, manifold::client::conn};
 
 use crate::{client, port::schedule::routes::slot};
 
+/// An exclusive lease of one exact Redis connection generation.
+///
+/// Deliberately neither `Copy` nor `Clone`; calls borrow it mutably until completion,
+/// so connection-local observations cannot hop to another pool lane or overlap.
+///
 #[must_use = "a Redis connection lease releases its exact generation when dropped"]
-pub(crate) struct Lease<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
+pub struct Connection<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
     redis: client::Redis<'app, 's, 'd, B, ID>,
     slot: slot::Bound<'app, 'd, ID>,
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Lease<'app, 's, 'd, B, ID> {
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID> {
     pub(super) const fn new(
         redis: client::Redis<'app, 's, 'd, B, ID>,
         slot: slot::Bound<'app, 'd, ID>,
@@ -25,18 +30,18 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Lease<'app, 's, 'd, B, ID> {
     }
 }
 
-impl<B: ?Sized, const ID: u8> Drop for Lease<'_, '_, '_, B, ID> {
+impl<B: ?Sized, const ID: u8> Drop for Connection<'_, '_, '_, B, ID> {
     fn drop(&mut self) {
         self.redis.port.release(&self.slot);
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8>
-    AsRef<crate::Port<'s, 'd, ID>> for Lease<'app, 's, 'd, B, ID>
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> AsRef<crate::Port<'s, 'd, ID>>
+    for Connection<'app, 's, 'd, B, ID>
 {
     fn as_ref(&self) -> &crate::Port<'s, 'd, ID> {
         &self.redis.port
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Lease<'_, '_, '_, (), 0>>() == 40);
+const _: () = assert!(std::mem::size_of::<Connection<'_, '_, '_, (), 0>>() == 40);

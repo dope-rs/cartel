@@ -1,8 +1,17 @@
-use crate::{api, client::{self, conn}};
-use cartel_core::deadline::{self, Start as _};
+use crate::{
+    api,
+    client::{self, conn},
+};
+use cartel_core::{
+    deadline::{self, Start as _},
+    frame::Sensitivity,
+};
 use dope::core::driver::schedule::clock::timer;
-use dope_fiber::{abi, context, wait};
-use o3::buffer::pool;
+use dope::core::executor::task::{self, PollCall, wait};
+use o3::{
+    buffer::pool,
+    mem::{Lease, Return, lease},
+};
 use std::{borrow::Borrow, mem::ManuallyDrop, pin::Pin, ptr, task::Poll};
 
 #[repr(u8)]
@@ -38,7 +47,9 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Acquire<'app, 's, 'd, B, ID> {
             Ok(alarm) => Self {
                 redis,
                 phase: Phase::Waiting,
-                clock: Clock { alarm: ManuallyDrop::new(alarm) },
+                clock: Clock {
+                    alarm: ManuallyDrop::new(alarm),
+                },
                 waiter: wait::Waiter::new(),
             },
             Err(cause) => Self {
@@ -62,13 +73,11 @@ impl<B: ?Sized, const ID: u8> PinnedDrop for Acquire<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
-    for Acquire<'app, 's, 'd, B, ID>
-{
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> task::Fiber<'d> for Acquire<'app, 's, 'd, B, ID> {
     type Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, mut cx) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
         let this = this.project();
         let redis = *this.redis;
         let waiter = this.waiter.as_ref();
@@ -85,21 +94,25 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
         if deadline::poll(
             unsafe { &this.clock.alarm },
             Some(&redis.port.deadline.window),
-            cx.as_mut(),
-        ).is_ready() {
+            cx,
+        )
+        .is_ready()
+        {
             *this.phase = Phase::Empty;
             unsafe { ManuallyDrop::drop(&mut this.clock.alarm) };
             waiter.unregister();
-            return Poll::Ready(Err(deadline::Elapsed::new(deadline::RequestPhase::Lease).into()));
+            return Poll::Ready(Err(
+                deadline::Elapsed::new(deadline::RequestPhase::Lease).into()
+            ));
         }
-        let result = if let Some(permit) = redis.port.try_lease(redis, cx.as_mut().region_token()) {
-            Ok(conn::Connection { lease: permit })
+        let result = if let Some(permit) = redis.port.try_lease(redis, cx.region_token()) {
+            Ok(permit)
         } else if !redis.port.is_active()
-            && let Some(cause) = redis.port.activity.fatal_cause(cx.as_mut().region_token())
+            && let Some(cause) = redis.port.activity.fatal_cause(cx.region_token())
         {
             Err(cause)
         } else {
-            match redis.port.activity.try_lease(waiter, cx.as_ref()) {
+            match redis.port.activity.try_lease(waiter, cx) {
                 Ok(()) => return Poll::Pending,
                 Err(error) => Err(crate::Error::Wait(error)),
             }
@@ -111,27 +124,48 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
     }
 }
 
+pub(in crate::client) trait Source<C> {
+    type Frame;
+
+    fn acquire(&self, client: C) -> Option<Self::Frame>;
+}
+
+impl<C: Return<Item = pool::Span>> Source<C> for &pool::Pool {
+    type Frame = Lease<C, lease::Open>;
+
+    fn acquire(&self, client: C) -> Option<Self::Frame> {
+        Some(Lease::open(client, pool::Pool::acquire(self)?))
+    }
+}
+
+impl<C> Source<C> for pool::Limit<&pool::Pool, Sensitivity> {
+    type Frame = pool::Limit<pool::Span, Sensitivity>;
+
+    fn acquire(&self, _client: C) -> Option<Self::Frame> {
+        pool::Limit::acquire(self)
+    }
+}
+
 #[pin_project::pin_project(PinnedDrop)]
-pub(in crate::client) struct Frame<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
+pub(in crate::client) struct Frame<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> {
     redis: client::Redis<'app, 's, 'd, B, ID>,
-    pool: &'app pool::Pool,
+    pool: P,
     phase: Phase,
     clock: Clock<'d>,
     #[pin]
     waiter: ManuallyDrop<wait::Waiter<'app, 'd>>,
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Frame<'app, 's, 'd, B, ID> {
-    pub(in crate::client) fn new(
-        redis: client::Redis<'app, 's, 'd, B, ID>,
-        pool: &'app pool::Pool,
-    ) -> Self {
+impl<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> Frame<'app, 's, 'd, B, P, ID> {
+    pub(in crate::client) fn new(redis: client::Redis<'app, 's, 'd, B, ID>, pool: P) -> Self {
         match redis.port.deadline.reserve() {
             Ok(alarm) => Self {
                 redis,
                 pool,
                 phase: Phase::Waiting,
-                clock: Clock { alarm: ManuallyDrop::new(alarm) },
+                clock: Clock {
+                    alarm: ManuallyDrop::new(alarm),
+                },
                 waiter: ManuallyDrop::new(wait::Waiter::new()),
             },
             Err(cause) => Self {
@@ -146,7 +180,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Frame<'app, 's, 'd, B, ID> {
 }
 
 #[pin_project::pinned_drop]
-impl<B: ?Sized, const ID: u8> PinnedDrop for Frame<'_, '_, '_, B, ID> {
+impl<B: ?Sized, P, const ID: u8> PinnedDrop for Frame<'_, '_, '_, B, P, ID> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         // SAFETY: this destroys the pinned waiter in place once; its field has no automatic Drop.
@@ -157,13 +191,15 @@ impl<B: ?Sized, const ID: u8> PinnedDrop for Frame<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
-    for Frame<'app, 's, 'd, B, ID>
+impl<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> task::Fiber<'d>
+    for Frame<'app, 's, 'd, B, P, ID>
+where
+    P: Source<client::Redis<'app, 's, 'd, B, ID>>,
 {
-    type Output = Result<api::Acquired<'d, client::Redis<'app, 's, 'd, B, ID>>, crate::Error<'d, ID>>;
+    type Output = Result<api::client::Acquired<'d, P::Frame>, crate::Error<'d, ID>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, mut cx) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
         let this = this.project();
         let redis = *this.redis;
         // SAFETY: the pinned ManuallyDrop field retains its initialized waiter at this address.
@@ -180,26 +216,30 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
         }
         let alarm = unsafe { ManuallyDrop::take(&mut this.clock.alarm) };
         *this.phase = Phase::Empty;
-        let wake = cx.as_ref().completion();
-        let now = cx.as_mut().driver().driver_ref().clock().now();
-        let Some(alarm) = alarm.pending_after(redis.port.deadline.window.borrow(), now, wake) else {
+        let wake = cx.completion();
+        let now = cx.driver().driver_ref().clock().now();
+        let Some(alarm) = alarm.pending_after(redis.port.deadline.window.borrow(), now, wake)
+        else {
             waiter.unregister();
-            return Poll::Ready(Err(deadline::Elapsed::new(deadline::RequestPhase::Admission).into()));
+            return Poll::Ready(Err(deadline::Elapsed::new(
+                deadline::RequestPhase::Admission,
+            )
+            .into()));
         };
-        if let Some(frame) = this.pool.acquire() {
-            let acquired = api::Acquired {
-                frame: o3::mem::Lease::open(redis, frame),
+        if let Some(frame) = this.pool.acquire(redis) {
+            let acquired = api::client::Acquired {
+                frame,
                 deadline: alarm,
             };
             waiter.unregister();
             return Poll::Ready(Ok(acquired));
         }
         let cause = if !redis.port.is_active()
-            && let Some(cause) = redis.port.activity.fatal_cause(cx.as_mut().region_token())
+            && let Some(cause) = redis.port.activity.fatal_cause(cx.region_token())
         {
             cause
         } else {
-            match redis.port.activity.try_dispatch(waiter, cx.as_ref()) {
+            match redis.port.activity.try_dispatch(waiter, cx) {
                 Ok(()) => {
                     this.clock.alarm = ManuallyDrop::new(alarm.into());
                     *this.phase = Phase::Waiting;
@@ -223,25 +263,26 @@ pub(in crate::client) struct Ready<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> 
 
 impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Ready<'app, 's, 'd, B, ID> {
     pub(in crate::client) const fn new(redis: client::Redis<'app, 's, 'd, B, ID>) -> Self {
-        Self { redis, waiter: wait::Waiter::new() }
+        Self {
+            redis,
+            waiter: wait::Waiter::new(),
+        }
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> abi::Fiber<'d>
-    for Ready<'app, 's, 'd, B, ID>
-{
+impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> task::Fiber<'d> for Ready<'app, 's, 'd, B, ID> {
     type Output = Result<(), crate::Error<'d, ID>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, mut cx) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
         let this = this.project();
         let waiter = this.waiter.as_ref();
         let result = if this.redis.port.is_active() {
             Ok(())
-        } else if let Some(cause) = this.redis.port.activity.fatal_cause(cx.as_mut().region_token()) {
+        } else if let Some(cause) = this.redis.port.activity.fatal_cause(cx.region_token()) {
             Err(cause)
         } else {
-            match this.redis.port.activity.try_dispatch(waiter, cx.as_ref()) {
+            match this.redis.port.activity.try_dispatch(waiter, cx) {
                 Ok(()) => return Poll::Pending,
                 Err(error) => Err(crate::Error::Wait(error)),
             }

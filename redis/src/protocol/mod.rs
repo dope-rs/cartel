@@ -1,4 +1,4 @@
-use o3::buffer::{self, hold, resident};
+use o3::buffer::{self, resident};
 
 use std::{mem, num};
 
@@ -8,7 +8,7 @@ use codec::storage;
 use dope::manifold::client::session::codec;
 
 pub mod parser;
-use parser::{frame, limit, storage::Storage};
+use parser::{limit, storage::Storage};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Number {
@@ -145,12 +145,11 @@ impl ConnState {
 pub struct Codec<'a, 'd> {
     frame: limit::Bound<limit::Frame>,
     values: limit::Bound<limit::Value>,
-    store: &'a Storage<'d>,
+    pub(crate) store: &'a Storage<'d>,
 }
 
 impl<'a, 'd> Codec<'a, 'd> {
-    #[doc(hidden)]
-    pub fn new(
+    pub(crate) fn new(
         frame: limit::Bound<limit::Frame>,
         values: limit::Bound<limit::Value>,
         store: &'a Storage<'d>,
@@ -190,31 +189,5 @@ impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
 
     fn restart<'a, 'd, S>(&self, storage: &'a mut S, _: &Self::State<'d>) -> storage::Edit<'a, S> {
         Self::edit(storage)
-    }
-}
-
-/// Progress, a failure, or the retained frame from one raw RESP read.
-pub enum Decoded<'storage, 'd, 'g> {
-    More,
-    Blocked,
-    Capacity,
-    /// A retained frame and its parser charge until reply admission or discard.
-    Frame(
-        frame::Stored<'storage, 'd>,
-        parser::storage::Lane<'storage, 'g>,
-    ),
-    /// The frame violated the protocol or exceeded a configured limit.
-    Rejected(Failure),
-    /// The frame could not be retained inside the resident budget.
-    Retain(hold::Error),
-}
-
-impl<'s, 'g> Codec<'s, 'g> {
-    pub(crate) fn eof(
-        &self,
-        buffered: usize,
-        state: &mut parser::Parser<'s, 'g>,
-    ) -> Option<Failure> {
-        state.eof(buffered, self.frame)
     }
 }

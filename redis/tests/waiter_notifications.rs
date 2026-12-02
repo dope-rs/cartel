@@ -1,5 +1,7 @@
 use cartel_redis::client::settings::init::Plan;
-use common::{counted::Counted, session, topology};
+use common::{session, topology};
+use dope::core::driver::life::creation;
+use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::{
     core::driver::route::Id,
     core::executor::session::Completion,
@@ -7,9 +9,8 @@ use dope::{
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
 };
-use dope_fiber::{abi::Join, task::time::sleep::Sleep};
 use dope_test::{
-    fibers,
+    fibers::{self, Counted},
     harness::{GUARD, peer::AcceptScript},
     reclaim::Reports,
 };
@@ -34,35 +35,25 @@ fn blocked_lease_waiters_finish_each_notification_round() {
             ).expect("Redis topology");
             let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
             let mut report = Completion::new();
-            dope_test::scope::Driver::new(prepared.0).run(
-                (), dope_test::scope::Run::new(|_, mut stage| {
-                    let node = prepared.1;
+            creation::try_run(
+                prepared.0,
+                (),
+                (prepared.1, &mut report),
+                |(node, report), _, core| {
                     let cartel_redis::client::Node { config, set, plan, init } = node;
-                    let parser = cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
-                        .map_err(cartel_redis::client::plan::Error::from)
-                        .map_err(dope::manifold::BuildError::Factory)?;
-                    let root = cartel_redis::Port::<0>::try_new(config, &parser, &mut stage.driver())
+                    let mut parser = cartel_redis::protocol::parser::storage::Storage::default();
+                    let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
                         .map_err(dope::manifold::BuildError::Factory)?;
                     let root = std::pin::pin!(root);
                     let root = root.as_ref().get_ref();
-                    let memory = config.memory_bound().ingress;
-                    let ingress = dope::manifold::client::session::ingress::Plan::local(
-                        dope::manifold::client::session::ingress::Bytes::from_limit(memory.retained),
-                        memory.owners,
-                    );
-                    let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
-                    let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
-                    let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                    let host = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
-                        .prepare::<_, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
-                            setup, set, &mut stage.driver(),
-                        )
+                    let host = root
+                        .try_bind::<Bundle<Tcp, Identity, Throughput>, _, _, _>(&config, init, plan, set, &mut core.driver())
                         .map_err(dope::manifold::BuildError::Create)?;
                     Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
-                        let timer = stage.driver().driver_ref().timer();
-                        stage.with_quiesce(&mut report, host, GUARD, |mut runtime| {
+                        let timer = core.driver().driver_ref().timer();
+                        core.with_quiesce(report, host, GUARD, |runtime| {
                             let redis = runtime.root_client();
-                            let mut held = fibers::TEST.try_run(&mut runtime, redis.connection())
+                            let mut held = fibers::TEST.try_run(runtime, redis.connection())
                                 .expect("acquire runtime").ok().expect("held connection");
                             let polls = [Cell::new(0), Cell::new(0)];
                             let first = Counted::new(dope_fiber::fiber!('_ => async move {
@@ -82,13 +73,17 @@ fn blocked_lease_waiters_finish_each_notification_round() {
                                 }
                                 drop(held);
                             });
-                            fibers::TEST.try_run(&mut runtime, Join::new(Join::new(first, second), release))
+                            fibers::TEST.try_run(runtime, Join::new(Join::new(first, second), release))
                                 .expect("wake after connection release");
                         })
                     })
-                }),
-                |event| reports.push(event),
-                |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
+                },
+                &mut reports,
+                |entry| assert!(
+                    matches!(entry, Ok(Ok(Ok(())))),
+                    "Redis scope: {:?}",
+                    entry.as_ref().err().map(creation::Error::cause),
+                ),
             );
             assert!(reports.events().expect("reclamation events").is_empty());
             assert!(matches!(server.finish(), Ok(Ok(()))));

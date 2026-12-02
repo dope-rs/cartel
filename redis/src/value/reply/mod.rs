@@ -1,11 +1,5 @@
-use cartel_core::reply::retain;
-
-use crate::protocol::parser::{self, frame};
 use crate::value;
 use std::num::ParseFloatError;
-
-mod fault;
-pub(crate) use fault::Fault;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Expectation {
@@ -30,25 +24,6 @@ pub enum Actual<B> {
     Integer(i64),
     Bulk(B),
     Array { len: usize },
-}
-
-impl<'arena, 'region> Actual<value::Bytes<'arena, 'region>> {
-    pub(crate) fn retained<'id>(
-        node: parser::Value<frame::Selection<'id>>,
-        frame: frame::Owner<'id, 'region>,
-        credit: Option<retain::Bytes<'arena, 'region>>,
-    ) -> Self {
-        match node {
-            parser::Value::Nil => Self::Nil,
-            parser::Value::Ok => Self::Ok,
-            parser::Value::Status(span) => {
-                Self::Status(value::Bytes::new(frame.project(span), credit))
-            }
-            parser::Value::Integer(value) => Self::Integer(value),
-            parser::Value::Bulk(span) => Self::Bulk(value::Bytes::new(frame.project(span), credit)),
-            parser::Value::Array { len } => Self::Array { len: len as usize },
-        }
-    }
 }
 
 impl<C, B> From<std::convert::Infallible> for Failure<C, B> {

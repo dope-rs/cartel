@@ -1,16 +1,17 @@
 use cartel_redis::{
     client::{connect, settings::init},
     protocol::parser::storage::Storage,
-    value::Bytes,
+    value::{Bytes, reply},
 };
+use dope::core::executor::task::Join;
 use dope::{
     core::{
         client::Pair,
-        executor::{self, Build as _, session::Completion},
+        executor::{Build as _, session::Completion},
     },
     core::{
         driver::{
-            life::{creation::Attempt, domain as generation},
+            life::creation,
             route::{Id, KeyTag, table::conn::Capacity},
             settings::claim,
         },
@@ -21,21 +22,21 @@ use dope::{
         client::{
             attempt::{ConnectFault, StreamTarget},
             close,
+            open::Exhaustion,
         },
         network::listener,
         timing::Balanced,
     },
-    net::{
-        link::event::ConnectError,
-        tcp::Tcp,
-        wire::{Identity, domain},
-    },
+    net::{link::event::ConnectError, tcp::Tcp, wire::Identity},
 };
-use dope_fiber::{abi::Join, net::server};
-use dope_test::{fibers, harness::GUARD, reclaim::Reports};
+use dope_fiber::net::server;
+use dope_test::{alloc::Tracker, fibers, harness::GUARD, reclaim::Reports};
 use o3::base::time::Positive;
 
 pub mod common;
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn native_refusal_retains_exact_first_attempt_before_starting_second_source() {
@@ -47,68 +48,75 @@ fn native_refusal_retains_exact_first_attempt_before_starting_second_source() {
         .expect("topology");
     let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut report = Completion::new();
-    let mut attempt = Attempt::new();
-    let source = ().try_build(&mut attempt, layout).expect("driver");
-    let mut teardown = generation::Teardown::default();
-    executor::enter(
-        source,
-        &mut teardown,
+    creation::try_run(
+        layout,
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (plan, second, &mut report),
+        |(plan, second, report), _, core| {
             let connect::Plan {
                 config,
                 init,
                 layout,
             } = plan;
-            let parser = Storage::try_new(config.parser()).expect("first parser");
-            let first = connect::Endpoint::try_new(config, &parser, &mut session.driver())
+            let mut parser = Storage::default();
+            let first = connect::Endpoint::try_new(&config, &mut parser, &mut core.driver())
                 .expect("first endpoint");
             let first = first
-                .try_bind(&config, init, layout, &mut session.driver())
+                .try_bind(&config, init, layout, &mut core.driver())
                 .expect("first connector");
             let connect::Plan {
                 config,
                 init,
                 layout,
             } = second;
-            let parser = Storage::try_new(config.parser()).expect("second parser");
-            let second = connect::Endpoint::try_new(config, &parser, &mut session.driver())
+            let mut parser = Storage::default();
+            let second = connect::Endpoint::try_new(&config, &mut parser, &mut core.driver())
                 .expect("second endpoint");
             let second = second
-                .try_bind(&config, init, layout, &mut session.driver())
+                .try_bind(&config, init, layout, &mut core.driver())
                 .expect("second connector");
             assert!(
-                session
-                    .with_quiesce(
-                        &mut report,
-                        Pair::new(first, second),
-                        GUARD,
-                        |mut runtime| {
-                            let target = StreamTarget::new(
-                                ([127, 0, 0, 1], 0).into(),
-                                socket::option::Set::EMPTY,
-                            );
-                            let (contact, _) = runtime.root_client();
-                            let result = fibers::TEST
-                                .try_run(&mut runtime, contact.connect(target))
-                                .expect("first attempt must settle");
-                            assert!(matches!(
-                                result,
-                                Err(connect::Error::Attempt {
-                                    cause: ConnectFault::Transport(ConnectError::Connect(cause)),
-                                    ..
-                                }) if cause.is_refused()
-                            ));
-                        },
-                    )
+                core.with_quiesce(report, Pair::new(first, second), GUARD, |runtime| {
+                    let target =
+                        StreamTarget::new(&([127, 0, 0, 1], 0).into(), socket::option::Set::EMPTY);
+                    let (contact, _) = runtime.root_client();
+                    let result = fibers::TEST
+                        .try_run(runtime, contact.connect(target))
+                        .expect("first attempt must settle");
+                    let key = match result {
+                        Err(connect::Error::Attempt {
+                            key,
+                            cause: ConnectFault::Transport(ConnectError::Connect(cause)),
+                        }) if cause.is_refused() => key,
+                        _ => panic!("native refusal must retain its attempt"),
+                    };
+                    let measured = Tracker::begin();
+                    let error: reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>> =
+                        cartel_redis::Error::ConnectionExhausted {
+                            key,
+                            cause: Exhaustion::Identity,
+                        }
+                        .into();
+                    assert!(matches!(
+                        error,
+                        reply::Failure::Control(cartel_redis::Error::ConnectionExhausted {
+                            key: actual, cause: Exhaustion::Identity,
+                        }) if actual == key
+                    ));
+                    let counts = measured.finish();
+                    assert_eq!((counts.allocations, counts.allocated_bytes), (0, 0));
+                },)
                     .is_ok()
             );
-        }),
-        |event| reports.push(event),
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
+        },
+        &mut reports,
+        |entry| {
+            entry
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("executor completion");
+        },
+    );
     assert!(reports.events().expect("native reclamation").is_empty());
 }
 
@@ -137,36 +145,54 @@ fn initialization_is_terminal_and_success_keeps_connection_until_drop() {
             .expect("topology");
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
         let mut report = Completion::new();
-        let mut attempt = Attempt::new();
-        let source = ().try_build(&mut attempt, layout).expect("driver");
-        let mut teardown = generation::Teardown::default();
-        executor::enter(
-            source, &mut teardown, (),
-            dope_test::scope::Run::new(|_, mut session| {
-                let connect::Plan { config, init, layout } = plan;
-                let parser = Storage::try_new(config.parser()).expect("parser");
-                let endpoint = connect::Endpoint::try_new(config, &parser, &mut session.driver())
+        creation::try_run(
+            layout,
+            (),
+            (plan, peer, bound, addr, auth_reply, &mut report),
+            |(plan, peer, bound, addr, auth_reply, report), _, core| {
+                let connect::Plan {
+                    config,
+                    init,
+                    layout,
+                } = plan;
+                let mut parser = Storage::default();
+                let endpoint = connect::Endpoint::try_new(&config, &mut parser, &mut core.driver())
                     .expect("endpoint");
-                let host = endpoint.try_bind(&config, init, layout, &mut session.driver())
+                let host = endpoint
+                    .try_bind(&config, init, layout, &mut core.driver())
                     .expect("connector");
-                let hash = dope::runtime::random::HashState::new(&mut session.driver(), listener::Domain::DEFAULT);
-                let port = peer.try_build(session.driver().storage).expect("peer storage");
+                let hash = dope::runtime::random::HashState::new(
+                    &mut core.driver(),
+                    listener::Domain::DEFAULT,
+                );
+                let port = peer
+                    .try_build(core.driver().storage())
+                    .expect("peer storage");
                 let watch = listener::Watch::new();
                 let listener = server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
                     &port,
                     server::Config {
-                        direct_flights: 0.into(), bind: addr, backlog: socket::Backlog::fixed::<1>(),
-                        stream: Default::default(), transport: Default::default(), egress: Default::default(),
-                        bound, wire: domain::Local::new(Identity),
+                        direct_flights: 0.into(),
+                        bind: addr,
+                        backlog: socket::Backlog::fixed::<1>(),
+                        stream: Default::default(),
+                        transport: Default::default(),
+                        egress: Default::default(),
+                        bound,
+                        wire: Identity,
                     },
-                    |cause| cause.eliminate(), hash, &watch, &mut session.driver(),
-                ).expect("install peer");
+                    |cause| cause.eliminate(),
+                    hash,
+                    &watch,
+                    &mut core.driver(),
+                )
+                .expect("install peer");
                 let peer = listener.handle();
-                assert!(session.with_quiesce(
-                    &mut report, common::connect::App::new(host, listener), GUARD, |mut runtime| {
+                assert!(core.with_quiesce(
+                    report, common::connect::App::new(host, listener), GUARD, |runtime| {
                         let contact = runtime.client(common::connect::App::connector);
                 let client = dope_fiber::fiber!('_ => async move {
-                    let target = StreamTarget::new(addr, socket::option::Set::EMPTY);
+                    let target = StreamTarget::new(&addr, socket::option::Set::EMPTY);
                     let result = contact.connect(target).await;
                     match auth_reply {
                         None => assert!(matches!(result, Err(connect::Error::Ready(cartel_redis::Error::Closed(close::Reason::Remote))))),
@@ -202,13 +228,19 @@ fn initialization_is_terminal_and_success_keeps_connection_until_drop() {
                     }
                     assert!(matches!(io.read().await, Ok(None)), "client must close owned attempt");
                 });
-                fibers::TEST.try_run(&mut runtime, Join::new(client, server)).expect("one-shot exchange");
+                fibers::TEST.try_run(runtime, Join::new(client, server)).expect("one-shot exchange");
 
                     },
                 ).is_ok());
-            }),
-            |event| reports.push(event),
-        ).as_ref().map_err(|error| error.cause()).expect("executor completion");
+            },
+            &mut reports,
+            |entry| {
+                entry
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("executor completion");
+            },
+        );
         assert!(reports.events().expect("native reclamation").is_empty());
     }
 }

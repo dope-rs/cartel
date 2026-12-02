@@ -9,13 +9,13 @@ use crate::client;
 /// No operation lends its backing or replaces it while the cache is retained.
 /// Payload pointer order is the physical order in this nonzero-sized lane array.
 pub(super) struct Failures<'d, const ID: u8> {
-    lanes: array::Block<Option<client::Failure<'d>>, NonZero<u32>>,
+    lanes: array::raw::Block<Option<client::Failure<'d>>, NonZero<u32>>,
     first: Option<NonNull<client::Failure<'d>>>,
 }
 
 impl<'d, const ID: u8> Failures<'d, ID> {
     fn allocation(&mut self) -> NonNull<client::Failure<'d>> {
-        // SAFETY: Block retains its original nonnull allocation pointer. The
+        // SAFETY: array::raw::Block retains its original nonnull allocation pointer. The
         // pointer is used only to retain that allocation's provenance while
         // selecting the address of an occupied payload in the same backing.
         unsafe { NonNull::new_unchecked(self.lanes.as_mut_ptr().cast()) }
@@ -23,7 +23,7 @@ impl<'d, const ID: u8> Failures<'d, ID> {
 
     pub(super) fn try_new(capacity: NonZero<u32>) -> Result<Self, alloc::Error> {
         Ok(Self {
-            lanes: array::Block::try_new(capacity, ())?.repeat_with(|| None),
+            lanes: array::raw::Block::try_new(capacity, ())?.repeat_with(|| None),
             first: None,
         })
     }

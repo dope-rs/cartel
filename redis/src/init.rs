@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use o3::{
     buffer::{hold, resident},
     mem::rc,
@@ -45,7 +46,7 @@ impl<B: AsRef<[u8]>> Failure<B> {
     }
 }
 
-impl<'d> Failure<resident::Shared<'d>> {
+impl<'d> Failure<Shared<resident::State<'d>>> {
     pub(crate) fn observe(&self) -> Self {
         Self {
             step: self.step,

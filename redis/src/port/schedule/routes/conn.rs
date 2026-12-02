@@ -139,7 +139,7 @@ impl<'d, const ID: u8> Conn<'d, ID> {
         }
     }
 
-    pub(in crate::port::schedule) fn published(
+    pub(crate) fn published(
         &self,
         token: conn::Id<'d, route::KeyTag<ID>>,
         last_reply: bool,

@@ -1,8 +1,7 @@
-use cartel_redis::value::list::Groups;
+use cartel_redis::protocol::parser::frame::raw::Groups;
 use std::{mem::MaybeUninit, ops::ControlFlow, time::Duration};
 
 use common::{command::list::*, topology};
-use dope_fiber::BlockOn as _;
 use dope_test::{alloc::Tracker, harness::peer::TcpScript};
 
 pub mod common;
@@ -31,14 +30,14 @@ fn pair_survives_reuse() {
                 let reports = topology::run(
                     try_config(2).expect("list configuration"),
                     address,
-                    |mut runtime| {
+                    |runtime| {
                         let redis = runtime.root_client();
 
                         assert!(
-                            matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))),
+                            matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))),
                             "connection"
                         );
-                        let pairs = runtime.block_on(
+                        let pairs = runtime.drive(
                             redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash"]),
                         );
                         let pairs = pairs.expect("runtime").ok().expect("first reply");
@@ -59,7 +58,7 @@ fn pair_survives_reuse() {
                         assert_eq!(counts, (0, 0));
                         assert_eq!(rejected.index(), 1);
                         assert_eq!(*rejected.error(), 7);
-                        let pairs = runtime.block_on(
+                        let pairs = runtime.drive(
                             redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash"]),
                         );
                         let pairs = pairs
@@ -101,34 +100,26 @@ fn drains_before_drop() {
             socket
                 .read_wait(Some(Duration::from_secs(1)))
                 .expect("read timeout");
-            for case in [List::Array, List::Pairs] {
-                let mut request = [0; ENTRIES.len()];
-                let request = &mut request[..case.request().len()];
-                socket.read_exact(request).expect("Redis request");
-                assert_eq!(request, case.request());
-                socket.write_all(case.reply()).expect("Redis response");
+            for (request, reply) in [(MEMBERS, ARRAY), (ENTRIES, REPLIES[0])] {
+                let mut received = [0; ENTRIES.len()];
+                let received = &mut received[..request.len()];
+                socket.read_exact(received).expect("Redis request");
+                assert_eq!(received, request);
+                socket.write_all(reply).expect("Redis response");
             }
         },
         |server| {
             let reports = topology::run(
                 try_config(1).expect("list configuration"),
                 server.addr(),
-                |mut runtime| {
+                |runtime| {
                     let redis = runtime.root_client();
-                    assert!(matches!(runtime.block_on(redis.wait_active()), Ok(Ok(()))));
+                    assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     let values = runtime
-                        .block_on(redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]))
+                        .drive(redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]))
                         .expect("array operation")
                         .ok()
                         .expect("array reply");
-                    let after = AfterDrain(|| {
-                        assert!(matches!(
-                            runtime.block_on(
-                                redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash",])
-                            ),
-                            Ok(Ok(_))
-                        ));
-                    });
                     let mut place = MaybeUninit::uninit();
                     let mut next = values.first(&mut place);
                     loop {
@@ -140,7 +131,12 @@ fn drains_before_drop() {
                             }
                         }
                     }
-                    drop(after);
+                    assert!(matches!(
+                        runtime.drive(
+                            redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash",])
+                        ),
+                        Ok(Ok(_))
+                    ));
                 },
             );
             reports.events().expect("valid reclaim observations");

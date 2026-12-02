@@ -39,8 +39,6 @@ pub(crate) struct Line<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct Count(Option<num::NonZero<u32>>);
 
-pub(crate) struct Slot(num::NonZero<u32>);
-
 pub(crate) enum Invalid {
     Zero,
     Above { actual: usize, maximum: usize },
@@ -68,7 +66,7 @@ impl<K> Bound<K> {
         self.value.get()
     }
 
-    pub(super) const fn consumed(self) -> num::NonZero<usize> {
+    pub(crate) const fn consumed(self) -> num::NonZero<usize> {
         num::NonZero::<usize>::MIN.saturating_add(self.value.get() - 1)
     }
 
@@ -133,18 +131,22 @@ impl Bound<Frame> {
 }
 
 impl Bound<Value> {
-    pub(super) fn next(self, used: u32) -> Result<Slot, Exceeded<Value>> {
+    pub(super) fn next(self, used: u32) -> Result<num::NonZero<u32>, Exceeded<Value>> {
         let required = u64::from(used) + 1;
         if required > self.value.get() as u64 {
             return Err(self.exceeded(required - 1, false));
         }
         let slot = num::NonZero::<u32>::MIN.saturating_add(used);
-        Ok(Slot(slot))
+        Ok(slot)
     }
 
     #[inline]
-    pub(super) fn array(self, slot: &Slot, declared: u64) -> Result<Count, Exceeded<Value>> {
-        let declared = self.count(declared, slot.0.into())?;
+    pub(super) fn array(
+        self,
+        slot: num::NonZero<u32>,
+        declared: u64,
+    ) -> Result<Count, Exceeded<Value>> {
+        let declared = self.count(declared, slot.into())?;
         Ok(Count(num::NonZero::new(declared)))
     }
 }
@@ -258,12 +260,6 @@ impl Count {
     }
 }
 
-impl Slot {
-    pub(super) const fn commit(self) -> num::NonZero<u32> {
-        self.0
-    }
-}
-
 pub(super) const DEPTH: num::NonZero<u8> = {
     assert!(super::MAX_DEPTH != 0 && super::MAX_DEPTH < u8::MAX as usize);
     num::NonZero::<u8>::MIN.saturating_add(super::MAX_DEPTH as u8 - 1)
@@ -277,6 +273,5 @@ const _: [(); 4] = [(); mem::size_of::<End>()];
 const _: [(); 8] = [(); mem::size_of::<Body>()];
 const _: [(); 24] = [(); mem::size_of::<Line<'_>>()];
 const _: [(); 4] = [(); mem::size_of::<Count>()];
-const _: [(); 4] = [(); mem::size_of::<Slot>()];
 const _: [(); 16] = [(); mem::size_of::<Exceeded<Frame>>()];
 const _: [(); 16] = [(); mem::size_of::<Exceeded<Value>>()];

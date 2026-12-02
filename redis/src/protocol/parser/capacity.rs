@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, num};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Capacity {
@@ -6,8 +6,6 @@ pub struct Capacity {
     connections: usize,
     lanes: usize,
 }
-
-const SHARED_LANES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -17,19 +15,17 @@ pub enum Error {
 }
 
 impl Capacity {
-    pub fn try_new(conns: usize, frame: usize, retained: usize) -> Result<Self, Error> {
-        Self::try_with(conns, conns.min(SHARED_LANES), frame, retained)
-    }
-
     pub(crate) fn try_with(
         conns: usize,
         active: usize,
-        frame: usize,
+        frame: num::NonZero<usize>,
         retained: usize,
+        entries: usize,
     ) -> Result<Self, Error> {
-        let lanes = active.checked_mul(frame).ok_or(Error::Lanes {
+        let values = frame.get();
+        let lanes = active.checked_mul(values).ok_or(Error::Lanes {
             connections: active,
-            values: frame,
+            values,
         })?;
         let total = lanes
             .checked_add(retained)
@@ -41,8 +37,15 @@ impl Capacity {
                 maximum,
             });
         }
+        let roots = retained.div_ceil(values);
+        let retained_nodes = if entries < roots {
+            entries * (values - 1)
+        } else {
+            retained - roots
+        };
+        let nodes = lanes - active + retained_nodes;
         Ok(Self {
-            nodes: total as u32,
+            nodes: nodes as u32,
             connections: conns,
             lanes: active,
         })

@@ -4,17 +4,20 @@ use cartel_core::reply::order::Cutoff;
 
 use dope::{
     core::driver::{route, schedule::ready},
-    manifold::client::{close, conn::Id, session::turns},
+    manifold::client::{
+        close,
+        conn::{Id, Retired},
+    },
 };
 use o3::{
     alloc, depot,
-    depot::{index::Initialized, queue::indexed::shared},
+    depot::{index::Initialized, queue::indexed::fifo::store},
 };
 
-use crate::{Owner, client};
+use crate::client;
 
 mod conn;
-pub(in crate::port) mod slot;
+pub(crate) mod slot;
 
 pub(crate) use conn::Conn;
 use slot::Slot;
@@ -27,7 +30,7 @@ use slot::Slot;
 struct Active(usize);
 
 pub(crate) struct Routes<'d, const ID: u8> {
-    conns: shared::Fifo<Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2>,
+    conns: store::Store<Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2, ()>,
     next: cell::Cell<usize>,
     active: cell::Cell<Active>,
 }
@@ -35,7 +38,7 @@ pub(crate) struct Routes<'d, const ID: u8> {
 impl<'d, const ID: u8> Routes<'d, ID> {
     pub(in crate::port) fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
         Ok(Self {
-            conns: shared::Fifo::try_new(capacity)?,
+            conns: store::Store::try_new(capacity)?,
             next: cell::Cell::new(0),
             active: cell::Cell::new(Active(0)),
         })
@@ -62,14 +65,17 @@ impl<'d, const ID: u8> Routes<'d, ID> {
     }
 
     pub(super) fn pop<const P: usize>(&self) -> Option<slot::Bound<'_, 'd, ID>> {
-        self.conns.next::<P>().map(|(slot, connection)| slot::Bound {
-            slot: Slot(slot),
-            connection,
-        })
+        self.conns
+            .queue::<P>()
+            .next()
+            .map(|(slot, connection)| slot::Bound {
+                slot: Slot(slot),
+                connection,
+            })
     }
 
     pub(super) fn front<const P: usize>(&self) -> Option<Id<'d, route::KeyTag<ID>>> {
-        self.conns.front::<P>()
+        self.conns.queue::<P>().front()
     }
 
     pub(in crate::port) fn is_active(&self) -> bool {
@@ -162,9 +168,7 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         // exclusive phase borrow before waking the bound target.
         let phase = unsafe { &mut *conn.phase.get() };
         let bound = match phase {
-            State::Shared(bound, _) | State::Exclusive(bound, _)
-                if bound.connection == token =>
-            {
+            State::Shared(bound, _) | State::Exclusive(bound, _) if bound.connection == token => {
                 *bound
             }
             _ => return None,
@@ -180,22 +184,16 @@ impl<'d, const ID: u8> Routes<'d, ID> {
 
     /// The exact endpoint's native retirement consumes its admitted closing slot.
     /// Rejected activations never attach; the immutable root cannot replace this FIFO.
-    pub(crate) fn retire<
-        'r,
-        's,
-        P,
-        I: Unpin,
-        const EXPECTED: i64,
-        const COUNT: usize,
-    >(
+    pub(crate) fn retire<'r, 's, P, I: Unpin, const EXPECTED: i64, const COUNT: usize>(
         &self,
-        proof: turns::Drained<
+        proof: Retired<
             'd,
             route::KeyTag<ID>,
-            Owner<'r, 'd, P, client::settings::init::Plan<I, EXPECTED, COUNT>, ID>,
+            client::settings::init::Plan<I, EXPECTED, COUNT, &'r P>,
         >,
     ) where
         'd: 's,
+        's: 'r,
         P: client::Root<'d, ID, Port = crate::Port<'s, 'd, ID>>,
     {
         let index = proof.connection().index().into_usize();
@@ -210,13 +208,19 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         drop(previous);
     }
 
-    pub(super) fn bound(
+    pub(crate) fn bound(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
     ) -> Option<(slot::Bound<'_, 'd, ID>, Option<[Cutoff; 2]>)> {
         let conn = self.get(token.index().into_usize())?;
         let (connection, frontier) = conn.0.state().bound(token)?;
-        Some((slot::Bound { slot: conn, connection }, frontier))
+        Some((
+            slot::Bound {
+                slot: conn,
+                connection,
+            },
+            frontier,
+        ))
     }
 
     pub(super) fn exclusive(

@@ -11,8 +11,8 @@ use std::time;
 
 pub use builder::Builder;
 use cartel_core::{memory::Ingress, reply::layout};
+use dope::core::executor::task::wait;
 use dope::net::link::egress;
-use dope_fiber::wait;
 pub use error::Error;
 use limits::Limits;
 use parser::{capacity, limit};
@@ -30,7 +30,7 @@ pub struct Config {
     pool: pool::Layout,
     bulk: Option<pool::Layout>,
     queue: fair::Plan,
-    arena: layout::Layout,
+    arena: layout::Layout<true>,
     egress: egress::Config,
 }
 
@@ -152,51 +152,51 @@ impl Config {
 }
 
 impl Config {
-    pub const fn connections(self) -> usize {
+    pub const fn connections(&self) -> usize {
         self.caps.parser.connections()
     }
 
-    pub const fn waiters(self) -> wait::Capacity {
+    pub const fn waiters(&self) -> wait::Capacity {
         self.caps.waiters
     }
 
-    pub const fn inflight(self) -> usize {
+    pub const fn inflight(&self) -> usize {
         self.pool.slots() as usize
     }
 
-    pub const fn request_pool(self) -> pool::Layout {
+    pub const fn request_pool(&self) -> pool::Layout {
         self.pool
     }
 
-    pub(crate) const fn bulk_pool(self) -> Option<pool::Layout> {
+    pub(crate) const fn bulk_pool(&self) -> Option<pool::Layout> {
         self.bulk
     }
 
-    pub(crate) const fn egress(self) -> egress::Config {
+    pub(crate) const fn egress(&self) -> egress::Config {
         self.egress
     }
 
-    pub const fn queue(self) -> fair::Plan {
+    pub const fn queue(&self) -> fair::Plan {
         self.queue
     }
 
-    pub const fn parser(self) -> capacity::Capacity {
+    pub const fn parser(&self) -> capacity::Capacity {
         self.caps.parser
     }
 
-    pub const fn max_frame(self) -> limit::Bound<limit::Frame> {
+    pub const fn max_frame(&self) -> limit::Bound<limit::Frame> {
         self.caps.frame
     }
 
-    pub const fn frame_values(self) -> limit::Bound<limit::Value> {
+    pub const fn frame_values(&self) -> limit::Bound<limit::Value> {
         self.caps.values
     }
 
-    pub const fn memory_bound(self) -> MemoryBound {
+    pub const fn memory_bound(&self) -> MemoryBound {
         self.memory
     }
 
-    pub(crate) const fn arena(self) -> layout::Layout {
+    pub(crate) const fn arena(&self) -> layout::Layout<true> {
         self.arena
     }
 }

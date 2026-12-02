@@ -8,18 +8,12 @@ use std::{
 
 use cartel_redis::{
     client::{
-        Redis, ReplyError, plan,
+        ReplyError, plan,
         settings::{self, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, init},
     },
     value::Bytes,
 };
-use dope::{
-    core::executor::{drive, session},
-    manifold::network::wire::Identity,
-    manifold::{app::env::Bundle, service, timing::Throughput},
-    net::tcp::Tcp,
-};
-use dope_fiber::BlockOn;
+use dope::manifold::service;
 
 fn fail(message: fmt::Arguments<'_>) -> ExitCode {
     match writeln!(io::stderr().lock(), "{message}") {
@@ -55,151 +49,62 @@ fn main() -> ExitCode {
         service::Revision::new(1),
         service::Endpoint::new(addr, addr),
     );
-    let plan = match plan::Plan::<0>::new(config)
-        .assemble::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-            snap,
-            DEFAULT_BACKOFF,
-            DEFAULT_BACKOFF_MAXIMUM,
-            init::Plan::new(),
-        ) {
+    let plan: cartel_redis::client::Node = match plan::Plan::<0>::new(config).assemble(
+        snap,
+        DEFAULT_BACKOFF,
+        DEFAULT_BACKOFF_MAXIMUM,
+        init::Plan::new(),
+    ) {
         Ok(plan) => plan,
         Err(cause) => return fail(format_args!("Redis topology: {cause:?}")),
     };
-    let layout = match dope::core::driver::settings::claim::Needs::from_tree(&plan)
-        .and_then(|needs| needs.resolve::<Throughput>())
-    {
-        Ok(layout) => layout,
-        Err(cause) => return fail(format_args!("Redis resource layout: {cause:?}")),
-    };
-    let mut attempt = dope::core::driver::life::creation::Attempt::new();
-    let generation = match dope::core::executor::Build::try_build((), &mut attempt, layout) {
-        Ok(generation) => generation,
-        Err(error) => return fail(format_args!("Redis runtime: {:?}", error.kind())),
-    };
-    let mut teardown = dope::core::driver::life::domain::Teardown::default();
-    let mut failed = false;
-    let mut done = session::Completion::new();
-    let outcome = dope::core::executor::enter(
-        generation,
-        &mut teardown,
-        (),
-        Startup {
-            node: plan,
-            report: &mut done,
-        },
-        |report| {
-            failed |= fail(format_args!("redis reclaimed done: {report:?}")) == ExitCode::from(2);
-        },
+    let outcome = dope_fiber::fiber!(plan => |app| {
+            let redis = app.root_client();
+            let probe = dope_fiber::fiber!('_ => async move {
+                redis.wait_active().await.map_err(Error::Ready)?;
+                let () = redis.command(&[b"PING"]).await.map_err(Error::Ping)?;
+                let id: u64 = {
+                    let mut conn = redis.connection().await.map_err(Error::Acquire)?;
+                    conn.command(&[b"CLIENT", b"ID"]).await.map_err(Error::Identity)?
+                };
+                redis.command(&[b"INFO", b"server"]).await
+                    .map(|info| (id, info)).map_err(Error::Info)
+            });
+            app.drive(probe).map(|result| match result {
+                Ok((id, info)) => {
+                    let text = match str::from_utf8(Bytes::as_ref(&info)) {
+                        Ok(text) => text,
+                        Err(error) => return fail(format_args!("Redis INFO UTF-8: {error}")),
+                    };
+                    let ver = text.lines()
+                        .find(|line| line.starts_with("redis_version:"))
+                        .unwrap_or("redis_version: unknown");
+                    match writeln!(io::stdout().lock(), "client_id={id} {ver}") {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(error) => fail(format_args!("Redis probe output: {error}")),
+                    }
+                }
+                Err(error) => fail(format_args!("Redis probe: {:?}", error.diagnostic())),
+            })
+        }
     );
-    let result = match outcome {
-        Ok(Ok(Ok(Ok(code)))) => code,
-        Ok(Ok(Ok(Err(cause)))) => fail(format_args!("Redis probe: {cause:?}")),
-        Ok(Ok(Err(error))) => {
-            let code = fail(format_args!("Redis session: {:?}", error.cause()));
-            if code == ExitCode::from(2) {
-                return code;
-            }
+    match outcome {
+        Ok(code) => code,
+        Err(error) => {
+            let code = fail(format_args!(
+                "Redis: {:?}; output={:?}",
+                error.cause(),
+                error.output()
+            ));
             match error.output() {
-                Some(Ok(code)) if *code != ExitCode::SUCCESS => *code,
-                Some(Ok(_) | Err(_)) | None => ExitCode::FAILURE,
+                Some(Ok(previous))
+                    if *previous != ExitCode::SUCCESS && code != ExitCode::from(2) =>
+                {
+                    *previous
+                }
+                _ => code,
             }
         }
-        Ok(Err(cause)) => fail(format_args!("Redis installation: {cause:?}")),
-        Err(error) => fail(format_args!("Redis runtime: {:?}", error.cause())),
-    };
-    if failed { ExitCode::from(2) } else { result }
-}
-
-struct Startup<'report> {
-    node: cartel_redis::client::Node<0, Bundle<Tcp, Identity, Throughput>>,
-    report: &'report mut session::Completion,
-}
-
-impl<'report> dope::core::executor::Op<(), ()> for Startup<'report> {
-    type Output = Result<
-        session::Result<'report, Result<ExitCode, drive::Error>>,
-        dope::manifold::BuildError<cartel_redis::client::plan::Error>,
-    >;
-
-    fn run<'scope, 'life, 'p, 'd>(
-        self,
-        _: dope::core::driver::storage::Loan<'life, 'p, 'd, ()>,
-        mut stage: session::Session<'scope, 'life, 'd, ()>,
-    ) -> Self::Output
-    where
-        'd: 'p,
-        'p: 'life,
-        'life: 'scope,
-        Self: 'd,
-    {
-        let Self { node, report } = self;
-        let cartel_redis::client::Node {
-            config,
-            set,
-            plan,
-            init,
-        } = node;
-        let parser = cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
-            .map_err(cartel_redis::client::plan::Error::from)
-            .map_err(dope::manifold::BuildError::Factory)?;
-        let root = cartel_redis::Port::<0>::try_new(config, &parser, &mut stage.driver())
-            .map_err(dope::manifold::BuildError::Factory)?;
-        let root = std::pin::pin!(root);
-        let root = root.as_ref().get_ref();
-        let memory = config.memory_bound().ingress;
-        let ingress = dope::manifold::client::session::ingress::Plan::local(
-            dope::manifold::client::session::ingress::Bytes::from_limit(memory.retained),
-            memory.owners,
-        );
-        let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
-        let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
-        let hash = dope::runtime::random::HashState::new(
-            &mut stage.driver(),
-            dope::manifold::service::health::Domain::for_id(0),
-        );
-        let host = plan.bind(dope::manifold::network::wire::domain::Local::new(Identity), hash)
-            .prepare::<_, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
-                setup, set, &mut stage.driver(),
-            )
-            .map_err(dope::manifold::BuildError::Create)?;
-        Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
-            stage.with_app(report, host, |mut app| probe(app.root_client(), &mut app))
-        })
-    }
-}
-
-fn probe<'app, 's: 'app, 'd: 's, B: ?Sized>(
-    redis: Redis<'app, 's, 'd, B>,
-    app: &mut impl BlockOn<'d>,
-) -> Result<ExitCode, drive::Error> {
-    let probe = dope_fiber::fiber!('_ => async move {
-        redis.wait_active().await.map_err(Error::Ready)?;
-        redis.command::<(), _>(&[b"PING"]).await.map_err(Error::Ping)?;
-        let id = {
-            let mut conn = redis.connection().await.map_err(Error::Acquire)?;
-            conn.command::<u64, _>(&[b"CLIENT", b"ID"]).await.map_err(Error::Identity)?
-        };
-        let info = redis.command::<Bytes<'app, 'd>, _>(&[b"INFO", b"server"]).await.map_err(Error::Info)?;
-        Ok::<_, Error<cartel_redis::Error<'d>, ReplyError<'app, 'd>>>((id, info))
-    });
-    match app.block_on(probe)? {
-        Ok((id, info)) => {
-            let text = match str::from_utf8(info.as_ref()) {
-                Ok(text) => text,
-                Err(error) => return Ok(fail(format_args!("Redis INFO UTF-8: {error}"))),
-            };
-            let ver = text
-                .lines()
-                .find(|line| line.starts_with("redis_version:"))
-                .unwrap_or("redis_version: unknown");
-            Ok(
-                match writeln!(io::stdout().lock(), "client_id={id} {ver}") {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(error) => fail(format_args!("Redis probe output: {error}")),
-                },
-            )
-        }
-        Err(error) => Ok(fail(format_args!("Redis probe: {:?}", error.diagnostic()))),
     }
 }
 

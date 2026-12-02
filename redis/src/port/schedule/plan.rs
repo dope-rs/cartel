@@ -12,15 +12,15 @@ use cartel_core::{
         recv::{self, attach},
     },
 };
+use dope::core::executor::task::{self, PollCall, wait};
 use dope::{
     core::driver::{route, schedule::clock::timer},
     manifold::client::conn,
 };
-use dope_fiber::{abi, context, wait};
-use o3::{base::cell::region, buffer::bytes::scope, mem::slot};
+use o3::{base::cell::region, depot::arena::slab};
 
 use crate::{
-    client::{self, ReplyError},
+    client,
     port::schedule::{self, routes::Access},
     protocol::parser::frame,
     request,
@@ -28,8 +28,16 @@ use crate::{
     value,
 };
 
-type Admitted<'app, 's, 'd> =
-    recv::Registration<'app, 'd, frame::Stored<'s, 'd>, client::Failure<'d>>;
+type Admitted<'app, 's, 'd> = recv::Registration<
+    'app,
+    'd,
+    frame::Stored<'s, 'd>,
+    reply::usage::Counted,
+    client::Failure<'d>,
+    (),
+    true,
+    0,
+>;
 
 enum Reject<'d, const ID: u8> {
     Blocked(crate::Block),
@@ -75,15 +83,15 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                 continue;
             };
             let reps = port.lane(token);
-            match reps.registration() {
-                reply::Registration::Available => {}
-                reply::Registration::Full => continue,
-                reply::Registration::IdentityExhausted => {
+            let available = match reps.registration(region) {
+                Ok(available) => available,
+                Err(slab::Vacancy::Full) => continue,
+                Err(slab::Vacancy::IdentityExhausted) => {
                     return Err(Reject::Failed(crate::Error::Reply(
                         attach::Error::IdentityExhausted,
                     )));
                 }
-            }
+            };
             let slot = match port.request_lane(token).reserve() {
                 Ok(slot) => slot,
                 Err(cause) => {
@@ -91,9 +99,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                     continue;
                 }
             };
-            let reply = reps
-                .register(region, recv::Accepted::Payload, ())
-                .map_err(|cause| Reject::Failed(crate::Error::Reply(cause)))?;
+            let reply = available.register([], ());
             slot.push(region, values.take_admission().into());
             conn.unlink::<0>(token);
             conn.wake();
@@ -113,10 +119,10 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
-    for &mut schedule::Lease<'app, 's, 'd, B, ID>
+    for &mut schedule::Connection<'app, 's, 'd, B, ID>
 {
     fn port(&self) -> &'app crate::Port<'s, 'd, ID> {
-        *schedule::Lease::redis(self).port
+        *schedule::Connection::redis(self).port
     }
 
     fn try_admit(
@@ -136,7 +142,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
             Err(cause) => return Err(Reject::Blocked(crate::Block::Queue(cause))),
         };
         let reply = reps
-            .register(region, recv::Accepted::Payload, ())
+            .register(region, [], ())
             .map_err(|cause| Reject::Failed(crate::Error::Reply(cause)))?;
         slot.push(region, values.take_admission().into());
         conn.wake();
@@ -269,17 +275,18 @@ where
     }
 }
 
-impl<'app, 's: 'app, 'd: 's, T, R, const ID: u8> abi::Fiber<'d> for Command<'app, 's, 'd, T, R, ID>
+impl<'app, 's: 'app, 'd: 's, T, R, E, const ID: u8> task::Fiber<'d>
+    for Command<'app, 's, 'd, T, Result<R, E>, ID>
 where
     T: Target<'app, 's, 'd, ID>,
-    R: for<'id, 'out> TryFrom<value::Input<'id, 'out, 's, 'app, 'd, ID>>,
-    for<'id, 'out> <R as TryFrom<value::Input<'id, 'out, 's, 'app, 'd, ID>>>::Error:
-        Into<ReplyError<'app, 'd, ID>>,
+    R: TryFrom<value::Reply<'s, 'app, 'd, ID>>,
+    R::Error: Into<E>,
+    crate::Error<'d, ID>: Into<E>,
 {
-    type Output = Result<R, ReplyError<'app, 'd, ID>>;
+    type Output = Result<R, E>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, mut cx) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
         let this = this.project();
         let port = this.target.port();
         let waiter = this.waiter.as_ref();
@@ -300,7 +307,7 @@ where
                 let expired = deadline::poll(
                     unsafe { this.alarm.assume_init_ref() },
                     Some(&port.deadline.window),
-                    cx.as_mut(),
+                    cx,
                 )
                 .is_ready();
                 if expired {
@@ -314,11 +321,11 @@ where
                 }
                 match this
                     .target
-                    .try_admit(this.values, waiter, cx.as_mut().region_token())
+                    .try_admit(this.values, waiter, cx.region_token())
                 {
                     Ok(()) => *this.phase = Phase::Response,
                     Err(Reject::Blocked(cause)) => {
-                        if let Err(error) = port.activity.try_dispatch(waiter, cx.as_ref()) {
+                        if let Err(error) = port.activity.try_dispatch(waiter, cx) {
                             waiter.unregister();
                             let frame = this.values.take_admission();
                             *this.phase = Phase::Empty;
@@ -347,18 +354,15 @@ where
                 if deadline::poll(
                     unsafe { this.alarm.assume_init_ref() },
                     Some(&port.deadline.window),
-                    cx.as_mut(),
+                    cx,
                 )
                 .is_ready()
                 {
                     unsafe { this.alarm.assume_init_drop() };
                     let (token, reply) = unsafe { ManuallyDrop::take(&mut this.values.response) };
                     *this.phase = Phase::Empty;
-                    if matches!(
-                        reply.retire_order(cx.as_mut().region_token()),
-                        order::State::Linked,
-                    ) {
-                        port.reconnect(token, cx.as_mut().region_token());
+                    if matches!(reply.retire_order(cx.region_token()), order::State::Linked,) {
+                        port.reconnect(token, cx.region_token());
                     }
                     return Poll::Ready(Err(crate::Error::from(schedule::RESPONSE_TIMEOUT).into()));
                 }
@@ -366,27 +370,20 @@ where
         }
         // Both live arms establish this same response; admission used this poll's clock sample.
         let reply = unsafe { &mut this.values.response.1 };
-        let wake = cx.as_ref().completion();
-        let mut place = MaybeUninit::uninit();
-        let Poll::Ready(result) = reply.poll_retained::<crate::Error<'d, ID>>(
-            cx.as_mut().region_token(),
-            Some(wake),
-            slot::Vacant::new(&mut place),
-        ) else {
+        let wake = cx.completion();
+        let Poll::Ready(result) =
+            reply.poll_retained::<crate::Error<'d, ID>>(cx.region_token(), Some(wake), ())
+        else {
             return Poll::Pending;
         };
         let (_, reply) = unsafe { ManuallyDrop::take(&mut this.values.response) };
         *this.phase = Phase::Empty;
         reply.retire();
-        let retained: Result<_, ReplyError<'app, 'd, ID>> = match result {
-            Ok(Some(retained)) => Ok(retained),
+        unsafe { this.alarm.assume_init_drop() };
+        Poll::Ready(match result {
+            Ok(Some(retained)) => R::try_from(value::Reply(retained)).map_err(Into::into),
             Ok(None) => Err(crate::Error::ReplySlotEmpty.into()),
             Err(cause) => Err(cause.into()),
-        };
-        unsafe { this.alarm.assume_init_drop() };
-        let retained = retained?;
-        Poll::Ready(scope::Owner::with((), |token| {
-            R::try_from(frame::Wire::new(retained, token)).map_err(Into::into)
-        }))
+        })
     }
 }

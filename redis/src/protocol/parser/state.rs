@@ -1,11 +1,10 @@
+use crate::protocol::{self, parser};
 use o3::depot::array::copy;
-use std::{mem, num};
+use parser::limit;
+use std::num;
 
-use crate::protocol::{self, Failure, parser};
-use parser::{limit, number, storage};
-
-#[derive(Default)]
-enum Mode {
+#[derive(Clone, Copy, Default)]
+pub(in crate::protocol::parser) enum Mode {
     #[default]
     Start,
     Marker(limit::End),
@@ -15,33 +14,24 @@ enum Mode {
     },
     Bulk {
         end: limit::Body,
-        slot: limit::Slot,
+        slot: num::NonZero<u32>,
     },
 }
 
-struct Pending {
-    start: limit::End,
-    slot: limit::Slot,
-}
-
-enum Restore {
-    Line(protocol::Line, limit::End),
-    Bulk(limit::Body),
-}
-
-enum Completion {
-    Root,
-    Nested,
+#[derive(Clone, Copy)]
+pub(in crate::protocol::parser) struct Pending {
+    pub(in crate::protocol::parser) start: limit::End,
+    pub(in crate::protocol::parser) slot: num::NonZero<u32>,
 }
 
 pub(super) struct State {
-    scan: usize,
-    left: copy::Vec<num::NonZero<u32>, { parser::MAX_DEPTH }>,
-    mode: Mode,
+    pub(in crate::protocol::parser) scan: usize,
+    pub(in crate::protocol::parser) left: copy::Vec<num::NonZero<u32>, { parser::MAX_DEPTH }>,
+    pub(in crate::protocol::parser) mode: Mode,
 }
 
 impl Mode {
-    fn cursor(&self) -> usize {
+    pub(in crate::protocol::parser) fn cursor(&self) -> usize {
         match self {
             Self::Start => 0,
             Self::Marker(end) => end.get(),
@@ -50,22 +40,20 @@ impl Mode {
         }
     }
 
-    fn line(&mut self, kind: protocol::Line, start: limit::End, slot: limit::Slot) {
+    pub(in crate::protocol::parser) fn line(
+        &mut self,
+        kind: protocol::Line,
+        start: limit::End,
+        slot: num::NonZero<u32>,
+    ) {
         *self = Self::Line {
             kind,
             pending: Pending { start, slot },
         };
     }
 
-    fn bulk(&mut self, end: limit::Body, slot: limit::Slot) {
+    pub(in crate::protocol::parser) fn bulk(&mut self, end: limit::Body, slot: num::NonZero<u32>) {
         *self = Self::Bulk { end, slot };
-    }
-
-    fn restore(&mut self, restore: Restore, slot: limit::Slot) {
-        match restore {
-            Restore::Line(kind, start) => self.line(kind, start, slot),
-            Restore::Bulk(end) => self.bulk(end, slot),
-        }
     }
 }
 
@@ -84,28 +72,10 @@ impl State {
         self.mode = Mode::Start;
     }
 
-    fn write<'a, 'storage, 'g>(
-        mode: &mut Mode,
-        write: Result<storage::Stored<'a, 'storage, 'g>, storage::Error>,
-        restore: Restore,
-    ) -> Result<storage::Stored<'a, 'storage, 'g>, parser::Scan<'storage, 'g>> {
-        match write {
-            Ok(stored) => Ok(stored),
-            Err(storage::Error::Blocked(slot)) => {
-                mode.restore(restore, slot);
-                Err(parser::Scan::Blocked)
-            }
-            Err(storage::Error::Full(slot)) => {
-                mode.restore(restore, slot);
-                Err(parser::Scan::RetainCapacity)
-            }
-        }
-    }
-
-    fn finish_value(&mut self, end: limit::End) -> Completion {
+    pub(in crate::protocol::parser) fn finish_value(&mut self, end: limit::End) -> bool {
         loop {
             let Some(left) = self.left.last_mut() else {
-                return Completion::Root;
+                return true;
             };
             let Some(next) = num::NonZero::<u32>::new(left.get() - 1) else {
                 self.left.pop();
@@ -113,7 +83,7 @@ impl State {
             };
             *left = next;
             self.mode = Mode::Marker(end);
-            return Completion::Nested;
+            return false;
         }
     }
 
@@ -144,238 +114,4 @@ impl State {
             }),
         }
     }
-
-    pub(super) fn scan<'storage, 'g>(
-        &mut self,
-        builder: &mut storage::Builder<'storage, 'g>,
-        bytes: &[u8],
-        byte_max: limit::Bound<limit::Frame>,
-        node_max: limit::Bound<limit::Value>,
-    ) -> parser::Scan<'storage, 'g> {
-        if self.mode.cursor() > bytes.len() || self.scan > bytes.len() {
-            self.reset();
-            builder.reset();
-        }
-        let (failure, amount) = loop {
-            match mem::take(&mut self.mode) {
-                mode @ (Mode::Start | Mode::Marker(_)) => {
-                    let cursor = mode.cursor();
-                    let Some(marker) = bytes.get(cursor) else {
-                        self.mode = mode;
-                        return parser::Scan::Pending;
-                    };
-                    let end = match byte_max.next(cursor) {
-                        Ok(end) => end,
-                        Err(error) => break (Failure::FrameCapacity(error), byte_max.consumed()),
-                    };
-                    let slot = match node_max.next(builder.len()) {
-                        Ok(slot) => slot,
-                        Err(error) => break (Failure::ValueCapacity(error), end.consumed()),
-                    };
-                    let kind = match *marker {
-                        b'+' => protocol::Line::Status,
-                        b'-' => protocol::Line::Server,
-                        b':' => protocol::Line::Integer,
-                        b'$' => protocol::Line::Bulk,
-                        b'*' => protocol::Line::Array,
-                        marker => {
-                            let error = protocol::Error::Marker {
-                                offset: end.count().get() - 1,
-                                actual: marker,
-                            };
-                            break (Failure::Invalid(error), end.consumed());
-                        }
-                    };
-                    self.scan = end.get();
-                    self.mode.line(kind, end, slot);
-                }
-                Mode::Line { kind, pending } => {
-                    let line = match limit::Line::find(bytes, pending.start, self.scan, kind) {
-                        Ok(Some(line)) => line,
-                        Ok(None) => {
-                            if let Err(error) = byte_max.check(bytes.len()) {
-                                break (Failure::FrameCapacity(error), byte_max.consumed());
-                            }
-                            self.scan = bytes.len().saturating_sub(1).max(pending.start.get());
-                            self.mode = Mode::Line { kind, pending };
-                            return parser::Scan::Pending;
-                        }
-                        Err((offset, expected, actual)) => {
-                            let end = match byte_max.next(offset) {
-                                Ok(end) => end,
-                                Err(error) => {
-                                    break (Failure::FrameCapacity(error), byte_max.consumed());
-                                }
-                            };
-                            let error = protocol::Error::Terminator {
-                                offset: end.count().get() - 1,
-                                expected,
-                                actual,
-                            };
-                            break (Failure::Invalid(error), end.consumed());
-                        }
-                    };
-                    let (end, body) = match byte_max.line(line) {
-                        Ok(found) => found,
-                        Err(error) => break (Failure::FrameCapacity(error), byte_max.consumed()),
-                    };
-                    let start = pending.start;
-                    let slot = pending.slot;
-                    let line = line.value();
-                    let value = match kind {
-                        protocol::Line::Status => {
-                            if line == b"OK" {
-                                parser::Kind::Ok
-                            } else {
-                                let span = parser::Span::terminated(body);
-                                parser::Kind::Status(span)
-                            }
-                        }
-                        protocol::Line::Server => {
-                            let span = parser::Span::terminated(body);
-                            parser::Kind::Error(span)
-                        }
-                        protocol::Line::Integer => {
-                            let integer = match number::Number::new(line, body).signed() {
-                                Ok(integer) => integer,
-                                Err(cause) => {
-                                    let error = protocol::Error::Number { line: kind, cause };
-                                    break (Failure::Invalid(error), end.consumed());
-                                }
-                            };
-                            parser::Kind::Integer(integer)
-                        }
-                        protocol::Line::Bulk => {
-                            let length = match number::Number::new(line, body)
-                                .length(protocol::Line::Bulk)
-                            {
-                                Ok(length) => length,
-                                Err(error) => break (Failure::Invalid(error), end.consumed()),
-                            };
-                            match length {
-                                number::Length::Nil => parser::Kind::Nil,
-                                number::Length::Count(length) => {
-                                    let finish = match byte_max.body(end, length) {
-                                        Ok(finish) => finish,
-                                        Err(error) => {
-                                            break (Failure::FrameCapacity(error), end.consumed());
-                                        }
-                                    };
-                                    self.mode.bulk(finish, slot);
-                                    continue;
-                                }
-                            }
-                        }
-                        protocol::Line::Array => {
-                            let count = match number::Number::new(line, body)
-                                .length(protocol::Line::Array)
-                            {
-                                Ok(count) => count,
-                                Err(error) => break (Failure::Invalid(error), end.consumed()),
-                            };
-                            match count {
-                                number::Length::Nil => parser::Kind::Nil,
-                                number::Length::Count(count) => {
-                                    let count = match node_max.array(&slot, count) {
-                                        Ok(count) => count,
-                                        Err(error) => {
-                                            break (Failure::ValueCapacity(error), end.consumed());
-                                        }
-                                    };
-                                    let nested = match count.nonzero() {
-                                        Some(declared) => match self.left.vacancy() {
-                                            Some(vacant) => Some((vacant, declared)),
-                                            None => {
-                                                let error = protocol::Error::Depth {
-                                                    actual: limit::OVER_DEPTH,
-                                                    maximum: limit::DEPTH,
-                                                    declared,
-                                                };
-                                                break (Failure::Invalid(error), end.consumed());
-                                            }
-                                        },
-                                        None => None,
-                                    };
-                                    let value = parser::Kind::Array { len: count.get() };
-                                    let stored = match Self::write(
-                                        &mut self.mode,
-                                        builder.try_push(slot, value),
-                                        Restore::Line(kind, start),
-                                    ) {
-                                        Ok(stored) => stored,
-                                        Err(scan) => return scan,
-                                    };
-                                    let Some((vacant, left)) = nested else {
-                                        if matches!(self.finish_value(end), Completion::Root) {
-                                            return complete(self, stored, end.consumed());
-                                        }
-                                        continue;
-                                    };
-                                    vacant.insert(left);
-                                    self.mode = Mode::Marker(end);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    let stored = match Self::write(
-                        &mut self.mode,
-                        builder.try_push(slot, value),
-                        Restore::Line(kind, start),
-                    ) {
-                        Ok(stored) => stored,
-                        Err(scan) => return scan,
-                    };
-                    if matches!(self.finish_value(end), Completion::Root) {
-                        return complete(self, stored, end.consumed());
-                    }
-                }
-                Mode::Bulk { end, slot } => {
-                    let offset = end.stop();
-                    let Some(&[cr, lf]) = bytes.get(offset as usize..end.get()) else {
-                        self.mode.bulk(end, slot);
-                        return parser::Scan::Pending;
-                    };
-                    if cr != b'\r' || lf != b'\n' {
-                        let (offset, expected, actual) = if cr != b'\r' {
-                            (offset, b'\r', cr)
-                        } else {
-                            (offset + 1, b'\n', lf)
-                        };
-                        let error = protocol::Error::Terminator {
-                            offset,
-                            expected,
-                            actual,
-                        };
-                        break (Failure::Invalid(error), end.consumed());
-                    }
-                    let value = parser::Kind::Bulk(parser::Span::terminated(end));
-                    let stored = match Self::write(
-                        &mut self.mode,
-                        builder.try_push(slot, value),
-                        Restore::Bulk(end),
-                    ) {
-                        Ok(stored) => stored,
-                        Err(scan) => return scan,
-                    };
-                    if matches!(self.finish_value(end.end()), Completion::Root) {
-                        return complete(self, stored, end.consumed());
-                    }
-                }
-            }
-        };
-        parser::Scan::End(amount, Err(failure))
-    }
 }
-
-fn complete<'s, 'g>(
-    state: &mut State,
-    stored: storage::Stored<'_, 's, 'g>,
-    count: num::NonZero<usize>,
-) -> parser::Scan<'s, 'g> {
-    state.reset();
-    parser::Scan::End(count, Ok(stored.finish()))
-}
-
-const _: [(); 16] = [(); mem::size_of::<Mode>()];
-const _: [(); 288] = [(); mem::size_of::<State>()];

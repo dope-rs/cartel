@@ -1,6 +1,6 @@
 use crate::protocol::parser::{capacity, limit};
 
-use dope_fiber::wait;
+use dope::core::executor::task::wait;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Limits {

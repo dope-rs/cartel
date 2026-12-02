@@ -3,8 +3,9 @@ use cartel_core::{
     memory::{self, Layout},
     reply::layout,
 };
+use dope::core::executor::task::wait;
 use dope::net::link::egress;
-use dope_fiber::{reply::usage, wait};
+use dope_fiber::reply::usage;
 use o3::{base::time::Positive, buffer::pool, depot::queue::pool::fair};
 use parser::{capacity, limit};
 
@@ -173,55 +174,50 @@ impl Builder {
             }
         };
         let count = nodes.get();
-        let parser = match capacity::Capacity::try_with(conns, lanes, count, vals) {
-            Ok(capacity) => capacity,
-            Err(capacity::Error::Lanes {
-                connections: left,
-                values: right,
-            }) => {
-                return Err(Error::Overflow {
-                    calc: Calc::ParserLaneValues,
-                    op: Op::Mul,
-                    left,
-                    right,
-                });
-            }
-            Err(capacity::Error::Total {
-                lanes: left,
-                retained: right,
-            }) => {
-                return Err(Error::Overflow {
-                    calc: Calc::ParserValues,
-                    op: Op::Add,
-                    left,
-                    right,
-                });
-            }
-            Err(capacity::Error::Above { actual, maximum }) => {
-                return Err(Error::Above {
-                    field: Field::ParserValue,
-                    actual,
-                    maximum,
-                });
-            }
-        };
+        let parser =
+            match capacity::Capacity::try_with(conns, lanes, nodes.consumed(), vals, flight) {
+                Ok(capacity) => capacity,
+                Err(capacity::Error::Lanes {
+                    connections: left,
+                    values: right,
+                }) => {
+                    return Err(Error::Overflow {
+                        calc: Calc::ParserLaneValues,
+                        op: Op::Mul,
+                        left,
+                        right,
+                    });
+                }
+                Err(capacity::Error::Total {
+                    lanes: left,
+                    retained: right,
+                }) => {
+                    return Err(Error::Overflow {
+                        calc: Calc::ParserValues,
+                        op: Op::Add,
+                        left,
+                        right,
+                    });
+                }
+                Err(capacity::Error::Above { actual, maximum }) => {
+                    return Err(Error::Above {
+                        field: Field::ParserValue,
+                        actual,
+                        maximum,
+                    });
+                }
+            };
         let parse = parser.get();
         let direct = pool::Layout::new(flight, req).map_err(Error::RequestPool)?;
         let large = bulk.map(|bulk| bulk.layout(req)).transpose()?;
         let queue = fair::Plan::new(flight, conns).map_err(Error::RequestQueue)?;
-        let arena = layout::Layout::new(
-            layout::Capacity::new(
-                layout::Lanes::new(conns),
-                layout::Entries::new(flight),
-                layout::Data::new(flight),
-                usage::Bytes::new(bytes),
-                usage::Values::new(vals),
-            ),
-            layout::Limit::new(
-                layout::Data::new(1),
-                usage::Bytes::new(limit),
-                usage::Values::new(count),
-            ),
+        let arena = layout::Layout::one(
+            layout::Lanes::new(conns),
+            layout::Entries::new(flight),
+            usage::Bytes::new(bytes),
+            usage::Values::new(vals),
+            usage::Bytes::new(limit),
+            usage::Values::new(count),
         )
         .map_err(Error::ResponseLayout)?;
         let fixed = direct.bytes();

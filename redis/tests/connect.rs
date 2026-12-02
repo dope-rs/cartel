@@ -2,7 +2,7 @@ use cartel_redis::client::{
     self, settings,
     settings::{Builder, Bulk},
 };
-use dope_fiber::wait;
+use dope::core::executor::task::wait;
 use o3::base::time::Positive;
 
 #[test]

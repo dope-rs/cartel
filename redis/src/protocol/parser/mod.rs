@@ -1,7 +1,5 @@
 use crate::protocol::{self, parser};
-pub use frame::Reader;
 use o3::alloc::{self, BoxSliceExt as _};
-use parser::limit::Body;
 use std::{cell, marker, mem, num, ops};
 
 pub mod capacity;
@@ -14,39 +12,7 @@ pub mod storage;
 #[doc(hidden)]
 pub const MAX_DEPTH: usize = 64;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    Nil,
-    Ok,
-    Status(Span),
-    Error(Span),
-    Integer(i64),
-    Bulk(Span),
-    Array { len: u32 },
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Value<S = Span> {
-    Nil,
-    Ok,
-    Status(S),
-    Integer(i64),
-    Bulk(S),
-    Array { len: u32 },
-}
-
-impl<S> Value<S> {
-    pub(crate) fn map<T>(self, map: impl FnOnce(S) -> T) -> Value<T> {
-        match self {
-            Self::Nil => Value::Nil,
-            Self::Ok => Value::Ok,
-            Self::Status(span) => Value::Status(map(span)),
-            Self::Integer(value) => Value::Integer(value),
-            Self::Bulk(span) => Value::Bulk(map(span)),
-            Self::Array { len } => Value::Array { len },
-        }
-    }
-}
+pub(crate) type Kind = crate::value::Event<Span, u32>;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -138,15 +104,24 @@ impl Node {
         Self::raw(next, Tag::Nil, 0)
     }
 
-    fn new(next: Key<Occupied>, value: Kind) -> Self {
+    fn new(next: Key<Occupied>, value: Kind, retained: &mut u32) -> Self {
         match value {
             Kind::Nil => Self::raw(next, Tag::Nil, 0),
             Kind::Ok => Self::raw(next, Tag::Ok, 0),
-            Kind::Status(span) => Self::raw(next, Tag::Status, span.stored()),
-            Kind::Error(span) => Self::raw(next, Tag::Error, span.stored()),
+            Kind::Status(span) => {
+                *retained = (*retained).max(span.parts().1 as u32);
+                Self::raw(next, Tag::Status, span.stored())
+            }
+            Kind::Error(span) => {
+                *retained = (*retained).max(span.parts().1 as u32);
+                Self::raw(next, Tag::Error, span.stored())
+            }
             Kind::Integer(value) => Self::raw(next, Tag::Integer, value as u64),
-            Kind::Bulk(span) => Self::raw(next, Tag::Bulk, span.stored()),
-            Kind::Array { len } => Self::raw(next, Tag::Array, len as u64),
+            Kind::Bulk(span) => {
+                *retained = (*retained).max(span.parts().1 as u32);
+                Self::raw(next, Tag::Bulk, span.stored())
+            }
+            Kind::Array(len) => Self::raw(next, Tag::Array, len as u64),
         }
     }
 
@@ -187,23 +162,7 @@ impl Node {
             Tag::Error => Kind::Error(Span::from_stored(self.payload)),
             Tag::Integer => Kind::Integer(self.payload as i64),
             Tag::Bulk => Kind::Bulk(Span::from_stored(self.payload)),
-            Tag::Array => Kind::Array {
-                len: self.payload as u32,
-            },
-        }
-    }
-
-    fn try_value(self) -> Result<Value, Span> {
-        match self.meta.tag {
-            Tag::Error => Err(Span::from_stored(self.payload)),
-            Tag::Nil => Ok(Value::Nil),
-            Tag::Ok => Ok(Value::Ok),
-            Tag::Status => Ok(Value::Status(Span::from_stored(self.payload))),
-            Tag::Integer => Ok(Value::Integer(self.payload as i64)),
-            Tag::Bulk => Ok(Value::Bulk(Span::from_stored(self.payload))),
-            Tag::Array => Ok(Value::Array {
-                len: self.payload as u32,
-            }),
+            Tag::Array => Kind::Array(self.payload as u32),
         }
     }
 
@@ -217,7 +176,7 @@ impl Node {
 }
 
 pub struct Parser<'a, 'd> {
-    state: state::State,
+    pub(in crate::protocol::parser) state: state::State,
     pub(crate) builder: storage::Builder<'a, 'd>,
 }
 
@@ -256,27 +215,6 @@ impl<'a, 'd> Parser<'a, 'd> {
     }
 }
 
-enum Scan<'s, 'g> {
-    Pending,
-    Blocked,
-    RetainCapacity,
-    End(
-        num::NonZero<usize>,
-        Result<storage::Finished<'s, 'g>, protocol::Failure>,
-    ),
-}
-
-impl<'s, 'g> Parser<'s, 'g> {
-    fn scan(
-        &mut self,
-        bytes: &[u8],
-        frame: limit::Bound<limit::Frame>,
-        values: limit::Bound<limit::Value>,
-    ) -> Scan<'s, 'g> {
-        self.state.scan(&mut self.builder, bytes, frame, values)
-    }
-}
-
 const _: [(); 8] = [(); mem::size_of::<Span>()];
 const _: [(); 8] = [(); mem::size_of::<Option<Span>>()];
 const _: [(); 4] = [(); mem::size_of::<Key<Vacant>>()];
@@ -285,9 +223,9 @@ const _: [(); 4] = [(); mem::size_of::<Option<Key<Vacant>>>()];
 const _: [(); 4] = [(); mem::size_of::<Option<Key<Occupied>>>()];
 const _: [(); 8] = [(); mem::size_of::<Meta>()];
 const _: [(); 16] = [(); mem::size_of::<Kind>()];
-const _: [(); 16] = [(); mem::size_of::<Value>()];
 const _: [(); 16] = [(); mem::size_of::<Node>()];
 
+#[derive(Default)]
 pub(crate) struct Pool {
     nodes: Box<[cell::Cell<parser::Node>]>,
     free: cell::Cell<Option<parser::Key<parser::Vacant>>>,
@@ -331,21 +269,17 @@ impl Pool {
         self.free.set(Some(tail.vacate()));
     }
 
-    fn head(&self, tail: parser::Key<parser::Occupied>) -> parser::Key<parser::Occupied> {
-        self.node(tail).get().next()
-    }
-
-    fn read(&self, key: parser::Key<parser::Occupied>) -> parser::Node {
-        self.node(key).get()
-    }
-
     fn write(&self, key: parser::Key<parser::Occupied>, node: parser::Node) {
         self.node(key).set(node);
     }
 
-    fn first(&self, value: &parser::Kind) -> Option<parser::Key<parser::Occupied>> {
+    fn first(
+        &self,
+        value: &parser::Kind,
+        retained: &mut u32,
+    ) -> Option<parser::Key<parser::Occupied>> {
         let key = self.take()?.occupy();
-        self.write(key, parser::Node::new(key, *value));
+        self.write(key, parser::Node::new(key, *value, retained));
         Some(key)
     }
 
@@ -353,12 +287,13 @@ impl Pool {
         &self,
         tail: parser::Key<parser::Occupied>,
         value: &parser::Kind,
+        retained: &mut u32,
     ) -> Option<parser::Key<parser::Occupied>> {
         let key = self.take()?.occupy();
         let tail = self.node(tail);
         let node = tail.get();
         tail.set(node.with_next(key));
-        self.write(key, parser::Node::new(node.next(), *value));
+        self.write(key, parser::Node::new(node.next(), *value, retained));
         Some(key)
     }
 
@@ -382,20 +317,12 @@ impl Pool {
 pub(crate) struct Span(num::NonZero<u64>);
 
 impl Span {
-    const fn terminated(body: Body) -> Self {
-        Self(body.raw())
-    }
-
-    const fn from_stored(stored: u64) -> Self {
-        Self(num::NonZero::<u64>::MIN.saturating_add(stored))
-    }
-
     const fn stored(self) -> u64 {
-        self.0.get() - 1
+        self.0.get()
     }
 
     fn parts(self) -> (usize, usize) {
-        let raw = self.0.get();
+        let raw = self.0.get() - 1;
         (raw as u32 as usize, (raw >> 32) as u32 as usize)
     }
 

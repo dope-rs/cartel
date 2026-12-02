@@ -1,21 +1,21 @@
 use std::{mem, ops};
 
 use dope::{core::driver::route, manifold::client::conn};
-use o3::depot::queue::indexed::shared;
+use o3::depot::queue::indexed::fifo::store;
 
 use crate::port::schedule::routes::Conn;
 
-pub(in crate::port) struct Slot<'a, 'd, const ID: u8>(
-    pub(super) shared::Slot<'a, conn::Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2>,
+pub(crate) struct Slot<'a, 'd, const ID: u8>(
+    pub(super) store::Entry<'a, conn::Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2, ()>,
 );
 
-pub(in crate::port) struct Bound<'a, 'd, const ID: u8> {
+pub(crate) struct Bound<'a, 'd, const ID: u8> {
     pub(super) slot: Slot<'a, 'd, ID>,
     pub(super) connection: conn::Id<'d, route::KeyTag<ID>>,
 }
 
 impl<'d, const ID: u8> Bound<'_, 'd, ID> {
-    pub(in crate::port) const fn connection(&self) -> conn::Id<'d, route::KeyTag<ID>> {
+    pub(crate) const fn connection(&self) -> conn::Id<'d, route::KeyTag<ID>> {
         self.connection
     }
 }

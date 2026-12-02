@@ -1,5 +1,5 @@
 //! Storage-preserving operations issued by one Redis runtime session.
 
-mod client;
+pub(crate) mod client;
 
-pub use client::Acquired;
+pub type Acquired<'d, C> = client::Acquired<'d, o3::mem::Lease<C, o3::mem::lease::Open>>;

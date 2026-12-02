@@ -53,12 +53,23 @@ type Env = env::Bundle<Tcp, Identity, Throughput>;
 pub fn run(
     config: Config,
     address: SocketAddr,
-    test: impl for<'app, 'life, 'port, 'parser, 'w, 'd> FnOnce(
-        session::App<
+    test: impl for<'app, 'life, 'port, 'parser, 'd> FnOnce(
+        &mut session::App<
             'app,
             'life,
             'd,
-            client::Host<'port, 'parser, 'w, 'd, 0, Env, init::Plan>,
+            client::Host<
+                'port,
+                'd,
+                0,
+                Env,
+                init::Plan<
+                    std::convert::Infallible,
+                    0,
+                    0,
+                    &'port cartel_redis::Port<'parser, 'd, 0>,
+                >,
+            >,
             Reports<1>,
         >,
     ),
@@ -66,55 +77,33 @@ pub fn run(
     let prepared =
         try_new::<Env, _, _, _>(config, address, init::Plan::new()).expect("Redis topology");
     let mut reports = Reports::new(prepared.0, [Id::fixed::<0>()]);
-    let mut completion = session::Completion::new();
-    dope_test::scope::Driver::new(prepared.0).run(
+    dope_test::run_with(
+        prepared.0,
         (),
-        dope_test::scope::Run::new(|_, mut stage| {
-            let node = prepared.1;
-            {
-                let cartel_redis::client::Node {
-                    config,
-                    set,
-                    plan,
-                    init,
-                } = node;
-                let parser =
-                    cartel_redis::protocol::parser::storage::Storage::try_new(config.parser())
-                        .map_err(cartel_redis::client::plan::Error::from)
-                        .map_err(dope::manifold::BuildError::Factory)?;
-                let root = cartel_redis::Port::<0>::try_new(config, &parser, &mut stage.driver())
-                    .map_err(dope::manifold::BuildError::Factory)?;
-                let root = std::pin::pin!(root);
-                let root = root.as_ref().get_ref();
-                let memory = config.memory_bound().ingress;
-                let ingress = dope::manifold::client::session::ingress::Plan::local(
-                    dope::manifold::client::session::ingress::Bytes::from_limit(memory.retained),
-                    memory.owners,
-                );
-                let redis_bound = dope::manifold::service::bindings::Bound::bind(root, init);
-                let setup = dope::manifold::client::session::Setup::new(redis_bound, ingress);
-                let hash = dope::runtime::random::HashState::new(
-                    &mut stage.driver(),
-                    dope::manifold::service::health::Domain::for_id(0),
-                );
-                let host = plan
-                    .bind(
-                        dope::manifold::network::wire::domain::Local::new(Identity),
-                        hash,
-                    )
-                    .prepare::<_, _, dope::manifold::service::sync::Replace, _, Env, 16>(
-                        setup,
-                        set,
-                        &mut stage.driver(),
-                    )
-                    .map_err(dope::manifold::BuildError::Create)?;
-                Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
-                    stage.with_quiesce(&mut completion, host, GUARD, test)
-                })
-            }
-        }),
+        (prepared.1, test),
         &mut reports,
-        |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis scope"),
-    );
+        |(node, test), _, core| {
+            let cartel_redis::client::Node {
+                config,
+                set,
+                plan,
+                init,
+            } = node;
+            let mut parser = cartel_redis::protocol::parser::storage::Storage::default();
+            let root =
+                cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
+                    .map_err(dope::manifold::BuildError::Factory)?;
+            let root = std::pin::pin!(root);
+            let root = root.as_ref().get_ref();
+            let host = root
+                .try_bind::<Env, _, _, _>(&config, init, plan, set, &mut core.driver())
+                .map_err(dope::manifold::BuildError::Create)?;
+            Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>(
+                core.with_quiesce(host, GUARD, test),
+            )
+        },
+    )
+    .expect("Redis build")
+    .expect("Redis session");
     reports
 }

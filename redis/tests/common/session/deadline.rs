@@ -1,6 +1,6 @@
 use std::{pin, time::Duration};
 
-use dope_fiber::abi::{Fiber, PollFn, Task};
+use dope::core::executor::task::{Fiber, PollFn, Task};
 use dope_test::harness::peer::{self, Stream, TcpAcceptor};
 
 pub fn accept_within<'a>(peer: &TcpAcceptor<'a>) -> Result<Stream<'a>, peer::Error> {

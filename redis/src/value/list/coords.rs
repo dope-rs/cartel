@@ -18,14 +18,14 @@ impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
         self.len() == 0
     }
 
-    pub fn iter(&self) -> Iter<'_, 's, 'arena, 'region> {
+    pub fn iter(&self) -> Iter<'_, 's> {
         Iter::new(&self.coordinates)
     }
 }
 
 impl<'a, 's, 'arena, 'region> IntoIterator for &'a Coordinates<'s, 'arena, 'region> {
     type Item = Option<GeoCoord>;
-    type IntoIter = Iter<'a, 's, 'arena, 'region>;
+    type IntoIter = Iter<'a, 's>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()

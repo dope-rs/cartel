@@ -1,126 +1,74 @@
-use std::{marker, mem, num};
+use std::mem;
 
 use crate::protocol::parser;
-use crate::protocol::parser::storage::{Array, Batch, Bulk, Cursor, Mismatch, Read, Region};
+use crate::protocol::parser::storage::{Cursor, Region};
 
-/// One retained parser tape branded by its port-owned storage.
-#[doc(hidden)]
 pub struct Tape<'a> {
-    pub(in crate::protocol::parser) pool: &'a parser::Pool,
-    pub(super) tail: parser::Key<parser::Occupied>,
-    pub(super) len: num::NonZero<u32>,
+    pub(in crate::protocol::parser) pool: mem::MaybeUninit<&'a parser::Pool>,
+    pub(in crate::protocol::parser) tail: Option<parser::Key<parser::Occupied>>,
+    pub(in crate::protocol::parser) len: u32,
 }
 
 impl<'a> Tape<'a> {
-    pub(in crate::protocol::parser) const fn len(&self) -> num::NonZero<u32> {
-        self.len
+    pub(in crate::protocol::parser) fn empty() -> Self {
+        Self {
+            pool: mem::MaybeUninit::uninit(),
+            tail: None,
+            len: 0,
+        }
     }
 
     pub(in crate::protocol::parser) fn cursor(&self) -> Cursor {
-        Cursor {
-            next: self.pool.head(self.tail),
-            remaining: self.len.get(),
-            state: marker::PhantomData,
+        match self.tail {
+            Some(tail) => Cursor::new(self.read(tail).next(), self.len),
+            None => Cursor::empty(),
         }
     }
 
-    pub(in crate::protocol::parser) fn root(&self) -> Batch<1> {
-        Batch {
-            next: self.pool.head(self.tail),
-            left: self.len,
-            state: marker::PhantomData,
-        }
+    pub(in crate::protocol::parser) fn event(&self, cursor: &mut Cursor) -> Option<parser::Kind> {
+        let next = cursor.pop()?;
+        let node = self.read(*next);
+        *next = node.next();
+        Some(node.kind())
     }
 
-    pub(in crate::protocol::parser) fn event(&self, cursor: Cursor) -> Option<Read<parser::Kind>> {
-        let batch = cursor.batch::<1>()?;
-        let node = self.pool.read(batch.next);
-        Some(Read {
-            value: node.kind(),
-            cursor: batch.finish(node.next()),
+    pub(in crate::protocol::parser) fn bulks<const N: usize>(
+        &self,
+        next: &mut parser::Key<parser::Occupied>,
+    ) -> [parser::Span; N] {
+        [(); N].map(|()| {
+            let node = self.read(*next);
+            *next = node.next();
+            parser::Span::from_stored(node.payload)
         })
     }
 
-    pub(in crate::protocol::parser) fn take(
+    pub(in crate::protocol::parser) fn optionals<const N: usize>(
         &self,
-        batch: Batch<1>,
-    ) -> Result<Read<parser::Value>, parser::Span> {
-        let node = self.pool.read(batch.next);
-        let value = node.try_value()?;
-        Ok(Read {
-            value,
-            cursor: batch.finish(node.next()),
+        next: &mut parser::Key<parser::Occupied>,
+    ) -> [Option<parser::Span>; N] {
+        [(); N].map(|()| {
+            let node = self.read(*next);
+            *next = node.next();
+            node.maybe_span()
         })
     }
 
-    pub(in crate::protocol::parser) fn pair(
+    pub(in crate::protocol::parser) fn scored(
         &self,
-        batch: Batch<2>,
-    ) -> Read<[Result<parser::Value, parser::Span>; 2]> {
-        let first = self.pool.read(batch.next);
-        let second = self.pool.read(first.next());
-        Read {
-            value: [first.try_value(), second.try_value()],
-            cursor: batch.finish(second.next()),
-        }
-    }
-
-    pub(in crate::protocol::parser) fn array(&self, batch: Batch<1>) -> Result<Array, Mismatch> {
-        let read = self.take(batch).map_err(Mismatch::Server)?;
-        array(read.value, read.cursor)
-    }
-
-    pub(in crate::protocol::parser) fn scan(
-        &self,
-        batch: Batch<2>,
-    ) -> (Result<parser::Value, parser::Span>, Result<Array, Mismatch>) {
-        let read = self.pair(batch);
-        let [first, second] = read.value;
+        next: &mut parser::Key<parser::Occupied>,
+    ) -> (parser::Span, f64) {
+        let member = self.read(*next);
+        let score = self.read(member.next());
+        *next = score.next();
         (
-            first,
-            second
-                .map_err(Mismatch::Server)
-                .and_then(|value| array(value, read.cursor)),
+            parser::Span::from_stored(member.payload),
+            f64::from_bits(score.payload),
         )
     }
 
-    pub(super) fn bulks<const N: usize, const W: usize>(
-        &self,
-        batch: Batch<N, Bulk<W>>,
-    ) -> Read<[parser::Span; N], Bulk<W>> {
-        let mut next = batch.next;
-        let value = [(); N].map(|()| {
-            let node = self.pool.read(next);
-            next = node.next();
-            parser::Span::from_stored(node.payload)
-        });
-        Read {
-            value,
-            cursor: batch.finish(next),
-        }
-    }
-
-    pub(in crate::protocol::parser) fn region<K>(self, array: Array<K>) -> Region<'a, K> {
-        Region {
-            tape: self,
-            start: array.cursor,
-            len: array.len,
-        }
-    }
-}
-
-fn array(value: parser::Value, cursor: Cursor) -> Result<Array, Mismatch> {
-    let len = match value {
-        parser::Value::Array { len } => len,
-        parser::Value::Nil => 0,
-        actual => return Err(Mismatch::Value(actual)),
-    };
-    Ok(Array { cursor, len })
-}
-
-impl Drop for Tape<'_> {
-    fn drop(&mut self) {
-        self.pool.release(Some(self.tail));
+    pub(in crate::protocol::parser) fn region<K>(self, start: Cursor<K>) -> Region<'a, K> {
+        Region { tape: self, start }
     }
 }
 

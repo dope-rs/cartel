@@ -3,16 +3,13 @@ use std::{cell, mem, pin};
 use cartel_core::reply::LaneIndex;
 use cartel_core::{deadline, reply};
 use client::{plan, settings};
+use dope::core::executor::task::{Context, wait};
 use dope::{
     core::client as runtime,
     core::driver::{self, route, schedule::app},
     manifold::client::open as opening,
-    manifold::{
-        client::{attempt, close, conn},
-        service::bindings::{self, failures::External},
-    },
+    manifold::client::{attempt, close, conn},
 };
-use dope_fiber::{context, wait};
 use o3::{
     base::cell::region,
     depot::{capacity::Physical, queue::indexed::shared, raw::Proof},
@@ -55,7 +52,7 @@ impl<'d, const ID: u8> Activity<'d, ID> {
     pub(super) fn try_dispatch<'target, 'poll>(
         &'target self,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        ctx: pin::Pin<&context::Context<'poll, 'd>>,
+        ctx: &Context<'poll, 'd>,
     ) -> Result<(), wait::Error<'d>> {
         self.dispatch.try_register(waiter, ctx)
     }
@@ -63,7 +60,7 @@ impl<'d, const ID: u8> Activity<'d, ID> {
     pub(super) fn try_lease<'target, 'poll>(
         &'target self,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        ctx: pin::Pin<&context::Context<'poll, 'd>>,
+        ctx: &Context<'poll, 'd>,
     ) -> Result<(), wait::Error<'d>> {
         self.leases.try_register(waiter, ctx)
     }
@@ -119,7 +116,15 @@ pub struct Port<'s, 'd, const ID: u8 = 0> {
     pub(super) deadline: deadline::Source<'d>,
     pub(super) codec: protocol::Codec<'s, 'd>,
     pub(super) requests: requests::Requests,
-    responses: reply::Arena<'d, parser::frame::Stored<'s, 'd>, client::Failure<'d>>,
+    responses: reply::Arena<
+        'd,
+        parser::frame::Stored<'s, 'd>,
+        reply::usage::Counted,
+        client::Failure<'d>,
+        (),
+        true,
+        0,
+    >,
 }
 
 impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
@@ -127,41 +132,12 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         self.routes.is_active()
     }
 
-    pub fn bind<'a, I: Unpin, const EXPECTED: i64, const COUNT: usize>(
-        &'a self,
-        plan: init::Plan<I, EXPECTED, COUNT>,
-    ) -> bindings::Bound<
-        'a,
-        'd,
-        Self,
-        init::Plan<I, EXPECTED, COUNT>,
-        route::KeyTag<ID>,
-        { client::CONNECTOR_CONNECTION_LIMIT },
-    > {
-        bindings::Bound::bind(self, plan)
-    }
-
-    pub fn bind_with<'a, F, I: Unpin, const EXPECTED: i64, const COUNT: usize>(
-        &'a self,
-        plan: init::Plan<I, EXPECTED, COUNT>,
-        failure: F,
-    ) -> bindings::Bound<
-        'a,
-        'd,
-        Self,
-        init::Plan<I, EXPECTED, COUNT>,
-        route::KeyTag<ID>,
-        { client::CONNECTOR_CONNECTION_LIMIT },
-        External<F>,
-    > {
-        bindings::Bound::bind_with(self, plan, failure)
-    }
-
     pub fn try_new(
-        config: settings::Config,
-        parser: &'s storage::Storage<'d>,
+        config: &settings::Config,
+        parser: &'s mut storage::Storage<'d>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, plan::Error> {
+        *parser = storage::Storage::try_new(config.parser())?;
         let proof = driver.region_token().proof();
         let replies = reply::Storage::try_new(config.arena(), proof)?
             .try_arena::<client::Failure<'d>, ()>()?;
@@ -233,9 +209,8 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     }
 }
 
-impl<'life, 's, 'd: 'life, const ID: u8> runtime::Provider<'d> for &'life Port<'s, 'd, ID>
-where
-    Self: 'life,
+impl<'life, 's, 'd: 'life, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    runtime::Provider<'d> for init::Plan<I, EXPECTED, COUNT, &'life Port<'s, 'd, ID>>
 {
     type Client<'app>
         = client::Redis<'app, 's, 'd, Self, ID>
@@ -250,7 +225,7 @@ where
     {
         let (source, bound) = context.into_parts();
         client::Redis {
-            port: bound.bind(*source.get_ref()),
+            port: bound.bind(source.get_ref().root),
         }
     }
 }

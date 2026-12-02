@@ -1,112 +1,79 @@
-use cartel_core::frame::Buffer;
-use dope::{
-    core::driver::route,
-    manifold::client::{
-        close, conn,
-        session::{self, turns},
-    },
-    net::link::egress,
-};
-use parser::frame;
-
 use crate::{
     client::{
         self,
         ops::scripts::{Invocation, Prepared},
         settings::init::{Auth, Command, Plan, Step},
     },
-    init,
     port::schedule::Ready,
-    protocol::{self, parser},
+    protocol,
     request::encode::{self, write::script},
-    value,
+};
+use cartel_core::frame::Buffer;
+use dope::{
+    core::driver::{self, route},
+    manifold::client::{
+        close::{self, Request as _},
+        conn, session,
+    },
+    manifold::network::connection::egress::Queue,
+    net::link::egress,
 };
 
-type Turn<'a, 'd, const ID: u8> =
-    turns::Parts<'a, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>;
-
-fn fail<'s, 'd, const ID: u8>(
+pub(crate) fn fail<'s, 'd, const ID: u8>(
     port: &crate::Port<'s, 'd, ID>,
     cause: client::Failure<'d>,
-    turn: &mut Turn<'_, 'd, ID>,
+    id: conn::Id<'d, route::KeyTag<ID>>,
+    close: &conn::Closing,
+    driver: &mut driver::Local<'d>,
 ) {
     let policy = cause.start_policy();
-    turn.close
-        .request(close::Directive::with_policy(cause.close_reason(), policy));
-    port.fail(turn.conn_id, cause, turn.driver.region_token());
+    close.request(close::Directive::with_policy(cause.close_reason(), policy));
+    port.fail(id, cause, driver.region_token());
 }
 
-fn ready<'s, 'd, const ID: u8>(port: &crate::Port<'s, 'd, ID>, turn: &mut Turn<'_, 'd, ID>) {
-    if matches!(
-        port.mark_ready(turn.conn_id, turn.driver.region_token()),
-        Ready::Rejected
-    ) {
-        fail(port, client::Failure::UnexpectedResponse, turn);
-        return;
-    }
-    turn.state.mark_ready();
-}
-
-pub(crate) fn response<'s, 'd, const ID: u8, const EXPECTED: i64, const COUNT: usize>(
+fn ready<'s, 'd, const ID: u8>(
     port: &crate::Port<'s, 'd, ID>,
-    step: Step,
-    reply: frame::Stored<'s, 'd>,
-    ctx: &mut turns::Context<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+    id: conn::Id<'d, route::KeyTag<ID>>,
+    state: &mut protocol::ConnState,
+    close: &conn::Closing,
+    driver: &mut driver::Local<'d>,
 ) {
-    let mut turn = ctx.parts();
-    let kind = match reply.reader().next_event() {
-        Some(value::Event::Integer(actual)) if COUNT != 0 && step == Step::Eval => {
-            if actual != EXPECTED {
-                fail(
-                    port,
-                    client::Failure::InitReply(init::Mismatch {
-                        expected: EXPECTED,
-                        actual,
-                    }),
-                    &mut turn,
-                );
-                return;
-            }
-            None
-        }
-        Some(value::Event::Ok) if COUNT == 0 || step != Step::Eval => None,
-        Some(value::Event::Error(_)) => Some(init::Kind::Rejected),
-        Some(_) | None => Some(init::Kind::Unexpected),
-    };
-    if let Some(kind) = kind {
-        let frame = reply.into_frame();
-        let cause = init::Failure {
-            step,
-            kind,
-            frame: Ok(frame),
-        };
-        fail(port, client::Failure::Handshake(cause), &mut turn);
+    if matches!(port.mark_ready(id, driver.region_token()), Ready::Rejected) {
+        fail(port, client::Failure::UnexpectedResponse, id, close, driver);
         return;
     }
-    turn.state.advance_init(step);
+    state.mark_ready();
 }
 
-impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT> {
+impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize, P>
+    Plan<I, EXPECTED, COUNT, P>
+{
     fn begin<'s, 'd, const ID: u8>(
         &self,
         port: &crate::Port<'s, 'd, ID>,
         command: Option<Command<'_>>,
-        turn: &mut Turn<'_, 'd, ID>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut protocol::ConnState,
+        close: &conn::Closing,
+        queue: Queue<'_, 'd, Buffer>,
+        driver: &mut driver::Local<'d>,
     ) {
         let frame = if let Some(command) = command {
-            turn.state.begin_init(match &command {
+            state.begin_init(match &command {
                 Command::Authenticate(_) => Step::Authenticate,
                 Command::Select(_) => Step::Select,
                 Command::Name(_) => Step::SetClientName,
             });
             let out = match port.requests.frame() {
                 Ok(frame) => encode::Encoder::new(frame),
-                Err(cause) => return fail(port, client::Failure::Request(cause), turn),
+                Err(cause) => {
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
             };
             let frame = match command {
                 Command::Authenticate(Auth::Password(pass)) => out.auth(pass),
                 Command::Authenticate(Auth::User { username, password }) => {
-                    out.auth_user(username, password)
+                    out.auth_user(username.as_ref(), password)
                 }
                 Command::Select(database) => out.select(database),
                 Command::Name(name) => out.set_name(name),
@@ -115,11 +82,11 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXP
                 Ok(frame) => frame,
                 Err(cause) => {
                     port.activity.wake_send();
-                    return fail(port, client::Failure::Request(cause), turn);
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
                 }
             }
         } else if let Some(call) = self.invocation() {
-            turn.state.begin_init(Step::Eval);
+            state.begin_init(Step::Eval);
             let Prepared {
                 source,
                 keys,
@@ -127,32 +94,39 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXP
                 length,
             } = match call.prepare() {
                 Ok(call) => call,
-                Err(cause) => return fail(port, client::Failure::Request(cause), turn),
+                Err(cause) => {
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
             };
             let out = match port.requests.sized(length) {
                 Ok(out) => encode::Writer::new(out),
-                Err(cause) => return fail(port, client::Failure::Request(cause), turn),
+                Err(cause) => {
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
             };
             match script::eval(out, source, keys, args) {
                 Ok(frame) => frame,
                 Err(cause) => {
                     port.activity.wake_send();
-                    return fail(port, client::Failure::Request(cause), turn);
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
                 }
             }
         } else {
-            return ready(port, turn);
+            return ready(port, id, state, close, driver);
         };
-        if let Err(rejected) = turn
-            .sink
-            .try_insert(turn.driver.region_token(), frame.into())
-        {
+        if let Err(rejected) = queue.try_insert(driver.region_token(), frame.into()) {
             let cause = egress::Rejection::Capacity {
                 charge: rejected.load.charge(),
                 cause: rejected.cause,
             };
             drop(rejected.load);
-            fail(port, client::Failure::RequestEgress(cause), turn);
+            fail(
+                port,
+                client::Failure::RequestEgress(cause),
+                id,
+                close,
+                driver,
+            );
         }
     }
 
@@ -161,17 +135,24 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXP
         port: &crate::Port<'s, 'd, ID>,
         step: Step,
         input: session::Input,
-        ctx: &mut turns::Context<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut protocol::ConnState,
+        close: &conn::Closing,
+        queue: Queue<'_, 'd, Buffer>,
+        driver: &mut driver::Local<'d>,
     ) {
-        if !matches!(ctx.close_status(), conn::CloseStatus::Open) {
+        if !matches!(close.status(), conn::CloseStatus::Open) {
             return;
         }
-        let mut turn = ctx.parts();
         match input {
-            session::Input::Empty if COUNT != 0 && step == Step::Eval => ready(port, &mut turn),
-            session::Input::Empty => self.begin(port, self.next(step), &mut turn),
+            session::Input::Empty if COUNT != 0 && step == Step::Eval => {
+                ready(port, id, state, close, driver)
+            }
+            session::Input::Empty => {
+                self.begin(port, self.next(step), id, state, close, queue, driver)
+            }
             session::Input::Partial => {
-                fail(port, client::Failure::UnexpectedResponse, &mut turn);
+                fail(port, client::Failure::UnexpectedResponse, id, close, driver);
             }
             session::Input::Yield | session::Input::Blocked => {}
         }
@@ -180,16 +161,13 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXP
     pub(super) fn start<'s, 'd, const ID: u8>(
         &self,
         port: &crate::Port<'s, 'd, ID>,
-        ctx: turns::Startup<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut protocol::ConnState,
+        close: &conn::Closing,
+        queue: Queue<'_, 'd, Buffer>,
+        driver: &mut driver::Local<'d>,
     ) {
-        ctx.state.reset();
-        let mut turn = turns::Parts {
-            conn_id: ctx.connection(),
-            state: ctx.state,
-            sink: ctx.sink,
-            driver: ctx.driver,
-            close: ctx.close,
-        };
-        self.begin(port, self.first(), &mut turn);
+        state.reset();
+        self.begin(port, self.first(), id, state, close, queue, driver);
     }
 }

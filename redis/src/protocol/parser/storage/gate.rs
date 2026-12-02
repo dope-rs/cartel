@@ -2,46 +2,31 @@ use dope::{
     core::driver::{route, schedule::ready},
     manifold::client::conn,
 };
-use o3::{alloc, depot::queue::indexed::shared};
+use o3::depot::queue::indexed::{fifo::store, shared};
 use std::{cell, mem, num};
 
-use super::{Error, Finished, Storage, Tape};
-use crate::protocol::parser::{self, limit};
+use super::{Error, Storage};
+use crate::protocol::parser;
 
-struct Waiting<'a, 'd> {
-    slot: shared::Slot<'a, ready::Target<'d>, cell::Cell<Option<ready::Target<'d>>>>,
+pub(in crate::protocol::parser) struct Waiting<'a, 'd> {
+    slot: store::Entry<'a, ready::Target<'d>, cell::Cell<Option<ready::Target<'d>>>, 1, ()>,
     target: ready::Target<'d>,
 }
 
-enum Phase<'a, 'd> {
+pub(in crate::protocol::parser) enum Phase<'a, 'd> {
     Idle,
     Held,
     Waiting(Waiting<'a, 'd>),
 }
 
-/// One live charge of this exact gate, transferred from held access or a grant.
-/// Clearing the previous holder before constructing this owner prevents double refunds.
-#[doc(hidden)]
-pub struct Lane<'a, 'd>(&'a Gate<'d>);
-
 /// An in-progress tape whose nodes are already in their final retained storage.
 pub(crate) struct Builder<'a, 'd> {
-    storage: &'a Storage<'d>,
-    phase: Phase<'a, 'd>,
-    tail: Option<parser::Key<parser::Occupied>>,
-    len: u32,
-}
-
-pub(in crate::protocol::parser) struct Stored<'a, 'b, 'd> {
-    builder: &'a mut Builder<'b, 'd>,
-    tail: parser::Key<parser::Occupied>,
-    len: num::NonZero<u32>,
-}
-
-pub(super) struct Gate<'d> {
-    active: cell::Cell<usize>,
-    lanes: usize,
-    waiters: shared::Fifo<ready::Target<'d>, cell::Cell<Option<ready::Target<'d>>>>,
+    pub(in crate::protocol::parser) storage: &'a Storage<'d>,
+    pub(in crate::protocol::parser) phase: Phase<'a, 'd>,
+    pub(in crate::protocol::parser) tail: Option<parser::Key<parser::Occupied>>,
+    pub(in crate::protocol::parser) len: u32,
+    pub(in crate::protocol::parser) declared: u32,
+    pub(in crate::protocol::parser) retained: u32,
 }
 
 impl<'d> Storage<'d> {
@@ -51,41 +36,44 @@ impl<'d> Storage<'d> {
             phase: Phase::Idle,
             tail: None,
             len: 0,
+            declared: 0,
+            retained: 0,
         }
     }
 }
 
 impl<'a, 'd> Builder<'a, 'd> {
-    pub(in crate::protocol::parser) fn len(&self) -> u32 {
-        self.len
-    }
-
     pub(in crate::protocol::parser) fn try_push(
         &mut self,
-        slot: limit::Slot,
+        slot: num::NonZero<u32>,
         value: parser::Kind,
-    ) -> Result<Stored<'_, 'a, 'd>, Error> {
+    ) -> Result<(), Error> {
         let storage = self.storage;
-        let tail = match self.tail {
-            Some(tail) => storage.tapes.append(tail, &value),
-            None => {
-                if !self.acquire() {
-                    return Err(Error::Blocked(slot));
-                }
-                storage.tapes.first(&value)
+        match self.tail {
+            Some(tail) => {
+                let Some(tail) = storage.tapes.append(tail, &value, &mut self.retained) else {
+                    return Err(Error::Full);
+                };
+                self.tail = Some(tail);
             }
-        };
-        let Some(tail) = tail else {
-            return Err(Error::Full(slot));
-        };
-        let len = slot.commit();
-        self.tail = Some(tail);
-        self.len = len.get();
-        Ok(Stored {
-            builder: self,
-            tail,
-            len,
-        })
+            None if self.len == 0 => match value {
+                parser::Kind::Array(len) if len != 0 => {
+                    if !self.acquire() {
+                        return Err(Error::Blocked);
+                    }
+                    self.declared = len;
+                }
+                _ => return Ok(()),
+            },
+            None => {
+                let Some(tail) = storage.tapes.first(&value, &mut self.retained) else {
+                    return Err(Error::Full);
+                };
+                self.tail = Some(tail);
+            }
+        }
+        self.len = slot.get();
+        Ok(())
     }
 
     pub(in crate::protocol::parser) fn reset(&mut self) {
@@ -95,14 +83,14 @@ impl<'a, 'd> Builder<'a, 'd> {
     fn acquire(&mut self) -> bool {
         match &self.phase {
             Phase::Idle => {
-                let gate = &self.storage.gate;
-                let active = gate.active.get();
-                if active >= gate.lanes {
+                let gate = self.storage;
+                let remaining = gate.remaining.get();
+                if remaining == 0 {
                     return false;
                 }
-                gate.active.set(active + 1);
+                gate.remaining.set(remaining - 1);
             }
-            Phase::Waiting(waiting) if !self.storage.gate.resume(waiting) => return false,
+            Phase::Waiting(waiting) if !self.storage.resume(waiting) => return false,
             Phase::Waiting(_) => {}
             Phase::Held => return true,
         }
@@ -125,13 +113,13 @@ impl<'a, 'd> Builder<'a, 'd> {
             }
             Phase::Idle | Phase::Waiting(_) => {}
         }
-        let slot = self.storage.gate.waiters.try_entry(index)?;
+        let slot = self.storage.waiters.try_entry(index)?;
         if slot.get::<0>() != Some(target) {
             slot.push::<0>(target);
         }
         let next = Waiting { slot, target };
         if let Phase::Waiting(waiting) = mem::replace(&mut self.phase, Phase::Waiting(next)) {
-            self.storage.gate.cancel(waiting);
+            self.storage.cancel(waiting);
         }
         Ok(())
     }
@@ -143,52 +131,27 @@ impl Drop for Builder<'_, '_> {
         let phase = mem::replace(&mut self.phase, Phase::Idle);
         match phase {
             Phase::Idle => {}
-            Phase::Held => drop(Lane(&self.storage.gate)),
-            Phase::Waiting(waiting) => self.storage.gate.cancel(waiting),
+            Phase::Held => self.storage.release(),
+            Phase::Waiting(waiting) => self.storage.cancel(waiting),
         }
     }
 }
 
-impl<'a, 'g> Stored<'_, 'a, 'g> {
-    pub(in crate::protocol::parser) fn finish(self) -> Finished<'a, 'g> {
-        self.builder.tail = None;
-        self.builder.len = 0;
-        self.builder.phase = Phase::Idle;
-        let storage = self.builder.storage;
-        Finished {
-            nodes: Tape {
-                pool: &storage.tapes,
-                tail: self.tail,
-                len: self.len,
-            },
-            lane: Lane(&storage.gate),
-        }
-    }
-}
-
-impl<'d> Gate<'d> {
-    pub(super) fn try_new(conns: usize, lanes: usize) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            active: cell::Cell::new(0),
-            lanes,
-            waiters: shared::Fifo::try_new(conns)?,
-        })
-    }
-
+impl<'d> Storage<'d> {
     fn resume(&self, waiting: &Waiting<'_, 'd>) -> bool {
         let granted = waiting.slot.state();
         if granted.get() == Some(waiting.target) {
             granted.set(None);
             return true;
         }
-        let active = self.active.get();
-        if active >= self.lanes {
+        let remaining = self.remaining.get();
+        if remaining == 0 {
             return false;
         }
         if waiting.slot.get::<0>() == Some(waiting.target) {
             waiting.slot.clear::<0>();
         }
-        self.active.set(active + 1);
+        self.remaining.set(remaining - 1);
         true
     }
 
@@ -199,16 +162,15 @@ impl<'d> Gate<'d> {
         let granted = waiting.slot.state();
         if granted.get() == Some(waiting.target) {
             granted.set(None);
-            drop(Lane(self));
+            self.release();
         }
     }
 }
 
-impl Drop for Lane<'_, '_> {
-    fn drop(&mut self) {
-        let gate = self.0;
-        let Some((slot, target)) = gate.waiters.next::<0>() else {
-            gate.active.set(gate.active.get().wrapping_sub(1));
+impl Storage<'_> {
+    pub(in crate::protocol::parser) fn release(&self) {
+        let Some((slot, target)) = self.waiters.queue::<0>().next() else {
+            self.remaining.set(self.remaining.get().wrapping_add(1));
             return;
         };
         slot.state().set(Some(target));

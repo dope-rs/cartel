@@ -15,18 +15,11 @@ pub use cartel_core::deadline::RequestPhase;
 
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
-use dope::core::{Errno, driver::route};
+use dope::core::{Errno, driver::route, executor::task::wait};
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::service::bindings::endpoint;
-use dope::manifold::{
-    client::open as opening,
-    network::connection::egress::reserve::exact,
-};
+use dope::manifold::{client::open as opening, network::connection::egress::reserve::exact};
 use dope::net::link::egress;
-use dope_fiber::{
-    reply::{order, usage},
-    wait,
-};
+use dope_fiber::reply::{order, usage};
 use o3::{
     alloc,
     buffer::{hold, write::consume, write::consume::scope},
@@ -34,9 +27,6 @@ use o3::{
     mem::{credit::fair, rc},
 };
 use protocol::parser::limit;
-
-type Owner<'r, 'd, P, L, const ID: u8> =
-    endpoint::State<'r, 'd, P, L, route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Block {

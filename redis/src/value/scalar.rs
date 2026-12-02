@@ -1,12 +1,12 @@
 use crate::value::reply;
 use std::str;
 
-pub(super) enum Error {
+pub(crate) enum Error {
     Invalid(reply::Invalid),
     Negative(i64),
 }
 
-pub(super) fn parse_float(bytes: &[u8]) -> Result<f64, reply::Float> {
+pub(crate) fn parse_float(bytes: &[u8]) -> Result<f64, reply::Float> {
     let Some((&first, tail)) = bytes.split_first() else {
         return Err(reply::Float::Invalid(reply::Invalid::Empty));
     };
@@ -121,7 +121,7 @@ fn float_cause(bytes: &[u8], first: u8, body: &[u8], start: usize) -> Option<rep
     None
 }
 
-pub(super) fn signed(bytes: &[u8]) -> Result<i64, reply::Invalid> {
+pub(crate) fn signed(bytes: &[u8]) -> Result<i64, reply::Invalid> {
     let Some((&first, tail)) = bytes.split_first() else {
         return Err(reply::Invalid::Empty);
     };
@@ -145,7 +145,7 @@ pub(super) fn signed(bytes: &[u8]) -> Result<i64, reply::Invalid> {
     }
 }
 
-pub(super) fn unsigned(bytes: &[u8]) -> Result<u64, Error> {
+pub(crate) fn unsigned(bytes: &[u8]) -> Result<u64, Error> {
     let Some((&first, tail)) = bytes.split_first() else {
         return Err(Error::Invalid(reply::Invalid::Empty));
     };

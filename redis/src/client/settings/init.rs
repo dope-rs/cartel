@@ -40,7 +40,8 @@ pub(crate) enum Command<'a> {
 }
 
 /// State replayed on every physical Redis connection before pool admission.
-pub struct Plan<I: Unpin = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0> {
+pub struct Plan<I: Unpin = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0, P = ()> {
+    pub(crate) root: P,
     auth: Option<Auth>,
     database: Option<u32>,
     client_name: Option<storage::Shared>,
@@ -56,6 +57,7 @@ impl Default for Plan {
 impl Plan {
     pub const fn new() -> Self {
         Self {
+            root: (),
             auth: None,
             database: None,
             client_name: None,
@@ -69,6 +71,7 @@ impl Plan {
         invocation: I,
     ) -> Plan<I, EXPECTED, 1> {
         Plan {
+            root: self.root,
             auth: self.auth,
             database: self.database,
             client_name: self.client_name,
@@ -105,6 +108,18 @@ impl<I: Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT>
         Ok(self)
     }
 
+    pub fn bind<P>(self, root: P) -> Plan<I, EXPECTED, COUNT, P> {
+        Plan {
+            root,
+            auth: self.auth,
+            database: self.database,
+            client_name: self.client_name,
+            eval: self.eval,
+        }
+    }
+}
+
+impl<I: Unpin, const EXPECTED: i64, const COUNT: usize, P> Plan<I, EXPECTED, COUNT, P> {
     pub const fn database(&self) -> Option<u32> {
         self.database
     }

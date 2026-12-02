@@ -1,4 +1,5 @@
-use dope::core::{Errno, driver::route};
+use o3::buffer::storage::Shared;
+use dope::core::{Errno, driver::route, executor::task::wait};
 use o3::buffer::write::consume::scope;
 use o3::depot::queue::indexed::shared;
 use o3::{
@@ -13,10 +14,7 @@ use dope::core::driver::schedule::clock::timer;
 use dope::manifold::client::{attempt, close, conn, deadline};
 use dope::manifold::{client::open as opening, network::connection::egress::reserve::exact};
 use dope::net::link::egress;
-use dope_fiber::{
-    reply::{order, usage},
-    wait,
-};
+use dope_fiber::reply::{order, usage};
 
 use crate::{Block, Diagnostic};
 
@@ -37,7 +35,7 @@ pub enum Error<'d, const ID: u8 = 0> {
     Protocol(protocol::Error),
     Allocation,
     Exhausted(alloc::Exhausted),
-    Handshake(init::Failure<resident::Shared<'d>>),
+    Handshake(init::Failure<Shared<resident::State<'d>>>),
     InitReply(init::Mismatch),
     UnexpectedResponse,
     ReplySlotEmpty,

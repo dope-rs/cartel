@@ -1,10 +1,10 @@
 use std::{marker::PhantomData, pin::Pin};
 
 use dope::{
-    core::driver::route::KeyTag,
+    core::{driver::route::KeyTag, executor::task::Fiber},
     manifold::network::{listener::conn, wire::Identity},
 };
-use dope_fiber::{abi::Fiber, net::Io};
+use dope_fiber::net::Io;
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]

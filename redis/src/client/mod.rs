@@ -3,6 +3,7 @@
 //! Driver storage cannot mint a client before attachment:
 //!
 
+use o3::buffer::storage::Shared;
 use dope::core::{Errno, driver::result::SubmitCause};
 
 use o3::buffer::write::consume::scope;
@@ -16,14 +17,13 @@ use cartel_core::{
     deadline::Elapsed,
     reply::{order, usage},
 };
-use dope::core::client;
+use dope::core::{client, executor::task::Fiber};
 use dope::manifold::network::connection::egress::reserve::exact;
 use dope::manifold::{
     app::receive,
     client::{close, conn::Transmit, deadline},
 };
 use dope::net::link::egress;
-use dope_fiber::abi;
 use parser::limit;
 use std::mem;
 
@@ -38,7 +38,7 @@ pub mod settings;
 
 pub use crate::port::schedule::plan::Command;
 use conn::acquire;
-pub(crate) use logic::{Pending, Root};
+pub(crate) use logic::Root;
 pub use node::{Host, Node};
 
 pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
@@ -54,7 +54,7 @@ pub(crate) enum Failure<'d> {
     Timeout(deadline::Kind),
     RequestTimeout(Elapsed),
     Protocol(protocol::Error),
-    Handshake(crate::init::Failure<resident::Shared<'d>>),
+    Handshake(crate::init::Failure<Shared<resident::State<'d>>>),
     InitReply(crate::init::Mismatch),
     UnexpectedResponse,
     ResponseCapacity(usage::Capacity),
@@ -276,7 +276,7 @@ impl<B: ?Sized, const ID: u8> o3::mem::Return for Redis<'_, '_, '_, B, ID> {
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> {
     pub fn acquire(
         self,
-    ) -> impl abi::Fiber<'d, Output = Result<api::Acquired<'d, Self>, crate::Error<'d, ID>>> {
+    ) -> impl Fiber<'d, Output = Result<api::Acquired<'d, Self>, crate::Error<'d, ID>>> {
         acquire::Frame::new(self, &self.port.requests.direct)
     }
 
@@ -284,7 +284,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         self,
         required: std::num::NonZero<usize>,
     ) -> Result<
-        impl abi::Fiber<'d, Output = Result<api::Acquired<'d, Self>, crate::Error<'d, ID>>>,
+        impl Fiber<'d, Output = Result<api::Acquired<'d, Self>, crate::Error<'d, ID>>>,
         request::Error,
     > {
         Ok(acquire::Frame::new(
@@ -295,13 +295,59 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
 
     pub fn connection(
         self,
-    ) -> impl abi::Fiber<'d, Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>>
+    ) -> impl Fiber<'d, Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>>
     {
         acquire::Acquire::new(self)
     }
 
+    pub fn prepare<O, const DIRECT: usize>(
+        self,
+        call: &impl ops::scripts::Invocation,
+    ) -> impl Fiber<'d, Output = Result<Command<'app, 's, 'd, Self, O, ID>, ReplyError<'app, 'd, ID>>>
+    {
+        self.encode::<O, DIRECT>(call.prepare())
+    }
+
+    pub fn encode<O, const DIRECT: usize>(
+        self,
+        prepared: Result<
+            ops::scripts::Prepared<'_, impl AsRef<[u8]>, impl request::Bulk>,
+            request::Error,
+        >,
+    ) -> impl Fiber<'d, Output = Result<Command<'app, 's, 'd, Self, O, ID>, ReplyError<'app, 'd, ID>>>
+    {
+        dope_fiber::fiber!('d => async move {
+            let prepared = prepared.map_err(crate::Error::Request)?;
+            if prepared.wire_len().get() <= DIRECT {
+                return Ok(self.eval_prepared(prepared));
+            }
+            let ops::scripts::Prepared {
+                source,
+                keys,
+                args,
+                length,
+            } = prepared;
+            let bound = self
+                .port
+                .requests
+                .bind_bulk(length)
+                .map_err(crate::Error::Request)?;
+            let api::client::Acquired { frame, deadline } = acquire::Frame::new(self, bound).await?;
+            Ok(Command::new(
+                self,
+                request::encode::write::script::eval(
+                    request::encode::Writer::new(frame),
+                    source,
+                    keys,
+                    args,
+                ),
+                deadline,
+            ))
+        })
+    }
+
     /// Waits until this client's pool has an active Redis connection.
-    pub fn wait_active(self) -> impl abi::Fiber<'d, Output = Result<(), crate::Error<'d, ID>>> {
+    pub fn wait_active(self) -> impl Fiber<'d, Output = Result<(), crate::Error<'d, ID>>> {
         acquire::Ready::new(self)
     }
 }

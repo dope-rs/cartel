@@ -1,8 +1,7 @@
 use cartel_core::{
     deadline::{Elapsed, RequestPhase},
     frame::Buffer,
-    queue,
-    reply::{self, order, usage},
+    queue, reply,
 };
 use dope::{
     core::driver::{route, schedule::app::Work},
@@ -10,7 +9,7 @@ use dope::{
         app::request,
         close,
         conn::{Activation, Id},
-        session::{self, turns},
+        session,
     },
     manifold::network::connection::egress,
 };
@@ -18,7 +17,7 @@ use dope_fiber::reply::{
     LaneIndex,
     order::{Cutoff, Depth},
 };
-pub(crate) use lease::Lease;
+pub use lease::Connection;
 use o3::{
     base::cell::region,
     depot::{capacity::Physical, raw::Proof},
@@ -31,7 +30,7 @@ use routes::slot;
 
 mod lease;
 pub(crate) mod plan;
-mod routes;
+pub(crate) mod routes;
 
 pub(crate) const RESPONSE_TIMEOUT: Elapsed = Elapsed::new(RequestPhase::Response);
 
@@ -46,15 +45,15 @@ enum Release {
     Retired,
 }
 
-enum Link {
+pub(crate) enum Link {
     Unchanged,
     Added,
 }
 
 impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
-    pub(crate) fn activate(
+    pub(crate) fn activate<R>(
         &self,
-        act: &Activation<'_, 'd, route::KeyTag<ID>>,
+        act: &Activation<'_, 'd, route::KeyTag<ID>, R>,
     ) -> Result<(), close::Directive> {
         let token = act.connection();
         let ready = act.ready();
@@ -94,7 +93,18 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
     pub(crate) fn responses(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-    ) -> Option<reply::Lane<'_, 'd, frame::Stored<'s, 'd>, client::Failure<'d>>> {
+    ) -> Option<
+        reply::Lane<
+            '_,
+            'd,
+            frame::Stored<'s, 'd>,
+            reply::usage::Counted,
+            client::Failure<'d>,
+            (),
+            true,
+            0,
+        >,
+    > {
         let conn = self.routes.bound(token)?.0;
         Some(self.lane(conn.connection()))
     }
@@ -164,11 +174,11 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
     pub(crate) fn clear_recv(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-        ctx: &mut turns::Retirement<'_, '_, 'd>,
+        work: Work<'_, 'd>,
+        region: &mut region::Token<region::Identity<'d>>,
     ) -> egress::Cleared {
         use dope_fiber::reply::Progress;
 
-        let (work, region) = ctx.parts();
         let Some((conn, cause)) = self.routes.failure(token) else {
             return egress::Cleared::Done;
         };
@@ -182,13 +192,13 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
     pub(crate) fn clear_send(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-        ctx: &mut turns::Retirement<'_, '_, 'd>,
+        work: Work<'_, 'd>,
+        region: &mut region::Token<region::Identity<'d>>,
     ) -> egress::Cleared {
         let Some((conn, _)) = self.routes.bound(token) else {
             return egress::Cleared::Done;
         };
         let reqs = self.request_lane(conn.connection());
-        let (work, region) = ctx.parts();
         reqs.clear(work, region, &self.activity.dispatch)
     }
 }
@@ -202,7 +212,7 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
         &'app self,
         redis: client::Redis<'app, 's, 'd, B, ID>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Lease<'app, 's, 'd, B, ID>> {
+    ) -> Option<Connection<'app, 's, 'd, B, ID>> {
         refresh(self, region);
         for _ in 0..self.routes.len() {
             let conn = self.routes.pop::<0>()?;
@@ -212,7 +222,7 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
                 Acquire::Stale => continue,
             }
             self.lane(conn.connection()).deactivate(region);
-            return Some(Lease::new(redis, conn));
+            return Some(Connection::new(redis, conn));
         }
         None
     }
@@ -243,7 +253,16 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
 
 fn withdraw<'s, 'd, const ID: u8>(
     conn: &slot::Bound<'_, 'd, ID>,
-    reps: reply::Lane<'_, 'd, frame::Stored<'s, 'd>, client::Failure<'d>>,
+    reps: reply::Lane<
+        '_,
+        'd,
+        frame::Stored<'s, 'd>,
+        reply::usage::Counted,
+        client::Failure<'d>,
+        (),
+        true,
+        0,
+    >,
     region: &mut region::Token<region::Identity<'d>>,
 ) {
     let token = conn.connection();
@@ -252,7 +271,7 @@ fn withdraw<'s, 'd, const ID: u8>(
     reps.deactivate(region);
 }
 
-fn publish<'d, const ID: u8>(
+pub(crate) fn publish<'d, const ID: u8>(
     conn: &slot::Bound<'_, 'd, ID>,
     depth: Depth,
     reqs: queue::Lane<'_, 'd, Buffer, ()>,
@@ -291,10 +310,19 @@ fn refresh<'s, 'd, const ID: u8>(
 }
 
 impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
-    fn lane(
+    pub(crate) fn lane(
         &self,
         connection: Id<'d, route::KeyTag<ID>>,
-    ) -> reply::Lane<'_, 'd, frame::Stored<'s, 'd>, client::Failure<'d>> {
+    ) -> reply::Lane<
+        '_,
+        'd,
+        frame::Stored<'s, 'd>,
+        reply::usage::Counted,
+        client::Failure<'d>,
+        (),
+        true,
+        0,
+    > {
         // SAFETY: this Port's routes yield only IDs admitted by activate into these responses.
         let physical = unsafe {
             Proof::<_, Physical>::new((&self.responses, LaneIndex::from_conn(connection.lane())))
@@ -302,7 +330,7 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
         reply::Arena::lane(physical)
     }
 
-    fn request_lane(
+    pub(crate) fn request_lane(
         &self,
         connection: Id<'d, route::KeyTag<ID>>,
     ) -> queue::Lane<'_, 'd, Buffer, ()> {
@@ -327,63 +355,5 @@ impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
 
     pub(crate) fn work(&self) -> reply::Work {
         self.responses.work()
-    }
-}
-
-impl<'s, 'd, const ID: u8> port::Port<'s, 'd, ID> {
-    pub(crate) fn publish_reply(
-        &self,
-        frame: frame::Stored<'s, 'd>,
-        lane: crate::protocol::parser::storage::Lane<'s, 'd>,
-        ctx: &mut turns::Context<'_, 'd, crate::protocol::ConnState, Buffer, route::KeyTag<ID>>,
-    ) -> Option<client::Pending<'s, 'd>> {
-        let token = ctx.conn_id;
-        let Some((conn, frontier)) = self.routes.bound(token) else {
-            self.fail_reply(client::Failure::UnexpectedResponse, ctx);
-            drop(frame);
-            return None;
-        };
-        if frontier.is_some_and(|[first, _]| first.is_empty()) {
-            self.fail_reply(client::Failure::ResponseFront(order::Front::Empty), ctx);
-            drop(frame);
-            return None;
-        }
-        let reps = self.lane(conn.connection());
-        let region = ctx.region();
-        let selected = reps.select(region);
-        // SAFETY: both frontiers were observed from this Port's same reply arena.
-        let last = unsafe { selected.is_cutoff(frontier.map_or(Cutoff::EMPTY, |[_, last]| last)) };
-        match selected.try_push(frame) {
-            Ok(()) => {}
-            Err(usage::InsertError::Front {
-                value,
-                front: order::Front::Detached,
-            }) => drop(value),
-            Err(usage::InsertError::Backpressure { value, .. }) => {
-                return Some(client::Pending(value, lane));
-            }
-            Err(usage::InsertError::Capacity { value, cause }) => {
-                self.fail_reply(client::Failure::ResponseCapacity(cause), ctx);
-                drop(value);
-                return None;
-            }
-            Err(usage::InsertError::Front { value, front }) => {
-                self.fail_reply(client::Failure::ResponseFront(front), ctx);
-                drop(value);
-                return None;
-            }
-        }
-        let depth = reps.complete(region);
-        self.activity.wake_send();
-        let shared = conn.published(token, last);
-        if shared
-            && matches!(
-                publish(&conn, depth, self.request_lane(conn.connection()), region),
-                Link::Added
-            )
-        {
-            self.activity.wake_lease();
-        }
-        None
     }
 }
