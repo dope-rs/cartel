@@ -1,8 +1,12 @@
 use dope::net::link::egress::data;
-use o3::buffer::{Residency, pool, write::{self, SpareExt as _}};
+use o3::buffer::{
+    Residency, pool,
+    write::{self, SpareExt as _},
+};
 use std::mem;
 use zeroize::Zeroize as _;
 
+#[derive(Clone, Copy)]
 pub enum Sensitivity {
     Plain,
     Secret,
@@ -27,7 +31,7 @@ impl Buffer {
         Self { data, kind }
     }
 
-    pub fn spare(&mut self) -> write::Spare<'_> {
+    pub fn spare(&mut self) -> write::raw::Spare<'_> {
         self.data.spare()
     }
 }

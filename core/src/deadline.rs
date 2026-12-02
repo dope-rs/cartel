@@ -1,7 +1,7 @@
-use std::{borrow::Borrow, pin::Pin, task::Poll};
+use std::{borrow::Borrow, task::Poll};
 
 use dope::core::driver::schedule::clock::timer;
-use dope_fiber::context;
+use dope::core::executor::task::Context;
 use o3::base::time::Positive;
 
 /// The bounded operation phase in which an absolute request deadline elapsed.
@@ -65,10 +65,10 @@ impl<'d> Start<'d> for timer::Alarm<'d, true> {
 pub fn poll<'d>(
     alarm: &timer::Alarm<'d>,
     window: Option<&Positive>,
-    mut cx: Pin<&mut context::Context<'_, 'd>>,
+    cx: &mut Context<'_, 'd>,
 ) -> Poll<()> {
-    let wake = cx.as_ref().completion();
-    let now = cx.as_mut().driver().driver_ref().clock().now();
+    let wake = cx.completion();
+    let now = cx.driver().driver_ref().clock().now();
     match window {
         Some(window) => alarm.poll_after(window.borrow(), now, wake),
         None => alarm.poll(now, wake),

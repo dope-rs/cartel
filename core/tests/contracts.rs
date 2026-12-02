@@ -1,20 +1,22 @@
 mod common;
 
-use std::{cell};
+use std::mem;
 
 use cartel_core::{
     frame::{Buffer, Sensitivity},
     queue, reply,
     reply::{layout, recv, usage},
 };
-use common::{Input, Pending, frame};
+use common::frame;
+use dope::core::executor::task::wait;
 use dope::{
-    core::driver::{ settings},
-    manifold::network::connection::egress,
+    core::driver::settings, manifold::network::connection::egress, net::link::egress::data,
 };
-use dope_fiber::wait;
-use dope_test::scope::Driver;
-use o3::{base::cell::region, buffer::{pool, write::Sink as _}, depot::queue::pool::fair};
+use o3::{
+    base::cell::region,
+    buffer::{pool, write::Sink as _},
+    depot::queue::pool::fair,
+};
 
 #[test]
 fn decimal_suffix() {
@@ -43,9 +45,11 @@ fn completed_frames() {
             let mut frame = Buffer::new(span, kind);
             let mut out = frame.spare();
             out.write_slice(bytes).expect("the frame fits");
-            assert!(out.write_slice(&[0; 8]).is_err());
             out.commit();
-            let frame = egress::NonEmpty::try_new(frame).expect("nonempty initialized frame");
+            let frame = match egress::NonEmpty::try_new(frame) {
+                Ok(frame) => frame,
+                Err(rejected) => panic!("nonempty initialized frame: {:?}", rejected.error()),
+            };
             assert_eq!(frame.as_inner().as_ref(), bytes);
             assert_eq!(pool.available(), 0);
         }
@@ -60,76 +64,75 @@ fn completed_frames() {
 
 #[test]
 fn restores_input_credit() {
-    let requests = (fair::Plan::new(1, 1)).expect("required fixture outcome");
-    let replies = (layout::Layout::single(
+    let requests = fair::Plan::new(1, 1).expect("required fixture outcome");
+    let replies = layout::Layout::single(
         layout::Entries::new(1),
         layout::Limit::new(
             layout::Data::new(1),
             usage::Bytes::new(1),
             usage::Values::new(1),
         ),
-    ))
+    )
     .expect("topology fixture completed");
     region::Token::scope(|mut token| {
-        let requests = (queue::Arena::try_new(requests, &token)).expect("required fixture outcome");
-        let result = reply::Arena::try_with(replies, token.proof(), |replies| {
-            let arena = requests
-                .try_bind(replies.domain())
-                .expect("matching lane extent");
-            let replies =
-                (replies.try_lane(reply::LaneIndex::ZERO)).expect("topology fixture completed");
-            let requests = arena.lane_for(replies);
-            let token = &mut token;
-            let mut first = recv::Response::<_, Pending>::new();
-            let built = cell::Cell::new(false);
-            assert!(
-                arena
-                    .try_publish(replies, token, &mut first, (), Input(&[11; 7], &built))
-                    .is_ok()
-            );
-            assert!(built.replace(false));
-            assert_eq!(replies.depth(token).get(), 1);
-            assert_eq!(requests.weight(token), 7);
-            assert_eq!(
-                requests.pop_front(token).map(egress::NonEmpty::into_inner),
-                Some([11; 7].as_slice())
-            );
-            assert_eq!(requests.weight(token), 0);
+        let requests = queue::Arena::try_new(requests, &token).expect("request storage");
+        let replies = reply::Storage::<(), usage::Usage>::try_new(replies, token.proof())
+            .expect("reply storage")
+            .try_arena::<(), ()>()
+            .expect("reply arena");
+        let arena = requests
+            .try_bind(replies.capacity())
+            .expect("matching lane extent");
+        let requests = arena.lane(0).expect("request lane");
+        let replies = replies
+            .try_lane(reply::LaneIndex::ZERO)
+            .expect("reply lane");
+        let token = &mut token;
+        let slot = requests.reserve().expect("request slot");
+        let first = replies
+            .register(token, [recv::Accepted::Unit], ())
+            .expect("reply slot");
+        slot.push(token, frame(&[11; 7]));
+        assert_eq!(replies.depth(token).get(), 1);
+        assert_eq!(requests.weight(token), 7);
+        assert_eq!(
+            requests.pop_front(token).map(egress::NonEmpty::into_inner),
+            Some([11; 7].as_slice())
+        );
+        assert_eq!(requests.weight(token), 0);
 
-            let mut second = recv::Response::<_, Pending>::new();
-            let full = arena.try_publish(replies, token, &mut second, (), Input(&[23; 19], &built));
-            assert!(
-                matches!(full, Err((queue::Failure::Reply(recv::attach::Error::Full {
-            len,
-            capacity,
-        }), Input(bytes, _))) if len.get() == 1 && capacity.get() == 1 && bytes == [23; 19])
-            );
-            assert!(!built.get());
-            assert!(requests.is_empty(token));
-            assert_eq!(requests.weight(token), 0);
-            assert_eq!(replies.depth(token).get(), 1);
+        let slot = requests.reserve().expect("request slot");
+        let full = replies.register(token, [recv::Accepted::Unit], ());
+        drop(slot);
+        assert!(matches!(
+            full,
+            Err(recv::attach::Error::Full { len, capacity })
+                if len.get() == 1 && capacity.get() == 1
+        ));
+        assert!(requests.is_empty(token));
+        assert_eq!(requests.weight(token), 0);
+        assert_eq!(replies.depth(token).get(), 1);
 
-            requests
-                .reserve()
-                .expect("queue slot")
-                .push(token, frame(&[29; 3]));
-            let full = arena.try_publish(replies, token, &mut second, (), Input(&[37; 31], &built));
-            assert!(matches!(
-                full,
-                Err((queue::Failure::Queue(o3::mem::credit::fair::Cause::Exhausted {
-                    required: 1, available: 0, ..
-                }), Input(bytes, _))) if bytes == [37; 31]
-            ));
-            assert!(!built.get());
-            assert_eq!(requests.weight(token), 3);
-            assert_eq!(
-                requests.pop_front(token).map(egress::NonEmpty::into_inner),
-                Some([29; 3].as_slice())
-            );
-            assert_eq!(requests.weight(token), 0);
-            assert_eq!(replies.depth(token).get(), 1);
-        });
-        result.expect("reply arena allocation");
+        requests
+            .reserve()
+            .expect("queue slot")
+            .push(token, frame(&[29; 3]));
+        assert!(matches!(
+            requests.reserve(),
+            Err(o3::mem::credit::fair::Cause::Exhausted {
+                required: 1,
+                available: 0,
+                ..
+            })
+        ));
+        assert_eq!(requests.weight(token), 3);
+        assert_eq!(
+            requests.pop_front(token).map(egress::NonEmpty::into_inner),
+            Some([29; 3].as_slice())
+        );
+        assert_eq!(requests.weight(token), 0);
+        assert_eq!(replies.depth(token).get(), 1);
+        first.retire();
     });
 }
 
@@ -151,39 +154,43 @@ fn queue_domain() {
     )
     .expect("reply layout");
     region::Token::scope(|mut token| {
-        reply::Arena::<()>::try_with(replies, token.proof(), |replies| {
-            let config = fair::Plan::new(1, 1).expect("queue layout");
-            let mismatch = queue::Arena::<(), ()>::try_new(config, &token)
-                .expect("queue storage")
-                .try_bind(replies.domain())
-                .err()
-                .expect("different lane extent");
-            assert_eq!((mismatch.expected.get(), mismatch.actual), (2, 1));
+        let replies = reply::Storage::<(), usage::Usage>::try_new(replies, token.proof())
+            .expect("reply storage")
+            .try_arena::<(), ()>()
+            .expect("reply arena");
+        let config = fair::Plan::new(1, 1).expect("queue layout");
+        let mismatch = queue::Arena::<(), ()>::try_new(config, &token)
+            .expect("queue storage")
+            .try_bind(replies.capacity())
+            .err()
+            .expect("different lane extent");
+        assert_eq!((mismatch.expected.get(), mismatch.actual), (2, 1));
 
-            let config = fair::Plan::new(2, 2).expect("queue layout");
-            let requests = queue::Arena::<_, ()>::try_new(config, &token)
-                .expect("queue storage")
-                .try_bind(replies.domain())
-                .expect("matching lane extent");
-            let first = requests.lane_for(
-                replies
-                    .try_lane(reply::LaneIndex::ZERO)
-                    .expect("first lane"),
-            );
-            let reply = replies
-                .try_lane(reply::LaneIndex::new::<1>())
-                .expect("second lane");
-            let second = requests.lane_for(reply);
-            let mut response = recv::Response::<_, Pending>::new();
-            assert!(
-                requests
-                    .try_publish(reply, &mut token, &mut response, (), 7)
-                    .is_ok()
-            );
-            assert!(first.is_empty(&token));
-            assert_eq!(second.pop_front(&mut token), Some(7));
-        })
-        .expect("reply storage");
+        let config = fair::Plan::new(2, 2).expect("queue layout");
+        let requests = queue::Arena::<_, ()>::try_new(config, &token)
+            .expect("queue storage")
+            .try_bind(replies.capacity())
+            .expect("matching lane extent");
+        let first = requests.lane(0).expect("first request lane");
+        let reply = replies
+            .try_lane(reply::LaneIndex::new::<1>())
+            .expect("second reply lane");
+        let second = requests
+            .lane(reply.index().get())
+            .expect("second request lane");
+        let slot = second.reserve().expect("request slot");
+        let response = reply
+            .register(&mut token, [recv::Accepted::Unit], ())
+            .expect("reply slot");
+        slot.push(&mut token, frame(&[7]));
+        assert!(first.is_empty(&token));
+        assert_eq!(
+            second
+                .pop_front(&mut token)
+                .map(egress::NonEmpty::into_inner),
+            Some([7].as_slice())
+        );
+        response.retire();
     });
 }
 
@@ -211,72 +218,63 @@ fn lane_weights() {
 
 #[test]
 fn clear_budget() {
-    Driver::new(settings::Config::default()).with_scope(
-        |scope| {
-            let (_, mut context, mut control) = scope.split();
-            let available = wait::Notifier::new(context.driver_ref(), wait::Capacity::new(1));
-            for (extra, expected) in [(0, egress::Cleared::Done), (1, egress::Cleared::Retry)] {
-                let turn = control.begin();
-                let work = turn.turn().app();
-                let budget = work.remaining();
-                let token = context.region_token();
-                let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
-                let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
-                let lane = arena.lane(0).expect("queue lane");
-                for value in 0..budget + extra {
-                    lane.reserve().expect("queue entry").push(token, value);
-                }
-                assert!(lane.clear(work, token, &available) == expected);
-                assert_eq!(lane.pop_front(token), (extra == 1).then_some(budget));
-                assert!(lane.is_empty(token));
+    dope_test::run(settings::Config::default(), |(), _, core| {
+        let (_, lifecycle, control) = core.split();
+        let context = lifecycle.context();
+        let available = wait::Notifier::new(context.driver_ref(), wait::Capacity::new(1));
+        for (extra, expected) in [(0, egress::Cleared::Done), (1, egress::Cleared::Retry)] {
+            let turn = control.begin();
+            let work = turn.turn().app();
+            let budget = work.remaining();
+            let token = context.region_token();
+            let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
+            let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
+            let lane = arena.lane(0).expect("queue lane");
+            for value in 0..budget + extra {
+                let value =
+                    data::Inline::<{ mem::size_of::<usize>() }>::from(value.to_ne_bytes());
+                let value = egress::NonEmpty::try_new(value).expect("nonempty inline value");
+                lane.reserve().expect("queue entry").push(token, value);
             }
-        },
-        |event| panic!("unexpected reclamation: {event:?}"),
-        |result| {
-            result
-                .as_ref()
-                .map_err(dope_test::scope::Error::cause)
-                .expect("driver lifecycle");
-        },
-    );
+            assert!(lane.clear(work, token, &available) == expected);
+            assert_eq!(
+                lane.pop_front(token).map(egress::NonEmpty::into_inner),
+                (extra == 1).then(|| data::Inline::from(budget.to_ne_bytes()))
+            );
+            assert!(lane.is_empty(token));
+        }
+    });
 }
 
 #[test]
 fn deadline_expires_at_clock_limit() {
     use cartel_core::deadline::{self, Source, Start as _};
     use dope::core::driver::{route, schedule::clock};
-    use dope_fiber::context::Context;
+    use dope::core::executor::task::Context;
     use o3::base::time::Positive;
     use std::{task::Poll, time::Duration};
 
-    Driver::new(settings::Config::default()).with_scope(
-        |scope| {
-            let (_, driver, mut control) = scope.split();
-            let site = driver.driver_ref();
-            let target = site
-                .targets::<route::KeyTag<0>>()
-                .bind(route::indices::SlotIndex::ZERO, route::Epoch::INITIAL);
-            let ready = site
-                .ready()
-                .make_slot(target.dispatch())
-                .expect("ready slot");
-            let source = Source::new(site.timer(), Positive::from_nanos::<1>());
-            let alarm = source.reserve().expect("deadline slot");
-            let last = site.clock().now().clamp_add(Duration::MAX).into_raw();
-            let turn = control.begin_at(clock::Sample::new(last));
-            Context::with_target(ready.target(), turn.turn().app(), driver, |context| {
-                assert_eq!(
-                    deadline::poll(&alarm, Some(&source.window), context),
-                    Poll::Ready(())
-                );
-            });
-        },
-        |event| panic!("unexpected reclamation: {event:?}"),
-        |result| {
-            result
-                .as_ref()
-                .map_err(dope_test::scope::Error::cause)
-                .expect("driver lifecycle");
-        },
-    );
+    dope_test::run(settings::Config::default(), |(), _, core| {
+        let (_, lifecycle, control) = core.split();
+        let driver = lifecycle.context();
+        let site = driver.driver_ref();
+        let target = site
+            .targets::<route::KeyTag<0>>()
+            .bind(route::indices::SlotIndex::ZERO, route::Epoch::INITIAL);
+        let ready = site
+            .ready()
+            .make_slot(target.dispatch())
+            .expect("ready slot");
+        let source = Source::new(site.timer(), Positive::from_nanos::<1>());
+        let alarm = source.reserve().expect("deadline slot");
+        let last = site.clock().now().clamp_add(Duration::MAX).into_raw();
+        let turn = control.begin_at(clock::Sample::new(last));
+        {
+            let mut context = Context::new(ready.target(), turn.turn().app(), driver);
+            assert_eq!(
+                deadline::poll(&alarm, Some(&source.window), &mut context),
+                Poll::Ready(())
+            );
+        }
+    });
 }

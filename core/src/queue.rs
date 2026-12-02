@@ -15,7 +15,7 @@ use dope::{
 };
 
 use crate::reply::{self, recv::attach};
-use dope_fiber::wait;
+use dope::core::executor::task::wait;
 use o3::{
     alloc,
     base::cell::region,
@@ -44,7 +44,7 @@ pub struct Mismatch {
 
 /// A zero-cost typed view of one [`Arena`] lane.
 pub struct Lane<'a, 'd, T, W = usize> {
-    binding: fair::Binding<'a, 'd, egress::NonEmpty<T>, W>,
+    binding: fair::raw::Binding<'a, 'd, egress::NonEmpty<T>, W>,
 }
 
 impl<T, W: Weight> Copy for Lane<'_, '_, T, W> {}
@@ -92,36 +92,36 @@ mod raw {
         ) -> Lane<'a, 'd, T, W> {
             let (arena, index) = source.into_inner();
             // SAFETY: the proof names this original queue and one of its admitted lanes.
-            let source = unsafe {
-                depot::raw::Proof::new((&arena.items, index.get()))
-            };
+            let source = unsafe { depot::raw::Proof::new((&arena.items, index.get())) };
             Lane {
-                binding: fair::Binding::from_source(source),
+                binding: fair::raw::Binding::from_source(source),
             }
         }
     }
 }
 
-pub struct Reservation<'lane, 'd, T, W>(fair::Permit<'lane, 'd, egress::NonEmpty<T>, W>);
+pub struct Reservation<'lane, 'd, T, W>(fair::raw::Permit<'lane, 'd, egress::NonEmpty<T>, W>);
 
 impl<'d, T, W: Weight> Reservation<'_, 'd, T, W> {
     #[inline]
     pub fn push(self, token: &mut region::Token<region::Identity<'d>>, item: egress::NonEmpty<T>) {
-        self.push_from(
+        self.push_from::<T, 0>(
             token,
-            slot::Vacant::new(&mut MaybeUninit::uninit()).insert(item),
+            slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(item),
         );
     }
 
-    pub fn push_from(
+    pub fn push_from<B, const BRANCH: u8>(
         self,
         token: &mut region::Token<region::Identity<'d>>,
-        item: slot::Occupied<'_, egress::NonEmpty<T>>,
-    ) {
+        item: slot::Occupied<'_, egress::NonEmpty<B>>,
+    ) where
+        egress::NonEmpty<B>: o3::mem::raw::Convert<egress::NonEmpty<T>, BRANCH>,
+    {
         // The fair slot bounds the held sum. Only published frames carry wire weight.
         let held = self.0.state_mut(token);
         *held = held.add(W::of(item.geometry()));
-        self.0.push_back(token, item.into_inner());
+        self.0.insert::<false, BRANCH>(token, item.into_inner());
     }
 }
 
@@ -141,7 +141,7 @@ impl<'lane, 'd, T: Unpin, W: Weight> Lane<'lane, 'd, T, W> {
     }
 
     fn release(
-        permit: fair::Permit<'lane, 'd, egress::NonEmpty<T>, W>,
+        permit: fair::raw::Permit<'lane, 'd, egress::NonEmpty<T>, W>,
         token: &mut region::Token<region::Identity<'d>>,
         weight: W,
     ) {
@@ -149,7 +149,10 @@ impl<'lane, 'd, T: Unpin, W: Weight> Lane<'lane, 'd, T, W> {
         *held = held.wrapping_sub(weight);
     }
 
-    pub fn pop_front(self, token: &mut region::Token<region::Identity<'d>>) -> Option<egress::NonEmpty<T>> {
+    pub fn pop_front(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<egress::NonEmpty<T>> {
         let (item, permit) = self.binding.take_front(token)?;
         Self::release(permit, token, W::of(item.geometry()));
         Some(item)
