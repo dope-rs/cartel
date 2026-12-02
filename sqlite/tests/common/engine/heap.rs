@@ -5,21 +5,39 @@ use cartel_sqlite::{
 };
 use std::{num::NonZero, time::Duration};
 
-cartel_sqlite::catalog! {
-pub HeapDatabase;
-
 pub const COMMANDS: &[&str] = &["CREATE TABLE payloads (data BLOB NOT NULL)"];
 
-statements! {
-    INSERT_PAYLOAD(0, 0) = "INSERT INTO payloads(data) VALUES(randomblob(65536))",
-    INSERT_SMALL(0, 0) = "INSERT INTO payloads(data) VALUES(X'00')",
-    MATERIALIZE(0, 1) = "SELECT zeroblob(262143 + length(data)) FROM payloads LIMIT 1",
-    LOCAL_BLOB(0, 1) = "SELECT zeroblob(262143 + changes())",
-    GROW(1, 1) = "WITH RECURSIVE count(value) AS (\
+#[cartel_sqlite::database]
+mod heap_database {
+    const INSERT_SMALL: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "INSERT INTO payloads(data) VALUES(X'00')",
+        parameters: 0,
+        columns: 0,
+    };
+    const MATERIALIZE: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT zeroblob(262143 + length(data)) FROM payloads LIMIT 1",
+        parameters: 0,
+        columns: 1,
+    };
+    const LOCAL_BLOB: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT zeroblob(262143 + changes())",
+        parameters: 0,
+        columns: 1,
+    };
+    const GROW: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "WITH RECURSIVE count(value) AS (\
         VALUES(1) UNION ALL SELECT value+1 FROM count WHERE value < ?1\
         ) SELECT length(group_concat(printf('%01024d', value))) FROM count",
-    CHECK(0, 1) = "SELECT 1",
+        parameters: 1,
+        columns: 1,
+    };
+    const CHECK: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT 1",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use heap_database::Schema as HeapDatabase;
 
 pub const SQLITE_BYTES: usize = 512 << 10;
 
@@ -59,5 +77,4 @@ pub fn open<'sql>(runtime: Runtime) -> Result<cartel_sqlite::database::Target<'s
         .map_err(plan::Error::Client)?
         .commands(COMMANDS)
         .map_err(plan::Error::Client)
-}
 }

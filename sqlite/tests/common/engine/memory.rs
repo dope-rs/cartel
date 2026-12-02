@@ -1,18 +1,4 @@
-use cartel_sqlite::{Cache, Lookaside, Memory, Results};
 use std::mem;
-
-pub fn settings(bytes: usize) -> Memory {
-    Memory {
-        sqlite_bytes: bytes,
-        results: Results { rows: 1, bytes: 1 },
-        statement_bytes: 1,
-        cache: Cache {
-            main_bytes: 1,
-            temporary_bytes: 1,
-        },
-        lookaside: Lookaside::DISABLED,
-    }
-}
 
 /// # Safety
 /// SQLite must be uninitialized and exclusively configured. `pages` must stay live,

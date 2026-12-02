@@ -1,224 +1,168 @@
 mod active;
-mod command;
-mod policy;
 mod query;
 mod rows;
-mod start;
 mod tx;
 
-use crate::{api, catalogs, retry};
-use api::stmt::{access::Access, target::Target};
-use std::ops;
+use crate::{api, catalogs, conn};
+use api::stmt::control::Program;
+use std::marker;
 
-pub(crate) use command::Command;
-pub(crate) use policy::single::Single;
-pub use query::Query;
-pub(crate) use rows::Rows;
-pub(crate) use start::Start;
+pub(crate) use rows::Output;
+pub use rows::{Collect, Command, First, Value};
 pub(crate) use tx::Tx;
 
-pub(crate) trait Columns<T> {
-    fn columns<const CURRENT: bool>(_: &api::stmt::Prepared<'_>) -> Result<(), crate::Error> {
-        Ok(())
-    }
-}
-
-pub(crate) trait Mode<'query>: Sized {
-    type State;
-    type Output;
-    type Break: policy::Break<Self::Output>;
-
-    fn start(self, config: &crate::config::Config) -> Result<Self::State, crate::Error>;
-    fn row(
-        statement: &mut api::stmt::Prepared<'_>,
-        state: &mut Self::State,
-        config: &crate::config::Config,
-    ) -> Result<ops::ControlFlow<Self::Break>, crate::Error>;
-    fn done(state: Self::State) -> Result<Self::Output, crate::Error>;
-}
-
 #[must_use = "a SQLite request does nothing unless it is driven"]
-pub(crate) struct Execute<
-    'query,
-    'd: 'query,
+pub(crate) struct Task<
+    'params,
+    'call,
+    'd: 'call,
     I: catalogs::Catalog,
-    P,
-    T: Target<I>,
-    M: Mode<'query> + Columns<T>,
+    Q: api::Query<I, SLOT>,
+    C: Program<I>,
+    O: Output<Row = Q::Row>,
+    const SLOT: usize,
     const N: usize,
 > {
-    retry: retry::raw::Loan<'query, 'd>,
-    transaction: Tx<'query, N>,
-    phase: Phase<'query, I, P, T, M>,
+    native: conn::Native<'call, 'd, I, N>,
+    phase: Phase<'call, Q::Params<'params>, O>,
+    program: marker::PhantomData<C>,
 }
 
-enum Phase<'query, I: catalogs::Catalog, P, T: Target<I>, M: Mode<'query> + Columns<T>> {
-    Start((&'query mut api::stmt::Storage<I>, P, T, M)),
-    Active(&'query mut api::stmt::Prepared<'query>, T::Access, M::State),
+enum Phase<'call, P, O: Output> {
+    Input(P, O::Input),
+    Active(std::ptr::NonNull<api::stmt::Prepared<'call>>, O),
     Done,
 }
 
-impl<'query, 'd: 'query, I, P, T, M, const N: usize> Execute<'query, 'd, I, P, T, M, N>
+impl<'params, 'call, 'd: 'call, I, Q, C, O, const SLOT: usize, const N: usize>
+    Task<'params, 'call, 'd, I, Q, C, O, SLOT, N>
 where
     I: catalogs::Catalog,
-    P: api::Bind,
-    T: Target<I>,
-    M: Mode<'query> + Columns<T>,
+    Q: api::Query<I, SLOT>,
+    C: Program<I>,
+    O: Output<Row = Q::Row>,
 {
-    pub(crate) const fn new(
-        start: Start<'query, 'd, I, N>,
-        target: T,
-        params: P,
-        factory: M,
+    pub(crate) fn new(
+        native: conn::Native<'call, 'd, I, N>,
+        _: C,
+        params: Q::Params<'params>,
+        input: O::Input,
     ) -> Self {
         Self {
-            retry: start.retry,
-            transaction: start.txn,
-            phase: Phase::Start((start.statements, params, target, factory)),
-        }
-    }
-}
-
-impl<'query, I, P, T, M, const N: usize> Drop for Execute<'query, '_, I, P, T, M, N>
-where
-    I: catalogs::Catalog,
-    T: Target<I>,
-    M: Mode<'query> + Columns<T>,
-{
-    fn drop(&mut self) {
-        if let Phase::Active(statement, access, _) = &mut self.phase {
-            let work = self.retry.work();
-            let scope = work.heap.enter();
-            if matches!(self.retry.wait(), retry::Wait::Pending) {
-                statement.clear_for(access);
-                drop(scope);
-                active::finish(&mut self.retry);
-            } else {
-                active::reject(statement, access, self.transaction, work);
-                active::finish(&mut self.retry);
-                drop(scope);
-            }
+            native,
+            phase: Phase::Input(params, input),
+            program: marker::PhantomData,
         }
     }
 }
 
 mod raw {
-    use super::{Access, Columns, Execute, Mode, Phase, Target, active, policy::Break as _, start};
+    use super::{Output, Phase, Program, Task, active};
     use crate::{api, catalogs, retry};
-    use dope_fiber::{abi, context};
-    use std::{mem::MaybeUninit, ops::ControlFlow, ptr, task};
+    use dope_core::executor::task::{Continue, Fiber, PollCall};
+    use std::{mem::MaybeUninit, ptr, task};
 
-    enum End<B> {
+    enum End {
         Done,
-        Break(B),
         Rejected(crate::Error),
         Failed(crate::Error),
     }
 
-    impl<'query, 'd, I, P, T, M, const N: usize> abi::Fiber<'d> for Execute<'query, 'd, I, P, T, M, N>
+    impl<'params, 'call, 'd, I, Q, C, O, const SLOT: usize, const N: usize> Fiber<'d>
+        for Task<'params, 'call, 'd, I, Q, C, O, SLOT, N>
     where
         I: catalogs::Catalog,
-        P: api::Bind,
-        T: Target<I>,
-        M: Mode<'query> + Columns<T>,
+        Q: api::Query<I, SLOT>,
+        C: Program<I>,
+        O: Output<Row = Q::Row>,
     {
-        type Output = Result<<T::Access as Access>::Output<M::Output>, crate::Error>;
+        type Output = Result<O::Result, crate::Error>;
 
-        fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-            let (this, mut context) = call.into_parts();
-            let Self {
-                retry,
-                transaction,
-                phase,
-            } = this.get_mut();
-            let transaction = *transaction;
-            let _scope;
-            let mut fresh_statement = MaybeUninit::uninit();
-            let mut fresh_access = MaybeUninit::uninit();
-            let mut fresh_state = MaybeUninit::uninit();
-            let statement;
-            let access;
+        fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+            let (this, context) = call.into_parts();
+            let Self { native, phase, .. } = this.get_mut();
+            let source = native.source.as_ptr();
+            // SAFETY: Native owns these disjoint execution fields for this call.
+            // Work/config remain shared; neither the State nor Local aggregate is mutably borrowed.
+            let (work, config, retry) = unsafe {
+                (
+                    &(*source).work,
+                    &(*source).config,
+                    &mut *(*source).retry.get(),
+                )
+            };
+            let transaction = native.transaction;
+            let scope;
+            let mut fresh = MaybeUninit::uninit();
             let state;
+            let statement;
             let end = 'ended: {
                 'suspend: {
                     let mut step;
                     'first: {
                         match phase {
-                            Phase::Start(input) => {
-                                _scope = retry.work().heap.enter();
-                                match start::poll(input.0, retry, context.as_mut()) {
-                                    task::Poll::Pending => return task::Poll::Pending,
-                                    task::Poll::Ready(Err(error)) => {
-                                        // SAFETY: the exclusive match owns the entire movable input.
-                                        let (_, params, target, factory) =
-                                            unsafe { ptr::read(input) };
-                                        // SAFETY: the input was consumed; Done has no payload to drop.
-                                        unsafe { ptr::write(phase, Phase::Done) };
-                                        drop((factory, target, params));
-                                        return task::Poll::Ready(Err(error));
-                                    }
-                                    task::Poll::Ready(Ok(())) => {}
-                                }
-                                // SAFETY: the exclusive match owns the input. Done precedes user cleanup.
-                                let (statements, params, target, factory) = unsafe {
-                                    let input = ptr::read(input);
+                            Phase::Input(input, output) => {
+                                // SAFETY: this fresh native grant alone owns the completed registry.
+                                let statements =
+                                    unsafe { &mut (*(*source).local.get()).statements };
+                                scope = work.heap.enter();
+                                let cleanup =
+                                    work.cleanup(statements.controls(), config.work.cleanup);
+                                // SAFETY: Input owns these unpinned values; terminal phase precedes their Drop.
+                                let (params, output) = unsafe {
+                                    let params = ptr::read(input);
+                                    let output = ptr::read(output);
                                     ptr::write(phase, Phase::Done);
-                                    input
+                                    (params, output)
                                 };
-                                transaction.check()?;
-                                if let Err(error) =
-                                    retry.work().admit(retry.config().work.call.progress)
-                                {
+                                cleanup?;
+                                if !C::CONTROL {
+                                    transaction.check()?;
+                                }
+                                if let Err(error) = work.admit(config.work.call.progress) {
                                     retry.finish();
                                     return task::Poll::Ready(Err(error));
                                 }
-                                let permission = match target.access(retry.work(), retry.config()) {
-                                    Ok(access) => access,
-                                    Err(error) => {
-                                        active::finish(retry);
-                                        return task::Poll::Ready(Err(error.into()));
-                                    }
-                                };
-                                let selected = target.statement(statements, &permission);
-                                if let Err(error) =
-                                    selected.bind(params, retry.config(), T::PARAMETERS)
-                                {
-                                    active::finish(retry);
+                                statement = statements.select::<C>();
+                                let bound = statement.bind(Q::bind(&params), config, C::PARAMETERS);
+                                drop(params);
+                                if let Err(error) = bound {
+                                    active::finish(work, retry);
                                     return task::Poll::Ready(Err(error));
                                 }
-                                let mode = match <M as Columns<T>>::columns::<false>(selected) {
-                                    Ok(()) => factory.start(retry.config()),
+                                let started = match O::COLUMNS {
+                                    Some(expected) => {
+                                        statement.check_columns::<false>(expected, C::COLUMNS)
+                                    }
+                                    None => Ok(()),
+                                };
+                                let started = match started {
+                                    Ok(()) => O::start(output, config),
                                     Err(error) => Err(error),
                                 };
-                                let mode = match mode {
-                                    Ok(mode) => mode,
+                                let started = match started {
+                                    Ok(started) => started,
                                     Err(error) => {
-                                        active::reject(
-                                            selected,
-                                            &permission,
-                                            transaction,
-                                            retry.work(),
-                                        );
-                                        active::finish(retry);
+                                        active::reject::<I, C, N>(statement, transaction, work);
+                                        active::finish(work, retry);
                                         return task::Poll::Ready(Err(error));
                                     }
                                 };
-                                statement = &mut **fresh_statement.write(selected);
-                                access = fresh_access.write(permission);
-                                state = fresh_state.write(mode);
+                                state = fresh.write(started);
                             }
-                            Phase::Active(selected, permission, mode) => {
-                                statement = &mut **selected;
-                                access = permission;
-                                state = mode;
+                            Phase::Active(selected, current) => {
+                                // SAFETY: this is the original selected slot retained by Native.
+                                statement = unsafe { selected.as_mut() };
+                                state = current;
                                 if !matches!(retry.wait(), retry::Wait::Pending) {
-                                    _scope = retry.work().heap.enter();
-                                    step = match active::step::<false, _, N>(
+                                    scope = work.heap.enter();
+                                    step = match active::step::<false, I, C, N>(
                                         statement,
-                                        access,
                                         transaction,
                                         retry,
-                                        context.as_mut(),
+                                        work,
+                                        &config.work.call.contention,
+                                        context,
                                     ) {
                                         task::Poll::Ready(Ok(step)) => step,
                                         task::Poll::Ready(Err(error)) => {
@@ -228,50 +172,53 @@ mod raw {
                                     };
                                     break 'first;
                                 }
-                                let (now, wake) = active::sample(context.as_mut());
+                                let (now, wake) = active::sample(context);
                                 match retry.poll(now, wake) {
                                     task::Poll::Pending => return task::Poll::Pending,
                                     task::Poll::Ready(Err(error)) => {
-                                        _scope = retry.work().heap.enter();
+                                        scope = work.heap.enter();
                                         break 'ended End::Failed(error);
                                     }
                                     task::Poll::Ready(Ok(())) => {}
                                 }
-                                _scope = retry.work().heap.enter();
+                                scope = work.heap.enter();
                             }
                             Phase::Done => return task::Poll::Pending,
                         }
-                        step = match active::step::<true, _, N>(
+                        step = match active::step::<true, I, C, N>(
                             statement,
-                            access,
                             transaction,
                             retry,
-                            context.as_mut(),
+                            work,
+                            &config.work.call.contention,
+                            context,
                         ) {
                             task::Poll::Ready(Ok(step)) => step,
                             task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
                             task::Poll::Pending => break 'suspend,
                         };
-                        if let Err(error) = <M as Columns<T>>::columns::<true>(statement) {
+                        if let Some(expected) = O::COLUMNS
+                            && let Err(error) =
+                                statement.check_columns::<true>(expected, C::COLUMNS)
+                        {
                             break 'ended End::Rejected(error);
                         }
                     }
                     while matches!(step, api::stmt::Step::Row) {
-                        match M::row(statement, state, retry.config()) {
-                            Ok(ControlFlow::Break(output)) => break 'ended End::Break(output),
-                            Err(error) => break 'ended End::Rejected(error),
-                            Ok(ControlFlow::Continue(())) => {}
+                        // SAFETY: state is initialized. An error terminalizes it without another row/finish.
+                        if let Err(error) = unsafe { O::row(statement, state, config) } {
+                            break 'ended End::Rejected(error);
                         }
-                        let context::Continue::Permit(_permit) = context.as_ref().try_continue()
-                        else {
+                        let Continue::Permit(_permit) = context.try_continue() else {
                             break 'suspend;
                         };
-                        step = match active::step::<false, _, N>(
+                        step = match active::step::<false, I, C, N>(
                             statement,
-                            access,
                             transaction,
                             retry,
-                            context.as_mut(),
+                            work,
+                            &config.work.call.contention,
+                            context,
                         ) {
                             task::Poll::Ready(Ok(step)) => step,
                             task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
@@ -281,71 +228,93 @@ mod raw {
                     break 'ended End::Done;
                 }
                 if matches!(phase, Phase::Done) {
-                    // SAFETY: only consumed Start owns these initialized local fields.
-                    unsafe {
-                        ptr::write(
-                            phase,
-                            Phase::Active(
-                                fresh_statement.assume_init(),
-                                fresh_access.assume_init(),
-                                fresh_state.assume_init(),
-                            ),
-                        );
-                    }
+                    // SAFETY: Native retains this original database and exclusive slot for 'call.
+                    // Only the short reference ends here; the referent is outside Phase.
+                    let selected =
+                        ptr::NonNull::from(statement).cast::<api::stmt::Prepared<'call>>();
+                    unsafe { ptr::write(phase, Phase::Active(selected, fresh.assume_init())) };
                 }
                 return task::Poll::Pending;
             };
-            let statement_ptr = ptr::from_mut(statement);
-            let access_ptr = ptr::from_mut(access);
-            let state_ptr = ptr::from_mut(state);
-            let mode;
-            let access;
-            let statement;
-            // SAFETY: local fields or the suspended arm own each value exactly once.
-            // Done is installed before reset, completion, or any value destructor.
-            unsafe {
-                mode = ptr::read(state_ptr);
-                access = ptr::read(access_ptr);
-                if matches!(phase, Phase::Active(..)) {
-                    ptr::write(phase, Phase::Done);
-                }
-                // SAFETY: the exclusive target borrow points into the original statement
-                // storage, outside Phase. No operation touched it while replacing Phase.
-                statement = &mut *statement_ptr;
-            }
+            let statement = ptr::from_mut(statement);
+            let state = ptr::from_mut(state);
+            // SAFETY: state is owned locally or in Active. Prepared remains in the original
+            // storage retained by Native; replacing Phase neither moves nor drops that referent.
+            let (state, statement) = unsafe {
+                let state = ptr::read(state);
+                ptr::write(phase, Phase::Done);
+                (state, &mut *statement)
+            };
             let result = match end {
-                End::Done => M::done(mode),
-                End::Break(output) => Ok(output.complete()),
+                End::Done => {
+                    // SAFETY: every row succeeded; the final result store is initialized.
+                    unsafe { O::finish(state) }
+                }
                 End::Rejected(error) => Err(error),
                 End::Failed(error) => {
                     if !matches!(error, crate::Error::WorkExhausted) {
-                        statement.clear_for(&access);
-                        active::finish(retry);
+                        statement.clear_for::<I, C>();
+                        active::finish(work, retry);
                         return task::Poll::Ready(Err(error));
                     }
                     Err(error)
                 }
             };
             let result = match result {
-                Ok(value) => match statement.reset(&access, transaction, retry.work()) {
-                    Ok(()) => Ok(access.complete(retry.work(), value)),
-                    Err(fault) => Err(fault.charged(retry.work()).error()),
+                Ok(value) => match statement.reset::<I, C, N>(transaction, work) {
+                    Ok(()) => Ok(value),
+                    Err(fault) => Err(fault.charged(work).error()),
                 },
                 Err(error) => {
-                    active::reject(statement, &access, transaction, retry.work());
+                    active::reject::<I, C, N>(statement, transaction, work);
                     Err(error)
                 }
             };
-            active::finish(retry);
+            active::finish(work, retry);
+            drop(scope);
             task::Poll::Ready(result)
+        }
+    }
+
+    impl<I, Q, C, O, const SLOT: usize, const N: usize> Drop for Task<'_, '_, '_, I, Q, C, O, SLOT, N>
+    where
+        I: catalogs::Catalog,
+        Q: api::Query<I, SLOT>,
+        C: Program<I>,
+        O: Output<Row = Q::Row>,
+    {
+        fn drop(&mut self) {
+            let Phase::Active(selected, _) = &mut self.phase else {
+                return;
+            };
+            let source = self.native.source.as_ptr();
+            // SAFETY: Native retains this original slot and the disjoint Work/retry fields.
+            let (work, retry, statement) = unsafe {
+                (
+                    &(*source).work,
+                    &mut *(*source).retry.get(),
+                    selected.as_mut(),
+                )
+            };
+            let scope = work.heap.enter();
+            if matches!(retry.wait(), retry::Wait::Pending) {
+                statement.clear_for::<I, C>();
+                drop(scope);
+                active::finish(work, retry);
+            } else {
+                active::reject::<I, C, N>(statement, self.native.transaction, work);
+                active::finish(work, retry);
+                drop(scope);
+            }
         }
     }
 }
 
-impl<'query, I, P, T, M, const N: usize> Unpin for Execute<'query, '_, I, P, T, M, N>
+impl<I, Q, C, O, const SLOT: usize, const N: usize> Unpin for Task<'_, '_, '_, I, Q, C, O, SLOT, N>
 where
     I: catalogs::Catalog,
-    T: Target<I>,
-    M: Mode<'query> + Columns<T>,
+    Q: api::Query<I, SLOT>,
+    C: Program<I>,
+    O: Output<Row = Q::Row>,
 {
 }

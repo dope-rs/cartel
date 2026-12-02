@@ -2,8 +2,7 @@ use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, database, open};
 use common::{catalog, engine::foreign::*};
-use dope_test::fibers;
-use dope_test::harness::support::file::Directory;
+use dope_test::{fibers, harness::support::file::Directory};
 use libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY;
 use std::env;
 
@@ -11,64 +10,21 @@ pub mod common;
 
 #[test]
 fn foreign_key_contracts() -> Result<(), plan::Error> {
-    // SAFETY: this binary has one test; installation precedes every SQLite call.
-    // Only Cartel uses installed SQLite; Core handles and allocations remain
-    // exclusively owned by their originating worker until release.
+    // SAFETY: this binary installs SQLite once and retains every native owner locally.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    orphans_are_rejected(runtime)?;
-    enforce_foreign_keys(runtime)
-}
-
-fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
-    let result =
-        plan::Plan::<Relations>::try_new(db, LIMITS, MEMORY)?.try_run(|driver, mut conn| {
-            fibers::TEST
-                .try_run(
-                    driver,
-                    Relations::INSERT_PARENT.execute(&mut conn, (7_i64, ())),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            fibers::TEST
-                .try_run(
-                    driver,
-                    Relations::INSERT_CHILD.execute(&mut conn, (1_i64, (7_i64, ()))),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            let result = fibers::TEST.try_run(
-                driver,
-                Relations::INSERT_CHILD.execute(&mut conn, (2_i64, (8_i64, ()))),
-            );
-            assert!(matches!(result,
-                Ok(Err(Error::Sqlite { action: Action::Step, code }))
-                    if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY));
-            let children = fibers::TEST
-                .try_run(
-                    driver,
-                    Relations::COUNT_CHILDREN.fetch_one::<i64, _>(&mut conn, ()),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            assert_eq!(children, 1);
-            Ok(())
-        });
-    result.expect("foreign key scope failed")
-}
-
-fn orphans_are_rejected(runtime: Runtime) -> Result<(), plan::Error> {
-    let base = env::temp_dir();
-    let target = OpenOptions::new()
+    let memory = OpenOptions::new()
         .open_memory(runtime)
         .map_err(plan::Error::Client)?
         .commands(RELATIONS_COMMANDS)
         .map_err(plan::Error::Client)?;
-    assert_relations(target)?;
+    assert_relations(memory)?;
 
-    let dir = Directory::try_with(&base, "cartel-sqlite-foreign-connections", |removed| {
-        removed.expect("temporary directory cleanup")
-    })
+    let dir = Directory::try_with(
+        &env::temp_dir(),
+        "cartel-sqlite-foreign-connections",
+        |removed| removed.expect("temporary directory cleanup"),
+    )
     .expect("temporary path");
     let path = dir.path().join("relations.db");
     assert_relations(
@@ -76,33 +32,26 @@ fn orphans_are_rejected(runtime: Runtime) -> Result<(), plan::Error> {
             .commands(RELATIONS_COMMANDS)
             .map_err(plan::Error::Client)?,
     )?;
-    let result = plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
-        .try_run(|driver, mut conn| {
-            let result = fibers::TEST.try_run(
-                driver,
-                Relations::INSERT_CHILD.execute(&mut conn, (3_i64, (8_i64, ()))),
-            );
-            assert!(matches!(result,
-                Ok(Err(Error::Sqlite { action: Action::Step, code }))
-                    if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY));
-            let children = fibers::TEST
-                .try_run(
-                    driver,
-                    Relations::COUNT_CHILDREN.fetch_one::<i64, _>(&mut conn, ()),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            assert_eq!(children, 1);
-            Ok(())
-        });
-    result.expect("reopened foreign key scope failed")
-}
+    plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
+        .try_run(|driver, mut connection| {
+            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+                let (mut native, _) = connection.split();
+                assert!(matches!(
+                    Relations::INSERT_CHILD.execute(&mut native, (3_i64, (8_i64, ()))).await,
+                    Err(Error::Sqlite { action: Action::Step, code })
+                        if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
+                ));
+                assert_eq!(Relations::COUNT_CHILDREN.value::<i64, _>(&mut native, ()).await?, 1);
+                Ok::<(), Error>(())
+            }))
+        })
+        .expect("reopened foreign key scope")?;
 
-fn enforce_foreign_keys(runtime: Runtime) -> Result<(), plan::Error> {
-    let base = env::temp_dir();
-    let dir = Directory::try_with(&base, "cartel-sqlite-foreign-commands", |removed| {
-        removed.expect("temporary directory cleanup")
-    })
+    let dir = Directory::try_with(
+        &env::temp_dir(),
+        "cartel-sqlite-foreign-commands",
+        |removed| removed.expect("temporary directory cleanup"),
+    )
     .expect("temporary path");
     let path = dir.path().join("relations.db");
     let target = catalog::open(runtime, &path)?
@@ -110,11 +59,9 @@ fn enforce_foreign_keys(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     assert!(matches!(
         plan::Plan::<Relations>::try_new(target, LIMITS, MEMORY)?.try_install(),
-        Err(plan::Failure::Install(
-            open::Error::Step(
-                Error::Sqlite { action: Action::Step, code }
-            )
-        )) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
+        Err(plan::Failure::Install(open::Error::Step(
+            Error::Sqlite { action: Action::Step, code }
+        ))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
     ));
     assert_eq!(
         plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
@@ -123,4 +70,23 @@ fn enforce_foreign_keys(runtime: Runtime) -> Result<(), plan::Error> {
         0
     );
     Ok(())
+}
+
+fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
+    plan::Plan::<Relations>::try_new(db, LIMITS, MEMORY)?
+        .try_run(|driver, mut connection| {
+            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+                let (mut native, _) = connection.split();
+                Relations::INSERT_PARENT.execute(&mut native, (7_i64, ())).await?;
+                Relations::INSERT_CHILD.execute(&mut native, (1_i64, (7_i64, ()))).await?;
+                assert!(matches!(
+                    Relations::INSERT_CHILD.execute(&mut native, (2_i64, (8_i64, ()))).await,
+                    Err(Error::Sqlite { action: Action::Step, code })
+                        if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
+                ));
+                assert_eq!(Relations::COUNT_CHILDREN.value::<i64, _>(&mut native, ()).await?, 1);
+                Ok::<(), Error>(())
+            }))
+        })
+        .expect("foreign key scope")
 }

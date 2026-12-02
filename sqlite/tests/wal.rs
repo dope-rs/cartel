@@ -58,8 +58,7 @@ fn checkpoint_pages_fit_native_range(runtime: Runtime) -> Result<(), plan::Error
 fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
     use lifecycle::Task as _;
 
-    let base = env::temp_dir();
-    let dir = Directory::try_with(&base, "cartel-sqlite-wal", |removed| {
+    let dir = Directory::try_with(&env::temp_dir(), "cartel-sqlite-wal", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
@@ -69,73 +68,71 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     let peer_read = database(runtime, &path)?;
     let peer_write = database(runtime, &path)?;
-    let limits = LIMITS;
-    let memory = MEMORY;
-    let result = plan::Plan::<WalDatabase>::try_new(read_db, limits, memory)?.try_run(
-        |driver, mut reader| {
-            let mut tx = fibers::TEST
-                .try_run(driver, reader.transaction())
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
+    plan::Plan::<WalDatabase>::try_new(read_db, LIMITS, MEMORY)?
+        .try_run(|driver, mut reader| {
+            let (mut native, _) = reader.split();
+            let mut transaction = fibers::TEST
+                .try_run(driver, native.transaction())
+                .expect("reader driver")
+                .expect("read transaction");
             fibers::TEST
                 .try_run(
                     driver,
-                    WalDatabase::INSERT_ITEM.execute(&mut tx, (1_i64, ())),
+                    WalDatabase::INSERT_ITEM.execute(&mut transaction, (1_i64, ())),
                 )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
+                .expect("reader driver")
+                .expect("uncommitted row");
             let ((), uncommitted) = lifecycle::Entry(move || {
-                let result = plan::Plan::<WalDatabase>::try_new(peer_read, limits, memory)
-                    .expect("WAL peer reader plan")
-                    .try_count(WalDatabase::COUNT_ITEMS);
-                result
-                    .expect("WAL peer reader scope failed")
-                    .expect("WAL peer read")
+                plan::Plan::<WalDatabase>::try_new(peer_read, LIMITS, MEMORY)
+                    .expect("peer read plan")
+                    .try_count(WalDatabase::COUNT_ITEMS)
+                    .expect("peer read scope")
+                    .expect("peer count")
             })
             .with(|| ())
-            .expect("WAL peer reader start and join");
+            .expect("peer reader start and join");
             assert_eq!(uncommitted, 1);
             fibers::TEST
-                .try_run(driver, tx.rollback())
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            let before = fibers::TEST
-                .try_run(
-                    driver,
-                    WalDatabase::COUNT_ITEMS.fetch_one::<i64, _>(&mut reader, ()),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            assert_eq!(before, 1);
+                .try_run(driver, transaction.rollback())
+                .expect("reader driver")
+                .expect("rollback");
+            assert_eq!(
+                fibers::TEST
+                    .try_run(
+                        driver,
+                        WalDatabase::COUNT_ITEMS.value::<i64, _>(&mut native, ())
+                    )
+                    .expect("reader driver")
+                    .expect("rolled back rows"),
+                1
+            );
 
             lifecycle::Entry(move || {
-                let result = plan::Plan::<WalDatabase>::try_new(peer_write, limits, memory)
-                    .expect("WAL peer writer plan")
+                plan::Plan::<WalDatabase>::try_new(peer_write, LIMITS, MEMORY)
+                    .expect("peer write plan")
                     .try_run(|driver, mut writer| {
-                        fibers::TEST
-                            .try_run(
-                                driver,
-                                WalDatabase::INSERT_ITEM.execute(&mut writer, (1_i64, ())),
-                            )
-                            .map_err(plan::Error::Run)?
-                            .map_err(plan::Error::Call)
-                    });
-                result
-                    .expect("WAL peer writer scope failed")
-                    .expect("WAL peer write");
+                        let (mut native, _) = writer.split();
+                        fibers::TEST.try_run(
+                            driver,
+                            WalDatabase::INSERT_ITEM.execute(&mut native, (1_i64, ())),
+                        )
+                    })
+                    .expect("peer write scope")
+                    .expect("peer write");
             })
             .with(|| ())
-            .expect("WAL peer writer start and join");
-            let after = fibers::TEST
-                .try_run(
-                    driver,
-                    WalDatabase::COUNT_ITEMS.fetch_one::<i64, _>(&mut reader, ()),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            assert_eq!(after, 2);
-            Ok(())
-        },
-    );
-    result.expect("WAL reader scope failed")
+            .expect("peer writer start and join");
+            assert_eq!(
+                fibers::TEST
+                    .try_run(
+                        driver,
+                        WalDatabase::COUNT_ITEMS.value::<i64, _>(&mut native, ())
+                    )
+                    .expect("reader driver")
+                    .expect("committed rows"),
+                2
+            );
+            Ok(Ok(()))
+        })
+        .expect("WAL reader scope")
 }

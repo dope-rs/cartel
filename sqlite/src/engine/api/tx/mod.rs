@@ -1,70 +1,45 @@
-mod save;
+use crate::{api, catalogs, conn, sys};
+use api::{Source, exec, stmt::control::Control};
+use dope_core::executor::task::Fiber;
+use std::{cell, mem};
 
-pub use save::Savepoint;
-
-use crate::{api, catalogs, sys};
-use api::{exec, stmt};
-use dope_fiber::abi;
-use o3::mem::{self, lease};
-use std::{cell, marker, result};
-
-/// A transaction capability whose queries cannot outlive it.
-/// The transaction cannot expose its underlying engine capability:
-///
-pub struct Transaction<
-    'db,
-    'connection: 'db,
-    'd: 'connection,
-    I: catalogs::Catalog = catalogs::Empty,
-> {
-    scope: mem::Lease<Live<'db, 'connection, 'd, I>, lease::Open>,
-}
-
-struct Live<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog> {
+/// A transaction capability whose native calls cannot outlive it.
+pub struct Transaction<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty> {
+    native: conn::Native<'call, 'd, I>,
     failed: cell::Cell<Option<sys::Fault>>,
-    state: marker::PhantomData<&'db mut api::State<'connection, 'd, I>>,
 }
 
-impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
-    Transaction<'db, 'connection, 'd, I>
-{
-    pub(crate) const fn new(state: &'db mut api::State<'connection, 'd, I>) -> Self {
-        Self {
-            scope: mem::Lease::open(
-                Live {
-                    failed: cell::Cell::new(None),
-                    state: marker::PhantomData,
-                },
-                state,
-            ),
-        }
+impl<'call, 'd: 'call, I: catalogs::Catalog> conn::Native<'call, 'd, I> {
+    pub fn transaction(
+        &mut self,
+    ) -> impl Fiber<'d, Output = Result<Transaction<'_, 'd, I>, crate::Error>> + use<'_, 'call, 'd, I>
+    {
+        let mut native = self.reborrow();
+        dope_fiber::fiber!('d => async move {
+            native.control::<0, 0>(exec::Tx::NONE).await?;
+            Ok(Transaction { native, failed: cell::Cell::new(None) })
+        })
     }
 
-    pub fn savepoint<'transaction>(
-        &'transaction mut self,
-    ) -> impl abi::Fiber<
-        'd,
-        Output = result::Result<Savepoint<'transaction, 'connection, 'd, I>, crate::Error>,
-    > + use<'transaction, 'db, 'connection, 'd, I> {
-        let (live, state) = self.scope.parts_mut();
-        Savepoint::open(state, &live.failed)
+    fn control<'query, const SLOT: usize, const N: usize>(
+        &'query mut self,
+        transaction: exec::Tx<'query, N>,
+    ) -> exec::Task<'query, 'query, 'd, I, api::Direct<(), ()>, Control<SLOT>, exec::Command, 0, N>
+    {
+        exec::Task::new(self.with_transaction(transaction), Control::<SLOT>, (), ())
     }
+}
 
+impl<'call, 'd: 'call, I: catalogs::Catalog> Transaction<'call, 'd, I> {
     pub fn commit(
         mut self,
-    ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>> + use<'db, 'connection, 'd, I>
-    {
+    ) -> impl Fiber<'d, Output = Result<(), crate::Error>> + use<'call, 'd, I> {
         dope_fiber::fiber!('d => async move {
-            let result = {
-                let (live, state) = self.scope.parts_mut();
-                let txn = exec::Tx::new(&live.failed);
-                txn.check()?;
-                state.control(stmt::control::COMMIT, txn).await
-            };
-            if result.is_ok() || matches!(self.scope.item().tx(), sys::Tx::Idle) {
-                self.scope.item().work().depth.reset();
-                let _ = self.scope.into_parts();
-                return result;
+            let transaction = exec::Tx::new(&self.failed);
+            transaction.check()?;
+            let result = self.native.control::<1, 1>(transaction).await;
+            if result.is_ok() || matches!(self.native.transaction_state(), sys::Tx::Idle) {
+                mem::forget(self);
             }
             result
         })
@@ -72,46 +47,33 @@ impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog>
 
     pub fn rollback(
         mut self,
-    ) -> impl abi::Fiber<'d, Output = result::Result<(), crate::Error>> + use<'db, 'connection, 'd, I>
-    {
+    ) -> impl Fiber<'d, Output = Result<(), crate::Error>> + use<'call, 'd, I> {
         dope_fiber::fiber!('d => async move {
-            let result = {
-                let (live, state) = self.scope.parts_mut();
-                exec::Tx::new(&live.failed).rollback()?;
-                state.control(stmt::control::ROLLBACK, exec::Tx::NONE).await
-            };
-            if result.is_ok() || matches!(self.scope.item().tx(), sys::Tx::Idle) {
-                self.scope.item().work().depth.reset();
-                let _ = self.scope.into_parts();
-                return result;
+            exec::Tx::new(&self.failed).rollback()?;
+            let result = self.native.control::<2, 0>(exec::Tx::NONE).await;
+            if result.is_ok() || matches!(self.native.transaction_state(), sys::Tx::Idle) {
+                mem::forget(self);
             }
             result
         })
     }
 }
 
-impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog> api::QuerySource<'d, 1>
-    for Transaction<'db, 'connection, 'd, I>
-{
+impl<'d, I: catalogs::Catalog> Source<'d, 1> for Transaction<'_, 'd, I> {
     type Catalog = I;
 
-    fn borrow_query(&mut self) -> exec::Query<'_, 'd, I, 1> {
-        let (live, state) = self.scope.parts_mut();
-        state.query_in(exec::Tx::new(&live.failed))
+    fn native<'call>(&'call mut self) -> conn::Native<'call, 'd, I, 1>
+    where
+        'd: 'call,
+    {
+        self.native.with_transaction(exec::Tx::new(&self.failed))
     }
 }
 
-impl<'db, 'connection: 'db, 'd: 'connection, I: catalogs::Catalog> mem::Return
-    for Live<'db, 'connection, 'd, I>
-{
-    type Item = &'db mut api::State<'connection, 'd, I>;
-
-    fn return_item(self, state: Self::Item) {
-        let work = state.work();
-        if self.failed.get().is_some_and(sys::Fault::is_aborted) {
-            work.depth.reset();
-        } else {
-            work.pending.transaction();
+impl<I: catalogs::Catalog> Drop for Transaction<'_, '_, I> {
+    fn drop(&mut self) {
+        if !self.failed.get().is_some_and(sys::Fault::is_aborted) {
+            self.native.work().rollback();
         }
     }
 }

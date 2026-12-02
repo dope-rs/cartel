@@ -7,7 +7,7 @@ pub(super) fn sql<'a>(
     value: i64,
 ) -> Result<super::Sql<'a>, crate::Error> {
     let capacity = buffer.len();
-    let mut output = write::Slice::uninit(buffer);
+    let mut output = write::raw::Slice::uninit(buffer);
     let failure = |error: write::consume::Error| {
         let (added, available) = error.into_parts();
         crate::Error::PragmaBytes {

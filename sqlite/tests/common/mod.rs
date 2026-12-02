@@ -14,7 +14,6 @@ pub const LIMITS: Limits = Limits {
         rows: 8,
         row_bytes: 4 << 10,
     },
-    savepoints: 16,
     program: Program::new(NonZero::new(100_000).expect("SQLite program")),
     work: Work::uniform(Budget {
         progress: Progress::new(NonZero::new(100).expect("SQLite progress")),
@@ -43,8 +42,6 @@ pub const MEMORY: Memory = Memory {
 pub mod catalog;
 
 pub mod database;
-
-pub mod query;
 
 pub mod schema;
 

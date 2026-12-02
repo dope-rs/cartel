@@ -1,16 +1,10 @@
 use crate::common::AssertReclaimed;
-use cartel_sqlite::{
-    Catalog, Connection, HasQuery, Installed, Limits, Memory, Statement, TypedQuery,
-};
+use cartel_sqlite::{Catalog, Connection, Installed, Limits, Memory, Statement};
 use cartel_sqlite::{database, open, runtime};
-use dope_core::driver::{
-    life::domain,
-    result,
-    settings::{self, claim, demands::slots, errors},
-};
+use dope_core::driver::settings::{self, claim, demands::slots, errors};
 use dope_core::executor::{boot, drive, session};
 use dope_manifold::timing::Throughput;
-use dope_test::{fibers, scope};
+use dope_test::fibers;
 use std::fmt;
 
 pub mod late;
@@ -24,93 +18,25 @@ pub enum Error {
     Client(cartel_sqlite::Error),
     Call(cartel_sqlite::Error),
     Run(fibers::Run),
-    Install(Failure),
 }
 
 #[derive(Debug)]
 pub enum Failure {
-    Enter(runtime::Error),
     Boot(drive::Error),
     Install(open::Error),
 }
 
 #[derive(Debug)]
-pub enum SchemaError {
-    Open(open::Error),
-    Rejected(i64),
-}
-
-impl From<open::Error> for SchemaError {
-    fn from(error: open::Error) -> Self {
-        Self::Open(error)
-    }
-}
-
-impl From<cartel_sqlite::Error> for SchemaError {
-    fn from(error: cartel_sqlite::Error) -> Self {
-        Self::Open(open::Error::Step(error))
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum SchemaAttempt {
-    MissingTable,
-    Refusal,
-    EarlyCommit,
-    CommitFailure,
-    Success,
-}
-
-impl SchemaAttempt {
-    pub fn initialize(self, schema: open::Schema<'_>) -> Result<open::Schema<'_>, SchemaError> {
-        let (schema, version) = schema.integer("PRAGMA user_version")?;
-        assert_eq!(version, 0);
-        let schema = schema
-            .execute("CREATE TABLE draft(value BLOB)", ())?
-            .execute("PRAGMA user_version=3", ())?;
-        match self {
-            Self::Refusal => Err(SchemaError::Rejected(3)),
-            Self::MissingTable => Ok(schema),
-            Self::EarlyCommit => Ok(schema.execute("COMMIT", ())?),
-            Self::CommitFailure => Ok(schema
-                .execute("CREATE TABLE items(id INTEGER PRIMARY KEY)", ())?
-                .execute(
-                    "CREATE TABLE child(id REFERENCES items DEFERRABLE INITIALLY DEFERRED)",
-                    (),
-                )?
-                .execute("INSERT INTO child VALUES(1)", ())?),
-            Self::Success => {
-                let (schema, empty) = schema.first_blob("SELECT value FROM draft")?;
-                assert_eq!(empty, None);
-                let bytes = [3, 0, 7];
-                let schema = schema.execute("INSERT INTO draft VALUES(?1)", (&bytes[..], ()))?;
-                let (schema, stored) = schema.first_blob("SELECT value FROM draft")?;
-                assert_eq!(stored.as_deref(), Some(bytes.as_slice()));
-                let (schema, found) = schema.integer(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('draft') WHERE name='value')",
-                )?;
-                assert_eq!(found, 1);
-                Ok(schema
-                    .execute("CREATE TABLE items(id INTEGER PRIMARY KEY)", ())?
-                    .execute("INSERT INTO items VALUES(11)", ())?)
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum Cause<'a, R> {
-    Create(result::CreateKind<'a>),
-    Close(domain::Cause<&'a runtime::Error>),
-    Session(session::Error<'a, R>),
+pub enum Cause<R> {
+    Session(session::Error<R>),
     Cleanup {
-        output: Result<Result<R, session::Error<'a, R>>, Failure>,
+        output: Result<Result<R, session::Error<R>>, Failure>,
         first: cartel_sqlite::Error,
         second: Option<cartel_sqlite::Error>,
     },
 }
 
-type Output<'a, R> = Result<Result<R, Failure>, Cause<'a, R>>;
+type Output<R> = Result<Result<R, Failure>, Cause<R>>;
 
 pub struct Plan<'sql, I: Catalog> {
     storage: runtime::Layout<'sql, I>,
@@ -175,37 +101,40 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         F: for<'app, 'owner, 'local, 'd> FnOnce(
             &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, AssertReclaimed>,
             Connection<'app, 'local, 'd, I>,
-        ) -> Result<R, Error>,
+        ) -> Result<
+            Result<R, cartel_sqlite::Error>,
+            fibers::Run,
+        >,
     {
         self.try_app(
             move |app| {
                 let conn = app.root_client().map_err(Error::Client)?;
-                op(app, conn)
+                op(app, conn).map_err(Error::Run)?.map_err(Error::Call)
             },
             &mut AssertReclaimed,
-            |result| result.expect("SQLite scope"),
         )
+        .expect("SQLite scope")
     }
 
-    pub fn try_app<F, R, Done, Report: dope_core::io::Report>(
+    pub fn try_app<F, R, Report: dope_core::io::Report>(
         self,
         op: F,
         report: &mut Report,
-        finish: impl for<'a> FnOnce(Output<'a, R>) -> Done,
-    ) -> Done
+    ) -> Output<R>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
             &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, Report>,
         ) -> R,
     {
-        let mut complete = session::Completion::new();
-        let complete = &mut complete;
-        scope::Driver::new(self.layout).try_run(
+        dope_test::run_with(
+            self.layout,
             self.storage,
-            scope::Run::new::<runtime::Layout<'sql, I>, (), _, _>(move |storage, mut session| {
+            op,
+            report,
+            |op, storage, core| {
                 let mut cleanup = open::Completion::new();
-                let output = match session.drive(storage.pinned().install(&mut cleanup)) {
-                    Ok(Ok(live)) => Ok(session.with_app(complete, live, |mut app| op(&mut app))),
+                let output = match core.drive(storage.pinned().install(&mut cleanup)) {
+                    Ok(Ok(live)) => Ok(core.with_app(live, op)),
                     Ok(Err(error)) => Err(Failure::Install(error)),
                     Err(error) => Err(Failure::Boot(error)),
                 };
@@ -219,41 +148,22 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                     (Ok(Err(error)), Ok(())) => Err(Cause::Session(error)),
                     (Err(error), Ok(())) => Ok(Err(error)),
                 }
-            }),
-            report,
-            |outcome| match outcome {
-                Ok(output) => finish(output),
-                Err(scope::Error::Close(domain::Error::Storage(error))) => {
-                    finish(Ok(Err(Failure::Enter(error.cause))))
-                }
-                Err(scope::Error::Create(error)) => finish(Err(Cause::Create(error.kind()))),
-                Err(scope::Error::Close(error)) => finish(Err(Cause::Close(
-                    error.cause().map_storage(|error| &error.cause),
-                ))),
             },
         )
     }
 
     pub fn try_install(self) -> Result<(), Failure> {
-        self.try_app(
-            |_| (),
-            &mut AssertReclaimed,
-            |result| result.expect("SQLite scope"),
-        )
+        self.try_app(|_| (), &mut AssertReclaimed)
+            .expect("SQLite scope")
     }
 
-    pub fn try_count<Q: TypedQuery>(
+    pub fn try_count<const SLOT: usize>(
         self,
-        stmt: Statement<I, Q>,
-    ) -> Result<Result<i64, Error>, Failure>
-    where
-        I: HasQuery<Q>,
-    {
+        stmt: Statement<I, SLOT>,
+    ) -> Result<Result<i64, Error>, Failure> {
         self.try_run(move |driver, mut conn| {
-            fibers::TEST
-                .try_run(driver, stmt.fetch_one::<i64, _>(&mut conn, ()))
-                .map_err(Error::Run)?
-                .map_err(Error::Call)
+            let (mut native, _) = conn.split();
+            fibers::TEST.try_run(driver, stmt.value::<i64, _>(&mut native, ()))
         })
     }
 

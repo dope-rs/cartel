@@ -2,39 +2,12 @@ use crate::common::database::{COMMANDS, IntegrationDatabase};
 use crate::common::{self, plan};
 use cartel_sqlite::{
     Budget, Cache, Limits, Lookaside, Memory, OpenOptions, Parameters, Program, Progress, Results,
-    Scan, Table, Work, database, runtime::Runtime,
+    Scan, Work, database, runtime::Runtime,
 };
-use dope_core::executor::session::App;
-use dope_test::fibers;
 use std::num::NonZero;
 
-mod keyword;
-
-pub use keyword::Keyword;
-
-pub fn run(
-    runtime: Runtime,
-    query: impl for<'app, 'owner, 'local, 'd> FnOnce(
-        &mut App<
-            'app,
-            'owner,
-            'd,
-            cartel_sqlite::Installed<'local, 'd, IntegrationDatabase>,
-            common::AssertReclaimed,
-        >,
-        cartel_sqlite::Connection<'app, 'local, 'd, IntegrationDatabase>,
-    ) -> Result<
-        Result<(), cartel_sqlite::Error>,
-        fibers::Run,
-    >,
-) -> Result<(), plan::Error> {
-    plan::Plan::try_new(open(runtime)?, LIMITS, MEMORY)?
-        .try_run(|driver, conn| {
-            query(driver, conn)
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)
-        })
-        .expect("SQLite integration scope")
+pub fn plan(runtime: Runtime) -> Result<plan::Plan<'static, IntegrationDatabase>, plan::Error> {
+    plan::Plan::try_new(open(runtime)?, LIMITS, MEMORY)
 }
 
 pub const LIMITS: Limits = Limits {
@@ -46,7 +19,6 @@ pub const LIMITS: Limits = Limits {
         rows: 1_024,
         row_bytes: 1 << 20,
     },
-    savepoints: 2,
     program: Program::new(NonZero::new(1_000_000).expect("SQLite program")),
     work: Work::uniform(Budget {
         progress: Progress::new(NonZero::new(10_000).expect("SQLite progress")),
@@ -67,66 +39,6 @@ pub const MEMORY: Memory = Memory {
     },
     lookaside: Lookaside::try_new(128, 256).expect("SQLite lookaside"),
 };
-
-#[derive(Table, PartialEq)]
-#[table_name("users")]
-pub struct User {
-    pub(crate) id: i64,
-    pub(crate) name: String,
-    pub(crate) age: i32,
-    pub(crate) score: f64,
-    pub(crate) active: bool,
-    pub(crate) nickname: Option<String>,
-    pub(crate) avatar: Option<Vec<u8>>,
-}
-
-#[derive(Table, PartialEq)]
-#[table_name("posts")]
-pub struct Post {
-    pub(crate) id: i64,
-    pub(crate) author_id: i64,
-    pub(crate) title: String,
-    pub(crate) body: String,
-    pub(crate) likes: i64,
-}
-
-#[derive(Table, PartialEq)]
-#[table_name("comments")]
-pub struct Comment {
-    pub(crate) id: i64,
-    pub(crate) post_id: i64,
-    pub(crate) author_id: i64,
-    pub(crate) text: String,
-}
-
-#[derive(Table, PartialEq)]
-#[table_name("tags")]
-pub struct Tag {
-    pub(crate) id: i64,
-    pub(crate) post_id: i64,
-    pub(crate) label: String,
-}
-
-#[derive(Table, PartialEq)]
-pub struct Widget {
-    pub(crate) id: i64,
-    pub(crate) bucket: i32,
-    pub(crate) value: i64,
-}
-
-#[derive(Table, PartialEq)]
-pub struct Item {
-    pub(crate) a: i32,
-    pub(crate) b: i32,
-    pub(crate) payload: String,
-}
-
-#[derive(Table)]
-#[table_name("q1_0")]
-pub struct Correlated {
-    pub(crate) id: i64,
-    pub(crate) value: i64,
-}
 
 pub fn open<'sql>(runtime: Runtime) -> Result<database::Target<'sql>, plan::Error> {
     OpenOptions::new()

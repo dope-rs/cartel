@@ -1,53 +1,49 @@
 use crate::common::{self, plan};
 use cartel_sqlite::{
-    Budget, Busy, Connection, Limits, Memory, OpenOptions, Parameters, Program, Progress, Results,
-    Scan, Table, Work, dsl::query, runtime::Runtime,
+    Budget, Busy, Limits, Memory, OpenOptions, Parameters, Program, Progress, Results, Scan, Work,
+    runtime::Runtime,
 };
-use dope_core::{executor, executor::session};
-use dope_test::fibers;
 use std::{num::NonZero, time::Duration};
 
-cartel_sqlite::catalog! {
-pub CapacityDatabase;
+pub const COMMANDS: &[&str] =
+    &["CREATE TABLE entries (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"];
 
-#[derive(Table)]
-#[table_name("entries")]
-pub struct Entry<T = String> {
-    pub(crate) id: i64,
-    pub(crate) name: T,
-}
-
-#[query]
-pub fn all_entries() -> Vec<Entry> {
-    Entry::filter(|_entry| true)
-        .order_by(|entry| entry.id)
-        .all()
-}
-
-#[query]
-pub fn scan_entries() -> query::Stream<Entry> {
-    Entry::filter(|_entry| true)
-        .order_by(|entry| entry.id)
-        .stream()
-}
-
-#[query]
-pub fn entries_named(name: String) -> Vec<Entry> {
-    Entry::filter(|entry| entry.name == name).all()
-}
-
-pub const COMMANDS: &[&str] = &["CREATE TABLE entries (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"];
-
-statements! {
-    INSERT_ENTRY(2, 0) = "INSERT INTO entries (id, name) VALUES (?1, ?2)",
-    RECURSIVE_SUM(0, 1) = "WITH RECURSIVE count(x) AS (\
+#[cartel_sqlite::database]
+mod capacity_database {
+    const INSERT_ENTRY: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "INSERT INTO entries (id, name) VALUES (?1, ?2)",
+        parameters: 2,
+        columns: 0,
+    };
+    const RECURSIVE_SUM: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "WITH RECURSIVE count(x) AS (\
         VALUES(0) UNION ALL SELECT x + 1 FROM count WHERE x < 1000000\
         ) SELECT sum(x) FROM count",
-    EXACT_ROW(0, 2) = "SELECT 7, 'abc'",
-    WIDE_INTEGER(0, 1) = "SELECT 2147483648",
-    ALL_COLUMNS(0, 2) = "SELECT * FROM entries",
-    ADD_COLUMN(0, 0) = "ALTER TABLE entries ADD COLUMN extra INTEGER",
+        parameters: 0,
+        columns: 1,
+    };
+    const EXACT_ROW: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT 7, 'abc'",
+        parameters: 0,
+        columns: 2,
+    };
+    const WIDE_INTEGER: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT 2147483648",
+        parameters: 0,
+        columns: 1,
+    };
+    const ALL_COLUMNS: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT * FROM entries",
+        parameters: 0,
+        columns: 2,
+    };
+    const ADD_COLUMN: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "ALTER TABLE entries ADD COLUMN extra INTEGER",
+        parameters: 0,
+        columns: 0,
+    };
 }
+pub use capacity_database::Schema as CapacityDatabase;
 
 pub fn try_settings(
     params: usize,
@@ -82,10 +78,7 @@ pub fn try_settings(
             ..common::LIMITS
         },
         Memory {
-            results: Results {
-                rows,
-                bytes,
-            },
+            results: Results { rows, bytes },
             ..common::MEMORY
         },
     ))
@@ -99,32 +92,36 @@ pub fn open<'sql>(runtime: Runtime) -> Result<cartel_sqlite::database::Target<'s
         .map_err(plan::Error::Client)
 }
 
+#[cartel_sqlite::database]
+mod native_params {
+    const VALUE: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT ?1",
+        parameters: usize::MAX,
+        columns: 1,
+    };
 }
+pub use native_params::Schema as NativeParams;
 
-cartel_sqlite::catalog! {
-    pub NativeParams;
+#[derive(Clone, Copy)]
+#[repr(align(128))]
+pub struct Aligned(pub i64);
 
-    statements! {
-        VALUE(usize::MAX, 1) = "SELECT ?1",
+// SAFETY: this row consumes exactly one integer and retains no input borrow.
+unsafe impl cartel_sqlite::row::raw::Decode for Aligned {
+    type Description = Self;
+    const N_COLS: usize = 1;
+    type Borrowed<'row> = Self;
+
+    fn borrow<'row>(
+        row: &mut cartel_sqlite::row::raw::Reader<'row>,
+    ) -> Result<Self, cartel_sqlite::Error> {
+        <i64 as cartel_sqlite::row::raw::Decode>::borrow(row).map(Self)
     }
-}
 
-pub fn try_seed<'app, 'local: 'app, 'd: 'local, D>(
-    database: &mut Connection<'app, 'local, 'd, CapacityDatabase>,
-    names: &[String],
-    driver: &mut session::App<'app, '_, 'd, D, impl dope_core::io::Report>,
-) -> Result<(), plan::Error>
-where
-    D: executor::raw::App<'d>,
-{
-    for (index, name) in names.iter().enumerate() {
-        fibers::TEST
-            .try_run(
-                driver,
-                CapacityDatabase::INSERT_ENTRY.execute(database, (index as i64, (name, ()))),
-            )
-            .map_err(plan::Error::Run)?
-            .map_err(plan::Error::Call)?;
+    fn retain<'source, 'arena, T: Copy + 'arena>(
+        value: Self,
+        _: &mut cartel_sqlite::row::raw::Retainer<'arena, T>,
+    ) -> Result<Self, cartel_sqlite::Error> {
+        Ok(value)
     }
-    Ok(())
 }

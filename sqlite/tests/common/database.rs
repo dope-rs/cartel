@@ -1,15 +1,4 @@
-use crate::common::query;
 use std::{iter, path, ptr};
-
-cartel_sqlite::catalog! {
-    pub A;
-    statements! { r#BC(0, 1) = "SELECT 1" }
-}
-
-cartel_sqlite::catalog! {
-    pub AB;
-    statements! { C(0, 1) = "SELECT 2" }
-}
 
 /// Creates a native UTF-16 fixture before this binary installs Cartel's allocator.
 ///
@@ -80,101 +69,78 @@ unsafe fn initialize<'sql>(
     Ok(())
 }
 
-cartel_sqlite::catalog! {
-pub IntegrationDatabase;
+#[cartel_sqlite::database]
+mod integration_database {
+    #[table("users")]
+    pub struct UserQuery {
+        pub id: i64,
+        pub name: String,
+        pub age: i32,
+        pub score: f64,
+        pub active: bool,
+        pub nickname: Option<String>,
+        pub avatar: Option<Vec<u8>>,
+    }
 
-queries! {
-    query::dispatch::r#user_by_id,
-    query::dispatch::maybe_user_by_id,
-    query::dispatch::all_users,
-    query::dispatch::user_names_min_id,
-    query::dispatch::user_id_name_pairs,
-    query::dispatch::user_id_plus_one,
-    query::dispatch::keyword_value,
-    query::dispatch::user_blob,
-    query::dispatch::unicode_user_name,
-    query::mutation::rename_user,
-    query::mutation::set_fields,
-    query::mutation::insert_keyword,
-    query::mutation::rewrite_keyword,
-    query::mutation::upsert_keyword,
-    query::mutation::upsert_correlated,
-    query::mutation::delete_user,
-    query::mutation::insert_user,
-    query::mutation::insert_all,
-    query::mutation::insert_one,
-    query::mutation::insert_first,
-    query::mutation::copy_older,
-    query::mutation::insert_or_ignore,
-    query::mutation::upsert_name,
-    query::mutation::insert_or_keep,
-    query::mutation::update_one,
-    query::mutation::delete_one,
-    query::mutation::delete_inactive,
-    query::filter::users_eq_age,
-    query::filter::users_ne_age,
-    query::filter::users_gt_age,
-    query::filter::users_lt_age,
-    query::filter::users_ge_age,
-    query::filter::users_le_age,
-    query::filter::users_like,
-    query::filter::users_not_like,
-    query::filter::users_glob,
-    query::filter::users_nickname_some,
-    query::filter::users_nickname_none,
-    query::filter::users_and,
-    query::filter::users_or,
-    query::filter::users_nested,
-    query::filter::users_not_via_ne,
-    query::filter::users_ordered_desc,
-    query::filter::users_limited,
-    query::filter::users_offset,
-    query::filter::distinct_ages,
-    query::filter::users_limit_param,
-    query::filter::users_offset_param,
-    query::filter::count_all,
-    query::filter::count_active,
-    query::filter::sum_ages,
-    query::filter::avg_age,
-    query::filter::min_age,
-    query::filter::max_score,
-    query::filter::widgets_count_per_bucket,
-    query::filter::widgets_sum_per_bucket,
-    query::filter::widgets_having,
-    query::relation::user_with_posts,
-    query::relation::user_left_join_posts,
-    query::relation::user_post_comment,
-    query::relation::user_post_comment_tag,
-    query::relation::count_user_posts,
-    query::relation::post_titles_by_user,
-    query::relation::users_union,
-    query::relation::users_union_all,
-    query::relation::users_intersect,
-    query::relation::users_except,
-    query::relation::cte_active_users,
-    query::relation::cte_union,
-    query::relation::users_with_any_post,
-    query::relation::users_without_post,
-    query::relation::user_post_counts,
-    query::stream::users,
-    query::item::by_key,
-    query::item::insert,
-    query::analytic::count_widgets_arith,
-    query::analytic::user_row_numbers,
-    query::analytic::widget_positions,
-}
-
-statements! {
-    VALUE_CLASSES(0, 4) = "SELECT NULL, '', X'', '한국어 √'",
-    NULL_COMPOSITES(0, 6) = "SELECT NULL, NULL, 23, NULL, 'mixed', 47",
-    NUMERIC_CLASSES(0, 3) = "SELECT -7, 1.25, 1",
-    INVALID_TEXT(0, 1) = "SELECT CAST(X'80' AS TEXT)",
-    MULTIPLE_ROWS(0, 1) = "SELECT 1 UNION ALL SELECT 2",
-    MULTIPLE_TEXT_ROWS(0, 1) = "SELECT 'first' UNION ALL SELECT 'second'",
-    ROWS_OVER_LIMIT(0, 1) = "WITH RECURSIVE n(x) AS (
+    impl UserQuery {
+        pub fn by_id(id: i64) -> Self {
+            Self::filter(|user| user.id.eq(id)).one()
+        }
+    }
+    const SET_FIELDS: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: r#"UPDATE "users" AS q0_0 SET "name" = ?2, "age" = ?3, "score" = ?4 WHERE q0_0."id" = ?1"#,
+        parameters: 4,
+        columns: 0,
+    };
+    const USER_NAME: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT name FROM users WHERE id = ?1",
+        parameters: 1,
+        columns: 1,
+    };
+    const RENAME_USER: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "UPDATE users SET name = ?2 WHERE id = ?1",
+        parameters: 2,
+        columns: 0,
+    };
+    const VALUE_CLASSES: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT NULL, '', X'', '한국어 √'",
+        parameters: 0,
+        columns: 4,
+    };
+    const NULL_COMPOSITES: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT NULL, NULL, 23, NULL, 'mixed', 47",
+        parameters: 0,
+        columns: 6,
+    };
+    const NUMERIC_CLASSES: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT -7, 1.25, 1",
+        parameters: 0,
+        columns: 3,
+    };
+    const INVALID_TEXT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT CAST(X'80' AS TEXT)",
+        parameters: 0,
+        columns: 1,
+    };
+    const MULTIPLE_ROWS: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT 1 UNION ALL SELECT 2",
+        parameters: 0,
+        columns: 1,
+    };
+    const MULTIPLE_TEXT_ROWS: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT 'first' UNION ALL SELECT 'second'",
+        parameters: 0,
+        columns: 1,
+    };
+    const ROWS_OVER_LIMIT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "WITH RECURSIVE n(x) AS (
         VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 1025
     ) SELECT x FROM n",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use integration_database::{Schema as IntegrationDatabase, UserQuery};
 
 pub const COMMANDS: &[&str] = &[
     "CREATE TABLE users (
@@ -186,60 +152,8 @@ pub const COMMANDS: &[&str] = &[
         nickname TEXT,
         avatar BLOB
     )",
-    "CREATE TABLE posts (
-        id INTEGER PRIMARY KEY,
-        author_id INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL,
-        likes INTEGER NOT NULL DEFAULT 0
-    )",
-    "CREATE TABLE comments (
-        id INTEGER PRIMARY KEY,
-        post_id INTEGER NOT NULL,
-        author_id INTEGER NOT NULL,
-        text TEXT NOT NULL
-    )",
-    "CREATE TABLE tags (
-        id INTEGER PRIMARY KEY,
-        post_id INTEGER NOT NULL,
-        label TEXT NOT NULL
-    )",
-    "CREATE TABLE widgets (
-        id INTEGER PRIMARY KEY,
-        bucket INTEGER NOT NULL,
-        value INTEGER NOT NULL
-    )",
-    "CREATE TABLE items (
-        a INTEGER NOT NULL,
-        b INTEGER NOT NULL,
-        payload TEXT NOT NULL,
-        PRIMARY KEY (a, b)
-    )",
-    "CREATE TABLE \"select\" (\"type\" INTEGER NOT NULL UNIQUE)",
-    "CREATE TABLE q1_0 (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)",
     "INSERT INTO users (id, name, age, score, active, nickname, avatar) VALUES
         (1, 'alice',   30, 9.5, 1, 'al',    NULL),
         (2, 'bob',     25, 7.0, 1, NULL,    NULL),
-        (3, 'carol',   40, 8.2, 0, 'caz',   x'cafe'),
-        (4, 'dave',    22, 6.1, 1, NULL,    x'deadbeef'),
-        (5, '한국어 √',  29, 5.0, 1, '한',    NULL)",
-    "INSERT INTO posts (id, author_id, title, body, likes) VALUES
-        (10, 1, 'hello',  'world',   3),
-        (11, 1, 'second', 'post',    1),
-        (12, 2, 'bob-1',  'b-body',  7),
-        (13, 3, 'carol',  'c-body',  0)",
-    "INSERT INTO comments (id, post_id, author_id, text) VALUES
-        (100, 10, 2, 'nice'),
-        (101, 10, 3, 'cool'),
-        (102, 12, 1, 'lol')",
-    "INSERT INTO tags (id, post_id, label) VALUES
-        (1000, 10, 'rust'),
-        (1001, 10, 'sql'),
-        (1002, 12, 'rust')",
-    "INSERT INTO widgets (id, bucket, value) VALUES
-        (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50)",
-    "INSERT INTO \"select\" (\"type\") VALUES (7)",
-    "INSERT INTO q1_0 (id, value) VALUES (1, 0), (2, 0), (3, 0)",
-    ];
-
-}
+        (3, 'carol',   40, 8.2, 0, 'caz',   x'cafe')",
+];

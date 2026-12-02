@@ -4,8 +4,6 @@ use std::{num, time};
 pub struct Limits {
     pub parameters: Parameters,
     pub scan: Scan,
-    /// Maximum live SQLite savepoint frames in one transaction.
-    pub savepoints: usize,
     pub program: Program,
     pub work: Work,
 }
@@ -17,7 +15,7 @@ pub struct Work {
     pub open: Budget,
     /// One bound for a query or transaction-control call, including busy retries.
     pub call: Budget,
-    /// One bound for deferred rollback and savepoint cleanup.
+    /// One bound for deferred rollback.
     pub cleanup: Progress,
 }
 

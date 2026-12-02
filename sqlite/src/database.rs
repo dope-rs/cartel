@@ -43,10 +43,6 @@ pub enum Error {
         interval: time::Duration,
         window: time::Duration,
     },
-    Savepoints {
-        actual: usize,
-        maximum: usize,
-    },
     Runtime(runtime::Error),
 }
 
@@ -101,7 +97,6 @@ impl<'sql> Target<'sql> {
     }
 
     /// Runs parameterless, columnless commands before catalog preparation.
-    /// Ordinary installation uses autocommit. Immediate installation runs them after initialization in its transaction.
     /// Attaching validates only SQL text and does not open the database.
     pub fn commands(mut self, sql: &'sql [&'sql str]) -> Result<Self, crate::Error> {
         self.commands = sys::Commands::try_new(sql)?;

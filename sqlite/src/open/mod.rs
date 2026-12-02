@@ -1,13 +1,11 @@
 mod error;
 pub mod journal;
-pub(crate) mod schema;
 
 use crate::{api, catalogs, conn, runtime};
 use dope_core::executor::boot;
 use std::pin::Pin;
 
 pub use error::Error;
-pub use schema::Schema;
 
 /// Owns cleanup errors delivered after an installation releases its native resources.
 #[derive(Debug, Default)]
@@ -43,19 +41,6 @@ impl<'d, I: catalogs::Catalog> runtime::local::State<'d, I> {
         report: &'local mut Completion,
     ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, Error>> + use<'local, 'd, I>
     {
-        api::Open::new(self, report, schema::Autocommit)
-    }
-
-    /// Runs schema initialization and catalog preparation in one IMMEDIATE transaction.
-    pub fn install_immediate<'local, F, E>(
-        self: Pin<&'local Self>,
-        report: &'local mut Completion,
-        initialize: F,
-    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, E>> + use<'local, 'd, I, F, E>
-    where
-        F: for<'t> FnOnce(Schema<'t>) -> Result<Schema<'t>, E>,
-        E: From<Error>,
-    {
-        api::Open::new(self, report, schema::Immediate(initialize))
+        api::Open::new(self, report)
     }
 }

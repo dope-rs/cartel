@@ -1,7 +1,7 @@
-use crate::runtime;
+use crate::{row, runtime};
 use std::{marker, mem, ptr, result, slice, str};
 
-pub(crate) struct Retainer<'arena, T: Copy> {
+pub struct Retainer<'arena, T: Copy> {
     base: ptr::NonNull<u8>,
     front: usize,
     back: usize,
@@ -11,7 +11,7 @@ pub(crate) struct Retainer<'arena, T: Copy> {
 
 impl<'arena, T: Copy> Retainer<'arena, T> {
     pub(crate) fn new(
-        storage: &'arena mut runtime::raw::Span,
+        storage: row::Arena<'arena>,
         items: usize,
     ) -> result::Result<Self, crate::Error> {
         let required = mem::align_of::<T>();
@@ -23,9 +23,9 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
             });
         }
         Ok(Self {
-            base: storage.base(),
+            base: storage.storage.base(),
             front: 0,
-            back: storage.len(),
+            back: storage.storage.len(),
             items,
             owner: marker::PhantomData,
         })

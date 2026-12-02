@@ -1,94 +1,45 @@
 use crate::api::{exec, stmt, work};
 use crate::{catalogs, config, sys};
-use std::convert::Infallible;
-use stmt::access;
-use stmt::target::Target;
-use work::cleanup::Cleanup;
 
 pub(crate) type Controls<'connection> =
     [stmt::Prepared<'connection>; config::CONTROL_STATEMENT_ITEMS];
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum Slot {
-    Begin,
-    Commit,
-    Rollback,
-    Savepoint,
-    Release,
-    RollbackTo,
+pub(crate) struct Control<const SLOT: usize>;
+
+pub(crate) trait Program<I: catalogs::Catalog> {
+    const SLOT: usize;
+    const PARAMETERS: usize;
+    const COLUMNS: usize;
+    const CONTROL: bool;
+    const COMMIT: bool;
 }
 
-#[repr(transparent)]
-pub(crate) struct Control<const RETRY: bool, S = Slot>(S);
-
-pub(crate) const BEGIN: Control<false> = Control(Slot::Begin);
-pub(crate) const COMMIT: Control<true, ()> = Control(());
-pub(crate) const ROLLBACK: Control<false> = Control(Slot::Rollback);
-
-pub(super) const SQL: [&str; config::CONTROL_STATEMENT_ITEMS] = {
-    let mut sql = [""; config::CONTROL_STATEMENT_ITEMS];
-    sql[Slot::Begin as usize] = "BEGIN DEFERRED";
-    sql[Slot::Commit as usize] = "COMMIT";
-    sql[Slot::Rollback as usize] = "ROLLBACK";
-    sql[Slot::Savepoint as usize] = "SAVEPOINT \"__cartel\"";
-    sql[Slot::Release as usize] = "RELEASE \"__cartel\"";
-    sql[Slot::RollbackTo as usize] = "ROLLBACK TO \"__cartel\"";
-    sql
-};
-pub(crate) const MAX_SQL_BYTES: usize = SQL[Slot::RollbackTo as usize].len();
-
-impl From<()> for Slot {
-    fn from(_: ()) -> Self {
-        Self::Commit
-    }
+impl<I: catalogs::Catalog, const SLOT: usize> Program<I> for catalogs::Statement<I, SLOT> {
+    const SLOT: usize = config::CONTROL_STATEMENT_ITEMS + SLOT;
+    const PARAMETERS: usize = I::STATEMENTS[SLOT].parameters;
+    const COLUMNS: usize = I::STATEMENTS[SLOT].columns;
+    const CONTROL: bool = false;
+    const COMMIT: bool = false;
 }
 
-impl<const RETRY: bool, S: Into<Slot>> Control<RETRY, S> {
-    pub(crate) fn execute(
-        self,
-        slots: &mut Controls<'_>,
-        work: &work::Work,
-    ) -> Result<(), sys::Fault> {
-        let _grant = work.meter.grant();
-        let access = access::Control::<RETRY>(());
-        let slot: Slot = self.0.into();
-        let statement = &mut slots[slot as usize];
-        statement.step(&access, exec::Tx::NONE, work)?;
-        statement.reset(&access, exec::Tx::NONE, work)
-    }
-}
-
-impl Cleanup {
-    pub(in crate::engine::api) fn execute(
-        &self,
-        slots: &mut Controls<'_>,
-        work: &work::Work,
-    ) -> Result<(), sys::Fault> {
-        Control::<false>(self.control()).execute(slots, work)
-    }
-}
-
-impl<I: catalogs::Catalog, const RETRY: bool, S: Into<Slot>> Target<I> for Control<RETRY, S> {
-    type Access = access::Control<RETRY>;
-    type Error = Infallible;
+impl<I: catalogs::Catalog, const SLOT: usize> Program<I> for Control<SLOT> {
+    const SLOT: usize = SLOT;
     const PARAMETERS: usize = 0;
-
-    fn access(&self, _: &work::Work, _: &config::Config) -> Result<Self::Access, Infallible> {
-        Ok(access::Control(()))
-    }
-
-    fn statement<'query>(
-        self,
-        statements: &'query mut stmt::Storage<I>,
-        _: &Self::Access,
-    ) -> &'query mut stmt::Prepared<'query> {
-        let slot: Slot = self.0.into();
-        &mut statements.controls()[slot as usize]
-    }
+    const COLUMNS: usize = 0;
+    const CONTROL: bool = true;
+    const COMMIT: bool = SLOT == 1;
 }
 
-const _: () = {
-    assert!(size_of::<Control<false>>() == 1);
-    assert!(size_of::<Control<true, ()>>() == 0);
-};
+pub(super) const SQL: [&str; config::CONTROL_STATEMENT_ITEMS] =
+    ["BEGIN DEFERRED", "COMMIT", "ROLLBACK"];
+pub(crate) const MAX_SQL_BYTES: usize = SQL[0].len();
+
+pub(crate) fn execute<const SLOT: usize>(
+    slots: &mut Controls<'_>,
+    work: &work::Work,
+) -> Result<(), sys::Fault> {
+    let _grant = work.meter.grant();
+    let statement = &mut slots[SLOT];
+    statement.step::<catalogs::Empty, Control<SLOT>, 0>(exec::Tx::NONE, work)?;
+    statement.reset::<catalogs::Empty, Control<SLOT>, 0>(exec::Tx::NONE, work)
+}

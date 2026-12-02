@@ -34,15 +34,13 @@ enum Pager {
 
 pub(crate) type Capacity = bounded::NonZeroUsize<1, { isize::MAX as usize }>;
 
-pub(crate) const CONTROL_STATEMENT_ITEMS: usize = 6;
-pub(crate) const MAX_SAVEPOINTS: usize = usize::MAX >> 2;
+pub(crate) const CONTROL_STATEMENT_ITEMS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Work {
     pub open: Budget,
     pub call: Budget,
     pub cleanup: crate::limits::Progress,
-    pub savepoints: bounded::NonZeroUsize<1, MAX_SAVEPOINTS>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,12 +150,6 @@ impl Config {
             })?;
         let main_kib = Self::pager_kib(memory.cache.main_bytes, Pager::Main)?;
         let temp_kib = Self::pager_kib(memory.cache.temporary_bytes, Pager::Temporary)?;
-        let Some(depth) = bounded::NonZeroUsize::new(limits.savepoints) else {
-            return Err(database::Error::Savepoints {
-                actual: limits.savepoints,
-                maximum: MAX_SAVEPOINTS,
-            });
-        };
         Ok(Self {
             query: Query {
                 params,
@@ -176,7 +168,6 @@ impl Config {
                 open: budget(limits.work.open, Operation::Open)?,
                 call: budget(limits.work.call, Operation::Call)?,
                 cleanup: limits.work.cleanup,
-                savepoints: depth,
             },
             program_ops: limits.program.sqlite_ops(),
         })
@@ -269,6 +260,6 @@ const _: () = {
     assert!(mem::size_of::<Delay>() == 2 * word);
     assert!(mem::size_of::<Contention>() == 5 * word);
     assert!(mem::size_of::<Budget>() == 6 * word);
-    assert!(mem::size_of::<Work>() == 14 * word);
-    assert!(mem::size_of::<Config>() == 22 * word);
+    assert!(mem::size_of::<Work>() == 13 * word);
+    assert!(mem::size_of::<Config>() == 21 * word);
 };

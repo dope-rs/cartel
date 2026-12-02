@@ -1,66 +1,25 @@
 use crate::{
     api, catalogs,
-    conn::{
-        Installed,
-        phase::{Borrow, Phase},
-    },
-    runtime,
+    conn::{Borrow, Installed},
 };
-use api::{stmt, work::cleanup::Status};
+use api::stmt;
 use dope_core::driver::{life, schedule, settings};
 use dope_core::{executor, io, topology::lending};
-use std::{alloc::Layout, convert::Infallible, marker, mem, ops::ControlFlow, pin, ptr};
-
-/// Selects this connection's budget for raw SQLite calls in the supplied scope.
-pub fn with_allocator<'app, 'local, 'd, I: catalogs::Catalog, T>(
-    db: &mut super::Connection<'app, 'local, 'd, I>,
-    call: impl FnOnce(&mut super::Connection<'app, 'local, 'd, I>) -> T,
-) -> T {
-    let _scope = db.state().work().heap.enter();
-    call(db)
-}
-
-pub(crate) struct Vacant<'local, 'd: 'local, I: catalogs::Catalog> {
-    phase: ptr::NonNull<Phase<'local, 'd, I>>,
-    backing: marker::PhantomData<&'local mut Phase<'local, 'd, I>>,
-}
-
-impl<'local, 'd: 'local, I: catalogs::Catalog> Vacant<'local, 'd, I> {
-    pub(crate) const LAYOUT: Layout = Layout::new::<Phase<'local, 'd, I>>();
-
-    /// # Safety
-    /// Storage is an uninitialized, aligned LAYOUT partition retained for 'local.
-    /// The consumed database admission grants its only initialization authority.
-    pub(crate) unsafe fn new(storage: &'local runtime::raw::Span) -> Self {
-        Self {
-            phase: storage.base().cast(),
-            backing: marker::PhantomData,
-        }
-    }
-
-    pub(crate) fn insert(self, state: api::State<'local, 'd, I>) -> Installed<'local, 'd, I, true> {
-        // SAFETY: this affine vacancy owns the admitted storage's sole initialization.
-        unsafe { self.phase.as_ptr().write(Phase::new(state)) };
-        Installed {
-            phase: self.phase,
-            ownership: marker::PhantomData,
-        }
-    }
-}
+use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin, ptr};
 
 impl<'local, 'd: 'local, I: catalogs::Catalog> Installed<'local, 'd, I, true> {
-    pub(in crate::engine) fn state(&mut self) -> &mut api::State<'local, 'd, I> {
-        // SAFETY: the opening owner has not issued any client access.
-        unsafe { self.phase.as_mut() }.state.get_mut()
-    }
-
-    pub(crate) fn ready(mut self) -> Installed<'local, 'd, I> {
-        let state = self.state();
-        state.work().meter.finish();
-        state.lease.finish();
+    pub(crate) fn ready(self) -> Installed<'local, 'd, I> {
+        let source = self.source.as_ptr();
+        // SAFETY: opening retained the sole admitted owner and no client has been published.
+        unsafe {
+            (*source).work.meter.finish();
+            (&mut *(*source).retry.get()).finish();
+        }
         let owned = mem::ManuallyDrop::new(self);
         Installed {
-            phase: owned.phase,
+            source: owned.source,
+            // SAFETY: ManuallyDrop retains the consumed owner; this is the sole report transfer.
+            report: unsafe { ptr::read(&owned.report) },
             ownership: marker::PhantomData,
         }
     }
@@ -68,21 +27,31 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> Installed<'local, 'd, I, true> {
 
 impl<I: catalogs::Catalog, const OPEN: bool> Drop for Installed<'_, '_, I, OPEN> {
     fn drop(&mut self) {
-        // SAFETY: this unique owner has ended all client loans. Local retains its backing.
-        let phase = unsafe { self.phase.as_mut() };
-        let state = phase.state.get_mut();
-        state.retire_all();
+        let source = self.source.as_ptr();
+        // SAFETY: all client loans ended. Only these disjoint fields are projected.
+        let (work, retry, local) = unsafe {
+            (
+                &(*source).work,
+                &mut *(*source).retry.get(),
+                (*source).local.get(),
+            )
+        };
+        let _scope = work.heap.enter();
+        unsafe { &mut (*local).statements }.retire_all::<false>(work);
         if OPEN {
-            state.work().meter.finish();
+            work.meter.finish();
         }
-        // SAFETY: no native statement remains; the lease now closes DB then delivers errors.
-        unsafe { self.phase.as_ptr().drop_in_place() };
+        retry.finish();
+        // SAFETY: the complete prefix is finalized before native close.
+        if let Some(db) = unsafe { &mut (*local).connection }.take() {
+            drop(db);
+        }
+        work.health.complete(&mut self.report.errors);
     }
 }
 
-// SAFETY: SQLite owns no driver routes or asynchronous native requests. Its SQL
-// and VFS calls finish synchronously. Retry alarms retain resident timer leases.
-// The pinned connection and allocator remain owned through release and finish.
+// SAFETY: SQL/VFS finish synchronously. Only the resident retry alarm is asynchronous.
+// State owns native resources and allocator backing until release and finish.
 unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> lending::raw::Resume<'d>
     for Installed<'local, 'd, I>
 {
@@ -103,10 +72,12 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
     const PARK: bool = true;
 
     unsafe fn released(app: pin::Pin<&mut Self>) {
-        let conn = app.as_ref().get_ref();
-        // SAFETY: release ends all client access to this exact pinned owner,
-        // including loans whose guards were forgotten without running Drop.
-        unsafe { &mut *conn.phase.as_ptr() }.released();
+        let source = app.as_ref().get_ref().source.as_ptr();
+        // SAFETY: Core ended all client access, including forgotten guards.
+        let borrow = unsafe { &(*source).borrow };
+        if !matches!(borrow.get(), Borrow::Released | Borrow::Retiring) {
+            borrow.set(Borrow::Released);
+        }
     }
 
     fn shutdown(
@@ -114,9 +85,10 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
-        let conn = app.as_ref().get_ref();
-        // SAFETY: shared phase access preserves any dependent client's state borrow.
-        unsafe { &*conn.phase.as_ptr() }.stop();
+        let source = app.as_ref().get_ref().source.as_ptr();
+        // SAFETY: this independently shared Cell does not borrow active execution fields.
+        let borrow = unsafe { &(*source).borrow };
+        borrow.set(borrow.get().stopped());
     }
 
     fn finish(
@@ -125,9 +97,14 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
         finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
         if finish.is_forced() {
-            let conn = app.as_ref().get_ref();
-            // SAFETY: all client borrows ended before this final pinned application access.
-            unsafe { &mut *conn.phase.as_ptr() }.force();
+            let source = app.as_ref().get_ref().source.as_ptr();
+            // SAFETY: Core ended all dependent clients before this terminal access.
+            unsafe {
+                (*source).borrow.set(Borrow::Retiring);
+                (*source).work.reset();
+                let _scope = (*source).work.heap.enter();
+                (&mut (*(*source).local.get()).statements).retire_all::<false>(&(*source).work);
+            }
         }
     }
 
@@ -136,12 +113,26 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
         _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        // SAFETY: progress only reads the phase; active client state borrows are excluded.
-        unsafe { &*app.get_ref().phase.as_ptr() }.progress::<STOP>()
+        let source = app.get_ref().source.as_ptr();
+        // SAFETY: borrow admission below excludes access to active client fields.
+        let (borrow, work) = unsafe { ((*source).borrow.get(), &(*source).work) };
+        if borrow.is_borrowed() {
+            return ControlFlow::Continue(());
+        }
+        match borrow {
+            Borrow::Released if STOP => ControlFlow::Break(()),
+            Borrow::Retiring => {
+                let inventory = unsafe { &(*(*source).local.get()).statements }.inventory();
+                match inventory {
+                    stmt::Inventory::Populated if STOP => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            }
+            _ if work.pending() => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
     }
 
-    /// # Safety
-    /// The root, turn, and driver context belong to this installed owner.
     unsafe fn park<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
@@ -149,37 +140,44 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
     ) where
         'd: 'driver + 'turn,
     {
-        let conn = app.as_ref().get_ref();
-        // SAFETY: the phase remains pinned, and shared access preserves client state borrows.
-        let phase = unsafe { &*conn.phase.as_ptr() };
-        if phase.borrow.get().is_borrowed() {
+        let source = app.as_ref().get_ref().source.as_ptr();
+        let borrow = unsafe { &(*source).borrow };
+        if borrow.get().is_borrowed() {
             return;
         }
-        // SAFETY: phase admission excludes client borrows and park excludes reentry.
-        let phase = unsafe { &mut *conn.phase.as_ptr() };
+        // SAFETY: no client loans exist and park excludes reentry; Work is disjoint.
+        let (work, config, statements) = unsafe {
+            (
+                &(*source).work,
+                &(*source).config,
+                &mut (*(*source).local.get()).statements,
+            )
+        };
         loop {
-            let state = phase.state.get_mut();
-            match phase.borrow.get() {
+            match borrow.get() {
                 Borrow::Retiring => {
-                    if matches!(state.inventory(), stmt::Inventory::Empty)
+                    if matches!(statements.inventory(), stmt::Inventory::Empty)
                         || turn.next_step(driver.context()).is_none()
                     {
                         break;
                     }
-                    state.retire_one();
+                    let _scope = work.heap.enter();
+                    statements.retire_one(work);
                     continue;
                 }
-                Borrow::Released if matches!(state.pending(), Status::Idle) => {
-                    phase.borrow.set(Borrow::Retiring);
+                Borrow::Released if !work.pending() => {
+                    borrow.set(Borrow::Retiring);
                     continue;
                 }
                 _ => {}
             }
-            if matches!(state.pending(), Status::Idle) || turn.next_step(driver.context()).is_none()
-            {
+            if !work.pending() || turn.next_step(driver.context()).is_none() {
                 break;
             }
-            state.cleanup();
+            let _scope = work.heap.enter();
+            if let Err(error) = work.cleanup(statements.controls(), config.work.cleanup) {
+                work.health.cleanup(error);
+            }
         }
     }
 }

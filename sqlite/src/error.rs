@@ -107,10 +107,6 @@ pub enum Error {
         action: sys::Action,
         code: sys::Code,
     },
-    Savepoints {
-        required: usize,
-        available: usize,
-    },
     Locked {
         action: sys::Action,
         code: sys::Code,
@@ -146,12 +142,6 @@ pub enum Error {
     LocalConnectionClosed,
     TimerCapacity(timer::Exhausted),
     Allocation(alloc::Error),
-    NegativeLimit {
-        value: i64,
-    },
-    NegativeOffset {
-        value: i64,
-    },
     UnexpectedRows {
         expected: usize,
         minimum: usize,

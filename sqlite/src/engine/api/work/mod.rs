@@ -1,27 +1,25 @@
 use crate::{api, config, limits, runtime::heap, sys};
 use api::work;
-use cleanup::Pending;
-pub(crate) use depth::{Count, Depth, Permit};
 use health::Health;
-use std::{mem, ptr};
+use std::{cell, mem, ptr};
 use work::meter::{Meter, Tick};
 
-pub(crate) mod cleanup;
-mod depth;
 mod health;
 mod meter;
-pub(crate) mod raw;
 
 pub(crate) struct Work {
     pub(crate) heap: heap::raw::Retained,
     pub(in crate::engine) meter: Meter,
     pub(crate) health: Health,
-    pub(crate) pending: Pending,
-    pub(crate) depth: Depth,
+    debt: cell::Cell<Debt>,
 }
 
-/// The consumed cleanup owner has terminalized its source before issuing this receipt.
-pub(in crate::engine::api::work) struct Failed<'work>(&'work Work);
+#[derive(Clone, Copy)]
+enum Debt {
+    None,
+    Rollback,
+    Failed,
+}
 
 impl Work {
     pub(crate) const fn new(heap: heap::raw::Retained) -> Self {
@@ -29,8 +27,7 @@ impl Work {
             heap,
             meter: Meter::new(),
             health: Health::new(),
-            pending: Pending::new(),
-            depth: Depth::new(),
+            debt: cell::Cell::new(Debt::None),
         }
     }
 
@@ -38,20 +35,45 @@ impl Work {
         self.meter.reset();
     }
 
-    fn fail_cleanup(&self) -> Failed<'_> {
-        self.pending.fail();
-        self.depth.reset();
-        self.health.fail();
-        self.meter.reset();
-        Failed(self)
+    pub(crate) fn rollback(&self) {
+        if !matches!(self.debt.get(), Debt::Failed) {
+            self.debt.set(Debt::Rollback);
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self.debt.get(), Debt::Rollback)
+    }
+
+    pub(crate) fn cleanup(
+        &self,
+        controls: &mut api::stmt::Controls<'_>,
+        progress: limits::Progress,
+    ) -> Result<(), crate::Error> {
+        if !self.pending() {
+            return Ok(());
+        }
+        let result = match self.meter.cleanup(progress) {
+            Ok(()) => self.native(api::stmt::control::execute::<2>(controls, self)),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => {
+                self.debt.set(Debt::None);
+                self.meter.finish();
+                Ok(())
+            }
+            Err(error) => {
+                self.debt.set(Debt::Failed);
+                self.health.fail();
+                self.meter.reset();
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn finalized(&self, error: sys::Finalized) {
         self.health.finalized(error);
-    }
-
-    pub(crate) fn revert(&self, depth: Count) {
-        self.pending.savepoint(depth);
     }
 
     pub(crate) fn native<T>(&self, result: Result<T, sys::Fault>) -> Result<T, crate::Error> {
@@ -94,11 +116,11 @@ impl Work {
     /// The admitted connection remains open until its exclusive owner drops.
     /// The native setter only rejects an invalid handle; registration and
     /// advisory statement expiration cannot allocate or invoke callbacks.
-    pub(crate) fn authorizer<const SCHEMA: bool>(&self, db: &sys::Connection) {
+    pub(crate) fn authorizer(&self, db: &sys::Connection) {
         unsafe {
             libsqlite3_sys::sqlite3_set_authorizer(
                 db.as_ptr(),
-                Some(authorize::<SCHEMA>),
+                Some(authorize),
                 ptr::from_ref(self).cast_mut().cast(),
             );
         }
@@ -107,13 +129,7 @@ impl Work {
     /// Refreshes callbacks before a forgotten borrow is reclaimed by its pinned owner.
     pub(crate) fn refresh(&self, db: &sys::Connection) {
         self.progress(db, config::Budget::PROGRESS_INTERVAL);
-        self.authorizer::<false>(db);
-    }
-}
-
-impl Failed<'_> {
-    fn retain(self, error: crate::Error) {
-        self.0.health.cleanup(error);
+        self.authorizer(db);
     }
 }
 
@@ -127,21 +143,16 @@ unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> std::ffi::c_int
     }
 }
 
-unsafe extern "C" fn authorize<const SCHEMA: bool>(
+unsafe extern "C" fn authorize(
     context: *mut std::ffi::c_void,
     action: std::ffi::c_int,
-    first: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
     second: *const std::ffi::c_char,
     _: *const std::ffi::c_char,
     _: *const std::ffi::c_char,
 ) -> std::ffi::c_int {
     let work = unsafe { &*context.cast::<work::Work>() };
     let denied = match action {
-        libsqlite3_sys::SQLITE_PRAGMA if SCHEMA && !first.is_null() => {
-            // SQLite supplies the pragma name as a NUL-terminated string for this call.
-            let name = unsafe { std::ffi::CStr::from_ptr(first) }.to_bytes();
-            !name.eq_ignore_ascii_case(b"user_version") && !name.eq_ignore_ascii_case(b"table_info")
-        }
         libsqlite3_sys::SQLITE_PRAGMA
         | libsqlite3_sys::SQLITE_ATTACH
         | libsqlite3_sys::SQLITE_DETACH

@@ -55,7 +55,6 @@ pub enum Error {
     },
     CapacityOverflow,
     Allocation(alloc::Error),
-    Layout,
     TimerCapacity(timer::Exhausted),
 }
 

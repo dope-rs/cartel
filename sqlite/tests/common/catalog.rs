@@ -4,33 +4,21 @@ use cartel_sqlite::{
 };
 use std::path;
 
-pub struct Malformed<const TAIL: bool, const UTF8: bool = false>;
+pub struct Malformed;
 
-impl<const TAIL: bool, const UTF8: bool> Catalog for Malformed<TAIL, UTF8> {
+impl Catalog for Malformed {
     const STATEMENTS: &[Entry] = &[Entry {
-        sql: if TAIL {
-            if UTF8 {
-                UNICODE_TAIL_COMMANDS[0]
-            } else {
-                TAIL_COMMANDS[0]
-            }
-        } else {
-            PARAMETER_COMMANDS[0]
-        },
+        sql: UNICODE_TAIL_COMMANDS[0],
         parameters: 0,
         columns: 0,
     }];
 }
 
-pub struct Unauthorized<const SAVEPOINT: bool>;
+pub struct Unauthorized;
 
-impl<const SAVEPOINT: bool> Catalog for Unauthorized<SAVEPOINT> {
+impl Catalog for Unauthorized {
     const STATEMENTS: &[Entry] = &[Entry {
-        sql: if SAVEPOINT {
-            "SAVEPOINT \"__cartel\""
-        } else {
-            "COMMIT"
-        },
+        sql: "SAVEPOINT \"__cartel\"",
         parameters: 0,
         columns: 0,
     }];
@@ -132,57 +120,81 @@ pub const PARAMETER_COMMANDS: &[&str] = &["CREATE TABLE parameter AS SELECT ?1"]
 pub const ROW_COMMANDS: &[&str] = &["SELECT 1"];
 pub const FORBIDDEN_COMMANDS: &[&[&str]] = &[&["BEGIN"], &["PRAGMA foreign_keys = OFF"]];
 
-cartel_sqlite::catalog! {
-    pub Commands;
+#[cartel_sqlite::database]
+mod commands {}
+pub use commands::Schema as Commands;
+
+#[cartel_sqlite::database]
+mod seed {
+    const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM seed",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use seed::Schema as Seed;
 
-cartel_sqlite::catalog! {
-    pub Seed;
-
-    statements! {
-        COUNT(0, 1) = "SELECT count(*) FROM seed",
-    }
+#[cartel_sqlite::database]
+mod staged {
+    const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM staged; \t\r\n",
+        parameters: 0,
+        columns: 1,
+    };
+    const SUM: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT sum(value) FROM staged",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use staged::Schema as Staged;
 
-cartel_sqlite::catalog! {
-    pub Staged;
-
-    statements! {
-        COUNT(0, 1) = "SELECT count(*) FROM staged; \t\r\n",
-        SUM(0, 1) = "SELECT sum(value) FROM staged",
-        MAX(0, 1) = "SELECT max(value) FROM staged",
-    }
+#[cartel_sqlite::database]
+mod stable {
+    const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM items",
+        parameters: 0,
+        columns: 1,
+    };
+    const INSERT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "INSERT INTO items (id) VALUES (?1)",
+        parameters: 1,
+        columns: 0,
+    };
+    const SELECT_ITEM: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT id FROM items LIMIT 1",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use stable::Schema as Stable;
 
-cartel_sqlite::catalog! {
-    pub Stable;
-
-    statements! {
-        COUNT(0, 1) = "SELECT count(*) FROM items",
-        INSERT(1, 0) = "INSERT INTO items (id) VALUES (?1)",
-    }
+#[cartel_sqlite::database]
+mod bounded {
+    const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM bounded",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use bounded::Schema as Bounded;
 
-cartel_sqlite::catalog! {
-    pub Bounded;
-
-    statements! {
-        COUNT(0, 1) = "SELECT count(*) FROM bounded",
-    }
+#[cartel_sqlite::database]
+mod aggregate {
+    const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM aggregate_work",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use aggregate::Schema as Aggregate;
 
-cartel_sqlite::catalog! {
-    pub Aggregate;
-
-    statements! {
-        COUNT(0, 1) = "SELECT count(*) FROM aggregate_work",
-    }
+#[cartel_sqlite::database]
+mod compact {
+    const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM local_install",
+        parameters: 0,
+        columns: 1,
+    };
 }
-
-cartel_sqlite::catalog! {
-    pub Compact;
-
-    statements! {
-        COUNT(0, 1) = "SELECT count(*) FROM local_install",
-    }
-}
+pub use compact::Schema as Compact;

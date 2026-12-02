@@ -45,7 +45,7 @@ impl<'d> Slot<'d> {
         }
     }
 
-    pub(super) fn defer(
+    pub(crate) fn defer(
         &mut self,
         limits: &config::Contention,
         now: clock::Moment<'d>,
@@ -85,14 +85,14 @@ impl<'d> Slot<'d> {
         task::Poll::Pending
     }
 
-    pub(super) const fn wait(&self) -> Wait {
+    pub(crate) const fn wait(&self) -> Wait {
         match &self.state {
             State::Idle | State::Ready(_) => Wait::Ready,
             State::PendingYield(_) | State::PendingSleep(_) => Wait::Pending,
         }
     }
 
-    pub(super) fn poll(
+    pub(crate) fn poll(
         &mut self,
         now: clock::Moment<'d>,
         wake: wake::Waker<'d>,

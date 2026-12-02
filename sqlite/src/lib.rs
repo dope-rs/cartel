@@ -1,5 +1,4 @@
 pub mod database;
-pub mod dsl;
 mod engine;
 mod error;
 pub mod open;
@@ -11,19 +10,18 @@ mod settings;
 use engine::{api, catalogs, conn, retry, sys};
 use settings::{config, limits, memory, options};
 
-pub use api::tx::{Savepoint, Transaction};
 #[doc(hidden)]
-pub use api::{Bound, QuerySource, exec::Query};
+pub use api::exec::{Collect, Command, First, Value};
+pub use api::tx::Transaction;
+pub use api::{Bind, Query, Source, Static};
 pub use cartel_core::deadline::RequestPhase;
+pub use cartel_core::{sql, sql::Rows};
+pub use cartel_gen::sqlite_database as database;
 #[doc(hidden)]
-pub use cartel_core::sql;
-pub use cartel_gen::{Table, catalog, query};
-pub use catalogs::{Catalog, Shape};
-#[doc(hidden)]
-pub use catalogs::{Entry, HasQuery, Slot, Statement, TypedQuery};
-pub use conn::Connection;
-pub use conn::Installed;
-pub use dope_fiber::abi::Fiber;
+pub use catalogs::Entry;
+pub use catalogs::{Catalog, Shape, Statement};
+pub use conn::{Connection, Installed, Native};
+pub use dope_core::executor::task::Fiber;
 pub use error::Error;
 pub use limits::{Budget, Busy, Limits, Parameters, Program, Progress, Scan, Work};
 pub use memory::{Cache, Lookaside, Memory, Reservation, Results, Statements, Targets};

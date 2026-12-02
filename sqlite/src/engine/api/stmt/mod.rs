@@ -5,16 +5,14 @@ use crate::{
 };
 use api::{exec, work};
 use std::{marker, mem, ptr, result};
-use stmt::access::{Access, Authority};
+use stmt::control::Program;
 
-pub(crate) mod access;
 mod binder;
 pub(crate) mod control;
 mod storage;
 pub(crate) use binder::Binder;
-pub(crate) use control::{Controls, Slot};
+pub(crate) use control::Controls;
 pub(crate) use storage::Storage;
-pub(crate) mod target;
 
 pub(crate) enum Inventory {
     Empty,
@@ -86,23 +84,13 @@ pub(crate) struct Temporary<'connection> {
     work: &'connection work::Work,
 }
 
-impl Temporary<'_> {
-    pub(crate) fn finish(self) -> result::Result<(), crate::Error> {
-        let owned = mem::ManuallyDrop::new(self);
-        match sys::finalize(owned.prepared.statement) {
-            Some(fault) => Err(fault.into_error()),
-            None => Ok(()),
-        }
-    }
-}
-
 impl Drop for Temporary<'_> {
     fn drop(&mut self) {
         retire(self.prepared.statement, self.work);
     }
 }
 
-pub(crate) struct Prepared<'connection> {
+pub struct Prepared<'connection> {
     statement: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
     parameters: u32,
     columns: u32,
@@ -165,7 +153,7 @@ impl<'connection> Prepared<'connection> {
         self.statement
     }
 
-    pub(in crate::engine::api) fn transaction(&self) -> sys::Tx {
+    pub(in crate::engine) fn transaction(&self) -> sys::Tx {
         // SAFETY: this prepared owner retains its live statement and original database.
         unsafe { sys::statement_tx(self.statement) }
     }
@@ -232,9 +220,8 @@ impl<'connection> Prepared<'connection> {
     }
 
     #[inline(always)]
-    pub(crate) fn step<A: Access, const N: usize>(
+    pub(crate) fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
         &mut self,
-        access: &A,
         txn: exec::Tx<'_, N>,
         work: &work::Work,
     ) -> Result<Step, sys::Fault> {
@@ -246,28 +233,27 @@ impl<'connection> Prepared<'connection> {
                 // The admitted native build repeats this step failure on reset;
                 // its built-in cleanup cannot replace it with a new error.
                 unsafe { libsqlite3_sys::sqlite3_reset(self.statement.as_ptr()) };
-                Err(txn.failure(self, work, access, sys::Action::Step, code))
+                Err(txn.failure::<I, C>(self, work, sys::Action::Step, code))
             }
         }
     }
 
-    pub(in crate::engine) fn reset<A: Access, const N: usize>(
+    pub(in crate::engine) fn reset<I: catalogs::Catalog, C: Program<I>, const N: usize>(
         &mut self,
-        access: &A,
         txn: exec::Tx<'_, N>,
         work: &work::Work,
     ) -> Result<(), sys::Fault> {
         let code = unsafe { libsqlite3_sys::sqlite3_reset(self.statement.as_ptr()) };
-        self.clear_for(access);
+        self.clear_for::<I, C>();
         if code == libsqlite3_sys::SQLITE_OK {
             Ok(())
         } else {
-            Err(txn.failure(self, work, access, sys::Action::Reset, sys::Code::new(code)))
+            Err(txn.failure::<I, C>(self, work, sys::Action::Reset, sys::Code::new(code)))
         }
     }
 
-    pub(in crate::engine::api) fn clear_for<A: Access>(&mut self, _: &A) {
-        if matches!(A::AUTHORIZATION, Authority::Plain) {
+    pub(in crate::engine::api) fn clear_for<I: catalogs::Catalog, C: Program<I>>(&mut self) {
+        if !C::CONTROL {
             self.clear();
         }
     }

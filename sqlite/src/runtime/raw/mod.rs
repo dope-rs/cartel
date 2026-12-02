@@ -1,14 +1,12 @@
 mod vfs;
 
 use crate::{
-    catalogs, conn,
+    catalogs,
     runtime::{self, Error, heap},
     sys,
 };
 use o3::alloc;
 use std::{mem, ptr};
-
-pub use conn::raw::with_allocator;
 
 #[repr(C, align(64))]
 struct Unit {
@@ -16,7 +14,7 @@ struct Unit {
 }
 
 pub(crate) struct Memory {
-    _memory: alloc::array::Block<mem::MaybeUninit<Unit>, usize>,
+    _memory: alloc::array::raw::Block<mem::MaybeUninit<Unit>, usize>,
 }
 
 pub(crate) struct Span {
@@ -141,35 +139,24 @@ impl Setup {
 impl Memory {
     pub(in crate::runtime) fn new<I: catalogs::Catalog>(
         layout: &runtime::Layout<'_, I>,
-    ) -> Result<(Self, heap::raw::Span, Span, ptr::NonNull<usize>, Span, Span), runtime::Error> {
+    ) -> Result<(Self, heap::raw::Span, Span, ptr::NonNull<usize>, Span), runtime::Error> {
         // Layout's private constructor retains Memory::admit's exact partition proof.
         let (sqlite, collect_bytes, statement_bytes, lookaside_bytes) = layout.dimensions();
-        let phase = conn::raw::Vacant::<'_, '_, I>::LAYOUT;
-        let prefix = phase.size().next_multiple_of(Span::ALIGNMENT);
-        let collect = prefix + heap::layout::Layout::PREFIX_BYTES + sqlite.bytes();
+        let collect = heap::layout::Layout::PREFIX_BYTES + sqlite.bytes();
         let stmts = collect + collect_bytes.next_multiple_of(Span::ALIGNMENT);
         let aside = stmts + statement_bytes;
         let bytes = aside + lookaside_bytes.next_multiple_of(Span::ALIGNMENT);
         let units = bytes / Span::ALIGNMENT;
         let mut memory =
-            alloc::array::Block::try_new(units, ()).map_err(runtime::Error::Allocation)?;
+            alloc::array::raw::Block::try_new(units, ()).map_err(runtime::Error::Allocation)?;
         // SAFETY: a nonempty checked byte total produces at least one allocated Unit.
         let base = unsafe { ptr::NonNull::new_unchecked(memory.as_mut_ptr().cast()) };
-        let start = Span::new(base, prefix, collect - prefix).base();
         let collect = Span::new(base, collect, collect_bytes);
         let stmts = Span::new(base, stmts, aside - stmts).base().cast();
         let aside = Span::new(base, aside, bytes - aside);
-        let phase = Span::new(base, 0, phase.size());
         // SAFETY: start and Layout describe the checked SQLite partition in this allocation.
-        let sqlite = unsafe { heap::raw::Span::new(start, sqlite) };
-        Ok((
-            Self { _memory: memory },
-            sqlite,
-            collect,
-            stmts,
-            aside,
-            phase,
-        ))
+        let sqlite = unsafe { heap::raw::Span::new(base, sqlite) };
+        Ok((Self { _memory: memory }, sqlite, collect, stmts, aside))
     }
 }
 

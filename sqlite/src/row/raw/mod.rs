@@ -5,11 +5,12 @@ mod retainer;
 pub use decode::Decode;
 #[doc(hidden)]
 pub use reader::Reader;
-pub(crate) use retainer::Retainer;
+#[doc(hidden)]
+pub use retainer::Retainer;
 
 use super::Kind;
 use crate::sys;
-use o3::base::num::bounded::NonZeroU32;
+use o3::base::num::bounded::raw::NonZeroU32;
 use std::{ptr, slice};
 
 unsafe extern "C" {

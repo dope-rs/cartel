@@ -80,10 +80,6 @@ impl Connection {
         self.raw.as_ptr()
     }
 
-    pub(crate) fn transaction(&self) -> sys::Tx {
-        transaction(self.raw.as_ptr())
-    }
-
     pub(crate) fn limit(&self, id: i32, value: i32) -> i32 {
         unsafe { libsqlite3_sys::sqlite3_limit(self.raw.as_ptr(), id, value) }
     }

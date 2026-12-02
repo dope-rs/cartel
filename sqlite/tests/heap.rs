@@ -1,23 +1,17 @@
-use crate::common::{assert_reclaimed, plan};
+use crate::common::{AssertReclaimed, plan};
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, Progress, open};
 use common::engine::heap::*;
-use dope_core::{
-    driver::life::{creation, domain},
-    executor::{self, Build as _, session},
-    platform::thread,
-};
+use dope_core::{executor::Build as _, platform::thread};
 use dope_runtime::process::{self, lifecycle};
-use dope_test::{fibers, scope};
-use std::{num::NonZero, ptr::NonNull, time::Duration};
+use dope_test::fibers;
+use std::{num::NonZero, time::Duration};
 
 pub mod common;
 
 #[test]
 fn heap_contracts() -> Result<(), plan::Error> {
-    // SAFETY: this binary has one test; installation precedes every SQLite call
-    // and worker start. Only Cartel uses installed SQLite; Core handles and
-    // allocations remain exclusively owned by their originating worker until release.
+    // SAFETY: this sole test installs SQLite before workers and retains native custody.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
     nested_connections_keep_their_heaps(runtime)?;
@@ -36,47 +30,31 @@ fn nested_connections_keep_their_heaps(runtime: Runtime) -> Result<(), plan::Err
         removed.expect("remove databases")
     })
     .expect("database directory");
-    let database = |name: &str, sqlite_bytes| {
-        let target = catalog::open(runtime, &dir.path().join(name))?
-            .commands(STABLE_COMMANDS)
-            .map_err(plan::Error::Client)?;
-        let memory = cartel_sqlite::Memory {
-            sqlite_bytes,
-            ..MEMORY
-        };
-        plan::Plan::<Stable>::try_new(target, LIMITS, memory)
+    let business = catalog::open(runtime, &dir.path().join("business.db"))?
+        .commands(STABLE_COMMANDS)
+        .map_err(plan::Error::Client)?;
+    let ledger = catalog::open(runtime, &dir.path().join("ledger.db"))?
+        .commands(STABLE_COMMANDS)
+        .map_err(plan::Error::Client)?;
+    let large = cartel_sqlite::Memory {
+        sqlite_bytes: common::MEMORY.sqlite_bytes,
+        ..MEMORY
     };
-    database("business.db", common::MEMORY.sqlite_bytes)?
+    let ledger = plan::Plan::<Stable>::try_new(ledger, LIMITS, MEMORY)?;
+    plan::Plan::<Stable>::try_new(business, LIMITS, large)?
         .try_run(|driver, mut business| {
-            runtime::raw::with_allocator(&mut business, |business| {
-                database("ledger.db", SQLITE_BYTES)?
-                    .try_run(|driver, mut ledger| {
-                        // SAFETY: the request exceeds this leaf's entire arena.
-                        runtime::raw::with_allocator(&mut ledger, |_| unsafe {
-                            assert!(
-                                libsqlite3_sys::sqlite3_malloc64(SQLITE_BYTES as u64).is_null()
-                            );
-                        });
-                        fibers::TEST
-                            .try_run(driver, Stable::INSERT.execute(&mut ledger, (2_i64, ())))
-                            .map_err(plan::Error::Run)?
-                            .map_err(plan::Error::Call)?;
-                        Ok(())
-                    })
-                    .expect("ledger cleanup")?;
-                // SAFETY: the restored business arena owns this block until its matching free.
-                unsafe {
-                    let block = libsqlite3_sys::sqlite3_malloc64(SQLITE_BYTES as u64);
-                    assert!(!block.is_null(), "business allocator restored");
-                    libsqlite3_sys::sqlite3_free(block);
-                }
-                let rows = fibers::TEST
-                    .try_run(driver, Stable::COUNT.fetch_one::<i64, _>(business, ()))
-                    .map_err(plan::Error::Run)?
-                    .map_err(plan::Error::Call)?;
-                assert_eq!(rows, 1, "the ledger insert stays in ledger.db");
-                Ok(())
-            })
+            ledger
+                .try_run(|driver, mut connection| {
+                    let (mut native, _) = connection.split();
+                    fibers::TEST.try_run(driver, Stable::INSERT.execute(&mut native, (2_i64, ())))
+                })
+                .expect("ledger cleanup")
+                .expect("ledger insert");
+            let (mut native, _) = business.split();
+            let rows =
+                fibers::TEST.try_run(driver, Stable::COUNT.value::<i64, _>(&mut native, ()))?;
+            assert_eq!(rows.expect("business count"), 1);
+            Ok(Ok(()))
         })
         .expect("business cleanup")
 }
@@ -89,8 +67,9 @@ fn realloc_recovers(runtime: Runtime) -> Result<(), plan::Error> {
                 .try_run(
                     driver,
                     dope_fiber::fiber!('_ => async move {
+                        let (mut native, _) = database.split();
                         for rows in [16_i64, 256, 16] {
-                            let result = HeapDatabase::GROW.fetch_one::<i64, _>(&mut database, (rows, ())).await;
+                            let result = HeapDatabase::GROW.value::<i64, _>(&mut native, (rows, ())).await;
                             if rows == 256 {
                                 assert!(
                                     matches!(&result, Err(Error::Sqlite {
@@ -105,8 +84,6 @@ fn realloc_recovers(runtime: Runtime) -> Result<(), plan::Error> {
                         Ok::<(), Error>(())
                     }),
                 )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)
         },
     );
     result.expect("growing allocation cleanup scope")
@@ -116,41 +93,39 @@ fn column_reset_recovery(runtime: Runtime) -> Result<(), plan::Error> {
     let (limits, memory) = (LIMITS, MEMORY);
     let result = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_run(
         |driver, mut database| {
-            fibers::TEST
-                .try_run(
-                    driver,
-                    dope_fiber::fiber!('_ => async move {
-                        HeapDatabase::INSERT_SMALL.execute(&mut database, ()).await?;
-                        let mut txn = database.transaction().await?;
-                        let result = HeapDatabase::MATERIALIZE.fetch_one::<i64, _>(&mut txn, ()).await;
-                        assert!(
-                            matches!(&result, Err(Error::Sqlite {
-                                action: Action::ColumnBlob, code,
-                            }) if code.primary() == 7),
-                            "blob materialization: {result:?}"
-                        );
-                        let result = HeapDatabase::CHECK.fetch_one::<i64, _>(&mut txn, ()).await;
-                        assert!(
-                            matches!(&result, Err(Error::TransactionAborted {
-                                action: Action::Reset, code,
-                            }) if code.primary() == 7),
-                            "aborted transaction: {result:?}"
-                        );
-                        drop(txn);
-                        let result = HeapDatabase::CHECK.fetch_one::<i64, _>(&mut database, ()).await;
-                        assert!(
-                            matches!(&result, Err(Error::Sqlite {
-                                action: Action::Reset, code,
-                            }) if code.primary() == 7),
-                            "deferred reset: {result:?}"
-                        );
-                        let value = HeapDatabase::CHECK.fetch_one::<i64, _>(&mut database, ()).await?;
-                        assert_eq!(value, 1);
-                        Ok::<(), Error>(())
-                    }),
-                )
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)
+            fibers::TEST.try_run(
+                driver,
+                dope_fiber::fiber!('_ => async move {
+                    let (mut native, _) = database.split();
+                    HeapDatabase::INSERT_SMALL.execute(&mut native, ()).await?;
+                    let mut txn = native.transaction().await?;
+                    let result = HeapDatabase::MATERIALIZE.value::<i64, _>(&mut txn, ()).await;
+                    assert!(
+                        matches!(&result, Err(Error::Sqlite {
+                            action: Action::ColumnBlob, code,
+                        }) if code.primary() == 7),
+                        "blob materialization: {result:?}"
+                    );
+                    let result = HeapDatabase::CHECK.value::<i64, _>(&mut txn, ()).await;
+                    assert!(
+                        matches!(&result, Err(Error::TransactionAborted {
+                            action: Action::Reset, code,
+                        }) if code.primary() == 7),
+                        "aborted transaction: {result:?}"
+                    );
+                    drop(txn);
+                    let result = HeapDatabase::CHECK.value::<i64, _>(&mut native, ()).await;
+                    assert!(
+                        matches!(&result, Err(Error::Sqlite {
+                            action: Action::Reset, code,
+                        }) if code.primary() == 7),
+                        "deferred reset: {result:?}"
+                    );
+                    let value = HeapDatabase::CHECK.value::<i64, _>(&mut native, ()).await?;
+                    assert_eq!(value, 1);
+                    Ok::<(), Error>(())
+                }),
+            )
         },
     );
     result.expect("column failure cleanup scope")
@@ -158,35 +133,34 @@ fn column_reset_recovery(runtime: Runtime) -> Result<(), plan::Error> {
 
 fn failed_query_keeps_reset(runtime: Runtime) -> Result<(), plan::Error> {
     let (limits, memory) = (LIMITS, MEMORY);
-    plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_app(
+    let result = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?.try_app(
         |driver| {
             let mut database = driver.root_client().map_err(plan::Error::Client)?;
             fibers::TEST
                 .try_run(
                     driver,
                     dope_fiber::fiber!('_ => async move {
-                        HeapDatabase::INSERT_SMALL.execute(&mut database, ()).await?;
-                        let mut txn = database.transaction().await?;
-                        let value = HeapDatabase::MATERIALIZE.fetch_one::<i64, _>(&mut txn, ()).await?;
+                        let (mut native, _) = database.split();
+                        HeapDatabase::INSERT_SMALL.execute(&mut native, ()).await?;
+                        let mut txn = native.transaction().await?;
+                        let value = HeapDatabase::MATERIALIZE.value::<i64, _>(&mut txn, ()).await?;
                         Ok::<_, Error>(value)
                     }),
                 )
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)
         },
-        assert_reclaimed,
-        |result| {
-            assert!(
-                matches!(&result, Err(plan::Cause::Cleanup {
-                    output: Ok(Ok(Err(plan::Error::Call(Error::Sqlite {
-                        action: Action::ColumnBlob, code: primary,
-                    })))),
-                    first: Error::Sqlite { action: Action::Reset, code: reset },
-                    second: None,
-                }) if primary.primary() == 7 && reset.primary() == 7),
-                "query and reset failures: {result:?}"
-            );
-        },
+        &mut AssertReclaimed,
+    );
+    assert!(
+        matches!(&result, Err(plan::Cause::Cleanup {
+            output: Ok(Ok(Err(plan::Error::Call(Error::Sqlite {
+                action: Action::ColumnBlob, code: primary,
+            })))),
+            first: Error::Sqlite { action: Action::Reset, code: reset },
+            second: None,
+        }) if primary.primary() == 7 && reset.primary() == 7),
+        "query and reset failures: {result:?}"
     );
     Ok(())
 }
@@ -198,10 +172,11 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
         |driver| {
             {
                 let mut conn = driver.root_client().map_err(plan::Error::Client)?;
+                let (mut native, _) = conn.split();
                 fibers::TEST
                     .try_run(
                         driver,
-                        HeapDatabase::INSERT_SMALL.execute(&mut conn, ()),
+                        HeapDatabase::INSERT_SMALL.execute(&mut native, ()),
                     )
                     .map_err(plan::Error::Run)?
                     .map_err(plan::Error::Call)?;
@@ -213,8 +188,9 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
                     .try_run(
                         driver,
                         dope_fiber::fiber!('_ => async move {
-                            let mut txn = conn.transaction().await?;
-                            let result = HeapDatabase::LOCAL_BLOB.fetch_one::<i64, _>(&mut txn, ()).await;
+                            let (mut native, _) = conn.split();
+                            let mut txn = native.transaction().await?;
+                            let result = HeapDatabase::LOCAL_BLOB.value::<i64, _>(&mut txn, ()).await;
                             assert!(
                                 matches!(&result, Err(Error::Sqlite {
                                     action: Action::ColumnBlob, code,
@@ -222,6 +198,7 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
                                 "local materialization: {result:?}"
                             );
                             drop(txn);
+                            drop(native);
                             drop(conn);
                             Ok::<(), Error>(())
                         }),
@@ -232,10 +209,11 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
                     .try_run(driver, fibers::Yield::new())
                     .map_err(plan::Error::Run)?;
                 let mut conn = driver.root_client().map_err(plan::Error::Client)?;
+                let (mut native, _) = conn.split();
                 let result = fibers::TEST
                     .try_run(
                         driver,
-                        HeapDatabase::CHECK.fetch_one::<i64, _>(&mut conn, ()),
+                        HeapDatabase::CHECK.value::<i64, _>(&mut native, ()),
                     )
                     .map_err(plan::Error::Run)?;
                 assert!(
@@ -247,7 +225,7 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
                 let result = fibers::TEST
                     .try_run(
                         driver,
-                        HeapDatabase::CHECK.fetch_one::<i64, _>(&mut conn, ()),
+                        HeapDatabase::CHECK.value::<i64, _>(&mut native, ()),
                     )
                     .map_err(plan::Error::Run)?;
                 if matches!(result, Ok(1)) {
@@ -262,7 +240,7 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
                 let result = fibers::TEST
                     .try_run(
                         driver,
-                        HeapDatabase::CHECK.fetch_one::<i64, _>(&mut conn, ()),
+                        HeapDatabase::CHECK.value::<i64, _>(&mut native, ()),
                     )
                     .map_err(plan::Error::Run)?;
                 assert!(matches!(result, Err(Error::ConnectionPoisoned)));
@@ -272,117 +250,93 @@ fn reset_cleanup_receipts(runtime: Runtime) -> Result<(), plan::Error> {
             assert!(limited, "cleanup progress limit was not reached");
             Ok(())
         },
-        assert_reclaimed,
-        |result| result.expect("SQLite scope"),
+        &mut AssertReclaimed,
     );
-    result.expect("reset and cleanup scope")
+    result
+        .expect("SQLite scope")
+        .expect("reset and cleanup scope")
 }
 
 fn heaps_are_isolated(runtime: Runtime) -> Result<(), plan::Error> {
     let (limits, memory) = (LIMITS, MEMORY);
     let healthy = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?;
     let layout = healthy.layout();
-    let result = healthy.try_run(|driver, mut database| {
-        let (main, worker) = lifecycle::Main::try_pair().expect("worker lifecycle");
-        let ((observed, stopped), ()) = thread::raw::scope(
-            move || {
-                let outcome = worker.run(|source| {
-                    let storage = open(runtime)?
-                        .plan::<HeapDatabase>(limits, memory)
-                        .map_err(plan::Error::Plan)?;
-                    let mut attempt = creation::Attempt::new();
-                    let mut teardown = domain::Teardown::default();
-                    let result = source.try_build(&mut attempt, layout).map(|generation| {
-                        executor::try_enter(
-                            generation,
-                            &mut teardown,
-                            storage,
-                            scope::Run::new::<runtime::Layout<'_, HeapDatabase>, _, _>(|stage, mut session| {
-                                let mut cleanup = open::Completion::new();
-                                let installed = session
-                                    .drive(stage.pinned().install(&mut cleanup))
-                                    .map_err(plan::Failure::Boot)
-                                    .and_then(|result| result.map_err(plan::Failure::Install))
-                                    .expect("full SQLite installation");
-                                let mut blocks = Vec::new();
-                                let mut complete = session::Completion::new();
-                                let output = session.with_app(&mut complete, installed, |mut app| {
-                                    let mut database = app.root_client().expect("full SQLite client");
-                                    runtime::raw::with_allocator(&mut database, |_| {
-                                        for shift in (0..=SQLITE_BYTES.ilog2()).rev() {
-                                            // SAFETY: each block stays on this worker until its matching free.
-                                            while let Some(block) = NonNull::new(unsafe {
-                                                libsqlite3_sys::sqlite3_malloc64(1_u64 << shift)
-                                            }) {
-                                                blocks.push(block);
-                                            }
-                                        }
-                                    });
-                                    let exhausted = fibers::TEST.try_run(
-                                        &mut app,
-                                        HeapDatabase::INSERT_PAYLOAD.execute(&mut database, ()),
-                                    );
-                                    let stopped = app.run_for(Duration::from_secs(5)).map(|_| ());
-                                    drop(database);
-                                    (exhausted, stopped)
-                                });
-                                for block in blocks {
-                                    // SAFETY: each receipt is freed once on its original worker,
-                                    // while the owning State remains inside this callback.
-                                    unsafe { libsqlite3_sys::sqlite3_free(block.as_ptr()) };
-                                }
-                                let (exhausted, stopped) = output.expect("full SQLite session");
-                                assert!(
-                                    matches!(exhausted, Ok(Err(Error::Sqlite { code, .. }))
-                                    if code.primary() == 7),
-                                    "expected SQLite allocation failure"
-                                );
-                                stopped.expect("full worker shutdown");
-                                cleanup.take().expect("full SQLite cleanup");
-                            }),
-                            assert_reclaimed,
+    healthy
+        .try_run(|driver, mut connection| {
+            let (mut native, _) = connection.split();
+            let (main, worker) = lifecycle::Main::try_pair().expect("worker lifecycle");
+            let ((observed, stopped), ()) = thread::raw::scope(
+                move || {
+                    let outcome = worker.run(|source| {
+                        let storage = open(runtime)?
+                            .plan::<HeapDatabase>(limits, memory)
+                            .map_err(plan::Error::Plan)?;
+                        let mut report = AssertReclaimed;
+                        let result = source.try_build(layout).map(|generation| {
+                            generation.try_run(
+                                storage,
+                                (),
+                                |(), storage, core| {
+                                    let mut cleanup = open::Completion::new();
+                                    let installed = core
+                                        .drive(storage.pinned().install(&mut cleanup))
+                                        .expect("worker installation driver")
+                                        .expect("worker database");
+                                    let (exhausted, stopped) = core
+                                        .with_app(installed, |app| {
+                                            let mut connection =
+                                                app.root_client().expect("worker client");
+                                            let (mut native, _) = connection.split();
+                                            let exhausted = fibers::TEST.try_run(
+                                                app,
+                                                HeapDatabase::GROW
+                                                    .value::<i64, _>(&mut native, (256_i64, ())),
+                                            );
+                                            let stopped =
+                                                app.run_for(Duration::from_secs(5)).map(|_| ());
+                                            (exhausted, stopped)
+                                        })
+                                        .expect("worker session");
+                                    assert!(matches!(exhausted, Ok(Err(Error::Sqlite {
+                                action: Action::Step, code,
+                            })) if code.primary() == libsqlite3_sys::SQLITE_NOMEM));
+                                    stopped.expect("worker shutdown");
+                                    cleanup.take().expect("worker database cleanup");
+                                },
+                                &mut report,
+                            )
+                        });
+                        assert!(matches!(result, Ok(Ok(()))), "SQLite worker scope");
+                        Ok::<(), plan::Error>(())
+                    });
+                    assert!(
+                        matches!(outcome, lifecycle::Outcome::Done(())),
+                        "SQLite worker terminal"
+                    );
+                },
+                process::STACK,
+                |join| {
+                    let result = main.run(Duration::from_secs(5), || {
+                        fibers::TEST.try_run(
+                            driver,
+                            HeapDatabase::GROW.value::<i64, _>(&mut native, (1_i64, ())),
                         )
                     });
-                    if !matches!(&result, Ok(Ok(()))) {
-                        panic!(
-                            "full SQLite scope: {:?}",
-                            result
-                                .as_ref()
-                                .map(|result| result
-                                    .as_ref()
-                                    .map_err(|error| error.cause().map_storage(|error| &error.cause)))
-                                .map_err(|error| error.kind())
-                        );
-                    }
-                    Ok::<(), plan::Error>(())
-                });
-                assert!(
-                    matches!(&outcome, lifecycle::Outcome::Done(())),
-                    "SQLite worker: {outcome:?}"
-                );
-            },
-            process::STACK,
-            |join| {
-                let result = main.run(Duration::from_secs(5), || {
-                    fibers::TEST
-                        .try_run(
-                            driver,
-                            HeapDatabase::GROW.fetch_one::<i64, _>(&mut database, (1_i64, ())),
-                        )
-                        .map_err(plan::Error::Run)?
-                        .map_err(plan::Error::Call)
-                });
-                (result, join.finish())
-            },
-        )
-        .expect("SQLite worker start and join");
-        stopped.expect("SQLite worker stop");
-        assert_eq!(observed.expect("SQLite worker readiness")?, 1024);
-        Ok(())
-    });
-    result.expect("healthy SQLite scope failed")?;
+                    (result, join.finish())
+                },
+            )
+            .expect("SQLite worker start and join");
+            stopped.expect("SQLite worker stop");
+            let rows = observed
+                .expect("worker readiness")
+                .expect("healthy driver")
+                .expect("healthy query");
+            assert_eq!(rows, 1024);
+            Ok(Ok(()))
+        })
+        .expect("healthy SQLite scope")?;
     let result = plan::Plan::<HeapDatabase>::try_new(open(runtime)?, limits, memory)?
         .try_count(HeapDatabase::CHECK);
-    assert_eq!(result.expect("events SQLite scope failed")?, 1);
+    assert_eq!(result.expect("subsequent SQLite scope")?, 1);
     Ok(())
 }

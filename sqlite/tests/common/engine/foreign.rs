@@ -19,15 +19,25 @@ pub const BROKEN_COMMANDS: &[&str] = &[
     "INSERT INTO children (id, parent) VALUES (1, 7)",
 ];
 
-cartel_sqlite::catalog! {
-    pub Relations;
-
-    statements! {
-        INSERT_PARENT(1, 0) = "INSERT INTO parents (id) VALUES (?1)",
-        INSERT_CHILD(2, 0) = "INSERT INTO children (id, parent) VALUES (?1, ?2)",
-        COUNT_CHILDREN(0, 1) = "SELECT count(*) FROM children",
-    }
+#[cartel_sqlite::database]
+mod relations {
+    const INSERT_PARENT: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "INSERT INTO parents (id) VALUES (?1)",
+        parameters: 1,
+        columns: 0,
+    };
+    const INSERT_CHILD: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "INSERT INTO children (id, parent) VALUES (?1, ?2)",
+        parameters: 2,
+        columns: 0,
+    };
+    const COUNT_CHILDREN: cartel_sqlite::Entry = cartel_sqlite::Entry {
+        sql: "SELECT count(*) FROM children",
+        parameters: 0,
+        columns: 1,
+    };
 }
+pub use relations::Schema as Relations;
 
 pub const LIMITS: Limits = Limits {
     parameters: Parameters {

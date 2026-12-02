@@ -65,7 +65,7 @@ impl Health {
     }
 
     /// Only the consumed terminal cleanup receipt can publish this failure.
-    pub(super) fn cleanup(&self, error: crate::Error) {
+    pub(in crate::engine) fn cleanup(&self, error: crate::Error) {
         self.cleanup.set(Some(error));
     }
 

@@ -1,14 +1,17 @@
-use crate::common::{assert_reclaimed, plan};
+use crate::common::{AssertReclaimed, plan};
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, Progress, RequestPhase, open};
 use common::catalog::*;
 use dope_core::{
-    driver::settings::{self, demands::slots::Slots},
+    driver::{
+        life::{creation, domain},
+        settings::{self, demands::slots::Slots},
+    },
     platform::thread,
 };
 use dope_manifold::timing::Throughput;
 use dope_runtime::process;
-use dope_test::{fibers, scope};
+use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
 use std::num::NonZero;
 use std::path::Path;
@@ -112,9 +115,9 @@ fn short_commands_exhaust_open_work(runtime: Runtime) -> Result<(), plan::Error>
         } else {
             assert!(matches!(
                 result,
-                Err(plan::Failure::Install(
-                    open::Error::Step(Error::WorkExhausted)
-                ))
+                Err(plan::Failure::Install(open::Error::Step(
+                    Error::WorkExhausted
+                )))
             ));
         }
     }
@@ -172,17 +175,12 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     let yielding = &path;
 
-    let result =
-        plan::Plan::<Stable>::try_new(held, LIMITS, MEMORY)?.try_run(|driver, mut conn| {
-            let mut tx = fibers::TEST
-                .try_run(driver, conn.transaction())
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            fibers::TEST
-                .try_run(driver, Stable::INSERT.execute(&mut tx, (2_i64, ())))
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-
+    plan::Plan::<Stable>::try_new(held, LIMITS, MEMORY)?
+        .try_run(|driver, mut connection| {
+            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+                let (mut native, _) = connection.split();
+                let mut transaction = native.transaction().await?;
+                Stable::INSERT.execute(&mut transaction, (2_i64, ())).await?;
             thread::raw::scope(
                 move || {
                     for (retries, expected) in [
@@ -204,39 +202,25 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                                 needs.apply_to(settings::Config::for_profile::<Throughput>())
                             })
                             .expect("yielding contention resources");
-                        scope::Driver::new(config).try_run(
-                            layout,
-                            scope::Run::new::<runtime::Layout<'_, Commands>, (), _>(|stage, mut session| {
+                        let driver = creation::try_driver(config).expect("contention driver");
+                        let result = domain::Generation::new(driver).try_run(
+                            layout, expected, |expected, stage, core| {
                                 let mut cleanup = open::Completion::new();
                                 let mut polls = 0;
                                 assert!(matches!(
-                                    session.drive(plan::Polls {
+                                    core.drive(plan::Polls {
                                         root: stage.pinned().install(&mut cleanup),
                                         count: &mut polls,
                                     }),
                                     Ok(Err(open::Error::Step(Error::Busy {
-                                        action: Action::Step,
-                                        code,
+                                        action: Action::Step, code,
                                     }))) if code.primary() == libsqlite3_sys::SQLITE_BUSY
                                 ));
                                 assert!(expected.contains(&polls), "startup polls: {polls}");
                                 assert!(cleanup.take().is_ok(), "yielded startup cleanup");
-                            }),
-                            assert_reclaimed,
-                            |outcome| {
-                                outcome
-                                    .as_ref()
-                                    .map_err(|error| match error {
-                                        scope::Error::Create(error) => {
-                                            plan::Cause::<()>::Create(error.kind())
-                                        }
-                                        scope::Error::Close(error) => plan::Cause::Close(
-                                            error.cause().map_storage(|error| &error.cause),
-                                        ),
-                                    })
-                                    .expect("yielding SQLite scope");
-                            },
+                            }, &mut AssertReclaimed,
                         );
+                        assert!(matches!(result, Ok(())), "yielding SQLite scope");
                     }
                     let mut limits = LIMITS;
                     limits.work.open.busy.window = time::Duration::from_millis(20);
@@ -259,13 +243,11 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                 |join| join.finish(),
             )
             .expect("contention worker failed");
-            fibers::TEST
-                .try_run(driver, tx.rollback())
-                .map_err(plan::Error::Run)?
-                .map_err(plan::Error::Call)?;
-            Ok(())
-        });
-    result.expect("command contention scope failed")?;
+                transaction.rollback().await?;
+                Ok::<(), Error>(())
+            }))
+        })
+        .expect("command contention scope")?;
 
     assert!(
         plan::Plan::<Commands>::try_new(

@@ -1,6 +1,6 @@
 use std::{mem, ptr};
 
-use o3::base::num::bounded::NonZeroU32;
+use o3::base::num::bounded::raw::NonZeroU32;
 
 use crate::runtime::{Error, heap};
 

@@ -58,80 +58,20 @@ impl Catalog for Empty {
     const STATEMENTS: &[Entry] = &[];
 }
 
-#[doc(hidden)]
-pub trait TypedQuery {
-    const ENTRY: Entry;
-}
-
-#[doc(hidden)]
-pub trait HasQuery<Q: TypedQuery>: Catalog {
-    const SLOT: usize;
-}
-
-#[doc(hidden)]
-pub struct Slot<I, const INDEX: usize>(marker::PhantomData<I>);
-
-impl<I: Catalog, const INDEX: usize> TypedQuery for Slot<I, INDEX> {
-    const ENTRY: Entry = I::STATEMENTS[INDEX];
-}
-
-impl<I: Catalog, const INDEX: usize> HasQuery<Slot<I, INDEX>> for I {
-    const SLOT: usize = INDEX;
-}
-
 /// Dense, catalog-branded statement selector.
 #[doc(hidden)]
-pub struct Statement<I: Catalog, Q: TypedQuery> {
-    marker: marker::PhantomData<(I, Q)>,
-}
+pub struct Statement<I: Catalog, const SLOT: usize>(marker::PhantomData<I>);
 
-enum Mismatch {
-    Slot,
-    Sql,
-    Parameters,
-    Columns,
-}
-
-impl<I: HasQuery<Q>, Q: TypedQuery> Statement<I, Q> {
-    /// Admits the exact catalog entry; invalid mappings fail compilation.
-    #[doc(hidden)]
+impl<I: Catalog, const SLOT: usize> Statement<I, SLOT> {
+    /// Admits this catalog slot at compile time.
     pub const fn of() -> Self {
-        const {
-            match Self::try_new() {
-                Ok(stmt) => stmt,
-                Err(_) => panic!("statement"),
-            }
-        }
-    }
-
-    const fn try_new() -> Result<Self, Mismatch> {
-        let slot = <I as HasQuery<Q>>::SLOT;
-        if slot >= I::STATEMENTS.len() {
-            return Err(Mismatch::Slot);
-        }
-        let entry = I::STATEMENTS[slot];
-        if !crate::sql::eq(entry.sql, Q::ENTRY.sql) {
-            return Err(Mismatch::Sql);
-        }
-        if entry.parameters != Q::ENTRY.parameters {
-            return Err(Mismatch::Parameters);
-        }
-        if entry.columns != Q::ENTRY.columns {
-            return Err(Mismatch::Columns);
-        }
-        Ok(Self {
-            marker: marker::PhantomData,
-        })
-    }
-
-    pub(crate) const fn slot(self) -> usize {
-        <I as HasQuery<Q>>::SLOT
+        const { assert!(SLOT < I::STATEMENTS.len(), "statement") };
+        Self(marker::PhantomData)
     }
 }
 
-impl<I: Catalog, Q: TypedQuery> Copy for Statement<I, Q> {}
-
-impl<I: Catalog, Q: TypedQuery> Clone for Statement<I, Q> {
+impl<I: Catalog, const SLOT: usize> Copy for Statement<I, SLOT> {}
+impl<I: Catalog, const SLOT: usize> Clone for Statement<I, SLOT> {
     fn clone(&self) -> Self {
         *self
     }

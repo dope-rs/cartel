@@ -1,5 +1,5 @@
 use crate::api::{stmt, work};
-use crate::{catalogs, config};
+use crate::catalogs;
 use std::{marker, mem, ptr};
 
 pub(crate) struct Storage<I: catalogs::Catalog> {
@@ -19,20 +19,14 @@ impl<I: catalogs::Catalog> Storage<I> {
     }
 
     pub(crate) fn controls(&mut self) -> &mut stmt::Controls<'_> {
-        // SAFETY: catalog completion precedes startup COMMIT and published client access.
+        // SAFETY: catalog completion precedes every native control and published client access.
         unsafe { &mut *self.entries().cast::<stmt::Controls<'_>>() }
     }
 
-    pub(crate) fn lease<Q: catalogs::TypedQuery>(
-        &mut self,
-        key: catalogs::Statement<I, Q>,
-    ) -> &mut stmt::Prepared<'_>
-    where
-        I: catalogs::HasQuery<Q>,
-    {
-        let index = config::CONTROL_STATEMENT_ITEMS + key.slot();
-        // SAFETY: only the completed catalog is published to clients; this key binds its slot.
-        unsafe { &mut *self.entries().add(index) }
+    pub(crate) fn select<C: stmt::control::Program<I>>(&mut self) -> &mut stmt::Prepared<'_> {
+        // SAFETY: only the completed catalog is published. C is either its admitted
+        // Statement value or one of the three private control selections.
+        unsafe { &mut *self.entries().add(C::SLOT) }
     }
 
     pub(super) fn entries(&self) -> *mut stmt::Prepared<'_> {
@@ -56,7 +50,6 @@ impl<I: catalogs::Catalog> Storage<I> {
 
     pub(crate) fn retire_one(&mut self, work: &work::Work) -> stmt::Inventory {
         if let Some(last) = self.len().checked_sub(1) {
-            let _scope = work.heap.enter();
             // SAFETY: this exclusive owner finalizes before shortening the live prefix.
             unsafe {
                 stmt::retire((*self.entries().add(last)).statement, work);
@@ -88,7 +81,6 @@ unsafe fn drain<const FORWARD: bool>(header: ptr::NonNull<usize>, work: &work::W
     if n == 0 {
         return;
     }
-    let _scope = work.heap.enter();
     let entries = header.as_ptr().wrapping_add(1).cast::<stmt::Prepared<'_>>();
     for i in 0..n {
         let index = if FORWARD { i } else { n - 1 - i };

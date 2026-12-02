@@ -1,7 +1,7 @@
 use crate::{
     api::stmt,
-    catalogs, config, conn,
-    runtime::{Error, heap::layout::Layout, raw},
+    catalogs, config,
+    runtime::{Error, heap::layout::Layout},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,13 +25,7 @@ impl Memory {
         let stmts = Statements::new(shape).ok_or(Error::CapacityOverflow)?;
         let results = round(self.results.bytes).ok_or(Error::CapacityOverflow)?;
         let aside = round(self.lookaside.bytes()).ok_or(Error::CapacityOverflow)?;
-        let phase = conn::raw::Vacant::<'_, '_, I>::LAYOUT;
-        if phase.align() > raw::Span::ALIGNMENT {
-            return Err(Error::Layout);
-        }
-        let phase = round(phase.size()).ok_or(Error::CapacityOverflow)?;
-        let arena = sqlite.backing().ok_or(Error::CapacityOverflow)?;
-        let retain = phase.checked_add(arena).ok_or(Error::CapacityOverflow)?;
+        let retain = sqlite.backing().ok_or(Error::CapacityOverflow)?;
         let backing = retain
             .checked_add(results)
             .and_then(|bytes| bytes.checked_add(stmts.slots_bytes))
@@ -119,7 +113,7 @@ impl Lookaside {
 pub struct Reservation {
     /// Total bytes in the worker's single aligned backing allocation.
     pub backing_bytes: usize,
-    /// Connection state, intrusive ownership and allocator control in the same allocation.
+    /// Intrusive ownership and allocator control in the same allocation.
     pub control_bytes: usize,
     /// Physical partition reserved for SQLite's allocator.
     pub sqlite_bytes: usize,

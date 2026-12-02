@@ -1,9 +1,6 @@
 use crate::{
-    api::stmt::{
-        self,
-        access::{Access, Authority},
-    },
-    sys,
+    api::stmt::{self, control::Program},
+    catalogs, sys,
 };
 use std::{cell, mem, result};
 
@@ -44,18 +41,17 @@ impl<const N: usize> Tx<'_, N> {
     }
 
     /// Retains native failures and the rollback owed by an invalid control scope.
-    pub(crate) fn failure<A: Access>(
+    pub(crate) fn failure<I: catalogs::Catalog, C: Program<I>>(
         self,
         stmt: &stmt::Prepared<'_>,
         work: &crate::api::work::Work,
-        _: &A,
         action: sys::Action,
         code: sys::Code,
     ) -> sys::Fault {
         let fault = sys::Fault::new(action, code);
         let busy = fault.is_busy();
-        let control = !matches!(A::AUTHORIZATION, Authority::Plain);
-        let commit = matches!(A::AUTHORIZATION, Authority::Commit);
+        let control = C::CONTROL;
+        let commit = C::COMMIT;
         if self.0.is_empty() && ((!busy && !control) || (busy && commit)) {
             return fault;
         }
@@ -74,7 +70,7 @@ impl<const N: usize> Tx<'_, N> {
                 }
                 return failure;
             }
-            (sys::Tx::Active, false) if control => work.pending.transaction(),
+            (sys::Tx::Active, false) if control => work.rollback(),
             (sys::Tx::Active, _) => return fault,
             (sys::Tx::Idle, _) => {}
         }

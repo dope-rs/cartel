@@ -1,24 +1,11 @@
 use cartel_sqlite::{Action, Error, Lookaside, OpenOptions, database, open, runtime};
 use common::{
     catalog::{self, Commands},
-    engine::memory::settings,
     plan,
 };
 use std::path;
 
 pub mod common;
-
-#[test]
-fn validates_heap_layout() {
-    assert!(
-        settings((64 << 10) - 64)
-            .reservation::<Commands>()
-            .is_none()
-    );
-    assert!(settings((64 << 10) + 1).reservation::<Commands>().is_none());
-    let plan = settings(64 << 10).reservation::<Commands>();
-    assert_eq!(plan.map(|plan| plan.sqlite_capacity), Some(63_520));
-}
 
 #[test]
 fn validates_lookaside_layout() {

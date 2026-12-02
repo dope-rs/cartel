@@ -1,184 +1,93 @@
-use crate::common::plan;
-use crate::{common::database::IntegrationDatabase, common::schema::Keyword};
+use crate::common::{
+    database::{IntegrationDatabase as Db, UserQuery},
+    engine::capacity::Aligned,
+    plan, schema,
+};
 use cartel_sqlite::row;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error};
-use common::{query::dispatch::*, schema};
+use cartel_sqlite::{Error, Static};
 use dope_test::fibers;
 
 pub mod common;
 
 #[test]
 fn query_dispatch() -> Result<(), plan::Error> {
-    // SAFETY: only this test calls SQLite in this binary. Only Cartel uses the
-    // installed runtime, retaining Core handles and allocations on their worker.
+    // SAFETY: this test installs SQLite before native calls and retains every worker owner.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    dispatch_kinds(runtime)?;
-    type_roundtrips(runtime)?;
-    raw_values_keep_classes(runtime)
-}
-
-fn dispatch_kinds(runtime: Runtime) -> Result<(), plan::Error> {
-    ::core::assert_eq!(Keyword::<i64>::__CARTEL_TABLE, "\"select\"");
-    ::core::assert_eq!(Keyword::<i64>::__CARTEL_SELECT_COLS, "\"type\"");
-    schema::run(runtime, |driver, mut conn| {
-        fibers::TEST.try_run(
-            driver,
-            dope_fiber::fiber!('_ => async move {
-                let u = user_by_id(&mut conn, 1).await?;
-                ::core::assert_eq!(u.id, 1);
-                ::core::assert_eq!(u.name, "alice");
-                ::core::assert_eq!(u.age, 30);
-                ::core::assert_eq!(u.score, 9.5);
-                ::core::assert!(u.active);
-                ::core::assert_eq!(u.nickname, Some("al"));
-                ::core::assert!(u.avatar.is_none());
-
-                ::core::assert!(::core::matches!(
-                    user_by_id(&mut conn, 999).await,
-                    Err(Error::QueryReturnedNoRows)
-                ));
-
-                ::core::assert!(::core::matches!(
-                    IntegrationDatabase::MULTIPLE_ROWS.execute(&mut conn, ())
-                        .await,
-                    Err(Error::UnexpectedRows {
-                        expected: 0,
-                        minimum: 1
-                    })
-                ));
-
-                assert!(matches!(
-                    IntegrationDatabase::MULTIPLE_ROWS.fetch_all::<common::query::StepError, _>(&mut conn, ())
-                        .await,
-                    Err(Error::RowLayout { required: 128, available: 64 })
-                ));
-
-                assert!(matches!(
-                    IntegrationDatabase::MULTIPLE_ROWS.fetch_one::<common::query::StepError, _>(&mut conn, ())
-                        .await,
-                    Err(Error::Sqlite { action: Action::Step, code })
-                        if code.get() == libsqlite3_sys::SQLITE_CONSTRAINT
-                ));
-
-                let first = IntegrationDatabase::MULTIPLE_ROWS.fetch_one::<i64, _>(&mut conn, ())
-                    .await?;
-                ::core::assert_eq!(first, 1);
-
-                let first = IntegrationDatabase::MULTIPLE_TEXT_ROWS.fetch_one::<String, _>(&mut conn, ())
-                    .await?;
-                ::core::assert_eq!(first, "first");
-
-                let error = (IntegrationDatabase::ROWS_OVER_LIMIT.fetch_optional::<i64, _>(&mut conn, ())
-                    .await)
-                    .expect_err("scan exceeded its row capacity");
-                assert!(matches!(error, Error::ScanRows { capacity: 1_024 }));
-
-                ::core::assert!(maybe_user_by_id(&mut conn, 999).await?.is_none());
-                ::core::assert!(maybe_user_by_id(&mut conn, 2).await?.is_some());
-
-                let all = all_users(&mut conn).await?;
-                ::core::assert_eq!(all.len(), 5);
-
-                let names = user_names_min_id(&mut conn, 3).await?;
-                ::core::assert_eq!(names, &["carol", "dave", "한국어 √"]);
-
-                let pairs = user_id_name_pairs(&mut conn).await?;
-                ::core::assert_eq!(pairs.len(), 5);
-                ::core::assert_eq!(pairs[0], (1, "alice"));
-
-                ::core::assert_eq!(user_id_plus_one(&mut conn, 3).await?, 4);
-                ::core::assert_eq!(keyword_value(&mut conn, 7).await?, Some(7));
-                Ok(())
-            }),
-        )
-    })
-}
-
-fn type_roundtrips(runtime: Runtime) -> Result<(), plan::Error> {
-    schema::run(runtime, |driver, mut conn| {
-        fibers::TEST.try_run(
-            driver,
-            dope_fiber::fiber!('_ => async move {
-                let row = user_blob(&mut conn, 3).await?;
-                ::core::assert_eq!(row, &[Some(&[0xcau8, 0xfe][..])]);
-                let row = user_blob(&mut conn, 4).await?;
-                ::core::assert_eq!(row, &[Some(&[0xdeu8, 0xad, 0xbe, 0xef][..])]);
-                let row = user_blob(&mut conn, 1).await?;
-                ::core::assert_eq!(row, &[None]);
-                ::core::assert_eq!(unicode_user_name(&mut conn).await?, "한국어 √");
-                Ok(())
-            }),
-        )
-    })
-}
-
-fn raw_values_keep_classes(runtime: Runtime) -> Result<(), plan::Error> {
-    schema::run(runtime, |driver, mut conn| {
+    schema::plan(runtime)?.try_run(|driver, mut connection| {
         fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
-            let values = IntegrationDatabase::VALUE_CLASSES
-                .fetch_one::<(Option<String>, String, Vec<u8>, String), _>(&mut conn, ())
-                .await?;
-            ::core::assert_eq!(values.0, None);
-            ::core::assert_eq!(values.1, "");
-            ::core::assert_eq!(values.2, &[]);
-            ::core::assert_eq!(values.3, "한국어 √");
+            let (mut native, mut arena) = connection.split();
+            Db::SET_FIELDS.execute(&mut native, (2_i64, (Static("bobby"), (26_i32, (7.5_f64, ()))))).await?;
+            let user = UserQuery::by_id(&mut native, &mut arena, 2_i64).await?;
+            let numbers = Db::NUMERIC_CLASSES.value::<(i64, f64, bool), _>(&mut native, ()).await?;
+            assert_eq!(numbers, (-7, 1.25, true));
+            assert_eq!(
+                (
+                    user.id,
+                    user.name,
+                    user.age,
+                    (user.score, user.active, user.nickname, user.avatar),
+                ),
+                (2, "bobby", 26, (7.5, true, None, None)),
+            );
 
-            let composites = IntegrationDatabase::NULL_COMPOSITES
-                .fetch_one::<(Option<(i64, String)>, i64, Option<(Option<i64>, String)>, i64), _>(
-                    &mut conn, (),
-                )
-                .await?;
-            ::core::assert_eq!(composites, (None, 23, Some((None, "mixed")), 47));
+            let user = UserQuery::by_id(&mut native, &mut arena, 3_i64).await?;
+            assert_eq!(user.avatar, Some(&[0xca, 0xfe][..]));
 
-            let error = (IntegrationDatabase::NULL_COMPOSITES
-                .fetch_one::<(Option<(i64, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _>(
-                    &mut conn, (),
-                )
-                .await)
-                .expect_err("NULL prefix decoded as an integer");
             assert!(matches!(
-                error,
-                Error::ColumnType {
-                    column: 0,
-                    expected: row::Class::Integer,
-                    actual: row::Kind::Null
-                }
+                Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (999_i64, ())).await,
+                Err(Error::QueryReturnedNoRows)
             ));
-            let prefixes = IntegrationDatabase::NULL_COMPOSITES
-                .fetch_one::<(Option<(Option<i64>, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _>(
-                    &mut conn, (),
-                )
-                .await?;
-            ::core::assert_eq!(prefixes, (Some((None, None, 23)), Some((None, "mixed")), 47));
-
-            let numbers = IntegrationDatabase::NUMERIC_CLASSES.fetch_one::<(i64, f64, bool), _>(&mut conn, ())
-                .await?;
-            ::core::assert_eq!(numbers, (-7, 1.25, true));
-
-            let error = (IntegrationDatabase::MULTIPLE_TEXT_ROWS.fetch_one::<Vec<u8>, _>(&mut conn, ())
-                .await)
-                .expect_err("text column decoded as a blob");
+            assert!(Db::USER_NAME
+                .optional_first::<String, _>(&mut native, arena.reborrow(), (999_i64, ()))
+                .await?.is_none());
             assert!(matches!(
-                error,
-                Error::ColumnType {
-                    column: 0,
-                    expected: row::Class::Blob,
-                    actual: row::Kind::Text
-                }
+                Db::MULTIPLE_ROWS.execute(&mut native, ()).await,
+                Err(Error::UnexpectedRows { expected: 0, minimum: 1 })
             ));
-            let error = (IntegrationDatabase::INVALID_TEXT.fetch_one::<String, _>(&mut conn, ())
-                .await)
-                .expect_err("invalid UTF-8 column decoded");
             assert!(matches!(
-                error,
-                Error::ColumnUtf8 {
-                    column: 0,
-                    error,
-                } if error.valid_up_to() == 0 && error.error_len() == Some(1)
+                Db::MULTIPLE_ROWS.collect::<Aligned, _>(&mut native, arena.reborrow(), ()).await,
+                Err(Error::RowLayout { required: 128, available: 64 })
             ));
-            Ok(())
+            assert_eq!(Db::MULTIPLE_ROWS.value::<i64, _>(&mut native, ()).await?, 1);
+            assert_eq!(Db::MULTIPLE_TEXT_ROWS
+                .first::<String, _>(&mut native, arena.reborrow(), ()).await?, "first");
+
+            let values = Db::VALUE_CLASSES
+                .first::<(Option<String>, String, Vec<u8>, String), _>(
+                    &mut native, arena.reborrow(), (),
+                ).await?;
+            assert_eq!(values, (None, "", &[][..], "한국어 √"));
+            let composites = Db::NULL_COMPOSITES
+                .first::<(Option<(i64, String)>, i64, Option<(Option<i64>, String)>, i64), _>(
+                    &mut native, arena.reborrow(), (),
+                ).await?;
+            assert_eq!(composites, (None, 23, Some((None, "mixed")), 47));
+            let error = Db::NULL_COMPOSITES
+                .first::<(Option<(i64, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _>(
+                    &mut native, arena.reborrow(), (),
+                ).await.expect_err("partial NULL row decoded");
+            assert!(matches!(error, Error::ColumnType {
+                column: 0, expected: row::Class::Integer, actual: row::Kind::Null,
+            }));
+            let prefixes = Db::NULL_COMPOSITES
+                .first::<(Option<(Option<i64>, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _>(
+                    &mut native, arena.reborrow(), (),
+                ).await?;
+            assert_eq!(prefixes, (Some((None, None, 23)), Some((None, "mixed")), 47));
+
+            let error = Db::MULTIPLE_TEXT_ROWS
+                .first::<Vec<u8>, _>(&mut native, arena.reborrow(), ())
+                .await.expect_err("text decoded as blob");
+            assert!(matches!(error, Error::ColumnType {
+                column: 0, expected: row::Class::Blob, actual: row::Kind::Text,
+            }));
+            let error = Db::INVALID_TEXT.first::<String, _>(&mut native, arena.reborrow(), ())
+                .await.expect_err("invalid UTF-8 decoded");
+            assert!(matches!(error, Error::ColumnUtf8 { column: 0, error }
+                if error.valid_up_to() == 0 && error.error_len() == Some(1)));
+            Ok::<(), Error>(())
         }))
-    })
+    }).expect("SQLite row scope")
 }
