@@ -1,48 +1,210 @@
-use crate::emit::token::{COMMA, PAREN_CLOSE, SPACE, fragment};
-use crate::emit;
-use crate::ext::SqlIdent as _;
-use crate::plan;
-use crate::shape;
-use std::collections;
-
 use syn::spanned::Spanned as _;
+use syn::visit::Visit as _;
 
 mod names;
 pub(super) use names::Names;
-mod tables;
-pub(super) use tables::TableBackend;
-
-pub(super) fn scope() -> syn::Ident {
-    syn::Ident::new("scope", proc_macro2::Span::mixed_site())
-}
-
-pub(super) trait Backend {
-    fn dialect() -> Dialect;
-}
 
 pub(super) type Param = (syn::Ident, syn::Type);
-pub(super) type Capture = (usize, proc_macro2::Span);
 
-pub(super) struct Compiled<'a> {
-    pub(super) params: Vec<Param>,
-    pub(super) captures: Vec<Capture>,
-    pub(super) nonnegative: Vec<(usize, plan::Bound)>,
-    pub(super) plan: emit::Plan<'a>,
-    pub(super) proof: proc_macro2::TokenStream,
-    pub(super) names: Names,
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    One,
+    First,
+    All,
+    Stream,
+    Scalar,
+    Value,
+    OptionalValue,
+    Command,
+    Required,
 }
 
-impl<'a> Compiled<'a> {
-    pub(super) fn validate(
-        sig: &syn::Signature,
+impl syn::parse::Parse for Mode {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let mode: syn::Ident = input.parse()?;
+        match mode.to_string().as_str() {
+            "one" => Ok(Self::One),
+            "first" => Ok(Self::First),
+            "all" => Ok(Self::All),
+            "stream" => Ok(Self::Stream),
+            "scalar" => Ok(Self::Scalar),
+            "value" => Ok(Self::Value),
+            "optional_value" => Ok(Self::OptionalValue),
+            "command" => Ok(Self::Command),
+            "required" => Ok(Self::Required),
+            _ => Err(syn::Error::new_spanned(mode, "unknown query mode")),
+        }
+    }
+}
+
+pub(super) struct Query {
+    pub(super) params: Vec<Param>,
+    pub(super) captures: Vec<syn::Expr>,
+    pub(super) sql: syn::LitStr,
+    pub(super) row: syn::Type,
+    pub(super) mode: Mode,
+    pub(super) names: Names,
+    pub(super) binding: Option<proc_macro2::TokenStream>,
+    pub(super) models: Vec<syn::Ident>,
+}
+
+impl Query {
+    pub(super) fn parse(
+        sig: syn::Signature,
         attrs: &[syn::Attribute],
-        owner: &str,
-    ) -> syn::Result<()> {
-        if let syn::Safety::Unsafe(mark) = &sig.safety {
-            return Err(syn::Error::new_spanned(
-                mark,
-                format!("{owner} must not be unsafe"),
+        block: syn::Block,
+        mode: Mode,
+        root: &syn::Path,
+        owner: &syn::Type,
+    ) -> syn::Result<Self> {
+        Self::validate(&sig, attrs)?;
+        if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+            return Err(syn::Error::new(
+                sig.generics.span(),
+                "query methods do not support generics",
             ));
+        }
+        let mut names = Names::default();
+        names.visit_signature(&sig);
+        names.visit_block(&block);
+        let params = sig
+            .inputs
+            .into_iter()
+            .map(Self::fn_arg)
+            .collect::<syn::Result<_>>()?;
+        let output = match (mode, sig.output) {
+            (Mode::Command | Mode::Required, syn::ReturnType::Default) => syn::parse_quote!(()),
+            (Mode::Command | Mode::Required, output) => {
+                return Err(syn::Error::new_spanned(
+                    output,
+                    "command queries have no row type",
+                ));
+            }
+            (_, syn::ReturnType::Type(_, ty)) => *ty,
+            (_, syn::ReturnType::Default) => {
+                return Err(syn::Error::new_spanned(
+                    sig.ident,
+                    "query requires its row type",
+                ));
+            }
+        };
+        let row = Self::row(output, mode, root, owner);
+        let [syn::Stmt::Expr(syn::Expr::Tuple(body), None)] = block.stmts.as_slice() else {
+            return Err(syn::Error::new_spanned(
+                block,
+                "expected (SQL literal, (ordered captures))",
+            ));
+        };
+        let mut body = body.elems.iter();
+        let (Some(syn::Expr::Lit(sql)), Some(syn::Expr::Tuple(captures)), None) =
+            (body.next(), body.next(), body.next())
+        else {
+            return Err(syn::Error::new_spanned(
+                block,
+                "expected (SQL literal, (ordered captures))",
+            ));
+        };
+        let syn::Lit::Str(sql) = &sql.lit else {
+            return Err(syn::Error::new_spanned(sql, "SQL must be a string literal"));
+        };
+        Ok(Self {
+            params,
+            captures: captures.elems.iter().cloned().collect(),
+            sql: sql.clone(),
+            row,
+            mode,
+            names,
+            binding: None,
+            models: Vec::new(),
+        })
+    }
+
+    pub(crate) fn row(
+        mut output: syn::Type,
+        mode: Mode,
+        root: &syn::Path,
+        owner: &syn::Type,
+    ) -> syn::Type {
+        struct Resolve<'a>(&'a syn::Type);
+        impl syn::visit_mut::VisitMut for Resolve<'_> {
+            fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+                if matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
+                    *ty = self.0.clone();
+                } else {
+                    syn::visit_mut::visit_type_mut(self, ty);
+                }
+            }
+        }
+        syn::visit_mut::VisitMut::visit_type_mut(&mut Resolve(owner), &mut output);
+        let mode = crate::database::expression::mode_type(root, mode);
+        syn::parse_quote!(<#output as #root::sql::Output<#mode>>::Row)
+    }
+
+    pub(crate) fn bindings(
+        &self,
+        args: &syn::Ident,
+    ) -> syn::Result<(Vec<syn::Type>, proc_macro2::TokenStream)> {
+        let single = self.params.len() == 1;
+        let reference = |index: usize, ty: &syn::Type| {
+            let index = syn::Index::from(index);
+            match (single, ty) {
+                (true, syn::Type::Reference(_)) => quote::quote!(&**#args),
+                (true, _) => quote::quote!(#args),
+                (false, syn::Type::Reference(_)) => quote::quote!(&*#args.#index),
+                (false, _) => quote::quote!(&#args.#index),
+            }
+        };
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        for capture in &self.captures {
+            let syn::Expr::Path(path) = capture else {
+                return Err(syn::Error::new_spanned(
+                    capture,
+                    "capture names a query parameter",
+                ));
+            };
+            let Some(id) = path
+                .path
+                .get_ident()
+                .filter(|_| path.qself.is_none() && path.attrs.is_empty())
+            else {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    "capture names a query parameter",
+                ));
+            };
+            let Some((index, (_, ty))) = self
+                .params
+                .iter()
+                .enumerate()
+                .find(|(_, (param, _))| crate::ext::name(param) == crate::ext::name(id))
+            else {
+                return Err(syn::Error::new_spanned(id, "unknown query parameter"));
+            };
+            types.push(match ty {
+                syn::Type::Reference(reference) => *reference.elem.clone(),
+                ty => ty.clone(),
+            });
+            values.push(reference(index, ty));
+        }
+        let body = if let Some(binding) = &self.binding {
+            let locals = self.params.iter().enumerate().map(|(index, (id, ty))| {
+                let value = reference(index, ty);
+                quote::quote!(let #id = #value;)
+            });
+            quote::quote!(#(#locals)* #binding)
+        } else {
+            values.into_iter().rev().fold(
+                quote::quote!(()),
+                |tail, head| quote::quote!((#head, #tail)),
+            )
+        };
+        Ok((types, body))
+    }
+
+    pub(crate) fn validate(sig: &syn::Signature, attrs: &[syn::Attribute]) -> syn::Result<()> {
+        if let syn::Safety::Unsafe(mark) = &sig.safety {
+            return Err(syn::Error::new_spanned(mark, "query must not be unsafe"));
         }
         let kind = if sig.asyncness.is_some() {
             Some("async")
@@ -58,7 +220,7 @@ impl<'a> Compiled<'a> {
         if let Some(kind) = kind {
             return Err(syn::Error::new(
                 sig.span(),
-                format!("{owner} must not be {kind}"),
+                format!("query must not be {kind}"),
             ));
         }
         for attr in attrs {
@@ -79,111 +241,23 @@ impl<'a> Compiled<'a> {
         Ok(())
     }
 
-    pub(super) fn build<B: Backend>(
-        generics: &syn::Generics,
-        inputs: impl ExactSizeIterator<Item = syn::Result<Param>>,
-        block: syn::Block,
-        output: &'a syn::ReturnType,
-    ) -> syn::Result<Self> {
-        if !generics.params.is_empty() || generics.where_clause.is_some() {
-            return Err(syn::Error::new(
-                generics.span(),
-                "query methods do not support generics",
-            ));
-        }
-
-        let mut params = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            params.push(input?);
-        }
-
-        let (block, mut names) = names::lower(block, &params)?;
-        syn::visit::Visit::visit_return_type(&mut names, output);
-        for (_, ty) in &params {
-            syn::visit::Visit::visit_type(&mut names, ty);
-        }
-        let (ctes, body) = shape::CteBinding::extract_from(&block)?;
-
-        let dialect = B::dialect();
-        let mut state = plan::State {
-            names: &mut names,
-            checks: proc_macro2::TokenStream::new(),
-            params: &params,
-            captures: Vec::new(),
-            nonnegative: Vec::new(),
-            return_type: output,
-            dialect: &dialect,
-            cte_map: collections::BTreeMap::new(),
-        };
-        let mut prefix: Vec<proc_macro2::TokenStream> = Vec::new();
-        if !ctes.is_empty() {
-            prefix.push(fragment("WITH "));
-            for (i, cte) in ctes.iter().enumerate() {
-                if i > 0 {
-                    prefix.push(fragment(COMMA));
-                }
-                let name = crate::ext::name(cte.name);
-                let name_str = name.quoted();
-                prefix.push(quote::quote! { #name_str });
-                prefix.push(fragment(" AS ("));
-                let path = plan::cte::build(&mut state, cte.inner_chain, &mut prefix)?;
-                if state.cte_map.insert(name, path).is_some() {
-                    return Err(syn::Error::new(
-                        cte.name.span(),
-                        format!("duplicate CTE name `{}`", cte.name),
-                    ));
-                }
-                prefix.push(fragment(PAREN_CLOSE));
-            }
-            prefix.push(fragment(SPACE));
-        }
-
-        let shape = shape::QueryShape::parse(body, &state.cte_map)?;
-        let mut plan = plan::query::build(&mut state, &shape)?;
-        if !prefix.is_empty() {
-            let mut sql = emit::section(&prefix);
-            sql.extend(plan.sql_parts);
-            plan.sql_parts = sql;
-        }
-        let rt = &dialect.rt_crate;
-        let scope = scope();
-        let tys = params.iter().map(|(_, ty)| ty);
-        let ids = params.iter().map(|(id, _)| id);
-        let result = &plan.result;
-        let checks = state.checks;
-        let proof = quote::quote! {
-            const _: fn(&#rt::dsl::Scope, #(#tys),*) #output =
-                |#scope, #(#ids),*| { #checks #result };
-        };
-        let captures = state.captures;
-        let nonneg = state.nonnegative;
-        Ok(Self {
-            params,
-            captures,
-            nonnegative: nonneg,
-            plan,
-            proof,
-            names,
-        })
-    }
-
-    pub(super) fn fn_arg(arg: syn::FnArg) -> syn::Result<Param> {
+    pub(crate) fn fn_arg(arg: syn::FnArg) -> syn::Result<Param> {
         let syn::FnArg::Typed(param) = arg else {
             return Err(syn::Error::new(
                 arg.span(),
-                "query methods do not support `self` parameters",
+                "query methods do not support self",
             ));
         };
         if let Some(attr) = param.attrs.first() {
-            return Err(syn::Error::new(
-                attr.span(),
-                "query method parameter attributes are not supported",
+            return Err(syn::Error::new_spanned(
+                attr,
+                "query parameter attributes are not supported",
             ));
         }
         let syn::Pat::Ident(ident) = *param.pat else {
             return Err(syn::Error::new(
                 param.pat.span(),
-                "query method params must be plain identifiers",
+                "query params must be plain identifiers",
             ));
         };
         if !ident.attrs.is_empty()
@@ -193,126 +267,19 @@ impl<'a> Compiled<'a> {
         {
             return Err(syn::Error::new(
                 ident.span(),
-                "query method params must be plain identifiers",
+                "query params must be plain identifiers",
             ));
         }
         Ok((ident.ident, *param.ty))
     }
 }
 
-pub(super) struct TableSpec<'a> {
-    pub(super) input: &'a syn::DeriveInput,
-    pub(super) table_name: String,
-    fields: &'a syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
-}
-
-impl TableSpec<'_> {
-    pub(super) fn fields(&self) -> impl ExactSizeIterator<Item = &syn::Field> + Clone {
-        self.fields.pairs().map(|pair| pair.into_value())
-    }
-
-    pub(super) fn columns(&self) -> syn::Result<proc_macro2::TokenStream> {
-        let mut select = String::new();
-        let mut qualified = proc_macro2::TokenStream::new();
-        let count = self.fields.len();
-        for (index, field) in self.fields().enumerate() {
-            let Some(name) = &field.ident else {
-                return Err(syn::Error::new(field.span(), "expected a named field"));
-            };
-            let column = crate::ext::unraw(&name.to_string()).quoted();
-            let comma = if index + 1 < count { "," } else { "" };
-            select.push_str(&column);
-            select.push_str(comma);
-            let suffix = format!(".{column}{comma}");
-            qualified.extend(quote::quote! { prefix, #suffix, });
-        }
-        let columns = count as u16;
-        let parts = 2 * count;
-        Ok(quote::quote! {
-            #[doc(hidden)]
-            pub const __CARTEL_SELECT_COLS: &'static str = #select;
-            #[doc(hidden)]
-            pub const __CARTEL_N_COLS: u16 = #columns;
-
-            #[doc(hidden)]
-            pub const fn __cartel_select_cols(prefix: &str) -> [&str; #parts] {
-                [#qualified]
-            }
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Kind {
-    Pg,
-    Sqlite,
-}
-
-pub(super) struct Dialect {
-    pub(super) rt_crate: syn::Path,
-    pub(super) kind: Kind,
-}
-
-impl Dialect {
-    pub(super) fn text(&self, parts: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
-        let rt = &self.rt_crate;
-        // SAFETY: LEN is the checked const sum of the same complete UTF-8 fragments.
-        quote::quote! {{
-            const PARTS: &[&[&str]] = &[#parts];
-            const LEN: usize = const {
-                match #rt::sql::raw::try_len(PARTS) {
-                    ::core::result::Result::Ok(len) => len,
-                    ::core::result::Result::Err(_) => ::core::panic!("sql length"),
-                }
-            };
-            const TEXT: #rt::sql::Text<LEN> = unsafe {
-                #rt::sql::raw::concat(PARTS)
-            };
-            TEXT.as_str()
-        }}
-    }
-
-    pub(super) fn boolean(&self, value: bool) -> proc_macro2::TokenStream {
-        fragment(match (self.kind, value) {
-            (Kind::Pg, true) => "TRUE",
-            (Kind::Pg, false) => "FALSE",
-            (Kind::Sqlite, true) => "1",
-            (Kind::Sqlite, false) => "0",
-        })
-    }
-
-    pub(super) fn pg_clause(
-        &self,
-        text: &str,
-        operation: &str,
-        span: proc_macro2::Span,
-    ) -> proc_macro2::TokenStream {
-        match self.kind {
-            Kind::Pg => fragment(text),
-            Kind::Sqlite => syn::Error::new(span, format!("SQLite does not support `{operation}`"))
-                .to_compile_error(),
-        }
-    }
-
-    pub(super) fn placeholder(&self, idx0: usize, ty: &syn::Type) -> proc_macro2::TokenStream {
-        let index = idx0 + 1;
-        let s = match self.kind {
-            Kind::Pg if Self::is_ltree_param(ty) => format!("${index}::ltree"),
-            Kind::Pg => format!("${index}"),
-            Kind::Sqlite => format!("?{index}"),
-        };
-        quote::quote! { #s }
-    }
-
-    fn is_ltree_param(ty: &syn::Type) -> bool {
-        let syn::Type::Path(path) = ty else {
-            return false;
-        };
-        path.qself.is_none()
-            && path
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "Ltree" && segment.arguments.is_empty())
+pub(super) fn fields(
+    input: &syn::ItemStruct,
+) -> syn::Result<&syn::punctuated::Punctuated<syn::Field, syn::Token![,]>> {
+    if let syn::Fields::Named(fields) = &input.fields {
+        Ok(&fields.named)
+    } else {
+        Err(syn::Error::new_spanned(input, "row requires named fields"))
     }
 }

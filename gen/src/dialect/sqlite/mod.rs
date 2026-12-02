@@ -1,177 +1,157 @@
-use crate::backend;
-use crate::ext::SqlIdent as _;
+use crate::{backend, dialect::param};
+use proc_macro2::TokenStream;
+use quote::quote;
 use syn::visit::Visit as _;
-use syn::visit_mut::VisitMut as _;
 
-mod catalog;
-mod generic;
-mod owner;
-mod params;
-mod query;
-mod retain;
-pub(crate) use catalog::Catalog;
-pub(crate) use query::Query;
+pub(crate) struct Entry {
+    pub(crate) path: TokenStream,
+    pub(crate) statement: Option<(syn::Ident, usize)>,
+}
 
-pub(crate) struct Backend;
-
-impl backend::Backend for Backend {
-    fn dialect() -> backend::Dialect {
-        backend::Dialect {
-            rt_crate: syn::parse_quote! { ::cartel_sqlite },
-            kind: backend::Kind::Sqlite,
+pub(crate) fn catalogue(entries: &[Entry]) -> TokenStream {
+    let values = entries.iter().map(|entry| &entry.path);
+    let statements = entries.iter().filter_map(|entry| {
+        entry.statement.as_ref().map(|(name, slot)| {
+            quote! {
+                pub const #name: ::cartel_sqlite::Statement<Self, #slot> =
+                    ::cartel_sqlite::Statement::of();
+            }
+        })
+    });
+    quote! {
+        pub struct Schema;
+        impl ::cartel_sqlite::Catalog for Schema {
+            const STATEMENTS: &[::cartel_sqlite::Entry] = &[#(#values,)*];
         }
+        impl Schema { #(#statements)* }
     }
 }
 
-impl backend::TableBackend for Backend {
-    fn emit_table(
-        spec: backend::TableSpec<'_>,
-        dialect: &backend::Dialect,
-    ) -> syn::Result<proc_macro2::TokenStream> {
-        let input = spec.input;
-        let fields = spec.fields();
-        let rt = &dialect.rt_crate;
-        let name = &input.ident;
-        let (impl_g, type_g, where_g) = input.generics.split_for_impl();
-        let model = syn::parse_quote!(#name #type_g);
-        let mut owner = owner::Owner::new(&model);
-        let types: Vec<_> = fields
-            .clone()
-            .map(|field| {
-                let mut ty = field.ty.clone();
-                owner.visit_type_mut(&mut ty);
-                ty
-            })
-            .collect();
-        let Some((first, tail)) = types.split_first() else {
-            return Err(syn::Error::new(
-                name.span(),
-                "SQLite Table requires at least one field",
+pub(crate) fn emit_query(
+    mut code: backend::Query,
+    owner: &syn::Type,
+    query: &syn::Ident,
+    method: &syn::Ident,
+    vis: &syn::Visibility,
+    query_vis: &syn::Visibility,
+    attrs: &[syn::Attribute],
+    schema: &syn::Path,
+    slot: usize,
+) -> syn::Result<TokenStream> {
+    let mut names = std::mem::take(&mut code.names);
+    names.visit_type(owner);
+    names.visit_ident(query);
+    let input = names.lifetime("__cartel_input_");
+    let borrow = names.lifetime("__cartel_borrow_");
+    let call = names.lifetime("__cartel_call_");
+    let rows = names.lifetime("__cartel_rows_");
+    let storage = names.lifetime("__cartel_storage_");
+    let driver = names.lifetime("__cartel_driver_");
+    let source = names.fresh("__CartelSource");
+    let depth = names.fresh("__CARTEL_DEPTH_");
+    let client = names.fresh("__cartel_client_");
+    let args = names.fresh("__cartel_arguments_");
+    let arena = names.fresh("__cartel_rows_");
+    let (_, binding) = code.bindings(&args)?;
+    let row = if matches!(code.mode, backend::Mode::Scalar) {
+        let row = code.row;
+        syn::parse_quote!(Option<#row>)
+    } else {
+        code.row
+    };
+    let sql = code.sql;
+    let parameters = code.captures.len();
+    let mut params = code.params;
+    let (output, result) = match code.mode {
+        backend::Mode::One => (
+            quote!(::cartel_sqlite::First<#rows, #row, true>),
+            quote!(<#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#rows>),
+        ),
+        backend::Mode::First => (
+            quote!(::cartel_sqlite::First<#rows, #row, false>),
+            quote!(Option<<#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#rows>>),
+        ),
+        backend::Mode::All => (
+            quote!(::cartel_sqlite::Collect<#rows, #row>),
+            quote!(&#rows [<#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#rows>]),
+        ),
+        backend::Mode::Value => (quote!(::cartel_sqlite::Value<#row, true>), quote!(#row)),
+        backend::Mode::OptionalValue | backend::Mode::Scalar => (
+            quote!(::cartel_sqlite::Value<#row, false>),
+            quote!(Option<#row>),
+        ),
+        backend::Mode::Command => (quote!(::cartel_sqlite::Command), quote!(())),
+        backend::Mode::Required | backend::Mode::Stream => {
+            return Err(syn::Error::new_spanned(
+                method,
+                "SQLite has no required-write or stream result mode",
             ));
-        };
-        if fields.len() > u16::MAX as usize {
-            return Err(syn::Error::new(
-                name.span(),
-                format!(
-                    "SQLite row has {} columns; maximum is {}",
-                    fields.len(),
-                    u16::MAX
-                ),
-            ));
         }
-        let columns = spec.columns()?;
-        let view = quote::format_ident!("{name}Ref");
-        let vis = &input.vis;
-        let mut names = backend::Names::default();
-        names.visit_derive_input(input);
-        let row_lt = names.lifetime("__cartel_row");
-        let src_lt = names.lifetime("__cartel_source");
-        let slot_ty = names.fresh("__Slot");
-        let mut row_g = input.generics.clone();
-        owner.visit_generics_mut(&mut row_g);
-        for ty in &types {
-            if generic::Generic::contains(&input.generics, ty) {
-                row_g
-                    .make_where_clause()
-                    .predicates
-                    .push(syn::parse_quote!(#ty: #rt::row::raw::Decode));
-            }
-        }
-        let mut view_g = row_g.clone();
-        view_g.params.insert(
-            0,
-            syn::GenericParam::Lifetime(syn::LifetimeParam::new(row_lt.clone())),
-        );
-        let (view_i, view_t, view_w) = view_g.split_for_impl();
-        let tbl_sql = spec.table_name.quoted();
-
-        let field_names = fields.clone().map(|field| &field.ident);
-        let borrow_names = field_names.clone();
-        let field_vis = fields.clone().map(|field| &field.vis);
-        let mut dec_g = row_g;
-        let mode = if input.generics.params.is_empty() {
-            retain::Retain::of(first, tail)
-        } else {
-            retain::Retain::bind(first, tail, &mut dec_g, &mut names)
-        };
-        if !input.generics.params.is_empty() && !tail.is_empty() {
-            for fty in &types {
-                mode.require(&mut dec_g, fty);
-            }
-        }
-        let keeps = fields.zip(&types).map(|(f, fty)| {
-            let fname = &f.ident;
-            let state = if tail.is_empty() {
-                quote::quote!(state)
-            } else {
-                let kind = retain::Retain::field(fty);
-                quote::quote! {
-                    <Self::Retention as #rt::row::modes::Contains<#kind>>::get::<#slot_ty>(state)
-                }
+    };
+    let (row_lives, row_argument, row_capture, output_input) = if matches!(
+        code.mode,
+        backend::Mode::One | backend::Mode::First | backend::Mode::All
+    ) {
+        (
+            quote!(#rows, #storage: #rows,),
+            quote!(#arena: &#rows mut ::cartel_sqlite::row::Arena<#storage>,),
+            quote!(#rows, #storage,),
+            quote!(#arena.reborrow()),
+        )
+    } else {
+        (
+            TokenStream::new(),
+            TokenStream::new(),
+            TokenStream::new(),
+            quote!(()),
+        )
+    };
+    let columns = if matches!(code.mode, backend::Mode::Command) {
+        quote!(0)
+    } else {
+        quote!(<#row as ::cartel_sqlite::row::raw::Decode>::N_COLS)
+    };
+    let single = params.len() == 1;
+    let input_shape = |fields: TokenStream| {
+        if single { fields } else { quote!((#fields)) }
+    };
+    let ids = params.iter().map(|(id, _)| id);
+    let values = input_shape(quote!(#(#ids),*));
+    param::Param::apply(params.iter_mut().map(|(_, ty)| ty), &input);
+    let declarations = params.iter().map(|(id, ty)| quote!(#id: #ty));
+    let types = params.iter().map(|(_, ty)| ty);
+    let params = input_shape(quote!(#(#types),*));
+    Ok(quote! {
+        #query_vis struct #query;
+        impl #query {
+            pub const ENTRY: ::cartel_sqlite::Entry = ::cartel_sqlite::Entry {
+                sql: #sql, parameters: #parameters, columns: #columns,
             };
-            quote::quote! {
-                #fname: <#fty as #rt::row::raw::Decode>::retain::<#slot_ty>(
-                    value.#fname,
-                    #state,
-                )?,
-            }
-        });
-        let sum = quote::quote! { 0usize #( + <#types as #rt::row::raw::Decode>::N_COLS )* };
-        let (dec_i, _, dec_w) = dec_g.split_for_impl();
-        let mode = mode.0;
-
-        Ok(quote::quote! {
-            #[doc(hidden)]
-            #vis struct #view #view_g #view_w {
-                #( #field_vis #field_names: <#types as #rt::row::raw::Decode>::Borrowed<#row_lt>, )*
-            }
-
-            impl #view_i ::core::marker::Copy
-                for #view #view_t #view_w
-            {}
-
-            impl #view_i ::core::clone::Clone
-                for #view #view_t #view_w
+        }
+        impl ::cartel_sqlite::Query<#schema, #slot> for #query {
+            type Params<#input> = #params;
+            type Row = #row;
+            fn bind<#borrow, #input>(#args: &#borrow Self::Params<#input>)
+                -> impl ::cartel_sqlite::Bind + use<#borrow, #input>
             {
-                fn clone(&self) -> Self {
-                    *self
-                }
+                #binding
             }
-
-            unsafe impl #dec_i #rt::row::raw::Decode
-                for #name #type_g #dec_w
+        }
+        impl #owner {
+            #(#attrs)*
+            #vis fn #method<#input, #call, #driver: #call, #row_lives #source, const #depth: usize>(
+                #client: &#call mut #source,
+                #row_argument
+                #(#declarations,)*
+            ) -> impl ::cartel_sqlite::Fiber<#driver, Output = Result<#result, ::cartel_sqlite::Error>>
+                + use<#input, #call, #driver, #row_capture #source, #depth>
+            where
+                #source: ::cartel_sqlite::Source<#driver, #depth, Catalog = #schema>,
+                #schema: #driver,
             {
-                const N_COLS: usize = #sum;
-                type Borrowed<#row_lt> = #view #view_t;
-                type Retention = #mode;
-
-                fn borrow<#row_lt>(
-                    reader: &mut #rt::row::raw::Reader<#row_lt>,
-                ) -> ::core::result::Result<Self::Borrowed<#row_lt>, #rt::Error> {
-                    ::core::result::Result::Ok(#view {
-                        #( #borrow_names: <#types as #rt::row::raw::Decode>::borrow(reader)?, )*
-                    })
-                }
-
-                fn retain<#src_lt, #row_lt, #slot_ty: ::core::marker::Copy + #row_lt>(
-                    value: Self::Borrowed<#src_lt>,
-                    state: &mut <Self::Retention as
-                        #rt::row::modes::Kind
-                    >::State<#row_lt, #slot_ty>,
-                ) -> ::core::result::Result<Self::Borrowed<#row_lt>, #rt::Error> {
-                    ::core::result::Result::Ok(#view {
-                        #( #keeps )*
-                    })
-                }
-
+                ::cartel_sqlite::Statement::<#schema, #slot>::of()
+                    .request::<#query, #output, #depth>(#client, #values, #output_input)
             }
-
-            impl #impl_g #name #type_g #where_g {
-                #columns
-
-                #[doc(hidden)]
-                pub const __CARTEL_TABLE: &'static str = #tbl_sql;
-            }
-        })
-    }
+        }
+    })
 }
