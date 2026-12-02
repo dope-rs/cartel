@@ -30,8 +30,8 @@ pub(in crate::port::runtime) struct Index<'d, const ID: u8, P: Policy> {
     layout: Layout,
     capacity: route::table::conn::Capacity,
     pub(super) order: P::Order,
-    live: cell::Cell<bounded::U32<0, { route::SLOT_MASK as u32 }>>,
-    pub(super) blockers: cell::Cell<bounded::U32<0, { route::SLOT_MASK as u32 }>>,
+    live: cell::Cell<bounded::raw::U32<0, { route::SLOT_MASK as u32 }>>,
+    pub(super) blockers: cell::Cell<bounded::raw::U32<0, { route::SLOT_MASK as u32 }>>,
     thread: marker::PhantomData<ThreadBound>,
 }
 
@@ -76,8 +76,8 @@ impl<'d, const ID: u8, P: Policy> Index<'d, ID, P> {
             layout: plan.allocation,
             capacity: plan.capacity,
             order,
-            live: cell::Cell::new(bounded::U32::exact::<0>()),
-            blockers: cell::Cell::new(bounded::U32::exact::<0>()),
+            live: cell::Cell::new(bounded::raw::U32::exact::<0>()),
+            blockers: cell::Cell::new(bounded::raw::U32::exact::<0>()),
             thread: marker::PhantomData,
         })
     }
@@ -136,7 +136,7 @@ impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
         // resident makes live strictly smaller than this fixed connection domain.
         self.index
             .live
-            .set(unsafe { bounded::raw::u32(self.index.live.get().get() + 1) });
+            .set(unsafe { bounded::raw::U32::from_proven(self.index.live.get().get() + 1) });
         self.wake_ready();
         if self.all_ready() {
             self.signals.clear_open();
@@ -165,7 +165,7 @@ impl<'a, 'd, const ID: u8, P: Policy> storage::Entry<'a, 'd, ID, P> {
     fn remove_live(self) {
         // SAFETY: the matching generation just left Ready for the first time.
         let live = &self.core.index.live;
-        live.set(unsafe { bounded::raw::u32(live.get().get() - 1) });
+        live.set(unsafe { bounded::raw::U32::from_proven(live.get().get() - 1) });
     }
 
     pub(super) fn remove_transaction<const FINAL: bool>(
@@ -177,7 +177,7 @@ impl<'a, 'd, const ID: u8, P: Policy> storage::Entry<'a, 'd, ID, P> {
         if !FINAL {
             // SAFETY: Reserved and Held retain one counted blocker; Finalizing already consumed it.
             let blockers = &self.core.index.blockers;
-            blockers.set(unsafe { bounded::raw::u32(blockers.get().get() - 1) });
+            blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
         }
         self.wake_tx(conn, generation);
     }

@@ -31,6 +31,10 @@ pub enum Error {
         declared: i16,
         types: usize,
     },
+    ParameterStorage {
+        parameters: i16,
+        buffered: bool,
+    },
     ParameterValueCount {
         expected: usize,
         actual: usize,

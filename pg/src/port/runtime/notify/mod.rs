@@ -1,9 +1,9 @@
 use dope::core::driver;
-use dope_fiber::wait::Capacity;
-use dope_fiber::{context, wait};
+use dope::core::executor::task::wait::Capacity;
+use dope::core::executor::task::{Context, wait};
 use o3::alloc;
 use o3::base::cell::region;
-use o3::buffer::{Source, resident::copy};
+use o3::buffer::{resident, storage::alloc as copy};
 use std::{cell, num::NonZero, pin};
 
 mod buffer;
@@ -38,17 +38,18 @@ impl<'d> Queue<'d> {
         token.borrow_mut(&self.buffer).pop()
     }
 
-    pub(crate) fn try_push<'input, R: Source>(
+    pub(crate) fn try_push(
         &self,
-        fields: crate::reply::raw::Fields<'input, 'd, R>,
+        fields: crate::reply::raw::Fields<'_>,
         pid: u32,
+        budget: &resident::Budget<'d>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), crate::Error> {
         let bytes = fields.retained_len();
         if bytes > self.capacity {
             return self.try_reject();
         }
-        let notice = match crate::reply::Notice::try_new(fields, pid) {
+        let notice = match crate::reply::Notice::try_new(fields, pid, budget) {
             Ok(notice) => notice,
             Err(error) => {
                 self.try_reject()?;
@@ -76,7 +77,7 @@ impl<'d> Queue<'d> {
     pub(crate) fn try_register<'target>(
         &'target self,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
+        context: &Context<'_, 'd>,
     ) -> Result<(), wait::Error<'d>> {
         self.waiters.try_register(waiter, context)
     }

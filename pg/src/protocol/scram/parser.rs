@@ -289,7 +289,7 @@ impl<'a> ServerFirst<'a> {
 
 impl Retained {
     pub(super) fn as_slice(&self) -> &[u8] {
-        self.bytes.as_slice()
+        self.bytes.as_ref()
     }
 
     pub(super) fn nonce(&self) -> &[u8] {

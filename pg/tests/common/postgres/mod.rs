@@ -8,10 +8,7 @@ pub mod retire;
 pub mod startup;
 
 use dope::core::executor::root;
-use dope_fiber::{
-    abi::{Fiber, Task},
-    context::{Context, PollResult},
-};
+use dope::core::executor::task::{Context, Fiber, PollResult, Task};
 use std::{pin::Pin, task::Poll};
 
 pub static SELECT_ONE_IDLE: [u8; 20] = *b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";
@@ -47,8 +44,8 @@ impl<'d, F: Fiber<'d>, C: FnOnce() + Unpin> root::Root<'d> for Quarantine<F, C> 
         if !this.admitted {
             let query = this.query.as_mut().ok_or(RetireError::Consumed)?;
             let polled = {
-                let mut context = std::pin::pin!(Context::new(wake, work, driver));
-                context.as_mut().try_poll(query.as_mut())
+                let mut context = Context::new(wake, work, driver);
+                context.try_poll(query.as_mut())
             };
             this.admitted = match polled {
                 PollResult::Exhausted => false,

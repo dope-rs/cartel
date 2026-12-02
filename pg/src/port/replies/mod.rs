@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use std::{cmp::Ordering, num::NonZero, ptr::NonNull};
 
 use cartel_core::reply::{self, order, retain, usage};
@@ -5,7 +6,7 @@ use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use o3::{
     base::cell::region,
     buffer,
-    buffer::{Residency as _, bytes::bounded, hold},
+    buffer::{Residency as _, bytes::bounded, hold, resident},
 };
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
         requests::{self, Boundary},
     },
     protocol::{
-        self, Reason, frame,
+        self, Reason,
         runtime::{ready, tx::poll},
     },
     reply::{Error, server},
@@ -26,10 +27,11 @@ pub(crate) mod groups;
 
 pub(crate) use batch::Batch;
 
-pub(crate) type Orders<'port, 'd> = reply::Lane<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
+pub(crate) type Orders<'port, 'd> =
+    reply::Lane<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
 
 pub(crate) type Registration<'port, 'd> =
-    reply::recv::Registration<'port, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>>;
+    reply::recv::Registration<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
 
 pub struct Tag<'d> {
     pub(crate) batch: Batch,
@@ -46,7 +48,7 @@ pub(crate) enum Kind<'d> {
     Last(u32, NonNull<groups::State<'d>>),
     Sync(
         NonNull<
-            o3::depot::arena::pool::Entry<
+            o3::depot::arena::pool::raw::Entry<
                 o3::depot::arena::pool::shared::Resident<groups::State<'d>>,
             >,
         >,
@@ -85,7 +87,10 @@ impl<'d> Tag<'d> {
 }
 
 mod raw {
-    use super::{Kind, Lane, Orders, Position, Tag, groups, order, ready, reply};
+    use super::{
+        Kind, Lane, NonZero, Orders, Position, Row, Shared, Tag, bounded, buffer, groups, hold, order,
+        protocol, ready, reply, resident, usage,
+    };
 
     impl<'d> Tag<'d> {
         pub(crate) fn diagnostic(&self) -> Option<(&groups::State<'d>, Position)> {
@@ -100,7 +105,7 @@ mod raw {
                 Kind::Sync(edge) => {
                     // SAFETY: this Tag owns the same initialized collector edge throughout the borrow.
                     Some((
-                        unsafe { o3::depot::arena::pool::Shared::value_ptr(*edge).as_ref() },
+                        unsafe { o3::depot::arena::pool::raw::Shared::value_ptr(*edge).as_ref() },
                         Position::Sync,
                     ))
                 }
@@ -113,13 +118,13 @@ mod raw {
         pub(crate) fn release_tag<'a>(tag: Tag<'d>, lane: Orders<'a, 'd>) {
             if let Kind::Sync(edge) = tag.kind {
                 // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
-                let owner = unsafe { o3::depot::arena::pool::Shared::from_raw(edge) };
+                let owner = unsafe { o3::depot::arena::pool::raw::Shared::from_raw(edge) };
                 Self::release(owner, lane);
             }
         }
     }
     impl<'d> Tag<'d> {
-        fn finish<'s>(
+        pub(crate) fn finish<'s>(
             order: reply::raw::Order<'_, 's, 'd, Self>,
             signal: &mut reply::raw::Signal<'d>,
             lane: Orders<'s, 'd>,
@@ -158,7 +163,15 @@ mod raw {
         }
 
         pub(crate) fn complete<'s>(
-            selected: reply::Push<'_, 's, 'd, super::Row<'d>, super::ReplyFailure<'d>, Self>,
+            selected: reply::Push<
+                '_,
+                's,
+                'd,
+                super::Row<'d>,
+                usage::Counted,
+                super::ReplyFailure<'d>,
+                Self,
+            >,
             lane: Orders<'s, 'd>,
         ) -> order::Depth {
             let Some((order, end, signal)) = (unsafe { selected.parts() }) else {
@@ -174,7 +187,15 @@ mod raw {
         }
 
         pub(crate) fn fail<'s, C>(
-            selected: reply::Push<'_, 's, 'd, super::Row<'d>, super::ReplyFailure<'d>, Self>,
+            selected: reply::Push<
+                '_,
+                's,
+                'd,
+                super::Row<'d>,
+                usage::Counted,
+                super::ReplyFailure<'d>,
+                Self,
+            >,
             lane: Orders<'s, 'd>,
             cause: &C,
         ) -> Option<order::Depth>
@@ -200,25 +221,58 @@ mod raw {
             self.reindex(depth);
         }
     }
+
+    impl<'d> Row<'d> {
+        pub(crate) fn wire(&self) -> protocol::Wire<'_> {
+            // SAFETY: retention preserves the admitted frame's unchanged bytes and u32 extent.
+            protocol::Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_ref()) })
+        }
+
+        pub(crate) fn as_slice(&self) -> &[u8] {
+            self.0.as_ref()
+        }
+
+        #[inline(always)]
+        pub(crate) fn try_retain<S, const COLLECTED: bool>(
+            place: &mut std::mem::MaybeUninit<Self>,
+            payload: buffer::View<'_, S>,
+            budget: &resident::Budget<'d>,
+            logical: u32,
+            headroom: usize,
+        ) -> Result<(), hold::Error>
+        where
+            S: hold::raw::Retain<'d> + ?Sized,
+        {
+            // SAFETY: this is the sole field of the exclusive, uninitialized Row.
+            // The raw projection reads no value and borrows only that field.
+            let place = unsafe {
+                &mut *(&raw mut (*place.as_mut_ptr()).0)
+                    .cast::<std::mem::MaybeUninit<Shared<hold::Owner<'d>>>>()
+            };
+            if let Some(logical) = NonZero::new(logical as usize) {
+                if cartel_core::memory::RETENTION.can_share(logical, &payload) {
+                    S::try_retain(payload, budget, place)
+                } else if let Ok(true) = S::try_share(payload, budget, headroom, place) {
+                    Ok(())
+                } else {
+                    S::try_copy(payload, budget, place)
+                }
+            } else if COLLECTED {
+                S::try_copy(payload, budget, place)
+            } else {
+                place.write(Shared::<hold::Owner<'_>>::EMPTY);
+                Ok(())
+            }
+        }
+    }
 }
 
 const _: [(); std::mem::size_of::<Tag<'static>>()] = [(); 3 * std::mem::size_of::<usize>()];
 
 #[doc(hidden)]
-pub struct Row<'d>(hold::Retained<'d>);
+pub struct Row<'d>(Shared<hold::Owner<'d>>);
 
-impl Row<'_> {
-    pub(crate) fn wire(&self) -> protocol::Wire<'_> {
-        // SAFETY: RowPlan retains the admitted frame's unchanged bytes and u32 extent.
-        protocol::Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_slice()) })
-    }
-
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-const _: [(); size_of::<Row<'static>>()] = [(); size_of::<buffer::resident::Shared<'static>>()];
+const _: [(); size_of::<Row<'static>>()] = [(); size_of::<Shared<resident::State<'static>>>()];
 
 #[doc(hidden)]
 pub enum ReplyFailure<'d> {
@@ -229,131 +283,11 @@ pub enum ReplyFailure<'d> {
 
 pub(crate) struct GroupServer;
 
-pub(crate) struct RowPlan<'input, 'd, R: buffer::Cursor> {
-    payload: hold::scope::Deferred<'input, 'd, R>,
-    headroom: usize,
-}
-
-pub struct Run<T> {
-    value: T,
-    bytes: u32,
-    rows: NonZero<u32>,
-}
-
-impl<T> Run<T> {
-    fn amount(&self) -> usage::Counted {
-        usage::Counted::new(self.bytes, self.rows)
-    }
-}
-
-impl<'input, 'd, R: buffer::Cursor> RowPlan<'input, 'd, R> {
-    pub(crate) fn row(payload: frame::Payload<'input, 'd, R>, headroom: usize) -> Self {
-        Self {
-            payload: payload.into_inner(),
-            headroom,
-        }
-    }
-
-    #[inline(always)]
-    fn try_retain(self, logical: usize) -> Result<Row<'d>, (Self, hold::Error)>
-    where
-        R: hold::raw::Retain<'d>,
-    {
-        let mut payload = self.payload.bind(hold::Policy::share());
-        match cartel_core::memory::RETENTION.choose(logical, || payload.ceiling()) {
-            hold::Choice::Copy => {
-                if let Ok(Some(owner)) = payload.try_retain_with(self.headroom) {
-                    return Ok(Row(owner));
-                }
-                payload = payload.defer().bind(hold::Policy::compact());
-            }
-            hold::Choice::Empty => payload = payload.defer().bind(hold::Policy::compact()),
-            hold::Choice::Share => {}
-        }
-        match payload.try_retain() {
-            Ok(owner) => Ok(Row(owner)),
-            Err(error) => Err((
-                Self {
-                    payload: payload.defer(),
-                    headroom: self.headroom,
-                },
-                error,
-            )),
-        }
-    }
-}
-
-impl<'d, R: buffer::Cursor + hold::raw::Retain<'d>> usage::Build<Row<'d>> for RowPlan<'_, 'd, R> {
-    type Error = (Self, hold::Error);
-
-    fn usage(&self) -> usage::Counted {
-        usage::Counted::new(self.payload.as_slice().len() as u32, NonZero::<u32>::MIN)
-    }
-
-    fn try_build(self) -> Result<Row<'d>, Self::Error> {
-        let len = self.payload.as_slice().len();
-        self.try_retain(len)
-    }
-}
-
-impl<'input, 'd, R: buffer::Cursor> Run<RowPlan<'input, 'd, R>> {
-    pub(crate) fn new(
-        payload: frame::Payload<'input, 'd, R>,
-        rows: NonZero<u32>,
-        headroom: usize,
-    ) -> Self {
-        // The codec counted complete frames, and retention preserves their exact byte range.
-        let bytes =
-            payload.as_slice().len() - rows.get() as usize * port::config::FRAME_HEADER_BYTES;
-        Self {
-            value: RowPlan::row(payload, headroom),
-            bytes: bytes as u32,
-            rows,
-        }
-    }
-}
-
-impl<'d, R: buffer::Cursor + hold::raw::Retain<'d>> usage::Build<Run<Row<'d>>>
-    for Run<RowPlan<'_, 'd, R>>
-{
-    type Error = (Self, hold::Error);
-
-    fn usage(&self) -> usage::Counted {
-        self.amount()
-    }
-
-    fn try_build(self) -> Result<Run<Row<'d>>, Self::Error> {
-        let Self { value, bytes, rows } = self;
-        value
-            .try_retain(bytes as usize)
-            .map(|value| Run { value, bytes, rows })
-            .map_err(|(value, error)| (Run { value, bytes, rows }, error))
-    }
-}
-
-impl<'d> usage::Grouped for Row<'d> {
-    type Group = Run<Self>;
-}
-
-impl usage::Footprint for Run<Row<'_>> {
-    type Amount = usage::Counted;
-
-    fn footprint(&self) -> Self::Amount {
-        self.amount()
-    }
-}
-
-impl<'d> From<Run<Row<'d>>> for Row<'d> {
-    fn from(run: Run<Row<'d>>) -> Self {
-        run.value
-    }
-}
-
 #[doc(hidden)]
-pub struct Payload<'port, 'd>(retain::Node<'port, 'd, Row<'d>>);
+pub struct Payload<'port, 'd>(retain::Node<'port, 'd, Row<'d>, usage::Counted>);
 
 impl<'port, 'd> Payload<'port, 'd> {
-    pub(crate) const fn from_node(node: retain::Node<'port, 'd, Row<'d>>) -> Self {
+    pub(crate) const fn from_node(node: retain::Node<'port, 'd, Row<'d>, usage::Counted>) -> Self {
         Self(node)
     }
 }
@@ -410,7 +344,7 @@ impl usage::Footprint for Row<'_> {
     type Amount = usage::Counted;
 
     fn footprint(&self) -> Self::Amount {
-        usage::Counted::new(self.0.as_slice().len() as u32, NonZero::<u32>::MIN)
+        usage::Counted::new(self.0.as_ref().len() as u32, NonZero::<u32>::MIN)
     }
 }
 
@@ -514,7 +448,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
 
     pub(crate) fn ordered(
         &mut self,
-    ) -> reply::Push<'_, 'life, 'd, Row<'d>, ReplyFailure<'d>, Tag<'d>> {
+    ) -> reply::Push<'_, 'life, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>> {
         self.lane.select(self.region)
     }
 }

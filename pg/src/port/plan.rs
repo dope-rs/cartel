@@ -1,14 +1,11 @@
-use std::time;
+use std::{net::SocketAddr, time};
 
 use cartel_core::{deadline, queue, reply};
-use dope::{
-    manifold::network::wire::Identity,
-    manifold::{
-        app::env,
-        client::{session, side::registry},
-        network::client::topology::plan,
-        service::health,
-    },
+use dope::manifold::{
+    app::env,
+    client::{session, side::registry},
+    network::{client::topology::plan, wire::Identity},
+    service::{self, health},
 };
 
 use o3::buffer::pool;
@@ -24,12 +21,17 @@ pub struct Plan<I: port::Instance, const ID: u8 = 0> {
 }
 
 impl<I: port::Instance, const ID: u8> Plan<I, ID> {
-    pub(super) fn new(database: crate::Config, config: config::Configuration<I::Policy>) -> Self {
-        Self { database, config }
-    }
-
     pub fn config(&self) -> &config::Configuration<I::Policy> {
         &self.config
+    }
+
+    pub fn try_tcp(
+        self,
+        set: service::Snapshot<service::Endpoint<SocketAddr, SocketAddr>>,
+        base: time::Duration,
+        max: time::Duration,
+    ) -> Result<Node<I, ID>, health::Error> {
+        self.assemble(set, base, max)
     }
 
     pub fn assemble<E>(
@@ -43,7 +45,11 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
     {
         let plan =
             plan::Layout::from_side(self.config.side()).into_plan(plan::Spec::new(base, max)?);
-        Ok(Node::new(self, set, plan))
+        Ok(Node {
+            settings: self,
+            set,
+            plan,
+        })
     }
 
     pub fn prepare<'d>(
@@ -52,7 +58,7 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
     ) -> Result<
         (
             port::Port<'d, I, ID>,
-            protocol::logic::Session,
+            protocol::Codec,
             session::ingress::Plan<session::ingress::Local>,
         ),
         port::Build,
@@ -80,7 +86,7 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
             session::ingress::Bytes::from_limit(memory.retained),
             memory.owners,
         );
-        let protocol = protocol::logic::Session(protocol::Codec::new(&config));
+        let protocol = protocol::Codec::new(&config);
         let storage =
             reply::Storage::try_new(layouts.response_arena, proof).map_err(port::Build::Replies)?;
         let diagnostics = match layouts.groups {

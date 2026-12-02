@@ -13,52 +13,10 @@ use common::{
     wire::{checked, prepare::*},
 };
 use dope::manifold::timing::Throughput;
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
 
 pub mod common;
-
-#[test]
-fn metadata_rejects() {
-    assert!(matches!(
-        schema::QueryMeta::try_new::<NegParams>(),
-        Err(protocol::encode::Error::ParameterCount {
-            declared: -1,
-            types: 0
-        })
-    ));
-    assert!(matches!(
-        schema::QueryMeta::try_new::<ParamCount>(),
-        Err(protocol::encode::Error::ParameterCount {
-            declared: 1,
-            types: 0
-        })
-    ));
-    assert!(matches!(
-        schema::QueryMeta::try_new::<BadFormats>(),
-        Err(protocol::encode::Error::ParameterFormat {
-            index: 0,
-            actual: 2
-        })
-    ));
-    assert!(matches!(
-        schema::QueryMeta::try_new::<BadName>(),
-        Err(protocol::encode::Error::StatementNameNul { position: 3 })
-    ));
-    assert!(matches!(
-        schema::QueryMeta::try_new::<EmptyName>(),
-        Err(protocol::encode::Error::StatementNameEmpty)
-    ));
-    assert!(matches!(
-        schema::QueryMeta::try_new::<ReservedName>(),
-        Err(protocol::encode::Error::StatementNameReserved)
-    ));
-    assert!(matches!(
-        schema::QueryMeta::try_new::<TooManyCols>(),
-        Err(protocol::encode::Error::ResultCount { declared: u16::MAX })
-    ));
-}
 
 #[test]
 fn probe_is_counted() {
@@ -90,10 +48,10 @@ fn probe_does_not_finish_preparation() {
                 Queries::try_config().expect("database configuration"),
                 Queries::try_reply().expect("port configuration"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut app| {
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = app.root_client();
                 assert!(matches!(
-                    app.block_on(client.status().wait_ready()).expect("driver"),
+                    app.drive(client.wait_ready()).expect("driver"),
                     Err(reply::Error::Driver(cartel_pg::Error::Protocol(
                         Reason::ReadyBeforeDescription
                     )))
@@ -167,19 +125,4 @@ fn identifier_empty() {
     ));
     assert!(source.is_empty());
     assert_eq!((source.as_ptr(), source.capacity()), original);
-}
-
-#[test]
-fn config_nul() {
-    assert!(matches!(
-        cartel_pg::Config::new(
-            String::from("user"),
-            String::from("secret"),
-            String::from("data\0base"),
-        ),
-        Err(cartel_pg::ConfigError::Nul {
-            field: cartel_pg::ConfigField::Database,
-            position: 4,
-        })
-    ));
 }

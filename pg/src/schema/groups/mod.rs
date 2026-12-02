@@ -1,5 +1,3 @@
-use std::any::TypeId;
-
 use crate::schema::{self, desc};
 
 mod proof;
@@ -24,17 +22,15 @@ pub trait Items: Proof {
     const COUNT: usize;
     const ENTRIES: Queries;
 
-    fn contains<Q: schema::TypedQuery>() -> bool;
     fn validate(query: u32, payload: &[u8], registry: desc::Registry) -> Result<(), crate::Error>;
 }
 
 #[doc(hidden)]
-pub trait List: Proof {
+pub trait List<P = ()>: Proof<P> {
     const COUNT: usize;
     const QUERIES: usize;
     const ENTRIES: Entries<(usize, Queries)>;
 
-    fn contains<Q: schema::TypedQuery>() -> bool;
     fn validate(query: u32, payload: &[u8], registry: desc::Registry) -> Result<(), crate::Error>;
 }
 
@@ -42,23 +38,18 @@ impl Items for () {
     const COUNT: usize = 0;
     const ENTRIES: Queries = None;
 
-    fn contains<Q: schema::TypedQuery>() -> bool {
-        false
-    }
-
     fn validate(_: u32, _: &[u8], _: desc::Registry) -> Result<(), crate::Error> {
         Err(crate::Error::QueryMetadata)
     }
 }
 
-impl List for () {
+impl<P> List<P> for ()
+where
+    (): Proof<P>,
+{
     const COUNT: usize = 0;
     const QUERIES: usize = 0;
     const ENTRIES: Entries<(usize, Queries)> = None;
-
-    fn contains<Q: schema::TypedQuery>() -> bool {
-        false
-    }
 
     fn validate(_: u32, _: &[u8], _: desc::Registry) -> Result<(), crate::Error> {
         Err(crate::Error::QueryMetadata)
@@ -68,13 +59,9 @@ impl List for () {
 impl<Head: schema::TypedQuery, Tail: Items> Items for (Head, Tail) {
     const COUNT: usize = 1 + Tail::COUNT;
     const ENTRIES: Queries = Some(&Entry {
-        head: schema::QueryMeta::fixed::<Head>(),
+        head: Head::BIND.metadata(),
         tail: Tail::ENTRIES,
     });
-
-    fn contains<Q: schema::TypedQuery>() -> bool {
-        TypeId::of::<Head>() == TypeId::of::<Q>() || Tail::contains::<Q>()
-    }
 
     fn validate(query: u32, payload: &[u8], registry: desc::Registry) -> Result<(), crate::Error> {
         if query == 0 {
@@ -85,17 +72,16 @@ impl<Head: schema::TypedQuery, Tail: Items> Items for (Head, Tail) {
     }
 }
 
-impl<Head: schema::QueryGroup, Tail: List> List for (Head, Tail) {
+impl<Head: schema::QueryGroup, Tail: List, P> List<P> for (Head, Tail)
+where
+    (Head, Tail): Proof<P>,
+{
     const COUNT: usize = 1 + Tail::COUNT;
     const QUERIES: usize = Head::Items::COUNT + Tail::QUERIES;
     const ENTRIES: Entries<(usize, Queries)> = Some(&Entry {
         head: (Head::Items::COUNT, Head::Items::ENTRIES),
         tail: Tail::ENTRIES,
     });
-
-    fn contains<Q: schema::TypedQuery>() -> bool {
-        Head::Items::contains::<Q>() || Tail::contains::<Q>()
-    }
 
     fn validate(query: u32, payload: &[u8], registry: desc::Registry) -> Result<(), crate::Error> {
         if (query as usize) < Head::Items::COUNT {

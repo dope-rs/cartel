@@ -34,7 +34,7 @@ pub enum Kind<'a, 'd, const ID: u8> {
     },
     Reserve {
         target: conn::Id<'d, KeyTag<ID>>,
-        cause: &'a registry::Rejected<'d, port::Backend<'d, ID>, KeyTag<ID>>,
+        cause: &'a registry::Rejected<'d, port::Payload, KeyTag<ID>>,
     },
     Delivery {
         target: conn::Id<'d, KeyTag<ID>>,
@@ -50,7 +50,7 @@ pub(super) enum Failure<'tx, 'd: 'tx, const ID: u8> {
     Backend(backend::Rejected<'tx, 'd, ID>),
     Reserve {
         backend: backend::Bound<'tx, 'd, ID>,
-        cause: registry::Rejected<'d, port::Backend<'d, ID>, KeyTag<ID>>,
+        cause: registry::Rejected<'d, port::Payload, KeyTag<ID>>,
     },
     Delivery {
         backend: backend::Bound<'tx, 'd, ID>,

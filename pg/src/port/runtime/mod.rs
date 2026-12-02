@@ -1,8 +1,8 @@
 use crate::port::{Disposition, config};
 use crate::protocol::scram;
 use dope::core::driver::{self, route};
+use dope::core::executor::task::wait;
 use dope::manifold::client::{close, conn};
-use dope_fiber::wait;
 use o3::alloc;
 use o3::base::cell::region;
 use std::cell;
@@ -52,8 +52,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
             )?,
             signals: states::Signals {
                 cause: cell::Cell::new(None),
-                // Each admission waiter retains one distinct request-pool frame.
-                egress: wait::Notifier::new(driver, wait::Capacity::new(caps.requests.frames)),
+                egress: wait::Notifier::new(driver, wait),
             },
             scram: scram::Runtime::try_new(cap, proof)?,
         })

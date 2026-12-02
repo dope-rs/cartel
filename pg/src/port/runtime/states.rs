@@ -1,7 +1,7 @@
 use crate::reply::{self, server};
 use dope::core::driver::route;
+use dope::core::executor::task::wait;
 use dope::manifold::client::{attempt, open};
-use dope_fiber::wait;
 use std::cell;
 
 pub(super) enum Failure<'d, const ID: u8> {
@@ -64,11 +64,7 @@ impl<'d, const ID: u8> Signals<'d, ID> {
         }
     }
 
-    pub(crate) fn exhaust(
-        &self,
-        key: attempt::Id<'d, route::KeyTag<ID>>,
-        cause: open::Exhaustion,
-    ) {
+    pub(crate) fn exhaust(&self, key: attempt::Id<'d, route::KeyTag<ID>>, cause: open::Exhaustion) {
         self.record_cause(Failure::Open(reply::Open::Exhaustion { key, cause }));
     }
 

@@ -1,5 +1,5 @@
 use crate::reply::Error;
-use dope_fiber::abi::Fiber;
+use dope::core::executor::task::Fiber;
 
 pub(crate) mod sealed;
 use sealed::Sealed;

@@ -2,7 +2,6 @@ use crate::common::postgres::{Frame, accept::Listener, read_empty, startup::Stre
 use cartel_pg::{api, api::tx::control::error::Kind, port};
 use common::{port::*, topology};
 use dope::{manifold::client::side, manifold::timing::Throughput, net::link::oneshot};
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer;
 use std::{net::SocketAddr, net::TcpListener, time::Duration};
 
@@ -96,22 +95,17 @@ fn cancel_errno() {
                     Queries::try_cancel().expect("cancel config"),
                 );
                 topology::run(plan, addr, (1, 1_024), Throughput, |mut runtime| {
-                    let client: api::Client<api::Context<'_, '_, '_, _, _>> = runtime.root_client();
+                    let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
-                    assert!(matches!(
-                        runtime.block_on(client.status().wait_ready()),
-                        Ok(Ok(()))
-                    ));
+                    assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                     let tx = runtime
-                        .block_on(client.transaction().begin())
+                        .drive(client.transaction().begin())
                         .expect("runtime")
                         .ok()
                         .expect("tx");
                     let token = tx.cancel_token().expect("backend key data");
                     assert_eq!(token.pid(), 0);
-                    let failure = runtime
-                        .block_on(token.cancel())
-                        .expect("cancellation runtime");
+                    let failure = runtime.drive(token.cancel()).expect("cancellation runtime");
                     assert!(
                         failure.as_ref().is_err_and(
                             |error| matches!(error.kind(), Kind::Delivery { target, cause }
@@ -121,7 +115,7 @@ fn cancel_errno() {
                         ),
                         "exact cancellation target and native refusal"
                     );
-                    assert!(matches!(runtime.block_on(tx.rollback()), Ok(Ok(()))));
+                    assert!(matches!(runtime.drive(tx.rollback()), Ok(Ok(()))));
                 });
             })();
             (result, join.finish())

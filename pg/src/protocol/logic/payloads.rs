@@ -1,9 +1,9 @@
 use o3::base::cell::region;
-use o3::buffer::{self, hold};
+use o3::buffer::resident;
 
 use crate::{
     protocol::{
-        Length, Offset, Reason, Text, TextError, Wire, frame, messages,
+        Length, Offset, Reason, Text, TextError, Wire, messages,
         runtime::{notify, tx::poll},
         scram,
     },
@@ -219,12 +219,12 @@ impl<'a> AuthRequest<'a> {
 }
 
 #[inline(never)]
-pub(super) fn notification<'input, 'd, R: buffer::Cursor + hold::raw::Retain<'d>>(
-    source: frame::Payload<'input, 'd, R>,
+pub(super) fn notification<'d>(
+    bytes: Wire<'_>,
+    budget: &resident::Budget<'d>,
     queue: &notify::Queue<'d>,
     token: &mut region::Token<region::Identity<'d>>,
 ) -> Result<(), crate::Error> {
-    let bytes = source.wire();
     let Some((pid, body)) = bytes.split_array::<4>() else {
         return Err(crate::Error::Protocol(Reason::NotificationTruncated {
             actual: bytes.length(),
@@ -244,6 +244,6 @@ pub(super) fn notification<'input, 'd, R: buffer::Cursor + hold::raw::Retain<'d>
     let ranges = [4..first, start..last];
     // SAFETY: parsing proves ordered in-bounds UTF-8 ranges, and the source
     // admitted frame length bounds every endpoint and their combined length.
-    let fields = unsafe { reply::raw::Fields::new(source.into_inner(), ranges) };
-    queue.try_push(fields, pid, token)
+    let fields = unsafe { reply::raw::Fields::new(bytes.as_slice(), ranges) };
+    queue.try_push(fields, pid, budget, token)
 }

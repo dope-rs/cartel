@@ -97,7 +97,7 @@ impl Layout {
         while let Some((first, query)) = declarations.next() {
             let mut rest = declarations;
             while let Some((second, other)) = rest.next() {
-                if crate::sql::eq(query.name, other.name) {
+                if cartel_core::sql::eq(query.name, other.name) {
                     return Err(encode::Error::DuplicateStatement { first, second });
                 }
             }

@@ -1,4 +1,4 @@
-use o3::buffer::{self, bytes::bounded, hold, hold::scope};
+use o3::buffer::{self, bytes::bounded};
 
 use crate::protocol::Wire;
 
@@ -11,32 +11,26 @@ pub(crate) fn declared(header: &[u8; 5]) -> u32 {
 
 /// The original retained range, selected with endpoints already bounded by u32.
 #[repr(transparent)]
-pub struct Payload<'input, 'd, R: buffer::Cursor>(
-    pub(super) scope::Deferred<'input, 'd, R>,
-);
+pub struct Payload<'input, S: ?Sized>(pub(super) buffer::View<'input, S>);
 
-impl<'input, 'd, R: buffer::Cursor> Payload<'input, 'd, R> {
+impl<'input, S: ?Sized> Payload<'input, S> {
     pub fn as_slice(&self) -> &'input [u8] {
         self.0.as_slice()
     }
 
-    pub(crate) fn wire(&self) -> Wire<'input>
-    where
-        R: hold::raw::Retain<'d>,
-    {
-        // SAFETY: Retain preserves the exact immutable range selected by the codec.
-        // Its original u32 endpoints bound this view's unchanged extent.
+    pub(crate) fn wire(&self) -> Wire<'input> {
+        // SAFETY: the codec admitted this exact immutable range with u32 endpoints.
         Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_slice()) })
     }
 
-    pub(crate) fn into_inner(self) -> scope::Deferred<'input, 'd, R> {
+    pub(crate) fn into_inner(self) -> buffer::View<'input, S> {
         self.0
     }
 }
 
 const _: () = {
     assert!(
-        size_of::<Payload<'static, 'static, buffer::storage::Shared>>()
-            == size_of::<scope::Deferred<'static, 'static, buffer::storage::Shared>>()
+        size_of::<Payload<'static, buffer::storage::Shared>>()
+            == size_of::<buffer::View<'static, buffer::storage::Shared>>()
     );
 };

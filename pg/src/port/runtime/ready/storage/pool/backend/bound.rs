@@ -21,10 +21,7 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
         self.target
     }
 
-    pub(crate) fn try_current(
-        self,
-        pool: &Storage,
-    ) -> Result<port::Backend<'d, ID>, Rejected<'a, 'd, ID>> {
+    pub(crate) fn try_current(self, pool: &Storage) -> Result<port::Payload, Rejected<'a, 'd, ID>> {
         let bound = match self.slot.snapshot() {
             Some((bound, slot::Lifecycle::Ready { .. })) => bound,
             None => {
@@ -61,7 +58,7 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
         // SAFETY: Bound required a key. Only closing removes it, and the ready
         // epoch still matches. Packet admission cannot reenter or retain the borrow.
         let live = unsafe { Proof::<_, Initialized<super::Key>>::new((&*self.slot.key.get(), ())) };
-        pool.acquire(self.target, &live.into().0)
+        pool.acquire(&live.into().0)
             .ok_or_else(|| Rejected::Capacity {
                 owner: self,
                 slots: pool.capacity(),

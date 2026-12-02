@@ -1,10 +1,10 @@
 use crate::api;
 use cartel_core::reply::{LaneIndex, layout, recv::attach};
+use dope::core::executor::task::wait;
 use dope::{
     core::driver::route::KeyTag,
     manifold::client::{attempt, conn, open},
 };
-use dope_fiber::wait;
 use o3::{depot::capacity, mem::credit::fair};
 
 pub use code::Code;

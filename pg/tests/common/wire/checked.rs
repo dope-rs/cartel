@@ -1,44 +1,51 @@
 use crate::common::postgres::{Error, Frame, startup};
-use cartel_pg::{PgRow, port::config, protocol::value::encode::Arguments, schema, schema::result};
+use cartel_pg::{port::config, protocol::value::encode::Arguments, schema, schema::result};
 use dope_test::harness::peer;
 use std::{cell::Cell, iter};
 
-#[derive(PgRow)]
-pub struct TextRow {
-    pub lease: i64,
-    pub name: String,
-}
-
-#[derive(cartel_pg::PgTable, PgRow)]
-#[table_name("mixed")]
-pub struct MixedRow {
-    pub low: i64,
-    pub middle: i32,
-    pub active: bool,
-    pub tags: cartel_pg::Jsonb,
-    pub high: i64,
-}
-
-pub struct TextQuery;
-
-#[cartel_pg::query_group]
-impl MixedRow {
-    pub fn all_rows() -> Vec<MixedRow> {
-        MixedRow::filter(|_row| true).all()
+#[cartel_pg::database]
+mod declarations {
+    pub struct TextRow {
+        pub lease: i64,
+        pub name: String,
     }
+
+    pub struct MixedRow {
+        pub low: i64,
+        pub middle: i32,
+        pub active: bool,
+        pub tags: cartel_pg::Jsonb,
+        pub high: i64,
+    }
+
+    pub struct TextQuery;
+
+    impl MixedRow {
+        #[query(all)]
+        pub fn all_rows() -> Vec<MixedRow> {
+            (
+                r#"SELECT "low","middle","active","tags","high" FROM "mixed" AS q0_0"#,
+                (),
+            )
+        }
+    }
+
+    pub struct ArrayQuery<const SCALAR: bool = false>;
+
+    pub struct Empty;
+
+    pub type Groups = (TextQuery, (MixedRow, (Empty, (ArrayQuery, ()))));
 }
-
-pub struct ArrayQuery<const SCALAR: bool = false>;
-
-pub struct Empty;
-
-cartel_pg::pg_instance!(pub Database: TextQuery, MixedRow, Empty, ArrayQuery);
+pub use declarations::{
+    ArrayQuery, Empty, MixedRow, MixedRowAllRows, MixedRowView, Schema as Database, TextQuery,
+    TextRow, TextRowView,
+};
 
 impl schema::TypedQuery for TextQuery {
+    type Wire = &'static [u8];
     type Params<'p> = ();
     type Row = TextRow;
     type Result = result::Rows;
-    type Group = TextQuery;
     const STATEMENT_NAME: &str = "text";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
@@ -50,10 +57,10 @@ impl schema::TypedQuery for TextQuery {
 }
 
 impl<const SCALAR: bool> schema::TypedQuery for ArrayQuery<SCALAR> {
+    type Wire = &'static [u8];
     type Params<'p> = ();
     type Row = Vec<String>;
     type Result = result::Rows<SCALAR>;
-    type Group = ArrayQuery;
     const STATEMENT_NAME: &str = if SCALAR { "scalararray" } else { "namearray" };
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
@@ -280,15 +287,19 @@ impl Database {
 
 pub const OVERSIZED: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-cartel_pg::pg_instance!(pub Bind: Bind);
+#[cartel_pg::database]
+mod binding {
+    pub type Groups = (super::Bind, ());
+}
+pub use binding::Schema as Bind;
 
 pub struct CountedBind;
 
 impl schema::TypedQuery for CountedBind {
+    type Wire = &'static [u8];
     type Params<'p> = (&'p Cell<usize>, &'p Cell<usize>);
     type Row = MixedRow;
     type Result = result::Rows;
-    type Group = Bind;
     const STATEMENT_NAME: &str = "count_projection";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
@@ -301,30 +312,11 @@ impl schema::TypedQuery for CountedBind {
     }
 }
 
-pub struct BadResultFormat;
-
-impl schema::TypedQuery for BadResultFormat {
-    type Params<'p> = ();
-    type Row = TextRow;
-    type Result = result::Rows;
-    type Group = Bind;
-    const STATEMENT_NAME: &str = "text";
-    const SQL: &str = "SELECT 1";
-    const PARAM_OIDS: &[u32] = &[];
-    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
-    const N_RESULT_COLS: u16 = 2;
-    const RESULT_FORMAT_CODES: &[u16] = &[1, 0];
-
-    fn bind(_: &Self::Params<'_>) -> impl Arguments {
-        ()
-    }
-}
-
 impl schema::TypedQuery for Bind {
+    type Wire = schema::Span;
     type Params<'p> = (i32, &'p str, &'p [&'p str]);
     type Row = ();
     type Result = result::Command;
-    type Group = Self;
     const STATEMENT_NAME: &str = "bind";
     const SQL: &str = "INSERT INTO bindings VALUES ($1, $2, $3)";
     const PARAM_OIDS: &[u32] = &[23, 25, 1009];
@@ -337,7 +329,7 @@ impl schema::TypedQuery for Bind {
 }
 
 impl schema::QueryGroup for Bind {
-    type Items = (Self, (BadResultFormat, (CountedBind, ())));
+    type Items = (Self, (CountedBind, ()));
 }
 
 impl Bind {

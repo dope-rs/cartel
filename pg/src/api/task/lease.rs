@@ -1,4 +1,3 @@
-use crate::api;
 use crate::port::{Instance, Port, pool::access};
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use std::mem::ManuallyDrop;
@@ -24,7 +23,8 @@ impl<'d, const ID: u8> Target<'d, ID> for access::Transaction<'d, ID> {
     }
 
     fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
-        port.shared.abort_transaction::<false>(self.conn, self.generation, &cause);
+        port.shared
+            .abort_transaction::<false>(self.conn, self.generation, &cause);
     }
 }
 
@@ -34,63 +34,45 @@ impl<'d, const ID: u8> Target<'d, ID> for access::Finalizing<'d, ID> {
     }
 
     fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
-        port.shared.abort_transaction::<true>(self.0.conn, self.0.generation, &cause);
+        port.shared
+            .abort_transaction::<true>(self.0.conn, self.0.generation, &cause);
     }
 }
 
-pub struct Lease<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, T, const ID: u8 = 0>
+pub struct Lease<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8 = 0>
 where
     I: Instance<Queries: 'd> + 'd,
     T: Target<'d, ID>,
 {
-    client: api::Context<'app, 'port, 'd, B, I, ID>,
+    pub(in crate::api) port: &'port Port<'d, I, ID>,
+    pub(in crate::api) bound: dope::core::client::Bound<'app, 'd, &'port Port<'d, I, ID>>,
     target: T,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, T, const ID: u8>
-    Lease<'app, 'port, 'd, B, I, T, ID>
+impl<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8> Lease<'app, 'port, 'd, I, T, ID>
 where
     I: Instance<Queries: 'd> + 'd,
     T: Target<'d, ID>,
 {
-    pub(in crate::api) fn new(client: api::Context<'app, 'port, 'd, B, I, ID>, target: T) -> Self {
-        Self { client, target }
+    pub(in crate::api) fn new(
+        port: &'port Port<'d, I, ID>,
+        bound: dope::core::client::Bound<'app, 'd, &'port Port<'d, I, ID>>,
+        target: T,
+    ) -> Self {
+        Self {
+            port,
+            bound,
+            target,
+        }
     }
 
     pub(in crate::api) fn abort(self, error: crate::Error) {
         let this = ManuallyDrop::new(self);
-        this.target.abort(this.client.port, error);
-    }
-
-    pub(in crate::api) fn client(&self) -> api::Context<'app, 'port, 'd, B, I, ID> {
-        self.client
-    }
-
-    pub(in crate::api) fn reborrow<'short>(
-        &'short self,
-    ) -> api::Context<'short, 'port, 'd, B, I, ID>
-    where
-        'app: 'short,
-    {
-        self.client.reborrow()
+        this.target.abort(this.port, error);
     }
 
     pub(in crate::api) fn target(&self) -> T {
         self.target
-    }
-
-    pub(in crate::api) fn retarget<U>(
-        self,
-        target: U,
-    ) -> Result<Lease<'app, 'port, 'd, B, I, U, ID>, crate::Error>
-    where
-        U: Target<'d, ID>,
-    {
-        if self.target.connection() != target.connection() {
-            return Err(crate::Error::Closed);
-        }
-        let this = ManuallyDrop::new(self);
-        Ok(Lease::new(this.client, target))
     }
 
     pub(in crate::api) fn settle(self) -> T {
@@ -98,14 +80,12 @@ where
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, T, const ID: u8> Drop
-    for Lease<'app, 'port, 'd, B, I, T, ID>
+impl<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8> Drop for Lease<'app, 'port, 'd, I, T, ID>
 where
     I: Instance<Queries: 'd> + 'd,
     T: Target<'d, ID>,
 {
     fn drop(&mut self) {
-        self.target
-            .abort(self.client.port, crate::Error::Closed);
+        self.target.abort(self.port, crate::Error::Closed);
     }
 }

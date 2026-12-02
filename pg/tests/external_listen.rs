@@ -3,7 +3,6 @@ use crate::common::external::runtime::fixtures::try_suffix;
 use crate::common::external::runtime::limits::Limits;
 use cartel_pg::Identifier;
 use common::env;
-use dope_fiber::BlockOn as _;
 use std::env::var_os;
 use std::num::NonZero;
 
@@ -14,20 +13,15 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn listen_unlisten_api() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let suffix = try_suffix().expect("fixture suffix");
         let channel = ::std::format!("cartel_test_\"{suffix}");
-        let guard = rt.runtime.block_on(
+        let guard = rt.drive(
             client.listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier")),
         )?;
         let guard = guard.ok().expect("LISTEN succeeds");
         ::core::assert_eq!(guard.channel(), channel);
-        assert!(
-            rt.runtime.block_on(guard.unlisten())?.is_ok(),
-            "UNLISTEN succeeds"
-        );
+        assert!(rt.drive(guard.unlisten())?.is_ok(), "UNLISTEN succeeds");
         Ok(())
     });
 }
@@ -35,13 +29,12 @@ fn listen_unlisten_api() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn listen_cancel() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let channel = ::std::format!(
             "cartel_cancel_open_{}",
             try_suffix().expect("fixture suffix")
         );
-        rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+        rt.drive(dope_fiber::fiber!('_ => async move {
                 ::core::assert!(
                     fibers::TEST
                         .poll_once(client.listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier")))
@@ -67,13 +60,12 @@ fn listen_cancel() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn unlisten_cancel() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let channel = ::std::format!(
             "cartel_cancel_close_{}",
             try_suffix().expect("fixture suffix")
         );
-        rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+        rt.drive(dope_fiber::fiber!('_ => async move {
             let guard = client
                 .listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier"))
                 .await;
@@ -102,13 +94,11 @@ fn listen_notify_delivery() {
     fixtures::run(
         env::NAMES.map(var_os),
         Limits::new(NonZero::<usize>::MIN.saturating_add(1)),
-        |rt| {
-            let client = rt.client();
-
+        |rt, client| {
             let suffix = try_suffix().expect("fixture suffix");
             let channel = ::std::format!("cartel_notify_{suffix}");
             let payload = "hello world";
-            rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+            rt.drive(dope_fiber::fiber!('_ => async move {
             let guard = client
                 .listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier"))
                 .await;

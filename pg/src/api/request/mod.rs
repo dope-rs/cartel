@@ -3,9 +3,10 @@ use crate::port::Instance;
 use crate::{api, port, protocol, schema};
 use cartel_core::deadline;
 use dope::core::driver::schedule::clock::timer;
+use dope::manifold::network::connection::egress::NonEmpty;
 use o3::buffer::{
     pool,
-    write::{Sink as _, SpareExt as _},
+    write::{self, Sink as _, SpareExt as _},
 };
 use port::requests;
 use protocol::encode;
@@ -31,16 +32,13 @@ impl Begin {
         }
     }
 
-    pub(super) fn encode<'d>(
-        self,
-        pool: &pool::Pool,
-    ) -> Result<requests::Complete<'d>, crate::Error> {
+    pub(super) fn encode(self, pool: &pool::Pool) -> Result<NonEmpty<pool::Span>, crate::Error> {
         let mut span = requests::try_acquire(pool)?;
         let mut out = encode::Writer(span.spare());
         let result = self.write(&mut out);
-        out.0.commit();
+        write::Commit::commit(out.0);
         result?;
-        requests::Body::from(span).try_complete()
+        NonEmpty::try_new(span).map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))
     }
 
     fn write(self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
@@ -173,13 +171,13 @@ impl<'a> Request<'a> {
         self,
         port: &port::Port<'d, I, ID>,
         frame: impl Frame,
-    ) -> Result<requests::Complete<'d>, crate::Error> {
+    ) -> Result<NonEmpty<pool::Span>, crate::Error> {
         let mut span = frame.try_acquire(&port.requests)?;
         let mut out = encode::Writer(span.spare());
         let result = self.write(&mut out);
-        out.0.commit();
+        write::Commit::commit(out.0);
         result?;
-        requests::Body::from(span).try_complete()
+        NonEmpty::try_new(span).map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))
     }
 
     fn write(self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
@@ -209,32 +207,23 @@ pub(super) enum Extra<'a> {
     CopyInOpen,
 }
 
-pub(in crate::api) fn typed<'p, 'd, Q, I, const CLOSE: bool, const ID: u8>(
-    port: &port::Port<'d, I, ID>,
-    params: impl Borrow<Q::Params<'p>>,
-    frame: impl Frame,
-) -> Result<requests::Complete<'d>, crate::Error>
-where
-    Q: schema::TypedQuery,
-    I: Instance,
-{
-    if !schema::contains::<I::Queries, Q>() {
-        return Err(crate::Error::QueryMetadata);
-    }
-    let mut span = frame.try_acquire(&port.requests)?;
-    let query = schema::QueryMeta::validate::<Q>()?;
-    query.write::<CLOSE, 1, _>(&mut span, [params])?;
-    requests::Body::from(span).try_complete()
-}
-
-pub(in crate::api) fn group<'port, 'd: 'port, Q, I, const ID: u8, const N: usize>(
+pub(in crate::api) fn group<
+    'port,
+    'd: 'port,
+    Q,
+    I,
+    GroupPath,
+    ItemPath,
+    const ID: u8,
+    const N: usize,
+>(
     port: &'port port::Port<'d, I, ID>,
     params: [Q::Params<'_>; N],
     frame: impl Frame,
 ) -> Result<
     (
-        requests::Complete<'d>,
-        o3::depot::arena::pool::Unique<
+        NonEmpty<pool::Span>,
+        o3::depot::arena::pool::raw::Unique<
             'port,
             o3::depot::arena::pool::shared::Resident<port::replies::groups::State<'d>>,
             (),
@@ -246,18 +235,17 @@ pub(in crate::api) fn group<'port, 'd: 'port, Q, I, const ID: u8, const N: usize
 where
     Q: schema::TypedQuery,
     I: Instance,
+    <I::Queries as schema::QuerySet>::Groups: schema::groups::List<(Q, GroupPath, ItemPath)>,
 {
-    if !schema::contains::<I::Queries, Q>() {
-        return Err(crate::Error::QueryMetadata);
-    }
-    let access = port
+    let collector = port
         .diagnostics
         .as_ref()
-        .ok_or(crate::Error::GroupDisabled)?;
-    let collector = access.prepare()?;
+        .ok_or(crate::Error::GroupDisabled)?
+        .prepare()?;
     let mut span = frame.try_acquire(&port.requests)?;
-    schema::QueryMeta::validate::<Q>()?.write::<true, N, _>(&mut span, params)?;
-    let frame = requests::Body::from(span).try_complete()?;
+    schema::Bind::<Q>::write::<true, N, _>(&mut span, params)?;
+    let frame = NonEmpty::try_new(span)
+        .map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))?;
     Ok((frame, collector))
 }
 
@@ -268,25 +256,9 @@ pub struct Acquired<'d> {
 
 pub trait Input<'d>: api::traits::sealed::Sealed + Sized {
     type Frame: Frame;
-    type Clock: Into<task::Budget<'d>> + deadline::Start<'d>;
+    type Clock: Into<task::Due<'d>> + deadline::Start<'d>;
 
     fn into_parts(self, source: deadline::Source<'d>) -> (Self::Frame, Self::Clock);
-
-    fn collect<'p, 'app, 'port: 'app, B: ?Sized, I, Q, D, const ID: u8>(
-        self,
-        client: api::Context<'app, 'port, 'd, B, I, ID>,
-        target: D,
-        params: Q::Params<'p>,
-    ) -> impl dope_fiber::abi::Fiber<
-        'd,
-        Output = Result<api::results::Collection<'port, 'd, Q::Row>, crate::reply::Error<'d, ID>>,
-    >
-    where
-        'd: 'port,
-        I: Instance<Queries: 'd> + 'd,
-        Q: schema::TypedQuery<Result = schema::result::Rows>,
-        I::Queries: schema::HasGroup<Q::Group>,
-        D: crate::api::Route<'d, ID>;
 }
 
 impl<'d> Input<'d> for () {
@@ -295,25 +267,6 @@ impl<'d> Input<'d> for () {
 
     fn into_parts(self, source: Self::Clock) -> ((), Self::Clock) {
         ((), source)
-    }
-
-    fn collect<'p, 'app, 'port: 'app, B: ?Sized, I, Q, D, const ID: u8>(
-        self,
-        client: api::Context<'app, 'port, 'd, B, I, ID>,
-        target: D,
-        params: Q::Params<'p>,
-    ) -> impl dope_fiber::abi::Fiber<
-        'd,
-        Output = Result<api::results::Collection<'port, 'd, Q::Row>, crate::reply::Error<'d, ID>>,
-    >
-    where
-        'd: 'port,
-        I: Instance<Queries: 'd> + 'd,
-        Q: schema::TypedQuery<Result = schema::result::Rows>,
-        I::Queries: schema::HasGroup<Q::Group>,
-        D: crate::api::Route<'d, ID>,
-    {
-        task::raw::Collect::<B, I, Q, D, ID>::new(client, target, params)
     }
 }
 
@@ -324,43 +277,48 @@ impl<'d> Input<'d> for Acquired<'d> {
     fn into_parts(self, _: deadline::Source<'d>) -> (Self::Frame, Self::Clock) {
         (self.frame, self.alarm)
     }
-
-    fn collect<'p, 'app, 'port: 'app, B: ?Sized, I, Q, D, const ID: u8>(
-        self,
-        client: api::Context<'app, 'port, 'd, B, I, ID>,
-        target: D,
-        params: Q::Params<'p>,
-    ) -> impl dope_fiber::abi::Fiber<
-        'd,
-        Output = Result<api::results::Collection<'port, 'd, Q::Row>, crate::reply::Error<'d, ID>>,
-    >
-    where
-        'd: 'port,
-        I: Instance<Queries: 'd> + 'd,
-        Q: schema::TypedQuery<Result = schema::result::Rows>,
-        I::Queries: schema::HasGroup<Q::Group>,
-        D: crate::api::Route<'d, ID>,
-    {
-        let next = typed::<Q, I, true, ID>(client.port, &params, self.frame);
-        drop(params);
-        task::raw::Eager::<B, I, D, api::ExtractAll<Q::Row, ID>, (), false, ID>::new(
-            client, target, next, self.alarm,
-        )
-    }
 }
 
-pub trait Frame {
+pub trait Frame: api::traits::sealed::Sealed {
+    type Body<Q: schema::TypedQuery>: schema::Wire;
+
     fn try_acquire(self, pool: &pool::Pool) -> Result<pool::Span, crate::Error>;
+
+    fn typed<'p, Q: schema::TypedQuery, P: Borrow<Q::Params<'p>>, const CLOSE: bool>(
+        self,
+        pool: &pool::Pool,
+        params: P,
+    ) -> Result<NonEmpty<Self::Body<Q>>, crate::Error>;
 }
 
 impl Frame for () {
+    type Body<Q: schema::TypedQuery> = Q::Wire;
+
     fn try_acquire(self, pool: &pool::Pool) -> Result<pool::Span, crate::Error> {
         requests::try_acquire(pool)
+    }
+
+    fn typed<'p, Q: schema::TypedQuery, P: Borrow<Q::Params<'p>>, const CLOSE: bool>(
+        self,
+        pool: &pool::Pool,
+        params: P,
+    ) -> Result<NonEmpty<Self::Body<Q>>, crate::Error> {
+        <Q::Wire as schema::Wire>::encode::<Q, P, CLOSE>(pool, params)
     }
 }
 
 impl Frame for pool::Span {
+    type Body<Q: schema::TypedQuery> = pool::Span;
+
     fn try_acquire(self, _: &pool::Pool) -> Result<pool::Span, crate::Error> {
         Ok(self)
+    }
+
+    fn typed<'p, Q: schema::TypedQuery, P: Borrow<Q::Params<'p>>, const CLOSE: bool>(
+        self,
+        _: &pool::Pool,
+        params: P,
+    ) -> Result<NonEmpty<Self::Body<Q>>, crate::Error> {
+        encode::bind::owned::<Q, P, CLOSE>(self, params)
     }
 }

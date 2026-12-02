@@ -6,7 +6,6 @@ use crate::{
 };
 use cartel_pg::{Identifier, api::sql, api::tx::Isolation};
 use common::env;
-use dope_fiber::BlockOn as _;
 use std::env::var_os;
 use std::time::Duration;
 
@@ -15,9 +14,8 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_close() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = client
                     .transaction()
                     .begin()
@@ -49,9 +47,8 @@ fn cancels_close() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn drop_rolls_back() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             {
                 let tx = client
                     .transaction()
@@ -76,8 +73,7 @@ fn drop_rolls_back() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn isolation() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = (|| -> Result<(), own::Error<'_>> {
             for level in [
                 Isolation::ReadCommitted,
@@ -85,26 +81,22 @@ fn isolation() {
                 Isolation::Serializable,
             ] {
                 let tx = rt
-                    .runtime
-                    .block_on(client.transaction().isolation(level).begin())
+                    .drive(client.transaction().isolation(level).begin())
                     .expect("runtime drive")
                     .map_err(own::Error::Query)?;
                 ::core::assert_eq!(
-                    rt.runtime
-                        .block_on(Lookup::by_id(tx.query(), 1))
+                    rt.drive(Lookup::by_id(tx.query(), 1))
                         .expect("runtime drive")
                         .try_own()?
                         .id,
                     1
                 );
-                rt.runtime
-                    .block_on(tx.commit())
+                rt.drive(tx.commit())
                     .expect("runtime drive")
                     .map_err(own::Error::Query)?;
             }
             let tx = rt
-                .runtime
-                .block_on(
+                .drive(
                     client
                         .transaction()
                         .isolation(Isolation::Serializable)
@@ -115,14 +107,12 @@ fn isolation() {
                 .expect("runtime drive")
                 .map_err(own::Error::Query)?;
             ::core::assert_eq!(
-                rt.runtime
-                    .block_on(Aggregate::count_all(tx.query()))
+                rt.drive(Aggregate::count_all(tx.query()))
                     .expect("runtime drive")
                     .try_own()?,
                 5
             );
-            rt.runtime
-                .block_on(tx.commit())
+            rt.drive(tx.commit())
                 .expect("runtime drive")
                 .map_err(own::Error::Query)?;
             Ok(())
@@ -135,9 +125,8 @@ fn isolation() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn timeout() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = client
                 .transaction()
                 .timeout(
@@ -163,9 +152,8 @@ fn timeout() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn savepoint_end() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = client
                     .transaction()
                     .begin()
@@ -256,9 +244,8 @@ fn savepoint_end() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn releases_server() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = client
                     .transaction()
                     .begin()

@@ -11,12 +11,8 @@ use common::{
     topology,
     wire::checked::{Bind, CountedBind},
 };
+use dope::core::executor::task::{Task, poll_fn};
 use dope::manifold::timing::Throughput;
-use dope_fiber::{
-    BlockOn as _,
-    abi::{Task, poll_fn},
-    context::raw::Live,
-};
 use dope_test::{fibers, harness::peer::AcceptScript};
 use o3::base::time::Positive;
 
@@ -38,24 +34,18 @@ fn full_request_pool_allows_startup() {
                 Queries::try_config().expect("database config"),
                 config::Config::new(capacity).expect("single request frame"),
             );
-            topology::run(
-                plan,
-                server.addr(),
-                (1, 1_000),
-                Throughput,
-                |mut runtime| {
-                    let client = runtime.root_client();
-                    let query = client.command("SELECT 1");
-                    let result = fibers::TEST
-                        .try_run(&mut runtime, query)
-                        .expect("admission driver");
-                    assert!(
-                        result.is_ok(),
-                        "startup with full request pool: {:?}",
-                        result.as_ref().err().map(reply::Error::kind)
-                    );
-                },
-            );
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                let client = runtime.root_client();
+                let query = client.command("SELECT 1");
+                let result = fibers::TEST
+                    .try_run(runtime, query)
+                    .expect("admission driver");
+                assert!(
+                    result.is_ok(),
+                    "startup with full request pool: {:?}",
+                    result.as_ref().err().map(reply::Error::kind)
+                );
+            });
             server
                 .finish()
                 .expect("PG peer worker")
@@ -92,15 +82,14 @@ fn admission_uses_window() {
     {
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database config"), config);
-        topology::run(plan, addr, (1, 1_024), Throughput, |mut runtime| {
-            let client: api::Client<api::Context<'_, '_, '_, _, _>> = runtime.root_client();
+        topology::run(plan, addr, (1, 1_024), Throughput, |runtime| {
+            let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
             let mut held = Some(client.command("SELECT 1"));
-            let mut waiting = pin!(client.acquire());
+            let mut waiting = pin!(Task::new(client.acquire()));
             let acquired = runtime
-                .block_on(poll_fn(|context| {
-                    // SAFETY: waiting stays pinned; Ready ends polling authority.
-                    let poll = unsafe { Live::new(waiting.as_mut()) }.poll(context);
+                .drive(poll_fn(|context| {
+                    let poll = context.poll(waiting.as_mut());
                     if held.is_some() {
                         assert!(poll.is_pending());
                         drop(held.take());
@@ -111,41 +100,48 @@ fn admission_uses_window() {
                 .ok()
                 .expect("released frame wakes acquisition");
             let calls = std::cell::Cell::new(0);
-            let mut collection = pin!(Task::new(client.collect::<CountedBind>((&calls, &calls))));
+            let params = (&calls, &calls);
+            let acquisition = client.acquire();
+            let mut collection = pin!(Task::new(dope_fiber::fiber!('_ => async move {
+                acquisition
+                    .await?
+                    .run_all::<CountedBind, _, _>(params)
+                    .await
+            })));
             assert!(
                 runtime
-                    .block_on(fibers::TEST.poll_once(collection.as_mut()))
+                    .drive(fibers::TEST.poll_once(collection.as_mut()))
                     .expect("exhausted frame")
                     .is_none()
             );
             fibers::TEST
-                .try_pause(&mut runtime, Duration::from_millis(10))
+                .try_pause(runtime, Duration::from_millis(10))
                 .expect("original deadline fires");
             let mut query = pin!(Task::new(acquired.command("SELECT 1")));
             assert!(
                 matches!(
-                runtime.block_on(fibers::TEST.poll_once(query.as_mut())),
+                runtime.drive(fibers::TEST.poll_once(query.as_mut())),
                 Ok(Some(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout)))))
                 if timeout.phase() == cartel_pg::RequestPhase::Admission
                 ),
                 "request admission must time out"
             );
             assert!(matches!(
-                runtime.block_on(collection.as_mut()),
+                runtime.drive(collection.as_mut()),
                 Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
                     if timeout.phase() == cartel_pg::RequestPhase::Admission
             ));
             assert_eq!(calls.get(), 0);
             let acquired = runtime
-                .block_on(client.acquire())
+                .drive(client.acquire())
                 .expect("frame drive")
                 .ok()
                 .expect("request frame");
             fibers::TEST
-                .try_pause(&mut runtime, Duration::from_millis(10))
+                .try_pause(runtime, Duration::from_millis(10))
                 .expect("failed request deadline fires");
             assert!(matches!(
-                runtime.block_on(acquired.command("SELECT\0")),
+                runtime.drive(acquired.command("SELECT\0")),
                 Ok(Err(reply::Error::Driver(cartel_pg::Error::Request(
                     cartel_pg::protocol::encode::Error::StatementSqlNul { position: 6 }
                 ))))

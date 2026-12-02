@@ -1,4 +1,3 @@
-use cartel_pg::{PgTable, pg_instance, query_group};
 use dope_test::harness::{GUARD, peer};
 
 use super::postgres::{
@@ -6,22 +5,21 @@ use super::postgres::{
     startup::{self, Stream as _},
 };
 
-#[derive(PgTable)]
-pub struct Item {
-    pub id: i32,
-    pub name: String,
-}
+#[cartel_pg::database]
+mod declarations {
+    pub enum Item {}
 
-#[query_group]
-impl Item {
-    pub fn rename(id: i32, name: &str) {
-        Item::filter(|row| row.id == id)
-            .update(|row| row.name = name)
-            .required()
+    impl Item {
+        #[query(required)]
+        pub fn rename(id: i32, name: &str) {
+            (
+                r#"UPDATE "items" AS q0_0 SET "name" = $2 WHERE q0_0."id" = $1"#,
+                (id, name),
+            )
+        }
     }
 }
-
-pg_instance! { pub Database: Item }
+pub use declarations::{Item, ItemRename, Schema as Database};
 
 #[derive(Clone, Copy)]
 pub enum Case {

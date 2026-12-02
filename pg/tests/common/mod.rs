@@ -1,6 +1,5 @@
 //! Fixtures shared by the independently compiled integration tests.
 
-pub mod counted;
 pub mod env;
 pub mod external;
 pub mod port;
@@ -11,6 +10,11 @@ pub mod transaction;
 pub mod types;
 pub mod wire;
 
-pub fn entry_error<O>(error: dope_test::scope::Error<'_, O>) -> String {
+pub fn entry_error<S, I, F, R>(
+    error: &dope::core::driver::life::creation::Error<S, I, F, R>,
+) -> String
+where
+    S: dope::core::driver::storage::Build<Error = std::convert::Infallible>,
+{
     format!("{:?}", error.cause())
 }

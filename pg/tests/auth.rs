@@ -2,7 +2,6 @@ use cartel_pg::{Error::ServerFinal, protocol::Reason::SignatureMismatch, reply::
 use cartel_pg::{api, port, port::config};
 use common::{port::Queries, topology, wire::auth};
 use dope::manifold::timing::Throughput;
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer;
 
 pub mod common;
@@ -43,18 +42,15 @@ fn authenticates_peers() {
                         (1, 1_024),
                         Throughput,
                         |mut runtime| {
-                            let client: api::Client<api::Context<'_, '_, '_, _, _>> =
-                                runtime.root_client();
+                            let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
-                            let result = runtime
-                                .block_on(client.status().wait_ready())
-                                .expect("SCRAM driver");
+                            let result = runtime.drive(client.wait_ready()).expect("SCRAM driver");
                             assert!(matches!(
                                 (valid, result),
                                 (true, Ok(()))
                                     | (false, Err(Driver(ServerFinal(SignatureMismatch))))
                             ));
-                            assert!(valid || !client.status().is_ready());
+                            assert!(valid || !client.is_ready());
                         },
                     );
                 }

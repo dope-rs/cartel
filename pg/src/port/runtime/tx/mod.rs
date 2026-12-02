@@ -1,5 +1,5 @@
 use crate::{port::pool::access, protocol::runtime::ready};
-use dope_fiber::{context, wait};
+use dope::core::executor::task::{Context, wait};
 use std::{pin, task::Poll};
 
 pub(crate) mod poll;
@@ -18,7 +18,7 @@ impl<'d, const ID: u8, P: ready::Policy> super::Shared<'d, ID, P> {
         &'target self,
         target: access::Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        ctx: pin::Pin<&context::Context<'_, 'd>>,
+        ctx: &Context<'_, 'd>,
     ) -> Poll<Result<poll::Disposition, wait::Error<'d>>> {
         if let Some(entry) = self.entry(target.conn.index().into_usize()) {
             match entry.slot().access(target.conn) {
@@ -38,27 +38,21 @@ impl<'d, const ID: u8, P: ready::Policy> super::Shared<'d, ID, P> {
     }
 }
 
-impl<'d, I: crate::port::Instance, const ID: u8>
-    crate::port::Port<'d, I, ID>
-{
+impl<'d, I: crate::port::Instance, const ID: u8> crate::port::Port<'d, I, ID> {
     pub(crate) fn poll_idle<'target>(
         &'target self,
         target: access::Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        mut cx: pin::Pin<&mut context::Context<'_, 'd>>,
+        cx: &mut Context<'_, 'd>,
     ) -> Poll<Result<(), crate::reply::Error<'d, ID>>> {
         let entry = self.shared.held(target).ok_or(crate::Error::Closed)?;
         if entry.slot().settled()
-            && self
-                .lane(target.conn.lane())
-                .depth(cx.as_mut().region_token())
-                .get()
-                == 0
+            && self.lane(target.conn.lane()).depth(cx.region_token()).get() == 0
         {
             return Poll::Ready(Ok(()));
         }
         entry
-            .try_register(target, waiter, cx.as_ref())
+            .try_register(target, waiter, cx)
             .map_err(crate::reply::Error::Wait)?;
         Poll::Pending
     }

@@ -15,7 +15,6 @@ use cartel_pg::{
     reply,
 };
 use common::env;
-use dope_fiber::BlockOn as _;
 use dope_test::fibers;
 use std::convert::Infallible;
 use std::env::var_os;
@@ -37,26 +36,20 @@ fn groups_survive_finish() {
             }),
             ..Limits::default()
         },
-        |rt| {
-            let client = rt.client();
+        |rt, client| {
             let rows = rt
-                .runtime
-                .block_on(client.run_group::<LookupById, _>([1, 2]))?
+                .drive(client.run_group::<LookupById, _, _, _>([1, 2]))?
                 .ok()
                 .expect("group rows");
             let tx = rt
-                .runtime
-                .block_on(client.transaction().begin())?
+                .drive(client.transaction().begin())?
                 .ok()
                 .expect("transaction");
-            let outcome = rt
-                .runtime
-                .block_on(tx.query().run_group::<WriteAddOne, _>(User::conflicting()))?;
-            let error = rt
-                .runtime
-                .block_on(tx.finish(outcome))?
-                .err()
-                .expect("group failure");
+            let outcome = rt.drive(
+                tx.query()
+                    .run_group::<WriteAddOne, _, _, _>(User::conflicting()),
+            )?;
+            let error = rt.drive(tx.finish(outcome))?.err().expect("group failure");
             let failure = match error {
                 FinishError::Operation(failure) => Ok(failure),
                 FinishError::Commit(error)
@@ -84,8 +77,7 @@ fn groups_survive_finish() {
             assert_eq!(rows[0].decode().expect("retained first row").name, "alice");
             assert_eq!(rows[1].decode().expect("retained second row").name, "bob");
             assert!(
-                rt.runtime
-                    .block_on(Lookup::maybe_by_id(client, 101))?
+                rt.drive(Lookup::maybe_by_id(client, 101))?
                     .ok()
                     .expect("rolled back lookup")
                     .is_none()
@@ -98,9 +90,8 @@ fn groups_survive_finish() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn commit_reports_rollback() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = client.transaction().begin().await.map_err(own::Error::Query)?;
             let pid = tx.cancel_token().expect("backend key").pid();
             Write::add(tx.query(), 101, "rolled-back".into(), 30, 1.0, true)
@@ -135,9 +126,8 @@ fn commit_reports_rollback() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn explicit_end() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = client
                 .transaction()
                 .begin()
@@ -193,9 +183,8 @@ fn explicit_end() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn ends() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             {
                 let tx = client
                     .transaction()
@@ -250,9 +239,8 @@ fn ends() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn routes_pin() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = client
                 .transaction()
                 .begin()
@@ -289,9 +277,8 @@ fn routes_pin() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_tx() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             ::core::assert!(
                 fibers::TEST
                     .poll_once(client.transaction().begin())
@@ -332,9 +319,8 @@ fn cancels_tx() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_open() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
-        let result = rt.runtime.block_on(dope_fiber::fiber!('_ => async move {
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = client
                     .transaction()
                     .begin()

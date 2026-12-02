@@ -1,6 +1,5 @@
-use crate::dsl::shape::BatchColumn;
 use crate::protocol::{Reason, value::decode, value::encode::Param};
-use crate::schema::{Description, Project, array, desc};
+use crate::schema::{Description, array, desc};
 use o3::base::marker::ThreadBound;
 
 pub trait Row: Sized {
@@ -26,7 +25,7 @@ impl Row for () {
     }
 }
 
-impl<A: Project, B: Project> Row for (A, B) {
+impl<A: Row, B: Row> Row for (A, B) {
     type Description = (Description<A>, Description<B>);
     type View<'row> = (A::View<'row>, B::View<'row>);
 
@@ -34,12 +33,12 @@ impl<A: Project, B: Project> Row for (A, B) {
     fn decode<'row>(
         reader: &mut decode::RowReader<'row>,
     ) -> Result<Self::View<'row>, crate::Error> {
-        Ok((reader.project::<A>()?, reader.project::<B>()?))
+        Ok((A::decode(reader)?, B::decode(reader)?))
     }
 
     #[inline(always)]
     fn decode_owned(reader: &mut decode::RowReader<'_>) -> Result<Self, crate::Error> {
-        Ok((reader.project_owned::<A>()?, reader.project_owned::<B>()?))
+        Ok((A::decode_owned(reader)?, B::decode_owned(reader)?))
     }
 }
 
@@ -98,22 +97,6 @@ impl<T: Field + sealed::Nullable> Field for Option<T> {
 
 trait Scalar: Copy {
     fn read(column: decode::Column<'_>) -> Result<Self, Reason>;
-}
-
-impl<T: Scalar + Param> BatchColumn for T {
-    type Item<'data> = T;
-}
-
-impl BatchColumn for String {
-    type Item<'data> = &'data str;
-}
-
-impl BatchColumn for Vec<u8> {
-    type Item<'data> = &'data [u8];
-}
-
-impl BatchColumn for crate::Ltree {
-    type Item<'data> = Self;
 }
 
 impl<T: Scalar + Param> Field for T {

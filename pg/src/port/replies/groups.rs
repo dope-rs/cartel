@@ -3,15 +3,18 @@
 use crate::{
     api::results::group::Position,
     port::config::{Error, Groups},
-    reply::{self, group},
+    reply::group,
 };
 use cartel_core::reply::usage;
 use o3::{
     alloc::array,
     base::cell::region,
-    buffer::{self, pool},
+    buffer::pool,
     depot::{
-        arena::pool::{Shared, Unique, recycle, shared},
+        arena::{
+            self,
+            pool::{recycle, shared},
+        },
         capacity,
     },
 };
@@ -19,15 +22,15 @@ use std::{mem::MaybeUninit, num::NonZero, slice};
 
 pub(crate) struct Access<'d> {
     bytes: pool::Pool,
-    owners: shared::Store<State<'d>>,
+    owners: recycle::Store<shared::Resident<State<'d>>>,
     records: recycle::Store<group::Records>,
-    _backing: array::Block<MaybeUninit<group::Record>, NonZero<usize>>,
+    _backing: array::raw::Block<MaybeUninit<group::Record>, NonZero<usize>>,
     region: region::Identity<'d, 1>,
     limits: (NonZero<usize>, NonZero<usize>),
 }
 
 struct Active {
-    records: std::ptr::NonNull<o3::depot::arena::pool::Entry<group::Records>>,
+    records: std::ptr::NonNull<arena::pool::raw::Entry<group::Records>>,
     bytes: pool::Span,
 }
 
@@ -37,7 +40,7 @@ pub(crate) struct Collector {
 }
 
 pub(crate) type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
-pub(crate) type Owner<'a, 'd> = Shared<'a, State<'d>>;
+pub(crate) type Owner<'a, 'd> = arena::pool::raw::Shared<'a, State<'d>>;
 
 impl<'d> Access<'d> {
     pub(crate) fn try_new(
@@ -57,7 +60,7 @@ impl<'d> Access<'d> {
         })
         .map_err(crate::port::Build::GroupRecordPool)?;
         let owners =
-            shared::Store::try_new(layout.groups).map_err(crate::port::Build::GroupOwners)?;
+            recycle::Store::try_new(layout.groups).map_err(crate::port::Build::GroupOwners)?;
         let bytes = pool::Pool::try_from(layout.bytes).map_err(crate::port::Build::GroupBytes)?;
         Ok(Self {
             bytes,
@@ -71,8 +74,10 @@ impl<'d> Access<'d> {
 
     pub(crate) fn prepare(
         &self,
-    ) -> Result<Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>, crate::Error>
-    {
+    ) -> Result<
+        arena::pool::raw::Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>,
+        crate::Error,
+    > {
         let owner = self
             .owners
             .vacancies()
@@ -100,7 +105,7 @@ impl<'d> Access<'d> {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        unsafe { drop(Unique::from_raw(self.records)) };
+        unsafe { drop(arena::pool::raw::Unique::from_raw(self.records)) };
     }
 }
 
@@ -112,17 +117,17 @@ impl Collector {
         )
     }
 
-    pub(crate) fn record<'d, R: buffer::Cursor>(
+    pub(crate) fn record(
         &mut self,
         position: Position,
-        plan: reply::Plan<'_, 'd, R>,
+        payload: &[u8],
     ) -> Result<(), crate::Error> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
         let Active { records, bytes } = active;
-        // SAFETY: this active collector exclusively owns the admitted record entry.
-        let records = unsafe { o3::depot::arena::pool::Entry::value_ptr(*records).as_mut() };
+        // SAFETY: this collector owns the entry whose repr(C) first field is Records.
+        let records = unsafe { (*records).cast::<group::Records>().as_mut() };
         let Some(record) = records.vacancy() else {
             return Err(crate::Error::GroupDiagnosticRecords {
                 capacity: self.limits.0,
@@ -130,7 +135,7 @@ impl Collector {
         };
         let start = bytes.len() as u32;
         bytes
-            .try_append(plan.as_slice())
+            .try_append(payload)
             .map_err(crate::Error::GroupDiagnosticBytes)?
             .commit();
         record.commit(group::Record {
@@ -145,8 +150,8 @@ impl Collector {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
-        // SAFETY: this active collector exclusively owns the admitted record entry.
-        unsafe { o3::depot::arena::pool::Entry::value_ptr(active.records).as_mut() }
+        // SAFETY: this collector owns the entry whose repr(C) first field is Records.
+        unsafe { active.records.cast::<group::Records>().as_mut() }
             .resolve(position)
     }
 }
@@ -164,7 +169,7 @@ impl<'d> Access<'d> {
         let usage = collector.usage();
         let active = std::mem::ManuallyDrop::new(active);
         // SAFETY: the observer's original Access loan keeps the same record store live; active is consumed once.
-        let records = unsafe { Unique::from_raw(active.records) };
+        let records = unsafe { arena::pool::raw::Unique::from_raw(active.records) };
         let bytes = unsafe { std::ptr::read(&active.bytes) };
         // SAFETY: taking active consumes this group's unchanged reservation on this original lane.
         unsafe { lane.release_reserved(usage) };

@@ -18,7 +18,7 @@ use crate::{error, port, protocol::encode};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub(crate) enum Boundary {
+pub enum Boundary {
     Close,
     Required,
     Begin,
@@ -64,14 +64,15 @@ impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
         self.queue_lane(reply::LaneIndex::from_conn(token.lane()))
     }
 
-    pub(crate) fn try_enqueue(
+    pub(crate) fn try_enqueue<B: crate::schema::Wire>(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
-        bytes: Complete<'d>,
+        bytes: o3::mem::slot::Occupied<'_, NonEmpty<B>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), error::Error> {
         let ready = self.shared.ready(token)?;
-        self.reserve_request(token, region)?.push(region, bytes);
+        self.reserve_request(token, region)?
+            .push_from::<B, 1>(region, bytes);
         ready.wake();
         Ok(())
     }
@@ -121,18 +122,6 @@ impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
             .reconnect(token, error::Error::RequestReserve(cause));
         requests.close(close::Directive::cut_retry(error::resource_failure()));
     }
-
-    pub(crate) fn try_sync(
-        &self,
-        token: conn::Id<'d, KeyTag<ID>>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), error::Error> {
-        let bytes = Body::Borrowed(encode::COPY_DONE_SYNC).try_complete()?;
-        let sync = self.shared.ready(token)?.try_finish()?;
-        self.reserve_request(token, region)?.push(region, bytes);
-        self.shared.commit_sync(sync).wake();
-        Ok(())
-    }
 }
 
 pub(crate) enum Body<'d> {
@@ -145,13 +134,6 @@ pub(crate) type Complete<'d> = NonEmpty<Frame<'d>>;
 #[repr(transparent)]
 #[doc(hidden)]
 pub struct Frame<'d>(Body<'d>);
-
-impl From<pool::Span> for Body<'_> {
-    #[inline]
-    fn from(span: pool::Span) -> Self {
-        Self::Owned(frame::Buffer::new(span, frame::Sensitivity::Plain))
-    }
-}
 
 impl<'d> Body<'d> {
     #[inline(always)]
@@ -192,3 +174,43 @@ const _: () = {
     );
     assert!(mem::size_of::<Option<Complete<'static>>>() == mem::size_of::<Complete<'static>>());
 };
+
+mod raw {
+    use super::*;
+
+    impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
+        pub(crate) fn try_sync(
+            &self,
+            token: conn::Id<'d, KeyTag<ID>>,
+            region: &mut region::Token<region::Identity<'d>>,
+        ) -> Result<(), error::Error> {
+            let mut storage = std::mem::MaybeUninit::uninit();
+            let bytes = NonEmpty::try_new(encode::COPY_DONE_SYNC.as_slice())
+                .map_err(|rejected| error::Error::RequestLoad(rejected.discard()))?;
+            let bytes = o3::mem::slot::raw::Vacant::new(&mut storage).insert(bytes);
+            let sync = self.shared.ready(token)?.try_finish()?;
+            self.reserve_request(token, region)?
+                .push_from::<_, 1>(region, bytes);
+            self.shared.commit_sync(sync).wake();
+            Ok(())
+        }
+    }
+
+    // SAFETY: the same span, visible range and resident capacity are retained.
+    // Plain adds no clearing action; this is the first mixed-queue representation.
+    unsafe impl<'d> o3::mem::raw::Convert<Frame<'d>> for pool::Span {
+        fn into(self) -> Frame<'d> {
+            Frame(Body::Owned(frame::Buffer::new(
+                self,
+                frame::Sensitivity::Plain,
+            )))
+        }
+    }
+
+    // SAFETY: the same immutable borrowed range and lifetime are retained, with no resident allocation.
+    unsafe impl<'d, 'source: 'd> o3::mem::raw::Convert<Frame<'d>> for &'source [u8] {
+        fn into(self) -> Frame<'d> {
+            Frame(Body::Borrowed(self))
+        }
+    }
+}

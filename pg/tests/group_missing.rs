@@ -5,7 +5,6 @@ use cartel_pg::{
     port, reply,
 };
 use dope::manifold::timing::Throughput;
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::TcpScript;
 
 use common::{
@@ -24,68 +23,62 @@ fn missing_keeps_rows() {
             .expect("group config");
         let plan =
             port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-        topology::run(
-            plan,
-            server.addr(),
-            (1, 1_000),
-            Throughput,
-            |mut runtime| {
-                let client = runtime.root_client();
-                runtime
-                    .block_on(client.status().wait_ready())
-                    .expect("ready driver")
-                    .ok()
-                    .expect("ready PostgreSQL");
-                let pending = client.run_group::<TextQuery, 1>([()]);
-                let refused = runtime.block_on(client.run_group::<TextQuery, 1>([()]));
-                assert!(matches!(refused, Ok(Err(group)) if matches!(
-                    group.cause(), Some(reply::Error::Driver(cartel_pg::Error::GroupOwnerCapacity))
-                )));
-                drop(pending);
-                let failure = runtime
-                    .block_on(client.run_group::<TextQuery, 3>([(); 3]))
-                    .expect("group driver")
-                    .err()
-                    .expect("missing row");
-                let [next] = runtime
-                    .block_on(client.run_group::<TextQuery, 1>([()]))
-                    .expect("next group driver")
-                    .map_err(|failure| {
-                        let [outcome] = failure.outcomes();
-                        let outcome = match outcome {
-                            Outcome::Completed(_) => Outcome::Completed(()),
-                            Outcome::Failed(error) => Outcome::Failed(error.kind()),
-                            Outcome::Interrupted(error) => Outcome::Interrupted(error.kind()),
-                            Outcome::Server => Outcome::Server,
-                            Outcome::Skipped => Outcome::Skipped,
-                            Outcome::Unobserved => Outcome::Unobserved,
-                        };
-                        format!(
-                            "{:?}",
-                            (
-                                outcome,
-                                failure.sync(),
-                                failure.cause().map(common::port::Reply::from),
-                                failure.sync_error().map(common::port::Reply::from),
-                                failure.diagnostics().iter().collect::<Vec<_>>(),
-                            )
+        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let client = runtime.root_client();
+            runtime
+                .drive(client.wait_ready())
+                .expect("ready driver")
+                .ok()
+                .expect("ready PostgreSQL");
+            let pending = client.run_group::<TextQuery, _, _, 1>([()]);
+            let refused = runtime.drive(client.run_group::<TextQuery, _, _, 1>([()]));
+            assert!(matches!(refused, Ok(Err(group)) if matches!(
+                group.cause(), Some(reply::Error::Driver(cartel_pg::Error::GroupOwnerCapacity))
+            )));
+            drop(pending);
+            let failure = runtime
+                .drive(client.run_group::<TextQuery, _, _, 3>([(); 3]))
+                .expect("group driver")
+                .err()
+                .expect("missing row");
+            let [next] = runtime
+                .drive(client.run_group::<TextQuery, _, _, 1>([()]))
+                .expect("next group driver")
+                .map_err(|failure| {
+                    let [outcome] = failure.outcomes();
+                    let outcome = match outcome {
+                        Outcome::Completed(_) => Outcome::Completed(()),
+                        Outcome::Failed(error) => Outcome::Failed(error.kind()),
+                        Outcome::Interrupted(error) => Outcome::Interrupted(error.kind()),
+                        Outcome::Server => Outcome::Server,
+                        Outcome::Skipped => Outcome::Skipped,
+                        Outcome::Unobserved => Outcome::Unobserved,
+                    };
+                    format!(
+                        "{:?}",
+                        (
+                            outcome,
+                            failure.sync(),
+                            failure.cause().map(common::port::Reply::from),
+                            failure.sync_error().map(common::port::Reply::from),
+                            failure.diagnostics().iter().collect::<Vec<_>>(),
                         )
-                    })
-                    .expect("next group");
-                assert_eq!(next.decode().expect("next row").lease, 11);
-                assert_eq!(failure.sync(), Sync::Complete);
-                assert!(failure.diagnostics().is_empty());
-                assert!(failure.cause().is_none());
-                assert!(failure.sync_error().is_none());
-                assert!(matches!(failure.outcomes(), [
+                    )
+                })
+                .expect("next group");
+            assert_eq!(next.decode().expect("next row").lease, 11);
+            assert_eq!(failure.sync(), Sync::Complete);
+            assert!(failure.diagnostics().is_empty());
+            assert!(failure.cause().is_none());
+            assert!(failure.sync_error().is_none());
+            assert!(matches!(failure.outcomes(), [
                 Outcome::Completed(first),
                 Outcome::Failed(error),
                 Outcome::Completed(last),
             ] if matches!(error.kind(), reply::Kind::Driver(cartel_pg::Error::NotFound))
                 && first.decode().expect("first row").lease == 3
                 && last.decode().expect("last row").lease == 7));
-            },
-        );
+        });
         server
             .finish()
             .expect("peer execution")

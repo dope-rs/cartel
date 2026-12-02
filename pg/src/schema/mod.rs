@@ -1,11 +1,10 @@
 use crate::protocol::{encode::Error, value::encode};
 use desc::Validate as _;
-use std::{any::Any, marker::PhantomData, mem};
+use std::mem;
 
 pub mod array;
 #[doc(hidden)]
 pub mod desc;
-mod project;
 mod row;
 
 pub mod result;
@@ -15,12 +14,14 @@ pub mod groups;
 mod prepare;
 
 pub(crate) use prepare::catalog::Cursor;
-pub(crate) use project::Description;
-pub use project::Project;
 pub(crate) use row::sealed;
 pub use row::{Field, Row};
+pub(crate) type Description<P> = <P as Row>::Description;
 #[doc(hidden)]
-pub use {crate::protocol::encode::bind::Bind, prepare::Prepare};
+pub use {
+    crate::protocol::encode::bind::{Bind, Span, Wire},
+    prepare::Prepare,
+};
 
 const LTREE_PROBE_NAME: &str = "__cartel_type_ltree";
 
@@ -36,44 +37,7 @@ pub struct QueryMeta<'a> {
 const _: () = assert!(mem::size_of::<QueryMeta<'_>>() == 7 * mem::size_of::<usize>());
 
 impl QueryMeta<'_> {
-    /// Constructs static query metadata; invalid declarations fail compilation.
-    pub const fn fixed<Q: TypedQuery>() -> Self {
-        const {
-            match Self::try_new::<Q>() {
-                Ok(metadata) => metadata,
-                Err(_) => panic!("metadata"),
-            }
-        }
-    }
-
-    #[doc(hidden)]
-    pub const fn try_new<Q: TypedQuery>() -> Result<Self, Error> {
-        match const { Self::check::<Q>() } {
-            Ok(()) => {}
-            Err(error) => return Err(error),
-        }
-        let result = <Q::Result as result::Shape>::KIND;
-        Ok(Self {
-            name: Q::STATEMENT_NAME,
-            sql: Q::SQL,
-            param_oids: Q::PARAM_OIDS,
-            result,
-            dynamic_types: Description::<Q::Row>::DYNAMIC_TYPES,
-        })
-    }
-
-    pub(crate) fn validate<Q: TypedQuery>() -> Result<Admission<Q>, Error> {
-        const {
-            match Self::check::<Q>() {
-                Err(error) => Err(error),
-                Ok(()) => Description::<Q::Row>::FORMATS
-                    .validate(Q::RESULT_FORMAT_CODES, Q::N_RESULT_COLS),
-            }
-        }?;
-        Ok(Admission(PhantomData))
-    }
-
-    const fn check<Q: TypedQuery>() -> Result<(), Error> {
+    pub(crate) const fn check<Q: TypedQuery>() -> Result<(), Error> {
         let result = <Q::Result as result::Shape>::KIND;
         if matches!(result, result::Kind::Rows) != (Q::N_RESULT_COLS != 0)
             || (<Q::Result as result::Shape>::SCALAR && Q::N_RESULT_COLS != 1)
@@ -86,7 +50,7 @@ impl QueryMeta<'_> {
         if Q::STATEMENT_NAME.is_empty() {
             return Err(Error::StatementNameEmpty);
         }
-        if crate::sql::eq(Q::STATEMENT_NAME, LTREE_PROBE_NAME) {
+        if cartel_core::sql::eq(Q::STATEMENT_NAME, LTREE_PROBE_NAME) {
             return Err(Error::StatementNameReserved);
         }
         if let Some(position) = nul(Q::STATEMENT_NAME) {
@@ -106,6 +70,12 @@ impl QueryMeta<'_> {
                 types: Q::PARAM_OIDS.len(),
             });
         }
+        if <Q::Wire as Wire>::BUFFERED != (Q::N_PARAMS != 0) {
+            return Err(Error::ParameterStorage {
+                parameters: Q::N_PARAMS,
+                buffered: <Q::Wire as Wire>::BUFFERED,
+            });
+        }
         let params = Q::N_PARAMS as usize;
         if let Err(error) = Self::check_codes(Q::PARAM_FORMAT_CODES, params, FormatKind::Parameter)
         {
@@ -116,6 +86,11 @@ impl QueryMeta<'_> {
             Q::N_RESULT_COLS as usize,
             FormatKind::Result,
         ) {
+            return Err(error);
+        }
+        if let Err(error) =
+            Description::<Q::Row>::FORMATS.validate(Q::RESULT_FORMAT_CODES, Q::N_RESULT_COLS)
+        {
             return Err(error);
         }
         Ok(())
@@ -149,12 +124,6 @@ impl QueryMeta<'_> {
     }
 }
 
-/// The parameter count and format relation checked for this exact query type.
-#[repr(transparent)]
-pub(crate) struct Admission<Q>(PhantomData<fn(Q) -> Q>);
-
-const _: () = assert!(mem::size_of::<Admission<()>>() == 0);
-
 #[derive(Clone, Copy)]
 enum FormatKind {
     Parameter,
@@ -181,18 +150,18 @@ const fn nul(value: &str) -> Option<usize> {
     None
 }
 
-pub trait TypedQuery: Any {
+pub trait TypedQuery {
     type Params<'p>;
-    type Row: Project;
+    type Row: Row;
     type Result: result::Shape;
-    type Group: QueryGroup;
+    type Wire: Wire;
 
     const STATEMENT_NAME: &str;
     const SQL: &str;
     const PARAM_OIDS: &[u32];
     const N_PARAMS: i16 = Self::PARAM_OIDS.len() as i16;
     const BIND: Bind<Self>;
-    const N_RESULT_COLS: u16;
+    const N_RESULT_COLS: u16 = Description::<Self::Row>::FORMATS.write(&mut [], 0) as u16;
 
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     const RESULT_FORMAT_CODES: &[u16] = &[1];
@@ -205,15 +174,9 @@ pub trait QueryGroup {
     type Items: groups::Items;
 }
 
-pub trait HasGroup<G: QueryGroup> {}
-
 pub trait QuerySet: Sized {
     #[doc(hidden)]
     type Groups: groups::List;
 
     const PREPARE: Prepare<Self>;
-}
-
-pub(crate) fn contains<I: QuerySet, Q: TypedQuery>() -> bool {
-    <I::Groups as groups::List>::contains::<Q>()
 }

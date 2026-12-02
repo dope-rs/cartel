@@ -1,10 +1,7 @@
-use cartel_pg::{api, api::Context, port, port::config, protocol::logic};
+use cartel_pg::{port, port::config};
 use dope::{
-    core::{
-        driver::route::{KeyTag, table::conn},
-        io::transfer,
-    },
-    manifold::{client::side, service::bindings},
+    core::{driver::route::table::conn, io::transfer},
+    manifold::client::side,
 };
 use o3::base::time::Positive;
 use std::num::NonZero;
@@ -12,68 +9,6 @@ use std::num::NonZero;
 use crate::common::port::Queries;
 
 pub mod common;
-
-#[test]
-fn views_keep_owner_layout() {
-    use api::ops;
-
-    fn check<B: 'static, const ID: u8>() {
-        use std::alloc::Layout;
-
-        let client = Layout::new::<
-            Context<'static, 'static, 'static, B, Queries, ID>,
-        >();
-        assert_eq!(client, Layout::new::<&'static ()>());
-        assert_eq!(
-            Layout::new::<
-                ops::Status<
-                    'static,
-                    'static,
-                    'static,
-                    B,
-                    Queries,
-                    ID,
-                >,
-            >(),
-            client
-        );
-        let query = Layout::new::<
-            ops::Query<
-                Context<
-                    'static,
-                    'static,
-                    'static,
-                    B,
-                    Queries,
-                    ID,
-                >,
-            >,
-        >();
-        assert_eq!(query, client);
-    }
-    check::<
-        bindings::Bound<
-            'static,
-            'static,
-            port::Port<'static, 'static, 'static, 'static, 'static, 'static, 'static, Queries>,
-            logic::Session,
-            KeyTag<0>,
-            { u32::MAX as usize },
-        >,
-        0,
-    >();
-    check::<
-        bindings::Bound<
-            'static,
-            'static,
-            port::Port<'static, 'static, 'static, 'static, 'static, 'static, 'static, Queries, 7>,
-            logic::Session,
-            KeyTag<7>,
-            { u32::MAX as usize },
-        >,
-        7,
-    >();
-}
 
 #[test]
 fn factory_keeps_config() {

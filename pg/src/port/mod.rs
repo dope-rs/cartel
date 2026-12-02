@@ -30,9 +30,9 @@ pub mod replies;
 pub mod requests;
 
 #[doc(hidden)]
-pub use backend::Backend;
+pub use backend::Payload;
 pub(crate) use backend::Storage;
-pub use node::{Host, Node};
+pub use node::{Host, Node, Prepared};
 pub use plan::Plan;
 
 pub trait Instance {
@@ -66,7 +66,7 @@ pub enum Build {
 }
 
 pub(super) struct Lifecycle<'d, const ID: u8> {
-    pub(super) cancel: registry::Registry<'d, Backend<'d, ID>, KeyTag<ID>>,
+    pub(super) cancel: registry::Registry<'d, Payload, KeyTag<ID>>,
     pub(super) buffer: backend::Storage,
 }
 
@@ -79,7 +79,13 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     request_queue: queue::Arena<'d, requests::Frame<'d>>,
     pub(crate) requests: Pool,
     controls: Pool,
-    responses: reply::Arena<'d, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>,
+    responses: reply::Arena<
+        'd,
+        replies::Row<'d>,
+        cartel_core::reply::usage::Counted,
+        replies::ReplyFailure<'d>,
+        replies::Tag<'d>,
+    >,
     pub(crate) diagnostics: Option<groups::Access<'d>>,
 }
 
@@ -87,7 +93,7 @@ impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
     for &'port Port<'d, I, ID>
 {
     type Client<'app>
-        = api::Client<api::Context<'app, 'port, 'd, Self, I, ID>>
+        = api::Client<'app, 'port, 'd, I, ID>
     where
         Self: 'app,
         'd: 'app;
@@ -98,23 +104,44 @@ impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
         'd: 'app,
     {
         let (source, bound) = context.into_parts();
-        api::Client::from_parts(
-            api::Context {
-                port: *source.get_ref(),
-                bound,
-            },
-            api::Pooled,
-        )
+        api::Client {
+            port: *source.get_ref(),
+            bound,
+            target: api::Pooled,
+            input: (),
+        }
+    }
+}
+
+impl<'d, Q: schema::QuerySet, const ID: u8> Port<'d, Q, ID> {
+    pub fn plan<P: ready::Policy>(
+        database: crate::Config,
+        config: config::Configuration<P>,
+    ) -> Plan<(Q, P), ID> {
+        Plan { database, config }
     }
 }
 
 impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
-    pub fn cancellations(&self) -> &registry::Registry<'d, Backend<'d, ID>, KeyTag<ID>> {
-        &self.lifecycle.cancel
+    pub(crate) fn poll_frame<'target>(
+        &'target self,
+        cx: &dope::core::executor::task::Context<'_, 'd>,
+        waiter: std::pin::Pin<&dope::core::executor::task::wait::Waiter<'target, 'd>>,
+    ) -> std::task::Poll<Result<o3::buffer::pool::Span, crate::reply::Error<'d, ID>>> {
+        self.shared.failure().map_or(Ok(()), Err)?;
+        if let Some(frame) = self.requests.acquire() {
+            waiter.unregister();
+            return std::task::Poll::Ready(Ok(frame));
+        }
+        self.shared
+            .frame_waiters
+            .try_register(waiter, cx)
+            .map_err(crate::reply::Error::Wait)?;
+        std::task::Poll::Pending
     }
 
-    pub fn plan(database: crate::Config, config: config::Configuration<I::Policy>) -> Plan<I, ID> {
-        Plan::new(database, config)
+    pub fn cancellations(&self) -> &registry::Registry<'d, Payload, KeyTag<ID>> {
+        &self.lifecycle.cancel
     }
 
     pub(super) fn backpressure(&self, held: num::NonZero<usize>) -> crate::Error {

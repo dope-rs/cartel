@@ -1,25 +1,27 @@
 use crate::{
-    api,
     port::Instance,
     reply::{Error, server},
 };
-use dope_fiber::{abi, context, wait};
+use dope::core::executor::task::{self as fiber, wait};
 use std::{marker::PhantomData, task::Poll};
 pub mod group;
 use crate::{
     port::replies,
-    protocol::{
-        self,
-        value::decode::{self, checked},
-    },
+    protocol::{self, value::decode},
     schema,
 };
 use cartel_core::reply::{self, usage};
 use group::{Outcome, Position, Sync};
 use o3::buffer::bytes::bounded;
 
-type Storage<'port, 'd> =
-    reply::Batch<'port, 'd, replies::Row<'d>, replies::ReplyFailure<'d>, replies::Tag<'d>>;
+type Storage<'port, 'd> = reply::Batch<
+    'port,
+    'd,
+    replies::Row<'d>,
+    usage::Counted,
+    replies::ReplyFailure<'d>,
+    replies::Tag<'d>,
+>;
 
 /// One row retaining its original immutable payload and reply credits.
 pub struct Row<'port, 'd, T, const SCALAR: bool = false> {
@@ -33,10 +35,6 @@ pub struct Collection<'port, 'd, T> {
     marker: PhantomData<fn() -> T>,
 }
 
-/// Owns immutable retained rows whose complete static field description was validated.
-#[repr(transparent)]
-pub struct Validated<T>(T);
-
 impl<'port, 'd, T, const SCALAR: bool> From<replies::Payload<'port, 'd>>
     for Row<'port, 'd, T, SCALAR>
 {
@@ -48,7 +46,7 @@ impl<'port, 'd, T, const SCALAR: bool> From<replies::Payload<'port, 'd>>
     }
 }
 
-impl<T: schema::Project> Row<'_, '_, T> {
+impl<T: schema::Row> Row<'_, '_, T> {
     pub fn decode(&self) -> Result<T::View<'_>, crate::Error> {
         decode::RowReader::for_row::<T>(self.payload.wire())?.view::<T>()
     }
@@ -58,7 +56,7 @@ impl<T: schema::Project> Row<'_, '_, T> {
     }
 }
 
-impl<T: schema::Project> Row<'_, '_, T, true> {
+impl<T: schema::Row> Row<'_, '_, T, true> {
     pub fn decode(&self) -> Result<Option<T::View<'_>>, crate::Error> {
         decode::RowReader::nullable(self.payload.wire())?
             .map(decode::RowReader::view::<T>)
@@ -72,30 +70,13 @@ impl<T: schema::Project> Row<'_, '_, T, true> {
     }
 }
 
-impl<T: schema::Project, const SCALAR: bool> Row<'_, '_, T, SCALAR> {
-    pub fn validate(self) -> Result<Validated<Self>, crate::Error>
-    where
-        T::Fields: checked::Fields,
-    {
-        checked::validate::<T>(self.payload.wire())?;
-        Ok(Validated(self))
+impl<T: schema::Row, const SCALAR: bool> Row<'_, '_, T, SCALAR> {
+    pub fn validate(self) -> Result<(), crate::Error> {
+        decode::RowReader::for_row::<T>(self.payload.wire())?.validate::<T>()
     }
 }
 
-impl<T: schema::Project<Fields: checked::Fields>, const SCALAR: bool>
-    Validated<Row<'_, '_, T, SCALAR>>
-{
-    pub fn view<'row>(&'row self) -> T::View<'row> {
-        // SAFETY: this owner keeps the exact validated immutable payload retained.
-        unsafe { checked::read::<T>(self.0.payload.as_ref()) }
-    }
-
-    pub fn payload_len(&self) -> usage::Bytes {
-        usage::Bytes::new(self.0.payload.as_ref().len())
-    }
-}
-
-impl<'port, 'd, T: schema::Project> Collection<'port, 'd, T> {
+impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
     pub(in crate::api) const fn new(batch: Storage<'port, 'd>) -> Self {
         Self {
             batch,
@@ -134,7 +115,7 @@ impl<'port, 'd, T: schema::Project> Collection<'port, 'd, T> {
                         Ok(reader) => reader,
                         Err(error) => break 'decode Err(error),
                     };
-                    let value = match reader.project_owned::<T>() {
+                    let value = match T::decode_owned(&mut reader) {
                         Ok(value) => value,
                         Err(error) => break 'decode Err(error),
                     };
@@ -153,31 +134,11 @@ impl<'port, 'd, T: schema::Project> Collection<'port, 'd, T> {
         Ok(rows)
     }
 
-    pub fn validate(self) -> Result<Validated<Self>, crate::Error>
-    where
-        T::Fields: checked::Fields,
-    {
+    pub fn validate(self) -> Result<(), crate::Error> {
         for row in self.frames() {
-            checked::validate::<T>(row)?;
+            decode::RowReader::for_row::<T>(row)?.validate::<T>()?;
         }
-        Ok(Validated(self))
-    }
-}
-
-impl<T: schema::Project<Fields: checked::Fields>> Validated<Collection<'_, '_, T>> {
-    pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = T::View<'rows>> {
-        self.0.frames().map(|row| {
-            // SAFETY: the iterator borrows only the validated owner's immutable batch.
-            unsafe { checked::read::<T>(row.as_slice()) }
-        })
-    }
-
-    pub fn len(&self) -> usage::Values {
-        self.0.len()
-    }
-
-    pub fn payload_len(&self) -> usage::Bytes {
-        self.0.usage().bytes()
+        Ok(())
     }
 }
 
@@ -201,7 +162,7 @@ impl<'a> Iterator for Frames<'a> {
 }
 
 struct Rows<'a, 'd> {
-    groups: reply::BatchIter<'a, replies::Row<'d>>,
+    groups: reply::BatchIter<'a, replies::Row<'d>, usage::Counted>,
     frames: Frames<'a>,
 }
 
@@ -218,9 +179,6 @@ impl<'a, 'd> Iterator for Rows<'a, 'd> {
         }
     }
 }
-
-pub(in crate::api) type FirstResult<'port, 'd, T, const ID: u8, const SCALAR: bool = false> =
-    Result<Option<Row<'port, 'd, T, SCALAR>>, Error<'d, ID>>;
 
 pub(in crate::api) type GroupResult<'port, 'd, T, const N: usize, const ID: u8> =
     Result<[Row<'port, 'd, T>; N], GroupFailure<'port, 'd, T, N, ID>>;
@@ -242,26 +200,26 @@ impl<'port, 'd, T> First<'port, 'd> for Row<'port, 'd, T> {
 }
 
 #[pin_project::pin_project]
-pub struct Next<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>
+pub struct Next<'app, 'port: 'app, 'd: 'port, I, const ID: u8 = 0>
 where
     I: Instance<Queries: 'd> + 'd,
 {
-    pub(super) client: api::Context<'app, 'port, 'd, B, I, ID>,
+    pub(super) port: &'port crate::port::Port<'d, I, ID>,
     #[pin]
     pub(super) waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    abi::Fiber<'d> for Next<'app, 'port, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> fiber::Fiber<'d>
+    for Next<'app, 'port, 'd, I, ID>
 {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, mut cx) = call.into_parts();
+    fn poll(call: fiber::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
         let this = this.project();
         let waiter = this.waiter.as_ref();
-        let s = &this.client.port.shared;
-        if let Some(n) = s.notifications.pop(cx.as_mut().region_token()) {
+        let s = &this.port.shared;
+        if let Some(n) = s.notifications.pop(cx.region_token()) {
             waiter.unregister();
             return Poll::Ready(Ok(n));
         }
@@ -269,7 +227,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
             waiter.unregister();
             return Poll::Ready(Err(error));
         }
-        match s.notifications.try_register(waiter, cx.as_ref()) {
+        match s.notifications.try_register(waiter, cx) {
             Ok(()) => Poll::Pending,
             Err(error) => {
                 waiter.unregister();

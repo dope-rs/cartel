@@ -2,7 +2,6 @@ use crate::common::postgres::{notice, startup::Stream};
 use cartel_pg::{api, port, port::config};
 use common::{port::Queries, topology};
 use dope::manifold::timing::Throughput;
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::AcceptScript;
 use std::iter;
 
@@ -56,11 +55,10 @@ fn retains_fields_and_pid() {
                     (1, 1_024),
                     Throughput,
                     |mut runtime| {
-                        let client: api::Client<api::Context<'_, '_, '_, _, _>> =
-                            runtime.root_client();
+                        let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                         assert!(
-                            matches!(runtime.block_on(client.status().wait_ready()), Ok(Ok(()))),
+                            matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
                             "notification connection ready"
                         );
                         for (cases, range, dropped) in
@@ -69,7 +67,7 @@ fn retains_fields_and_pid() {
                         {
                             if dropped != 0 {
                                 assert!(matches!(
-                                    runtime.block_on(client.command(notice::COMMAND)),
+                                    runtime.drive(client.command(notice::COMMAND)),
                                     Ok(Ok(()))
                                 ));
                             }
@@ -77,7 +75,7 @@ fn retains_fields_and_pid() {
                             for index in range {
                                 let (pid, channel, payload) = cases[index];
                                 let notice = runtime
-                                    .block_on(client.next())
+                                    .drive(client.next())
                                     .expect("notification runtime")
                                     .ok()
                                     .expect("the public notification API must deliver every frame");
@@ -91,7 +89,7 @@ fn retains_fields_and_pid() {
                         let mut held = Vec::new();
                         for _ in 0..attempts {
                             assert!(matches!(
-                                runtime.block_on(client.command(notice::COMMAND)),
+                                runtime.drive(client.command(notice::COMMAND)),
                                 Ok(Ok(()))
                             ));
                             if client.dropped() != dropped {
@@ -99,7 +97,7 @@ fn retains_fields_and_pid() {
                             }
                             held.push(
                                 runtime
-                                    .block_on(client.next())
+                                    .drive(client.next())
                                     .expect("notification runtime")
                                     .ok()
                                     .expect("retained notification"),
@@ -108,11 +106,11 @@ fn retains_fields_and_pid() {
                         assert_eq!(client.dropped(), dropped + 1);
                         drop(held);
                         assert!(matches!(
-                            runtime.block_on(client.command(notice::COMMAND)),
+                            runtime.drive(client.command(notice::COMMAND)),
                             Ok(Ok(()))
                         ));
                         let notice = runtime
-                            .block_on(client.next())
+                            .drive(client.next())
                             .expect("notification runtime")
                             .ok()
                             .expect("released notification budget");

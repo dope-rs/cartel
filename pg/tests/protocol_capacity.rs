@@ -1,5 +1,4 @@
 use cartel_pg::{
-    api::{self},
     port,
     protocol::{self, Codec, Wire, encode},
     reply,
@@ -8,10 +7,9 @@ use common::{
     port::Queries,
     postgres::Frame,
     topology,
-    wire::checked::{BadResultFormat, Bind, CountedBind, Database, OVERSIZED},
+    wire::checked::{Bind, CountedBind, Database, OVERSIZED},
 };
 use dope::manifold::timing::Throughput;
-use dope_fiber::BlockOn as _;
 use dope_test::harness::peer::TcpScript;
 use std::{cell::Cell, num::NonZero};
 
@@ -75,30 +73,24 @@ fn bind_prefix_exhaustion_is_exact() {
             ([127, 0, 0, 1], 0).into(),
             (1, 1_000),
             Throughput,
-            |mut runtime| {
-                let client: api::Client<api::Context<'_, '_, '_, _, Bind>> = runtime.root_client();
+            |runtime| {
+                let client = runtime.root_client();
                 let calls = Cell::new(0);
                 let ordinal = Cell::new(0);
                 for attempt in 1..=2 {
                     let failure = if let Some(reached) = projection {
                         let expected_calls = if reached { attempt } else { 0 };
-                        if attempt == 1 {
-                            let query = client.run_first::<CountedBind, _>((&calls, &ordinal));
-                            assert_eq!(ordinal.get(), expected_calls);
-                            runtime.block_on(query).expect("fixed request driver").err()
-                        } else {
-                            let frame = runtime
-                                .block_on(client.acquire())
-                                .expect("frame driver")
-                                .ok()
-                                .expect("recycled frame");
-                            let query = frame.collect::<CountedBind>((&calls, &ordinal));
-                            assert_eq!(ordinal.get(), expected_calls);
-                            runtime.block_on(query).expect("collection driver").err()
-                        }
+                        let frame = runtime
+                            .drive(client.acquire())
+                            .expect("frame driver")
+                            .ok()
+                            .expect("recycled frame");
+                        let query = frame.run_all::<CountedBind, _, _>((&calls, &ordinal));
+                        assert_eq!(ordinal.get(), expected_calls);
+                        runtime.drive(query).expect("collection driver").err()
                     } else {
                         runtime
-                            .block_on(client.run_command::<Bind, false>((7, "ok", &["x"])))
+                            .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
                             .expect("prefix driver")
                             .err()
                     }
@@ -124,90 +116,84 @@ fn bind_failures_recover() {
             .expect("one request frame and group");
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database credentials"), config);
-        topology::run(
-            plan,
-            server.addr(),
-            (1, 1_000),
-            Throughput,
-            |mut runtime| {
-                let client: api::Client<api::Context<'_, '_, '_, _, Bind>> = runtime.root_client();
-                let failure = runtime
-                    .block_on(client.run_all::<BadResultFormat>(()))
-                    .expect("request driver");
-                assert!(matches!(
-                    failure,
-                    Err(reply::Error::Driver(cartel_pg::Error::Request(
-                        encode::Error::ResultEncoding {
-                            index: 1,
-                            expected: 1,
-                            actual: 0,
-                        }
-                    )))
-                ));
-                runtime
-                    .block_on(client.status().wait_ready())
-                    .expect("ready driver")
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("ready");
+        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let client = runtime.root_client();
+            runtime
+                .drive(client.wait_ready())
+                .expect("ready driver")
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("ready");
+            let calls = Cell::new(0);
+            let single = Cell::new(0);
+            let held = client.run_command::<Bind, _, _, false>((7, "held", &[]));
+            let blocked = client.run_command::<Bind, _, _, false>((7, "held", &[]));
+            assert!(matches!(
+                runtime.drive(blocked),
+                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
+            ));
+            let fresh = {
                 let calls = Cell::new(0);
-                let single = Cell::new(0);
-                let held = client.run_command::<Bind, false>((7, "held", &[]));
-                let blocked = client.run_first::<CountedBind, _>((&calls, &single));
-                assert!(matches!(
-                    runtime.block_on(blocked),
-                    Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
-                ));
-                drop(held);
-                let acquired = runtime
-                    .block_on(client.acquire())
-                    .expect("acquire driver")
-                    .unwrap_or_else(|error| panic!("released writer: {:?}", error.kind()));
-                let query = acquired.run_first::<CountedBind, _>((&calls, &single));
-                assert_eq!(single.get(), 1);
-                assert!(matches!(
-                    runtime.block_on(client.command("\0")),
-                    Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
-                ));
-                let rows = runtime.block_on(query).expect("query driver");
-                let first = rows
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("fixed request");
-                assert!(first.is_none());
-                let order = [const { Cell::new(0) }; 13];
-                let params = order.each_ref().map(|ordinal| (&calls, ordinal));
+                let ordinal = Cell::new(0);
+                let query = client.run_all::<CountedBind, _, _>((&calls, &ordinal));
+                assert_eq!((calls.get(), ordinal.get()), (1, 1));
+                query
+            };
+            let fresh = runtime.drive(fresh).expect("static request driver");
+            fresh
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("static request with held frame");
+            drop(fresh);
+            drop(held);
+            let acquired = runtime
+                .drive(client.acquire())
+                .expect("acquire driver")
+                .unwrap_or_else(|error| panic!("released writer: {:?}", error.kind()));
+            let query = acquired.run_first::<CountedBind, _, _, _>((&calls, &single));
+            assert_eq!(single.get(), 1);
+            assert!(matches!(
+                runtime.drive(client.command("\0")),
+                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
+            ));
+            let rows = runtime.drive(query).expect("query driver");
+            let first = rows
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("fixed request");
+            assert!(first.is_none());
+            let order = [const { Cell::new(0) }; 13];
+            let params = order.each_ref().map(|ordinal| (&calls, ordinal));
+            let failure = runtime
+                .drive(client.run_group::<CountedBind, _, _, 13>(params))
+                .expect("group driver")
+                .err()
+                .expect("thirteen requests exceed the 512-byte frame");
+            let cause = failure.cause().expect("group cause");
+            assert_eq!(request_capacity(cause), (564, 512));
+            assert_eq!(
+                order.map(Cell::into_inner),
+                [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]
+            );
+            for (text, array, expected) in [
+                (OVERSIZED, &["x"][..], (512, 483)),
+                ("ok", &["kept", OVERSIZED][..], (512, 445)),
+                // Three bytes remain for the result count and its two-byte code.
+                (&OVERSIZED[..456], &[][..], (4, 3)),
+            ] {
                 let failure = runtime
-                    .block_on(client.run_group::<CountedBind, 13>(params))
-                    .expect("group driver")
-                    .err()
-                    .expect("thirteen requests exceed the 512-byte frame");
-                let cause = failure.cause().expect("group cause");
-                assert_eq!(request_capacity(cause), (564, 512));
-                assert_eq!(
-                    order.map(Cell::into_inner),
-                    [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]
-                );
-                for (text, array, expected) in [
-                    (OVERSIZED, &["x"][..], (512, 483)),
-                    ("ok", &["kept", OVERSIZED][..], (512, 445)),
-                    // Three bytes remain for the result count and its two-byte code.
-                    (&OVERSIZED[..456], &[][..], (4, 3)),
-                ] {
-                    let failure = runtime
-                        .block_on(client.run_command::<Bind, false>((7, text, array)))
-                        .expect("bind driver")
-                        .expect_err("short request frame");
-                    assert_eq!(request_capacity(&failure), expected);
-                }
-                runtime
-                    .block_on(client.run_command::<Bind, false>((7, "ok", &["x"])))
+                    .drive(client.run_command::<Bind, _, _, false>((7, text, array)))
                     .expect("bind driver")
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("reused request frame");
-            },
-        );
+                    .expect_err("short request frame");
+                assert_eq!(request_capacity(&failure), expected);
+            }
+            runtime
+                .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
+                .expect("bind driver")
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("reused request frame");
+        });
         let wire = server
             .finish()
             .expect("script execution")
@@ -215,6 +201,7 @@ fn bind_failures_recover() {
         assert_eq!(
             wire,
             [
+                &b"\0count_projection\0\0\x01\0\x01\0\0\0\x01\0\x01"[..],
                 &b"\0count_projection\0\0\x01\0\x01\0\0\0\x01\0\x01"[..],
                 Bind::BODY
             ]

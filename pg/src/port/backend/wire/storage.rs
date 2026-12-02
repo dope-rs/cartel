@@ -1,18 +1,12 @@
 use std::num::NonZero;
 
-use dope::{
-    core::driver::route::{KeyTag, table::conn::Capacity},
-    manifold::client::conn,
-};
+use dope::core::driver::route::table::conn::Capacity;
 use o3::buffer::{
     pool,
     pool::{owners, state},
 };
 
-use crate::{
-    port::backend::{Backend, wire::Payload},
-    protocol::messages::Fe,
-};
+use crate::{port::backend::wire::Payload, protocol::messages::Fe};
 
 pub(crate) struct Storage {
     pool: pool::Pool<state::Uninit, owners::Plain<pool::Width<16>>>,
@@ -31,15 +25,8 @@ impl Storage {
         self.slots
     }
 
-    pub(in crate::port) fn acquire<'d, const ID: u8>(
-        &self,
-        target: conn::Id<'d, KeyTag<ID>>,
-        key: &[u8; 8],
-    ) -> Option<Backend<'d, ID>> {
+    pub(in crate::port) fn acquire(&self, key: &[u8; 8]) -> Option<Payload> {
         const HEADER: [u8; 8] = ((16u64 << 32) | Fe::CANCEL_REQUEST as u64).to_be_bytes();
-        Some(Backend {
-            target,
-            payload: Payload(self.pool.copy([&HEADER, key])?),
-        })
+        Some(Payload(self.pool.copy([&HEADER, key])?))
     }
 }

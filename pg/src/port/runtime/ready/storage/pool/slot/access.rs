@@ -7,7 +7,7 @@ use crate::{
 };
 use cartel_core::reply::order::Depth;
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
-use o3::{base::cell::region, depot};
+use o3::base::cell::region;
 use ready::storage::Order as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,7 +128,7 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
             return;
         }
         // SAFETY: both private callers retain this exact Ready/Draining binding.
-        let id = slot::Slot::bound(unsafe { depot::raw::Proof::new(slot) }).token;
+        let id = unsafe { (&*slot.bound.as_ptr()).assume_init_ref().token };
         let entry = Self {
             core: self.core,
             index: self.index,
@@ -186,7 +186,7 @@ impl<'d, const ID: u8, P: ready::Policy> ready::Entry<'_, 'd, ID, P> {
             }
         };
         // SAFETY: only the retained Ready transaction branches reach this wake.
-        let conn = slot::Slot::bound(unsafe { depot::raw::Proof::new(slot) }).token;
+        let conn = unsafe { (&*slot.bound.as_ptr()).assume_init_ref().token };
         self.wake_tx(conn, generation);
         Some(poll::Readiness::Ready)
     }

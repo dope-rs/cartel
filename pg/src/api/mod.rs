@@ -38,7 +38,6 @@ impl<'d, const ID: u8> From<access::Transaction<'d, ID>> for Target<'d, ID> {
     }
 }
 
-mod client;
 pub mod ops;
 pub(super) mod request;
 pub mod results;
@@ -49,27 +48,24 @@ pub mod tx;
 
 #[doc(hidden)]
 pub use crate::port::pool::slot::Route;
+pub use ops::Client;
 #[doc(hidden)]
-pub use client::Context;
-pub use ops::Query as Client;
-#[doc(hidden)]
-pub use request::{Acquired, Input};
+pub use request::{Acquired, Frame, Input};
 
 impl traits::sealed::Sealed for Pooled {}
 impl traits::sealed::Sealed for () {}
+impl traits::sealed::Sealed for o3::buffer::pool::Span {}
+impl traits::sealed::Sealed for &'static [u8] {}
 impl traits::sealed::Sealed for Acquired<'_> {}
 impl<'d, const ID: u8> traits::sealed::Sealed for conn::Id<'d, KeyTag<ID>> {}
 impl<'d, const ID: u8> traits::sealed::Sealed for access::Transaction<'d, ID> {}
 
-fn check_open<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: crate::port::Instance, const ID: u8>(
-    client: Context<'app, 'port, 'd, B, I, ID>,
-) -> Result<(), reply::Error<'d, ID>> {
-    client.port.shared.failure().map_or(Ok(()), Err)
-}
-
-pub(super) struct ExtractAll<T, const ID: u8 = 0>(marker::PhantomData<fn() -> T>);
-struct ExtractUnit<const ID: u8 = 0, const REQUIRED: bool = false>;
-pub(super) struct ExtractFirst<T>(marker::PhantomData<fn() -> T>);
+#[doc(hidden)]
+pub struct ExtractAll<T, const ID: u8 = 0>(marker::PhantomData<fn() -> T>);
+#[doc(hidden)]
+pub struct ExtractUnit<const ID: u8 = 0, const REQUIRED: bool = false>;
+#[doc(hidden)]
+pub struct ExtractFirst<T>(marker::PhantomData<fn() -> T>);
 
 pub(crate) trait Sync {
     const BOUNDARY: crate::port::requests::Boundary = crate::port::requests::Boundary::Close;

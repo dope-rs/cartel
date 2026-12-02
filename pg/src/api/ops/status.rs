@@ -1,30 +1,25 @@
-use crate::{api, port::Instance, reply::Error};
-use dope_fiber::{abi, context, wait};
+use super::Client;
+use crate::{port::Instance, reply::Error};
+use dope::core::executor::task::{self as fiber, wait};
 use std::task;
 
-pub struct Status<'app, 'port: 'app, 'd: 'port, B: ?Sized, I, const ID: u8 = 0>(
-    pub(in crate::api) api::Context<'app, 'port, 'd, B, I, ID>,
-)
-where
-    I: Instance<Queries: 'd> + 'd;
-
 #[pin_project::pin_project]
-struct Wait<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8> {
-    client: api::Context<'app, 'port, 'd, B, I, ID>,
+struct Wait<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> {
+    port: &'port crate::port::Port<'d, I, ID>,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    abi::Fiber<'d> for Wait<'app, 'port, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> fiber::Fiber<'d>
+    for Wait<'app, 'port, 'd, I, ID>
 {
     type Output = Result<(), crate::reply::Error<'d, ID>>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+    fn poll(call: fiber::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, context) = call.into_parts();
         let this = this.project();
         let waiter = this.waiter.as_ref();
-        let shared = &this.client.port.shared;
+        let shared = &this.port.shared;
         if let Some(error) = shared.signals.failure() {
             waiter.unregister();
             return task::Poll::Ready(Err(error));
@@ -33,7 +28,7 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
             waiter.unregister();
             return task::Poll::Ready(Ok(()));
         }
-        match shared.try_register(waiter, context.as_ref()) {
+        match shared.try_register(waiter, context) {
             Ok(()) => task::Poll::Pending,
             Err(error) => {
                 waiter.unregister();
@@ -43,32 +38,29 @@ impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, con
     }
 }
 
-impl<B: ?Sized, I: Instance, const ID: u8> Copy for Status<'_, '_, '_, B, I, ID> {}
-
-impl<B: ?Sized, I: Instance, const ID: u8> Clone for Status<'_, '_, '_, B, I, ID> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'app, 'port: 'app, 'd: 'port, B: ?Sized, I: Instance<Queries: 'd> + 'd, const ID: u8>
-    Status<'app, 'port, 'd, B, I, ID>
+impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8>
+    Client<'app, 'port, 'd, I, ID>
 {
     pub fn is_failed(self) -> bool {
-        self.0.port.shared.signals.is_failed()
+        self.port.shared.signals.is_failed()
     }
 
     pub fn is_ready(self) -> bool {
-        self.0.port.shared.count() != 0
+        self.port.shared.count() != 0
     }
 
     pub fn live_count(self) -> usize {
-        self.0.port.shared.count()
+        self.port.shared.count()
     }
 
-    pub fn wait_ready(self) -> impl abi::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        Wait {
-            client: self.0,
+    pub fn wait_ready(self) -> impl fiber::Fiber<'d, Output = Result<(), Error<'d, ID>>> {
+        let Self {
+            port,
+            bound: _bound,
+            ..
+        } = self;
+        Wait::<'app, 'port, 'd, I, ID> {
+            port,
             waiter: wait::Waiter::new(),
         }
     }

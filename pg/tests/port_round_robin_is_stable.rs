@@ -9,8 +9,8 @@ use common::{
     topology,
 };
 use dope::core::dope_sys::io::poll::Poll as _;
+use dope::core::executor::task::{self as abi, PollResult, batch};
 use dope::manifold::timing::Throughput;
-use dope_fiber::{BlockOn as _, abi, context::PollResult, task::batch};
 use dope_test::harness::peer::AcceptScript;
 use std::os::fd::AsFd as _;
 use std::time::Duration;
@@ -112,16 +112,15 @@ fn round_robin_and_shared_admission_progress() {
                     (1, 1_024),
                     Throughput,
                     |mut runtime| {
-                        let client: api::Client<api::Context<'_, '_, '_, _, _>> =
-                            runtime.root_client();
+                        let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                         assert!(
-                            matches!(runtime.block_on(client.status().wait_ready()), Ok(Ok(()))),
+                            matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
                             "all PostgreSQL connections ready"
                         );
 
                         let mut pool = runtime
-                            .block_on(batch::Pool::<4>::acquire())
+                            .drive(batch::Pool::<4>::acquire())
                             .expect("batch driver")
                             .expect("batch slots");
                         let queries = batch::Join::from_map(&mut pool, [0, 1, 2, 3], |index| {
@@ -139,7 +138,7 @@ fn round_robin_and_shared_admission_progress() {
                         });
                         let mut queries = pin!(abi::Task::new(queries));
                         runtime
-                            .block_on(abi::poll_fn(|mut context| {
+                            .drive(abi::poll_fn(|mut context| {
                                 let result = context.as_mut().try_poll(queries.as_mut());
                                 let work = context.as_ref().work();
                                 while work.remaining() > 1 {

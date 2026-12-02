@@ -1,20 +1,20 @@
 use crate::reply::{group, server};
-use o3::buffer::{self, hold::scope::Deferred, resident, resident::copy};
+use o3::buffer::{self, resident, storage::alloc as copy};
 use std::{array, num::NonZero, ops::Range, str};
 
-/// The two validated notification fields and their original paying source.
+/// The two validated notification fields in their original source.
 #[must_use]
-pub(crate) struct Fields<'input, 'd, R: buffer::Source + 'input> {
-    source: Deferred<'input, 'd, R>,
+pub(crate) struct Fields<'input> {
+    source: &'input [u8],
     fields: [[u32; 2]; 2],
     len: u32,
 }
 
-impl<'input, 'd, R: buffer::Source + 'input> Fields<'input, 'd, R> {
+impl<'input> Fields<'input> {
     /// # Safety
     /// The ranges must be ordered, in bounds, valid UTF-8, and fit u32 in
     /// endpoints and total length within this unchanged source.
-    pub(crate) unsafe fn new(source: Deferred<'input, 'd, R>, ranges: [Range<usize>; 2]) -> Self {
+    pub(crate) unsafe fn new(source: &'input [u8], ranges: [Range<usize>; 2]) -> Self {
         let mut len = 0u32;
         let fields = ranges.map(|range| {
             let start = range.start as u32;
@@ -37,11 +37,7 @@ impl<'input, 'd, R: buffer::Source + 'input> Fields<'input, 'd, R> {
     fn field(&self, index: usize) -> &'input str {
         let [start, end] = self.fields[index];
         // SAFETY: construction binds these validated spans to this exact source.
-        let bytes = unsafe {
-            self.source
-                .as_slice()
-                .get_unchecked(start as usize..end as usize)
-        };
+        let bytes = unsafe { self.source.get_unchecked(start as usize..end as usize) };
         // SAFETY: notification parsing proved UTF-8 for this complete field.
         unsafe { str::from_utf8_unchecked(bytes) }
     }
@@ -50,24 +46,25 @@ impl<'input, 'd, R: buffer::Source + 'input> Fields<'input, 'd, R> {
         self.len as usize
     }
 
-    pub(super) fn try_compact(self) -> Result<buffer::raw::Text<'d>, copy::Error> {
+    pub(super) fn try_compact<'d>(
+        self,
+        budget: &resident::Budget<'d>,
+    ) -> Result<buffer::storage::Str<resident::Exact<'d>>, copy::Error<o3::mem::credit::Error>> {
         let owner = match NonZero::new(self.len) {
             None => resident::Exact::new(),
             Some(capacity) => {
                 let slices: [&[u8]; 2] = array::from_fn(|index| self.field(index).as_bytes());
                 // SAFETY: the stored capacity is the exact sum of these validated spans.
                 let slices = unsafe { buffer::raw::Slices::new(capacity, slices) };
-                slices.try_copy(self.source.budget())?
+                slices.try_copy(budget)?
             }
         };
         // SAFETY: concatenating the complete admitted UTF-8 fields preserves UTF-8.
-        Ok(unsafe { buffer::raw::utf8(owner) })
+        Ok(unsafe { buffer::raw::Source::into_str(owner) })
     }
 }
 
-const _: () = assert!(
-    size_of::<Fields<'static, 'static, buffer::storage::Shared>>() == 7 * size_of::<usize>()
-);
+const _: () = assert!(size_of::<Fields<'static>>() == 5 * size_of::<usize>());
 
 pub(super) fn group_fields(payload: &[u8], record: group::Record) -> server::Fields<'_> {
     // SAFETY: group admission reserves the aggregate owner; record publication

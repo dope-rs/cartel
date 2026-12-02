@@ -1,23 +1,24 @@
 use o3::buffer;
-use o3::buffer::resident::copy;
+use o3::buffer::{resident, storage::alloc as copy};
 
 use crate::reply;
 
 /// One PostgreSQL notification retained in one exact domain allocation.
 #[repr(C)]
 pub struct Notice<'d> {
-    text: buffer::raw::Text<'d>,
+    text: buffer::storage::Str<resident::Exact<'d>>,
     cut: u32,
     pid: u32,
 }
 
 impl<'d> Notice<'d> {
-    pub(crate) fn try_new<'input, R: buffer::Source>(
-        fields: reply::raw::Fields<'input, 'd, R>,
+    pub(crate) fn try_new(
+        fields: reply::raw::Fields<'_>,
         pid: u32,
-    ) -> Result<Self, copy::Error> {
+        budget: &resident::Budget<'d>,
+    ) -> Result<Self, copy::Error<o3::mem::credit::Error>> {
         let cut = fields.get::<0>().len() as u32;
-        let text = fields.try_compact()?;
+        let text = fields.try_compact(budget)?;
         Ok(Self { text, cut, pid })
     }
 

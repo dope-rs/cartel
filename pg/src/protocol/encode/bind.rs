@@ -1,17 +1,82 @@
 use super::{EXECUTE, Error, SYNC, Writer, put, wire_length};
+use crate::{api, port::requests};
 use crate::{
     protocol::{
         messages,
         value::encode::{self as value, WriteArguments as _},
     },
-    schema::{Admission, TypedQuery},
+    schema::{self, TypedQuery, desc::Validate as _},
 };
+use dope::manifold::network::connection::egress::NonEmpty;
+pub use o3::buffer::pool::Span;
 use o3::buffer::{
     pool,
     raw::Target,
-    write::{Sink as _, SpareExt as _, consume, edit::Edit},
+    write::{self, Sink as _, SpareExt as _, consume, edit::Edit},
 };
 use std::marker::PhantomData;
+
+pub trait Wire:
+    api::traits::sealed::Sealed
+    + for<'d> dope::net::link::egress::data::raw::Contiguous<'d>
+    + for<'d> o3::mem::raw::Convert<requests::Frame<'d>>
+    + Sized
+{
+    const BUFFERED: bool;
+
+    fn encode<
+        'p,
+        Q: TypedQuery<Wire = Self>,
+        P: std::borrow::Borrow<Q::Params<'p>>,
+        const CLOSE: bool,
+    >(
+        pool: &pool::Pool,
+        params: P,
+    ) -> Result<NonEmpty<Self>, crate::Error>;
+}
+
+impl Wire for Span {
+    const BUFFERED: bool = true;
+
+    fn encode<
+        'p,
+        Q: TypedQuery<Wire = Self>,
+        P: std::borrow::Borrow<Q::Params<'p>>,
+        const CLOSE: bool,
+    >(
+        pool: &pool::Pool,
+        params: P,
+    ) -> Result<NonEmpty<Self>, crate::Error> {
+        owned::<Q, P, CLOSE>(requests::try_acquire(pool)?, params)
+    }
+}
+
+impl Wire for &'static [u8] {
+    const BUFFERED: bool = false;
+
+    fn encode<
+        'p,
+        Q: TypedQuery<Wire = Self>,
+        P: std::borrow::Borrow<Q::Params<'p>>,
+        const CLOSE: bool,
+    >(
+        _: &pool::Pool,
+        params: P,
+    ) -> Result<NonEmpty<Self>, crate::Error> {
+        let _ = value::bind::<Q>(params.borrow());
+        drop(params);
+        NonEmpty::try_new(const { Q::BIND.wire::<CLOSE>() })
+            .map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))
+    }
+}
+
+pub(crate) fn owned<'p, Q: TypedQuery, P: std::borrow::Borrow<Q::Params<'p>>, const CLOSE: bool>(
+    mut span: pool::Span,
+    params: P,
+) -> Result<NonEmpty<Span>, crate::Error> {
+    Bind::<Q>::write::<CLOSE, 1, _>(&mut span, [params])?;
+    NonEmpty::try_new(span).map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))
+}
 
 /// The fixed bytes of a typed Bind, Execute and Sync.
 pub struct Bind<Q: ?Sized> {
@@ -20,7 +85,25 @@ pub struct Bind<Q: ?Sized> {
 }
 
 impl<Q: TypedQuery> Bind<Q> {
+    pub(crate) const fn wire<const CLOSE: bool>(&self) -> &'static [u8] {
+        if CLOSE {
+            self.wire
+        } else {
+            self.wire.split_at(self.wire.len() - SYNC.len()).0
+        }
+    }
+
     const VALUES: usize = 11 + Q::STATEMENT_NAME.len() + 2 * Q::PARAM_FORMAT_CODES.len();
+
+    pub(crate) const fn metadata(&self) -> schema::QueryMeta<'static> {
+        schema::QueryMeta {
+            name: Q::STATEMENT_NAME,
+            sql: Q::SQL,
+            param_oids: Q::PARAM_OIDS,
+            result: <Q::Result as schema::result::Shape>::KIND,
+            dynamic_types: schema::Description::<Q::Row>::DYNAMIC_TYPES,
+        }
+    }
 
     pub const fn size() -> usize {
         size(
@@ -33,12 +116,15 @@ impl<Q: TypedQuery> Bind<Q> {
     pub const fn fixed<const N: usize>() -> Self {
         Self {
             wire: &const {
-                match build::<N>(
-                    Q::STATEMENT_NAME,
-                    Q::N_PARAMS,
-                    Q::PARAM_FORMAT_CODES,
-                    Q::RESULT_FORMAT_CODES,
-                ) {
+                match match schema::QueryMeta::check::<Q>() {
+                    Ok(()) => build::<N>(
+                        Q::STATEMENT_NAME,
+                        Q::N_PARAMS,
+                        Q::PARAM_FORMAT_CODES,
+                        Q::RESULT_FORMAT_CODES,
+                    ),
+                    Err(error) => Err(error),
+                } {
                     Ok(wire) => wire,
                     Err(_) => panic!("bind"),
                 }
@@ -101,14 +187,13 @@ pub(crate) fn unnamed(out: &mut Writer<'_>) -> Result<(), Error> {
     out.write_slice(&WIRE[..WIRE.len() - SYNC.len()])
 }
 
-impl<Q: TypedQuery> Admission<Q> {
+impl<Q: TypedQuery> Bind<Q> {
     pub(crate) fn write<
         'p,
         const CLOSE: bool,
         const N: usize,
         P: std::borrow::Borrow<Q::Params<'p>>,
     >(
-        &self,
         span: &mut pool::Span,
         params: [P; N],
     ) -> Result<(), Error> {
@@ -166,7 +251,7 @@ impl<Q: TypedQuery> Admission<Q> {
             }
             Ok(())
         })();
-        out.0.commit();
+        write::Commit::commit(out.0);
         result
     }
 }

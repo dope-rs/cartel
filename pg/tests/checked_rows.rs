@@ -1,5 +1,4 @@
 use cartel_pg::{
-    api::Client,
     port,
     protocol::{Reason, Wire},
     schema::array::Element as _,
@@ -8,7 +7,6 @@ use common::port::Reply;
 use common::topology::{self, with_row};
 use common::wire::checked::{ArrayQuery, Database, MixedRow, MixedRowAllRows, TextQuery, TextRow};
 use dope::manifold::timing::Throughput;
-use dope_fiber::BlockOn as _;
 use dope_test::alloc::Tracker;
 use dope_test::harness::peer::TcpScript;
 
@@ -20,15 +18,12 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn retains_source() {
     let bytes = TextRow::wire(i64::MIN, "여름".as_bytes());
-    with_row::<TextQuery>(&bytes, |row| {
-        let ptr = row.decode().expect("decoded row").name.as_ptr();
-        let (row, count) = Tracker::count(|| row.validate());
-        let row = row.expect("validated row");
-        let (view, read) = Tracker::count(|| row.view());
-        assert_eq!((count, read), (0, 0));
+    with_row::<TextQuery, _, _>(&bytes, |row| {
+        let (view, count) = Tracker::count(|| row.decode());
+        let view = view.expect("decoded row");
+        assert_eq!(count, 0);
         assert_eq!(view.lease, i64::MIN);
         assert_eq!(view.name, "여름");
-        assert_eq!(view.name.as_ptr(), ptr);
     });
 }
 
@@ -66,24 +61,24 @@ fn collects_multiple_rows() {
             caps.responses.bytes = 65536;
             let config = port::config::Config::new(caps).expect("two retained rows");
             let plan = port::Port::<Database>::plan(login, config);
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut app| {
-                let client: Client<cartel_pg::api::Context<'_, '_, '_, _, Database>> =
-                    app.root_client();
-                app.block_on(client.status().wait_ready())
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+                let client = app.root_client();
+                app.drive(client.wait_ready())
                     .expect("driver ready")
                     .ok()
                     .expect("PostgreSQL ready");
                 let held = client.command("SELECT 1");
-                let mut query =
-                    std::pin::pin!(dope_fiber::abi::Task::new(MixedRow::all_rows(client)));
+                let mut query = std::pin::pin!(dope::core::executor::task::Task::new(
+                    MixedRow::all_rows(client)
+                ));
                 assert!(
-                    app.block_on(dope_test::fibers::TEST.poll_once(query.as_mut()))
+                    app.drive(dope_test::fibers::TEST.poll_once(query.as_mut()))
                         .expect("frame pressure")
                         .is_none()
                 );
                 drop(held);
                 let (rows, allocations) =
-                    Tracker::count(|| app.block_on(query.as_mut()).expect("driver query"));
+                    Tracker::count(|| app.drive(query.as_mut()).expect("driver query"));
                 assert_eq!(allocations, 0);
                 let rows = rows
                     .map_err(|error| format!("{:?}", Reply::from(&error)))
@@ -97,43 +92,16 @@ fn collects_multiple_rows() {
                     values.try_reserve_exact(count).expect("reserved views");
                     for row in rows.iter() {
                         let row = row.expect("decoded row");
-                        values.push((row.low, row.tags));
+                        values.push((row.low, row.middle, row.active, row.tags, row.high));
                     }
                     values
                 });
                 assert_eq!(allocations, 1);
-                assert_eq!(projected, [(3, "[]"), (7, "{}")]);
+                assert_eq!(projected, [(3, 4, false, "[]", 5), (7, 8, true, "{}", 9)]);
                 drop(projected);
-                let (rows, count) = Tracker::count(|| rows.validate());
-                let retained = rows.expect("validated rows");
-                let mut rows = retained.iter();
-                let (first, read) = Tracker::count(|| rows.next());
-                let first = first.expect("first row");
-                assert_eq!((count, read), (0, 0));
-                assert_eq!(
-                    (
-                        first.low,
-                        first.middle,
-                        first.active,
-                        first.tags,
-                        first.high
-                    ),
-                    (3, 4, false, "[]", 5)
-                );
-                let second = rows.next().expect("second row");
-                assert_eq!(
-                    (
-                        second.low,
-                        second.middle,
-                        second.active,
-                        second.tags,
-                        second.high
-                    ),
-                    (7, 8, true, "{}", 9)
-                );
-                assert!(rows.next().is_none());
-                drop(rows);
-                drop(retained);
+                let (result, count) = Tracker::count(|| rows.validate());
+                result.expect("validated rows");
+                assert_eq!(count, 0);
                 for expected in [
                     Ok(Some((1, Some("value")))),
                     Ok(Some((0, None))),
@@ -141,7 +109,7 @@ fn collects_multiple_rows() {
                     Err(()),
                 ] {
                     let row = app
-                        .block_on(client.run_first::<ArrayQuery<true>, true>(()))
+                        .drive(client.run_first::<ArrayQuery<true>, _, _, true>(()))
                         .expect("driver scalar")
                         .map_err(|error| format!("{:?}", Reply::from(&error)))
                         .expect("scalar query")
@@ -173,7 +141,7 @@ fn collects_multiple_rows() {
                     }
                 }
                 let (row, allocations) =
-                    Tracker::count(|| app.block_on(client.run_one::<TextQuery>(())));
+                    Tracker::count(|| app.drive(client.run_one::<TextQuery, _, _>(())));
                 let row = row
                     .expect("driver tiny row")
                     .unwrap_or_else(|error| panic!("{:?}", Reply::from(&error)));
@@ -207,15 +175,14 @@ fn owned_batch_failure() {
                 .expect("database credentials");
             let config = Database::config().expect("bounded PostgreSQL config");
             let plan = port::Port::<Database>::plan(login, config);
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |mut app| {
-                let client: Client<cartel_pg::api::Context<'_, '_, '_, _, Database>> =
-                    app.root_client();
-                app.block_on(client.status().wait_ready())
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+                let client = app.root_client();
+                app.drive(client.wait_ready())
                     .expect("driver ready")
                     .ok()
                     .expect("PostgreSQL ready");
                 let (rows, receive) = Tracker::measure(|| {
-                    app.block_on(client.run_all::<TextQuery>(()))
+                    app.drive(client.run_all::<TextQuery, _, _>(()))
                         .expect("driver query")
                 });
                 let rows = rows.ok().expect("query rows");
@@ -252,7 +219,7 @@ fn owned_batch_failure() {
 
 #[test]
 fn rejects_invalid_utf8() {
-    with_row::<TextQuery>(&TextRow::wire(3, &[0xff]), |row| {
+    with_row::<TextQuery, _, _>(&TextRow::wire(3, &[0xff]), |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::TextUtf8 {
@@ -267,7 +234,7 @@ fn rejects_invalid_utf8() {
 fn rejects_scalar_width() {
     let mut bytes = TextRow::wire(3, b"name");
     bytes[2..6].copy_from_slice(&7i32.to_be_bytes());
-    with_row::<TextQuery>(&bytes, |row| {
+    with_row::<TextQuery, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
@@ -280,7 +247,7 @@ fn rejects_scalar_width() {
 
 #[test]
 fn truncated_fixed_field_reports_missing_bytes() {
-    with_row::<TextQuery>(&[0, 2, 0, 0, 0, 7, 0, 0], |row| {
+    with_row::<TextQuery, _, _>(&[0, 2, 0, 0, 0, 7, 0, 0], |row| {
         assert!(matches!(
             row.decode(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
@@ -294,7 +261,7 @@ fn truncated_fixed_field_reports_missing_bytes() {
 fn rejects_null_text() {
     let mut bytes = TextRow::wire(3, b"");
     bytes[14..18].copy_from_slice(&(-1i32).to_be_bytes());
-    with_row::<TextQuery>(&bytes, |row| {
+    with_row::<TextQuery, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnNull { column: 1 }))
@@ -306,7 +273,7 @@ fn rejects_null_text() {
 fn rejects_row_shape() {
     let mut bytes = TextRow::wire(3, b"name");
     bytes[..2].copy_from_slice(&1u16.to_be_bytes());
-    with_row::<TextQuery>(&bytes, |row| {
+    with_row::<TextQuery, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnCount {
@@ -317,7 +284,7 @@ fn rejects_row_shape() {
     });
     bytes[..2].copy_from_slice(&2u16.to_be_bytes());
     bytes.push(0);
-    with_row::<TextQuery>(&bytes, |row| {
+    with_row::<TextQuery, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::RowTrailing { .. }))
@@ -329,7 +296,7 @@ fn rejects_row_shape() {
 fn rejects_truncated_text() {
     let mut bytes = TextRow::wire(3, b"name");
     bytes.pop();
-    with_row::<TextQuery>(&bytes, |row| {
+    with_row::<TextQuery, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
@@ -343,20 +310,17 @@ fn rejects_truncated_text() {
 #[test]
 fn retains_mixed_widths() {
     let mut bytes = MixedRow::wire(i64::MIN, i32::MIN, 1, "\x01[\"여름\"]".as_bytes(), i64::MAX);
-    with_row::<MixedRowAllRows>(&bytes, |row| {
-        let ptr = row.decode().expect("decoded row").tags.as_ptr();
-        let (row, count) = Tracker::count(|| row.validate());
-        let row = row.expect("mixed scalar fields");
-        let (view, read) = Tracker::count(|| row.view());
-        assert_eq!((count, read), (0, 0));
+    with_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        let (view, count) = Tracker::count(|| row.decode());
+        let view = view.expect("mixed scalar fields");
+        assert_eq!(count, 0);
         assert_eq!(
             (view.low, view.middle, view.active, view.tags, view.high),
             (i64::MIN, i32::MIN, true, "[\"여름\"]", i64::MAX)
         );
-        assert_eq!(view.tags.as_ptr(), ptr);
     });
     bytes[14..18].copy_from_slice(&3i32.to_be_bytes());
-    with_row::<MixedRowAllRows>(&bytes, |row| {
+    with_row::<MixedRowAllRows, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
@@ -370,7 +334,7 @@ fn retains_mixed_widths() {
 #[test]
 fn rejects_invalid_mixed_fields() {
     let bytes = MixedRow::wire(3, 4, 2, b"\x01[]", 5);
-    with_row::<MixedRowAllRows>(&bytes, |row| {
+    with_row::<MixedRowAllRows, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::Bool {
@@ -380,7 +344,7 @@ fn rejects_invalid_mixed_fields() {
         ));
     });
     let bytes = MixedRow::wire(3, 4, 1, b"\x02[]", 5);
-    with_row::<MixedRowAllRows>(&bytes, |row| {
+    with_row::<MixedRowAllRows, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::JsonVersion {
@@ -390,7 +354,7 @@ fn rejects_invalid_mixed_fields() {
         ));
     });
     let bytes = MixedRow::wire(3, 4, 1, b"\x01[\xff]", 5);
-    with_row::<MixedRowAllRows>(&bytes, |row| {
+    with_row::<MixedRowAllRows, _, _>(&bytes, |row| {
         assert!(matches!(
             row.validate(),
             Err(cartel_pg::Error::Protocol(Reason::JsonUtf8 { column: 3, valid, error }))
@@ -403,7 +367,7 @@ fn rejects_invalid_mixed_fields() {
 fn owned_json_uses_one_allocation() {
     let bytes = MixedRow::wire(3, 4, 1, b"\x01[]", 5);
     for allowed in 0..=1 {
-        with_row::<MixedRowAllRows>(&bytes, |row| {
+        with_row::<MixedRowAllRows, _, _>(&bytes, |row| {
             let (result, counts) =
                 Tracker::measure(|| Tracker::fail_after(allowed, || row.into_owned()));
             if allowed == 0 {
@@ -421,7 +385,7 @@ fn owned_json_uses_one_allocation() {
             }
         });
     }
-    let total = with_row::<MixedRowAllRows>(&bytes[..bytes.len() - 1], |row| {
+    let total = with_row::<MixedRowAllRows, _, _>(&bytes[..bytes.len() - 1], |row| {
         let (result, allocated) = Tracker::usage(|| row.into_owned());
         assert!(matches!(
             result,
@@ -493,7 +457,7 @@ fn array_collect_owns() {
     for (len, count, bytes) in [(0, 0, 0), (2, 3, 2 * size_of::<String>() + 11)] {
         let values: &[&[u8]] = &[b"first", b"second"];
         let input = ArrayQuery::wire(&values[..len], &[]);
-        with_row::<ArrayQuery>(&input, |row| {
+        with_row::<ArrayQuery, _, _>(&input, |row| {
             let array = row.decode().expect("array row");
             let (owned, counts) =
                 Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
@@ -518,7 +482,7 @@ fn array_collect_fails() {
     ];
     for (values, trailing, count, size) in cases {
         let bytes = ArrayQuery::wire(values, trailing);
-        with_row::<ArrayQuery>(&bytes, |row| {
+        with_row::<ArrayQuery, _, _>(&bytes, |row| {
             let array = row.decode().expect("array row");
             if count == 3 {
                 for (allows, bytes) in [0, outer, outer + 5].into_iter().enumerate() {

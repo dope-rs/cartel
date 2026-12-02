@@ -107,7 +107,7 @@ pub struct Ledger<'r> {
 }
 
 pub(crate) struct Retained<'r> {
-    pub(crate) records: pool::Unique<'r, Records>,
+    pub(crate) records: pool::raw::Unique<'r, Records>,
     pub(crate) bytes: storage::Shared,
 }
 
@@ -133,7 +133,7 @@ impl Ledger<'_> {
                 let records = retained.records.get().get_ref();
                 Iter {
                     records: records.as_slice().iter(),
-                    bytes: retained.bytes.as_slice(),
+                    bytes: retained.bytes.as_ref(),
                 }
             }
         }

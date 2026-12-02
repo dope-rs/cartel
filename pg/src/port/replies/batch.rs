@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(crate) struct Batch(u64);
+pub struct Batch(u64);
 
 impl Batch {
     pub(crate) const INITIAL: Self = Self(0);

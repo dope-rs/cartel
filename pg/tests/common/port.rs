@@ -1,5 +1,5 @@
 use cartel_pg::{port::config, reply};
-use dope_fiber::wait;
+use dope::core::executor::task::wait;
 use std::num::NonZero;
 
 #[derive(Debug)]
@@ -15,7 +15,7 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
                 wait::Error::QueueFull { wake, .. } | wait::Error::SlotFull(wake) => {
                     Some((wake.key().slot(), wake.key().generation().get()))
                 }
-                wait::Error::Foreign | wait::Error::Index { .. } => None,
+                wait::Error::Foreign => None,
             },
             _ => None,
         };
@@ -26,7 +26,11 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
     }
 }
 
-cartel_pg::pg_instance!(pub Queries:);
+#[cartel_pg::database]
+mod query_schema {
+    pub type Groups = ();
+}
+pub use query_schema::Schema as Queries;
 
 impl Queries {
     pub fn try_config() -> Result<cartel_pg::Config, cartel_pg::ConfigError> {

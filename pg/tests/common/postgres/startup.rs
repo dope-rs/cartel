@@ -17,7 +17,7 @@ pub fn request<'io, 'scope, 'w, 'd: 'w>(
         dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<1>>,
     >,
     startup: bool,
-) -> impl dope_fiber::abi::Fiber<'d, Output = ()> + 'io {
+) -> impl dope::core::executor::task::Fiber<'d, Output = ()> + 'io {
     dope_fiber::fiber!('d => async move {
         let mut header = [0; 5];
         let mut filled = 0;

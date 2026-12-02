@@ -1,8 +1,8 @@
 use crate::{port::Disposition, protocol::frame::Payload, reply::server};
-use o3::buffer::{self, hold};
+use o3::buffer::{hold, resident};
 
-pub(crate) struct Plan<'input, 'd, R: buffer::Cursor> {
-    payload: Payload<'input, 'd, R>,
+pub(crate) struct Plan<'input, S: ?Sized> {
+    payload: Payload<'input, S>,
 }
 
 #[derive(Clone, Copy)]
@@ -12,32 +12,36 @@ pub(crate) enum Scope {
     Unknown,
 }
 
-impl<'input, 'd, R: buffer::Cursor> Plan<'input, 'd, R> {
+impl<'input, S: ?Sized> Plan<'input, S> {
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.payload.as_slice()
     }
 
     pub(crate) fn parse(
-        payload: Payload<'input, 'd, R>,
-    ) -> Result<(Self, Scope, Disposition), crate::Error>
-    where
-        R: hold::raw::Retain<'d>,
-    {
+        payload: Payload<'input, S>,
+    ) -> Result<(Self, Scope, Disposition), crate::Error> {
         let (scope, disposition) =
             server::Fields::try_classify(payload.wire()).map_err(crate::Error::Protocol)?;
         Ok((Self { payload }, scope, disposition))
     }
 
-    pub(crate) fn try_build(self) -> Result<server::Diagnostic<'d>, crate::Error>
+    pub(crate) fn try_build<'d>(
+        self,
+        budget: &resident::Budget<'d>,
+    ) -> Result<server::Diagnostic<'d>, crate::Error>
     where
-        R: hold::raw::Retain<'d>,
+        S: hold::raw::Retain<'d>,
     {
-        let payload = self
-            .payload
-            .into_inner()
-            .bind(cartel_core::memory::RETENTION)
-            .try_into()
-            .map_err(crate::Error::ResponseRetention)?;
+        let source = self.payload.into_inner();
+        let mut payload = std::mem::MaybeUninit::uninit();
+        if cartel_core::memory::RETENTION.can_share(source.len(), &source) {
+            S::try_retain(source, budget, &mut payload)
+        } else {
+            S::try_copy(source, budget, &mut payload)
+        }
+        .map_err(crate::Error::ResponseRetention)?;
+        // SAFETY: successful Retain initializes this payload exactly once; errors write nothing.
+        let payload = unsafe { payload.assume_init() };
         Ok(server::Diagnostic { payload })
     }
 }

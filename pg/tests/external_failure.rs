@@ -1,10 +1,9 @@
-use crate::common::external::runtime::Session;
+use crate::common::external::runtime::{self, limits::Limits};
 use crate::{
     common::external::runtime::fixtures::try_suffix,
     common::{external::Db, port::Queries},
 };
 use common::env::{self, Env};
-use dope_fiber::BlockOn as _;
 use dope_test::fibers;
 use std::env::var_os;
 use std::num::NonZero;
@@ -15,22 +14,20 @@ pub mod common;
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn deferred_commit_fails() {
     let input = Env::try_load(env::NAMES.map(var_os)).expect("PostgreSQL environment");
-    Session::<Queries>::new(
+    runtime::run::<Queries>(
         input.address(),
         input.try_config().expect("PostgreSQL credentials"),
-        NonZero::<usize>::MIN,
+        Limits::new(NonZero::<usize>::MIN),
         "public".to_owned(),
         false,
-    )
-    .try_run(|rt| {
-        let client = rt.client();
-        let ready = rt.runtime.block_on(client.status().wait_ready())?;
+    |rt, client| {
+        let ready = rt.drive(client.wait_ready())?;
         assert!(
             ready.is_ok(),
             "connection ready: {:?}",
             ready.as_ref().err().map(cartel_pg::reply::Error::kind),
         );
-        let created = rt.runtime.block_on(client.command(
+        let created = rt.drive(client.command(
             "CREATE TEMP TABLE cartel_pg_deferred (id integer UNIQUE DEFERRABLE INITIALLY DEFERRED)",
         ))?;
         assert!(
@@ -39,7 +36,7 @@ fn deferred_commit_fails() {
             created.as_ref().err().map(cartel_pg::reply::Error::kind),
         );
 
-        let conflict = rt.runtime.block_on(client.command(
+        let conflict = rt.drive(client.command(
             "INSERT INTO cartel_pg_deferred VALUES (1), (1)",
         ))?;
         assert_eq!(
@@ -54,7 +51,7 @@ fn deferred_commit_fails() {
         );
         drop(conflict);
 
-        let reused = rt.runtime.block_on(client.command(
+        let reused = rt.drive(client.command(
             "INSERT INTO cartel_pg_deferred VALUES (1)",
         ))?;
         assert!(
@@ -74,24 +71,23 @@ fn failure_stops_retry() {
         "cartel_pg_missing_{}",
         try_suffix().expect("fixture suffix")
     );
-    Session::<Db>::new(
+    runtime::run::<Db>(
         input.address(),
         input.try_config().expect("PostgreSQL credentials"),
-        NonZero::<usize>::MIN.saturating_add(1),
+        Limits::new(NonZero::<usize>::MIN.saturating_add(1)),
         schema,
         false,
+        |rt, client| {
+            let ready = fibers::TEST
+                .try_run(rt, client.wait_ready())
+                .expect("PostgreSQL startup driver");
+            assert!(
+                client.is_failed(),
+                "pool with missing schema must reach is_failed(): {:?}",
+                ready.as_ref().err().map(common::port::Reply::from),
+            );
+            Ok(())
+        },
     )
-    .try_run(|rt| {
-        let client = rt.client();
-        let ready = fibers::TEST
-            .try_run(&mut rt.runtime, client.status().wait_ready())
-            .expect("PostgreSQL startup driver");
-        assert!(
-            client.status().is_failed(),
-            "pool with missing schema must reach is_failed(): {:?}",
-            ready.as_ref().err().map(common::port::Reply::from),
-        );
-        Ok(())
-    })
     .expect("PostgreSQL runtime");
 }

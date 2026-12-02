@@ -1,11 +1,14 @@
-use super::{Order, layout};
-use crate::port::ready::{Error, Part};
-use o3::depot::{
-    index::bitmap::{self, Access as _, entry::Row},
-    queue::links,
-    raw::{Hooks, Proof, Word, Words},
+use crate::port::{
+    ready::{Error, Part},
+    runtime::ready::storage::{Order, layout},
 };
-use std::{alloc::Layout, cell::Cell, num::NonZero, ptr::NonNull, slice};
+use dope_fiber::reply::layout::Layout;
+use o3::depot::{
+    self,
+    index::bitmap::{self, Access as _},
+    queue::links,
+};
+use std::{alloc, cell::Cell, num::NonZero, ptr::NonNull, slice};
 
 type Shape = bitmap::Shape<NonZero<u32>>;
 
@@ -24,14 +27,14 @@ pub struct Offsets {
 
 pub struct Buckets {
     nodes: NonNull<Node>,
-    heads: NonNull<links::List>,
+    heads: NonNull<links::raw::List>,
     words: NonNull<bitmap::Word>,
     shape: Shape,
     minimum: Cell<Option<NonZero<u32>>>,
 }
 
 // SAFETY: this policy initializes exactly shape.words() stationary bitmap words.
-unsafe impl Words for Buckets {
+unsafe impl depot::raw::Words for Buckets {
     type Plane = ();
     type Size = NonZero<u32>;
 
@@ -45,24 +48,21 @@ unsafe impl Words for Buckets {
 }
 
 // SAFETY: each allocation index maps to its own fixed hook; mutation is confined to this plane.
-unsafe impl Hooks for &Buckets {
+unsafe impl depot::raw::Hooks for &Buckets {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
         &unsafe { self.nodes.add(index.get()).as_ref() }.hook
     }
 }
 
 impl Buckets {
-    fn head(&self, rank: NonZero<u32>) -> &links::List {
+    fn head(&self, rank: NonZero<u32>) -> &links::raw::List {
         // SAFETY: every stored rank comes from a row clamped to this bitmap.
         unsafe { self.heads.add(rank.get() as usize - 1).as_ref() }
     }
 
     fn first(&self, rank: NonZero<u32>) -> (links::Index, NonZero<u32>) {
         // SAFETY: minimum and bitmap hits refer only to occupied ranks.
-        (
-            links::List::front_from(unsafe { Proof::new(self.head(rank)) }),
-            rank,
-        )
+        (unsafe { self.head(rank).front_key() }, rank)
     }
 
     fn next(
@@ -79,7 +79,7 @@ impl Buckets {
             .map(|row| self.first(row.position()))
     }
 
-    unsafe fn attach(&self, index: links::Index, row: Row<&Self>) {
+    unsafe fn attach(&self, index: links::Index, row: bitmap::raw::Row<&Self>) {
         let rank = row.position();
         let list = self.head(rank);
         if list.is_empty() {
@@ -88,11 +88,9 @@ impl Buckets {
                 self.minimum.set(Some(rank));
             }
         }
-        let mut hooks = self;
-        unsafe { hooks.link_raw(list, index) };
-        unsafe { self.nodes.add(index.get()).as_ref() }
-            .rank
-            .set(Some(rank));
+        let node = unsafe { self.nodes.add(index.get()).as_ref() };
+        unsafe { depot::raw::Hooks::link_raw(&self, list, index, &node.hook) };
+        node.rank.set(Some(rank));
     }
 }
 
@@ -103,11 +101,10 @@ impl Order for Buckets {
     type End = ();
 
     fn layout(
-        values: Layout,
+        values: alloc::Layout,
         slots: usize,
-        replies: cartel_core::reply::layout::Layout,
-    ) -> Result<(Layout, Offsets), Error> {
-        // With K shared orders, the minimum is at most K+3. Reply layout bounds K below u32::MAX/2.
+        replies: Layout,
+    ) -> Result<(alloc::Layout, Offsets), Error> {
         let buckets = if slots == 1 {
             NonZero::<u32>::MIN
         } else {
@@ -115,7 +112,7 @@ impl Order for Buckets {
         };
         let shape = Shape::new(buckets);
         let (layout, nodes) = layout::append::<Node>(values, slots, Part::Nodes)?;
-        let (layout, heads) = layout::append::<links::List>(layout, shape.bits(), Part::Heads)?;
+        let (layout, heads) = layout::append::<links::raw::List>(layout, shape.bits(), Part::Heads)?;
         let (layout, words) = layout::append::<bitmap::Word>(layout, shape.words(), Part::Words)?;
         Ok((
             layout,
@@ -140,13 +137,13 @@ impl Order for Buckets {
         for i in 0..slots {
             unsafe {
                 this.nodes.add(i).write(Node {
-                    hook: links::Hook::new(links::Index::from_offset(i)),
+                    hook: links::Hook::new(<links::Index as depot::raw::Word>::from_offset(i)),
                     rank: Cell::new(None),
                 })
             };
         }
         for i in 0..this.shape.bits() {
-            unsafe { this.heads.add(i).write(links::List::new()) };
+            unsafe { this.heads.add(i).write(links::raw::List::new()) };
         }
         for (i, word) in this.shape.fill(bitmap::Fill::Empty).enumerate() {
             unsafe { this.words.add(i).write(word) };
@@ -163,18 +160,16 @@ impl Order for Buckets {
     }
 
     unsafe fn insert(&self, index: links::Index, depth: usize) {
-        unsafe { self.attach(index, Row::clamp(self, depth)) };
+        unsafe { self.attach(index, bitmap::raw::Row::clamp(self, depth)) };
     }
 
     unsafe fn remove(&self, index: links::Index, rank: Self::Rank) {
         // SAFETY: rank was issued with the carried membership in this exact queue.
-        let row = Row::from_source(unsafe { Proof::new((self, rank)) });
+        let row = bitmap::raw::Row::from_source(unsafe { depot::raw::Proof::new((self, rank)) });
         let list = self.head(rank);
-        let mut hooks = self;
-        unsafe { hooks.unlink_raw(list, index) };
-        unsafe { self.nodes.add(index.get()).as_ref() }
-            .rank
-            .set(None);
+        let node = unsafe { self.nodes.add(index.get()).as_ref() };
+        unsafe { depot::raw::Hooks::unlink_raw(&self, list, &node.hook) };
+        node.rank.set(None);
         if list.is_empty() {
             row.update::<false>(());
             if self.minimum.get() == Some(rank) {
@@ -187,7 +182,7 @@ impl Order for Buckets {
     }
 
     unsafe fn reprioritize(&self, index: links::Index, rank: Self::Rank, depth: usize) {
-        let row = Row::clamp(self, depth);
+        let row = bitmap::raw::Row::clamp(self, depth);
         if row.position() != rank || self.head(rank).front() != Some(index.get()) {
             unsafe {
                 self.remove(index, rank);

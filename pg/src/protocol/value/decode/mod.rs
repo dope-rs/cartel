@@ -1,10 +1,8 @@
 use crate::{
     protocol::{Length, Reason, Wire},
-    schema::{Field, Project, Row, array},
+    schema::{Field, Row, array},
 };
 use std::ops;
-
-pub mod checked;
 
 pub struct RowReader<'a> {
     buf: Wire<'a>,
@@ -29,7 +27,7 @@ fn width<const N: usize>() -> Result<Length, Reason> {
 }
 
 impl<'a> RowReader<'a> {
-    pub(crate) fn for_row<P: Project>(bytes: Wire<'a>) -> Result<Self, crate::Error> {
+    pub(crate) fn for_row<P: Row>(bytes: Wire<'a>) -> Result<Self, crate::Error> {
         use crate::schema::desc::Validate as _;
         // Query admission matched this field count to the declared PostgreSQL Int16.
         Self::new(
@@ -39,26 +37,22 @@ impl<'a> RowReader<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn project<P: Project>(&mut self) -> Result<P::View<'a>, crate::Error> {
-        Ok(P::project(P::Fields::decode(self)?))
-    }
-
-    #[inline(always)]
-    pub(crate) fn project_owned<P: Project>(&mut self) -> Result<P, crate::Error> {
-        Ok(P::from_fields(P::Fields::decode_owned(self)?))
-    }
-
-    #[inline(always)]
-    pub(crate) fn view<P: Project>(mut self) -> Result<P::View<'a>, crate::Error> {
-        let fields = self.project::<P>()?;
+    pub(crate) fn view<P: Row>(mut self) -> Result<P::View<'a>, crate::Error> {
+        let fields = P::decode(&mut self)?;
         self.finish()?;
         Ok(fields)
     }
 
-    pub(crate) fn into_owned<P: Project>(mut self) -> Result<P, crate::Error> {
-        let fields = self.project_owned::<P>()?;
+    pub(crate) fn into_owned<P: Row>(mut self) -> Result<P, crate::Error> {
+        let fields = P::decode_owned(&mut self)?;
         self.finish()?;
         Ok(fields)
+    }
+
+    pub(crate) fn validate<P: Row>(mut self) -> Result<(), crate::Error> {
+        use crate::schema::desc::Validate as _;
+        P::Description::validate_values(&mut self)?;
+        self.finish()
     }
 
     #[inline]

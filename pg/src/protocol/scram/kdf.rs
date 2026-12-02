@@ -8,11 +8,9 @@ use o3::{
     alloc,
     base::{cell::region, num::bounded},
     depot::{
-        array, capacity, raw::Proof,
-        queue::{
-            indexed::shared, links,
-            round::values,
-        },
+        array, capacity,
+        queue::{indexed::shared, links, round::values},
+        raw::Proof,
     },
 };
 use sha2::block_api::compress256;
@@ -28,20 +26,20 @@ const ENTRIES: usize = KDF_LANES + CACHE_ENTRIES;
 type Index = array::Index<ENTRIES>;
 
 #[inline]
-fn lane(index: Option<Index>) -> bounded::U32<0, 6> {
-    index.map_or(bounded::U32::exact::<6>(), Index::into_u32)
+fn lane(index: Option<Index>) -> bounded::raw::U32<0, 6> {
+    index.map_or(bounded::raw::U32::exact::<6>(), Index::into_u32)
 }
 
 #[derive(PartialEq, Eq)]
 pub(in crate::protocol) struct KdfKey {
     pub(super) first: secret32::Secret32,
-    pub(super) iterations: bounded::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>,
+    pub(super) iterations: bounded::raw::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>,
 }
 
 pub(super) fn try_iterations(
     rounds: num::NonZero<u32>,
-) -> Result<bounded::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>, crate::Error> {
-    bounded::NonZeroU32::new(rounds.get()).ok_or(crate::Error::ScramIterations {
+) -> Result<bounded::raw::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>, crate::Error> {
+    bounded::raw::NonZeroU32::new(rounds.get()).ok_or(crate::Error::ScramIterations {
         actual: rounds.get(),
         minimum: MIN_ITERATIONS,
         maximum: MAX_ITERATIONS,
@@ -80,7 +78,6 @@ impl Kdf {
         (self.remaining == 0).then(|| self.output.as_array())
     }
 }
-
 
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -128,7 +125,11 @@ struct Coordinator {
 impl Coordinator {
     fn select(&mut self, key: &KdfKey, password: Option<&[u8]>) -> Option<Index> {
         for index in self.cached.iter().copied().flatten() {
-            if index.get(&self.entries).key().is_some_and(|stored| stored == key) {
+            if index
+                .get(&self.entries)
+                .key()
+                .is_some_and(|stored| stored == key)
+            {
                 return Some(index);
             }
         }
@@ -303,9 +304,7 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
                     .then_some(password);
                 let Some(index) = coordinator.select(key, admission) else {
                     // SAFETY: get retained this live member and no callback or mutation intervened.
-                    values::Snapshot::insert(unsafe {
-                        Proof::new(waiter.lane(lane(None)))
-                    });
+                    unsafe { values::Snapshot::insert(Proof::new(&waiter.lane(lane(None)))) };
                     return None;
                 };
                 index
@@ -343,12 +342,21 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
         if let Some(next) = next {
             shared.wake_connection(next);
         }
-        if completed && remaining && let Some(next) = runtime.front(None) {
+        if completed
+            && remaining
+            && let Some(next) = runtime.front(None)
+        {
             shared.wake_connection(next);
         }
         // SAFETY: release retains this Ready entry (as live or cached); only a distinct
         // previous cache entry can be cleared. The region loan prevents later reuse.
-        Some(unsafe { &*index.get(&coordinator.entries).value.assume_init_ref().ready })
+        Some(unsafe {
+            &*index
+                .get(&coordinator.entries)
+                .value
+                .assume_init_ref()
+                .ready
+        })
     }
 
     pub(in crate::protocol) fn cancel(
@@ -358,7 +366,9 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
         let (runtime, slot) = source.into_inner();
         let waiter = values::Values::slot(unsafe { Proof::new((&runtime.waiters, slot)) });
         let member = waiter.get()?;
-        runtime.release(&waiter, member, token.borrow_mut(&runtime.state)).0
+        runtime
+            .release(&waiter, member, token.borrow_mut(&runtime.state))
+            .0
     }
 
     fn release(

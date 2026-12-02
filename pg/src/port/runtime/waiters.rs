@@ -2,15 +2,15 @@ use super::ready::{Entry, Policy};
 use crate::port::{Instance, Port, pool::access};
 use cartel_core::reply;
 use dope::core::driver::{self, route::table::conn, schedule::app};
+use dope::core::executor::task::{Context, wait};
 use dope::{core::driver::route::KeyTag, manifold::client::conn::Id};
-use dope_fiber::{context, wait};
 use o3::base::cell::region;
-use o3::depot::queue::indexed::shared;
+use o3::depot::queue::indexed::fifo::store;
 use o3::{alloc, depot};
 use std::{cell, pin};
 
 pub(super) struct Table<'d, const ID: u8> {
-    slots: shared::Fifo<access::Transaction<'d, ID>, Registration<'d, ID>>,
+    slots: store::Store<access::Transaction<'d, ID>, Registration<'d, ID>, 1, ()>,
     driver: driver::Reference<'d>,
 }
 
@@ -26,7 +26,7 @@ impl<'d, const ID: u8> Table<'d, ID> {
         slots: conn::Capacity,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            slots: shared::Fifo::try_new(slots.entries().get())?,
+            slots: store::Store::try_new(slots.entries().get())?,
             driver,
         })
     }
@@ -42,7 +42,7 @@ impl<'d, const ID: u8> Table<'d, ID> {
     }
 
     pub(super) fn flush(&self, work: app::Work<'_, 'd>) {
-        let Some((slot, target)) = self.slots.next::<0>() else {
+        let Some((slot, target)) = self.slots.queue::<0>().next() else {
             return;
         };
         let state = slot.state();
@@ -56,14 +56,14 @@ impl<'d, const ID: u8> Table<'d, ID> {
     }
 
     pub(super) fn is_pending(&self) -> bool {
-        !self.slots.is_empty::<0>()
+        !self.slots.queue::<0>().is_empty()
     }
 }
 
 impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
     fn transaction_slot(
         self,
-    ) -> shared::Slot<'a, access::Transaction<'d, ID>, Registration<'d, ID>, 1> {
+    ) -> store::Entry<'a, access::Transaction<'d, ID>, Registration<'d, ID>, 1, ()> {
         let (core, index) = self.location();
         // SAFETY: this entry comes from core's ready index. Its FIFO initializes every
         // lane of the same fixed primary capacity and stays borrowed for the entry's lifetime.
@@ -74,7 +74,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         self,
         target: access::Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'a, 'd>>,
-        context: pin::Pin<&context::Context<'_, 'd>>,
+        context: &Context<'_, 'd>,
     ) -> Result<(), wait::Error<'d>> {
         let (core, _) = self.location();
         if !context.waker().belongs_to(core.transactions.driver) {

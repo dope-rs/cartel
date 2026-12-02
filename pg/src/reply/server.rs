@@ -1,3 +1,4 @@
+use o3::buffer::storage::Shared;
 use crate::{
     protocol,
     reply::{self, owned},
@@ -13,7 +14,7 @@ use std::{
 };
 
 pub struct Diagnostic<'d> {
-    pub(crate) payload: resident::Shared<'d>,
+    pub(crate) payload: Shared<resident::State<'d>>,
 }
 
 impl<'d> Diagnostic<'d> {
@@ -25,14 +26,14 @@ impl<'d> Diagnostic<'d> {
 
     pub fn fields(&self) -> Fields<'_> {
         // SAFETY: Diagnostic is constructed only from the parsed original bytes.
-        unsafe { Fields::from_valid(self.payload.as_slice()) }
+        unsafe { Fields::from_valid(self.payload.as_ref()) }
     }
 
     pub fn try_own(self) -> Result<owned::Server, (Self, storage::AllocError)> {
         let Self { payload } = self;
         match payload.try_owned() {
             Ok(payload) => Ok(owned::Server::new(payload)),
-            Err(payload) => match storage::Shared::try_copy(payload.as_slice()) {
+            Err(payload) => match storage::Shared::try_copy(payload.as_ref()) {
                 Ok(payload) => Ok(owned::Server::new(payload)),
                 Err(error) => Err((Self { payload }, error)),
             },
@@ -41,7 +42,7 @@ impl<'d> Diagnostic<'d> {
 }
 
 const _: () =
-    assert!(mem::size_of::<Diagnostic<'static>>() == mem::size_of::<resident::Shared<'static>>());
+    assert!(mem::size_of::<Diagnostic<'static>>() == mem::size_of::<Shared<resident::State<'static>>>());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Fields<'a> {
@@ -63,7 +64,7 @@ impl<'a> Number<'a> {
 impl<'a> Fields<'a> {
     pub fn from_owned(server: &'a owned::Server) -> Self {
         // SAFETY: ownership transfer preserves the original parsed diagnostic.
-        unsafe { Self::from_valid(server.payload.as_slice()) }
+        unsafe { Self::from_valid(server.payload.as_ref()) }
     }
 
     /// The complete source must retain a successfully parsed diagnostic.

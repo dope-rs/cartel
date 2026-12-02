@@ -8,15 +8,14 @@ use cartel_pg::port;
 use common::env::{self, Env};
 use common::external::runtime::limits::Limits;
 use common::external::{Observer, own};
+use dope::core::executor::task::Join;
 use dope::{
-    core::driver::route::Id,
-    core::{client::Pair, executor::session::Completion, topology},
+    core::client::Pair,
+    core::driver::{route::Id, settings::claim::Needs},
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, service, timing::Throughput},
     net::tcp::Tcp,
 };
-use dope_fiber::BlockOn as _;
-use dope_fiber::abi::Join;
 use dope_test::fibers;
 use dope_test::{harness::GUARD, reclaim::Reports};
 use std::{env::var_os, num::NonZero, time::Duration};
@@ -26,17 +25,14 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn quarantines_transaction() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt| {
-        let client = rt.client();
+    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let mut tx = rt
-            .runtime
-            .block_on(client.transaction().begin())?
+            .drive(client.transaction().begin())?
             .ok()
             .expect("tx begins");
         assert!(
             matches!(
-                rt.runtime
-                    .block_on(Write::rename(tx.query(), 1, "outer".into()))?,
+                rt.drive(Write::rename(tx.query(), 1, "outer".into()))?,
                 Ok(())
             ),
             "outer update succeeds"
@@ -44,15 +40,10 @@ fn quarantines_transaction() {
         {
             let name = cartel_pg::Identifier::try_from(&mut String::from("drop_me"))
                 .expect("identifier storage must allocate");
-            let point = rt
-                .runtime
-                .block_on(tx.savepoint(name))?
-                .ok()
-                .expect("save opens");
+            let point = rt.drive(tx.savepoint(name))?.ok().expect("save opens");
             assert!(
                 matches!(
-                    rt.runtime
-                        .block_on(Write::rename(point.query(), 1, "inner".into()))?,
+                    rt.drive(Write::rename(point.query(), 1, "inner".into()))?,
                     Ok(())
                 ),
                 "inner update succeeds"
@@ -60,8 +51,7 @@ fn quarantines_transaction() {
         }
         drop(tx);
         ::core::assert_eq!(
-            rt.runtime
-                .block_on(Lookup::by_id(client, 1))?
+            rt.drive(Lookup::by_id(client, 1))?
                 .try_own()
                 .ok()
                 .expect("successful typed query")
@@ -92,7 +82,7 @@ fn bounded_cancel_slots() {
                 service::Endpoint::new(address, address),
             )
         };
-        let (_, main) = port::Port::<Observer>::plan(
+        let main = port::Port::<Observer>::plan(
             input.try_config().expect("PostgreSQL config"),
             settings.clone(),
         )
@@ -101,9 +91,8 @@ fn bounded_cancel_slots() {
             Duration::from_millis(500),
             Duration::from_secs(512),
         )
-        .expect("main plan")
-        .into_parts();
-        let (_, observer) = port::Port::<Observer, 1>::plan(
+        .expect("main plan");
+        let observer = port::Port::<Observer, 1>::plan(
             monitoring.try_config().expect("PostgreSQL config"),
             settings,
         )
@@ -112,108 +101,142 @@ fn bounded_cancel_slots() {
             Duration::from_millis(500),
             Duration::from_secs(512),
         )
-        .expect("observer plan")
-        .into_parts();
-        let prepared = topology::Plan::new((), (main, observer))
-            .for_install::<Throughput>()
+        .expect("observer plan");
+        let layout = Needs::from_tree(&(&main, &observer))
+            .and_then(|needs| needs.resolve::<Throughput>())
             .expect("paired topology");
-        let mut reports = Reports::new(prepared.layout(), [Id::fixed::<0>(), Id::fixed::<1>()]);
-        let mut done = Completion::new();
-        prepared
-            .with_local(
-                |worker| {
-                    worker.lend(|(main, observer), stage| {
-                        main.install(stage, |main, stage| {
-                            observer.install(stage, |observer, stage| {
-                                stage.with_quiesce(
-                                    &mut done,
-                                    Pair::new(main, observer),
-                                    GUARD,
-                                    |mut runtime| {
-                                        let (client, observer) = runtime.root_client();
-                                        runtime
-                                            .block_on(client.status().wait_ready())?
-                                            .ok()
-                                            .expect("PostgreSQL ready");
-                                        let tx = runtime
-                                            .block_on(client.transaction().begin())?
-                                            .ok()
-                                            .expect("tx begins");
-                                        let token = tx.cancel_token().expect("backend key data");
-                                        if reused {
-                                            assert!(
-                                                runtime
-                                                    .block_on(fibers::TEST.poll_once(token.cancel()))?
-                                                    .is_none(),
-                                                "cancel must first reserve and remain pending"
-                                            );
-                                        } else {
-                                            assert!(token.pid() != 0);
-                                        }
-                                        let query = tx.query().command("SELECT pg_sleep(30)");
-                                        let pid = token.pid();
-                                        let request = &token;
-                                        let (main_db, observer_db) = (input.database(), monitoring.database());
-                                        let cancel = dope_fiber::fiber!('_ => async move {
-                                            let observed = Observer::observe(
-                                                observer, pid, main_db, observer_db,
-                                            ).await;
-                                            if reused {
-                                                assert!(
-                                                    matches!(request.cancel().await, Ok(())),
-                                                    "the released bounded cancel slot must be reusable"
-                                                );
-                                            } else {
-                                                let (first, second) = Join::new(
-                                                    request.cancel(), request.cancel(),
-                                                ).await;
-                                                assert!(matches!(first, Ok(())), "cancel request delivery");
-                                                assert!(
-                                                    second.as_ref().is_err_and(|error| matches!(
-                                                        error.kind(), Kind::Capacity { target, slots }
-                                                            if target == request.target() && slots.get() == 1
-                                                    )),
-                                                    "the first cancellation retains the only buffer"
-                                                );
-                                            }
-                                            observed
-                                        });
-                                        let (query, observed) =
-                                            runtime.block_on(Join::new(query, cancel))?;
-                                        let rollback = runtime.block_on(tx.rollback())?;
-                                        let observed = observed
-                                            .expect("observer timer")
-                                            .expect("observer deadline");
-                                        match &observed {
-                                            Ok(()) => {}
-                                            Err(own::Error::Query(error)) => {
-                                                assert!(observed.is_ok(), "observer query: {:?}", error.kind());
-                                            }
-                                            Err(own::Error::Decode(error)) => {
-                                                assert!(observed.is_ok(), "observer row: {error:?}");
-                                            }
-                                        }
-                                        assert!(
-                                            query.as_ref().is_err_and(|error| error
-                                                .as_server()
-                                                .map(|error| error.fields().code().as_str()) == Some("57014")),
-                                            "query must be cancelled"
-                                        );
-                                        assert!(matches!(rollback, Ok(())), "tx rolls back");
-                                        Ok::<(), dope::core::executor::drive::Error>(())
-                                    },
-                                )
-                            })
-                        })
-                    })
-                },
-                |event| reports.push(event),
-                |outcome| outcome.map_err(common::entry_error).expect("application entry"),
-            )
-            .expect("main install")
-            .expect("observer install")
-            .expect("paired session")
-            .expect("application driver");
+        let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
+        match dope::core::driver::life::creation::try_run(
+            layout,
+            (),
+            (),
+            |(), _, stage| {
+                let port::Node {
+                    settings,
+                    set,
+                    plan,
+                } = main;
+                let (main, logic, ingress) = settings
+                    .prepare(stage.driver())
+                    .map_err(dope::manifold::BuildError::Factory)?;
+                let main = std::pin::pin!(main);
+                let main = main
+                    .as_ref()
+                    .get_ref()
+                    .try_bind::<Bundle<Tcp, Identity, Throughput>>(
+                        logic,
+                        ingress,
+                        plan,
+                        set,
+                        stage.driver(),
+                    )
+                    .map_err(dope::manifold::BuildError::Create)?;
+                let port::Node {
+                    settings,
+                    set,
+                    plan,
+                } = observer;
+                let (observer, logic, ingress) = settings
+                    .prepare(stage.driver())
+                    .map_err(dope::manifold::BuildError::Factory)?;
+                let observer = std::pin::pin!(observer);
+                let observer = observer
+                    .as_ref()
+                    .get_ref()
+                    .try_bind::<Bundle<Tcp, Identity, Throughput>>(
+                        logic,
+                        ingress,
+                        plan,
+                        set,
+                        stage.driver(),
+                    )
+                    .map_err(dope::manifold::BuildError::Create)?;
+                Ok::<_, dope::manifold::BuildError<port::Build>>(stage.with_quiesce(
+                    Pair::new(main, observer),
+                    GUARD,
+                    |runtime| {
+                        let (client, observer) = runtime.root_client();
+                        runtime
+                            .drive(client.wait_ready())?
+                            .ok()
+                            .expect("PostgreSQL ready");
+                        let tx = runtime
+                            .drive(client.transaction().begin())?
+                            .ok()
+                            .expect("tx begins");
+                        let token = tx.cancel_token().expect("backend key data");
+                        if reused {
+                            assert!(
+                                runtime
+                                    .drive(fibers::TEST.poll_once(token.cancel()))?
+                                    .is_none(),
+                                "cancel must first reserve and remain pending"
+                            );
+                        } else {
+                            assert!(token.pid() != 0);
+                        }
+                        let query = tx.query().command("SELECT pg_sleep(30)");
+                        let pid = token.pid();
+                        let request = &token;
+                        let (main_db, observer_db) = (input.database(), monitoring.database());
+                        let cancel = dope_fiber::fiber!('_ => async move {
+                            let observed = Observer::observe(
+                                observer, pid, main_db, observer_db,
+                            ).await;
+                            if reused {
+                                assert!(
+                                    matches!(request.cancel().await, Ok(())),
+                                    "the released bounded cancel slot must be reusable"
+                                );
+                            } else {
+                                let (first, second) = Join::new(
+                                    request.cancel(), request.cancel(),
+                                ).await;
+                                assert!(matches!(first, Ok(())), "cancel request delivery");
+                                assert!(
+                                    second.as_ref().is_err_and(|error| matches!(
+                                        error.kind(), Kind::Capacity { target, slots }
+                                            if target == request.target() && slots.get() == 1
+                                    )),
+                                    "the first cancellation retains the only buffer"
+                                );
+                            }
+                            observed
+                        });
+                        let (query, observed) = runtime.drive(Join::new(query, cancel))?;
+                        let rollback = runtime.drive(tx.rollback())?;
+                        let observed = observed
+                            .expect("observer timer")
+                            .expect("observer deadline");
+                        match &observed {
+                            Ok(()) => {}
+                            Err(own::Error::Query(error)) => {
+                                assert!(observed.is_ok(), "observer query: {:?}", error.kind());
+                            }
+                            Err(own::Error::Decode(error)) => {
+                                assert!(observed.is_ok(), "observer row: {error:?}");
+                            }
+                        }
+                        assert!(
+                            query.as_ref().is_err_and(|error| error
+                                .as_server()
+                                .map(|error| error.fields().code().as_str())
+                                == Some("57014")),
+                            "query must be cancelled"
+                        );
+                        assert!(matches!(rollback, Ok(())), "tx rolls back");
+                        Ok::<(), dope::core::executor::drive::Error>(())
+                    },
+                ))
+            },
+            &mut reports,
+        ) {
+            Ok(output) => output,
+            Err(ref error) => Err(common::entry_error(error)).expect("application entry"),
+        }
+        .expect("paired install")
+        .expect("paired session")
+        .expect("application driver");
         assert!(reports.events().expect("native reclamation").is_empty());
     }
 }

@@ -2,7 +2,6 @@ mod error;
 pub use error::Error;
 
 pub mod api;
-pub mod dsl;
 pub mod port;
 pub mod protocol;
 pub mod reply;
@@ -13,10 +12,9 @@ use o3::{alloc, base::marker::ThreadBound};
 use std::{mem, ops};
 
 pub use cartel_core::deadline::RequestPhase;
-#[doc(hidden)]
-pub use cartel_core::sql;
-pub use cartel_gen::{PgRow, PgTable, pg_instance, query_group};
-pub use dope_fiber::abi::Fiber;
+pub use cartel_core::{sql, sql::Rows};
+pub use cartel_gen::pg_database as database;
+pub use dope::core::executor::task::Fiber;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Timestamp(pub i64);

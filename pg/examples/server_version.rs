@@ -2,28 +2,22 @@ use std::{
     env::{self, VarError},
     fmt,
     io::{self, Write as _},
-    net::{AddrParseError, IpAddr, SocketAddr},
+    net::{SocketAddr, ToSocketAddrs as _},
     num::ParseIntError,
     process::ExitCode,
     time::Duration,
 };
 
 use cartel_pg::{
-    PgRow, PgTable,
     api::traits::Stream as _,
-    dsl::query,
-    pg_instance,
     port::{self, config},
-    query_group, reply,
+    reply,
 };
 use dope::{
-    core::driver::settings,
-    core::executor::{drive, session},
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, service, timing::Throughput},
     net::tcp::Tcp,
 };
-use dope_fiber::BlockOn;
 
 enum InputError {
     Environment {
@@ -32,7 +26,7 @@ enum InputError {
     },
     Host {
         value: String,
-        cause: AddrParseError,
+        cause: io::Error,
     },
     Port {
         value: String,
@@ -57,15 +51,19 @@ struct Input {
 impl Input {
     fn from_env() -> Result<Self, InputError> {
         let host = read_env("PG_HOST", "127.0.0.1")?;
-        let host = match host.parse::<IpAddr>() {
-            Ok(host) => host,
-            Err(cause) => return Err(InputError::Host { value: host, cause }),
-        };
         let port = read_env("PG_PORT", "5432")?;
         let port = match port.parse::<u16>() {
             Ok(port) => port,
             Err(cause) => return Err(InputError::Port { value: port, cause }),
         };
+        let address = (host.as_str(), port)
+            .to_socket_addrs()
+            .and_then(|mut addresses| {
+                addresses.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "PG_HOST resolved empty")
+                })
+            })
+            .map_err(|cause| InputError::Host { value: host, cause })?;
         let auth = cartel_pg::Config::new(
             read_env("PG_USER", "bench")?,
             read_env("PG_PASSWORD", "bench")?,
@@ -73,7 +71,7 @@ impl Input {
         )
         .map_err(InputError::Config)?;
         Ok(Self {
-            address: SocketAddr::new(host, port),
+            address,
             credentials: auth,
         })
     }
@@ -87,135 +85,49 @@ impl Input {
             service::Revision::new(1),
             service::Endpoint::new(address, address),
         );
-        let assembly = port::Port::<Database>::plan(auth, cfg)
+        let assembly = port::Port::<Schema>::plan(auth, cfg)
             .assemble::<Bundle<Tcp, Identity, Throughput>>(
                 snapshot,
                 Duration::from_millis(500),
                 Duration::from_secs(512),
             )
             .map_err(|cause| fail(format_args!("PostgreSQL topology: {cause:?}")))?;
-        let layout = settings::claim::Needs::from_tree(&assembly)
-            .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
-            .map_err(|cause| fail(format_args!("PostgreSQL resource layout: {cause:?}")))?;
-        let mut attempt = dope::core::driver::life::creation::Attempt::new();
-        let generation = match dope::core::executor::Build::try_build((), &mut attempt, layout) {
-            Ok(generation) => generation,
-            Err(error) => return Err(fail(format_args!("PostgreSQL runtime: {:?}", error.kind()))),
-        };
-        let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let mut failed = false;
-        let mut done = session::Completion::new();
-        let outcome = dope::core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            Startup {
-                node: assembly,
-                report: &mut done,
-            },
-            |report| {
-                failed |=
-                    fail(format_args!("pg reclaimed completion: {report:?}")) == ExitCode::from(2);
-            },
+        let outcome = dope_fiber::fiber!(assembly => async |db| {
+                    let mut rows = Setting::by_name(&db, "server_version");
+                    let result = match rows.next().await {
+                        Ok(Some(row)) => match rows.next().await {
+                            Ok(None) => row.into_owned().map_err(ReadError::Decode),
+                            Ok(Some(_)) => Err(ReadError::Duplicate),
+                            Err(error) => Err(ReadError::Read(error)),
+                        },
+                        Ok(None) => Err(ReadError::Missing),
+                        Err(error) => Err(ReadError::Read(error)),
+                    };
+                    match result {
+                        Ok(value) => Ok(value),
+                        Err(error) => Err(match &error {
+                            ReadError::Missing => fail(format_args!("PostgreSQL setting is missing")),
+                            ReadError::Duplicate => fail(format_args!("PostgreSQL setting is duplicated")),
+                            ReadError::Decode(cause) => fail(format_args!("decode PostgreSQL setting: {cause:?}")),
+                            ReadError::Read(cause) => fail(format_args!("read PostgreSQL setting: {:?}", cause.kind())),
+                        }),
+                    }
+                }
         );
-        let result = match outcome {
-            Ok(Ok(Ok(Ok(result)))) => result,
-            Ok(Ok(Ok(Err(cause)))) => Err(fail(format_args!("PostgreSQL query drive: {cause:?}"))),
-            Ok(Ok(Err(error))) => {
-                let code = fail(format_args!("PostgreSQL session: {:?}", error.cause()));
-                if code == ExitCode::from(2) {
-                    return Err(code);
-                }
-                match error.output() {
-                    Some(Ok(Ok(value))) => Err(fail(format_args!(
-                        "retained PostgreSQL setting: {}={}",
-                        value.name, value.setting
-                    ))),
-                    Some(Ok(Err(code))) => Err(*code),
-                    Some(Err(_)) | None => Err(ExitCode::FAILURE),
-                }
-            }
-            Ok(Err(cause)) => Err(fail(format_args!("PostgreSQL installation: {cause:?}"))),
+        match outcome {
+            Ok(result) => result,
             Err(error) => {
-                let code = fail(format_args!("PostgreSQL runtime: {:?}", error.cause()));
-                let output = match &error {
-                    dope::core::driver::life::domain::Error::Storage(never) => match *never {},
-                    dope::core::driver::life::domain::Error::Close(closing) => {
-                        closing.result().as_ref().ok()
-                    }
-                };
-                if let Some(Ok(Ok(Ok(Ok(value))))) = output {
-                    let code = fail(format_args!(
-                        "retained PostgreSQL setting: {}={}",
-                        value.name, value.setting
-                    ));
-                    if code == ExitCode::from(2) {
-                        return Err(code);
-                    }
-                }
-                Err(code)
+                let code = fail(format_args!(
+                    "PostgreSQL: {:?}; output={:?}",
+                    error.cause(),
+                    error.output()
+                ));
+                Err(match error.output() {
+                    Some(Ok(Err(previous))) if code != ExitCode::from(2) => *previous,
+                    _ => code,
+                })
             }
-        };
-        if failed {
-            Err(ExitCode::from(2))
-        } else {
-            result
         }
-    }
-}
-
-struct Startup<'report> {
-    node: port::Node<Database, 0, Bundle<Tcp, Identity, Throughput>>,
-    report: &'report mut session::Completion,
-}
-
-impl<'report> dope::core::executor::Op<(), ()> for Startup<'report> {
-    type Output = Result<
-        session::Result<'report, Result<Result<Setting, ExitCode>, drive::Error>>,
-        dope::manifold::BuildError<port::Build>,
-    >;
-
-    fn run<'scope, 'life, 'p, 'd>(
-        self,
-        _: dope::core::driver::storage::Loan<'life, 'p, 'd, ()>,
-        mut stage: session::Session<'scope, 'life, 'd, ()>,
-    ) -> Self::Output
-    where
-        'd: 'p,
-        'p: 'life,
-        'life: 'scope,
-        Self: 'd,
-    {
-        let Self { node, report } = self;
-        let cartel_pg::port::Node {
-            settings,
-            set,
-            plan,
-        } = node;
-        let (port, logic, ingress) = settings
-            .prepare(&mut stage.driver())
-            .map_err(dope::manifold::BuildError::Factory)?;
-        let port = std::pin::pin!(port);
-        let port = port.as_ref().get_ref();
-        let pg_bound = dope::manifold::service::bindings::Bound::bind(port, logic);
-        let pg_setup = dope::manifold::client::session::Setup::new(pg_bound, ingress);
-        let mode = dope::manifold::client::side::Enabled::new(port.cancellations());
-        let wire = dope::manifold::network::wire::domain::Local::new(Identity);
-        let hash = dope::runtime::random::HashState::new(
-            &mut stage.driver(),
-            dope::manifold::service::health::Domain::for_id(0),
-        );
-        let host = plan.bind(wire, hash)
-            .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
-                pg_setup, mode, set, &mut stage.driver(),
-            )
-            .map_err(dope::manifold::BuildError::Create)?;
-        Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
-            stage.with_app(report, host, |mut app| {
-                let client = app.root_client();
-                Setting::read(client, &mut app)
-            })
-        })
     }
 }
 
@@ -226,51 +138,22 @@ enum ReadError<'d> {
     Duplicate,
 }
 
-#[derive(PgTable, PgRow, Debug)]
-#[table_name("pg_catalog.pg_settings")]
-struct Setting {
-    name: String,
-    setting: String,
-}
+#[cartel_pg::database]
+mod database {
+    #[derive(Debug)]
+    #[table("pg_catalog.pg_settings")]
+    pub(super) struct Setting {
+        pub name: String,
+        pub setting: String,
+    }
 
-#[query_group]
-impl Setting {
-    fn by_name(name: &str) -> query::Stream<Setting> {
-        Setting::filter(Setting::name == name).stream()
+    impl Setting {
+        pub fn by_name(name: &str) -> cartel_pg::Rows<Setting> {
+            Self::filter(|setting| setting.name.eq(name)).stream()
+        }
     }
 }
-
-impl Setting {
-    fn read<'app, 'port: 'app, 'd: 'port, B: ?Sized>(
-        query: cartel_pg::api::Client<cartel_pg::api::Context<'app, 'port, 'd, B, Database>>,
-        app: &mut impl BlockOn<'d>,
-    ) -> Result<Result<Self, ExitCode>, drive::Error> {
-        let mut rows = Self::by_name(query, "server_version");
-        let result = match app.block_on(rows.next())? {
-            Ok(Some(row)) => match app.block_on(rows.next())? {
-                Ok(None) => row.into_owned().map_err(ReadError::Decode),
-                Ok(Some(_)) => Err(ReadError::Duplicate),
-                Err(error) => Err(ReadError::Read(error)),
-            },
-            Ok(None) => Err(ReadError::Missing),
-            Err(error) => Err(ReadError::Read(error)),
-        };
-        let error = match result {
-            Ok(value) => return Ok(Ok(value)),
-            Err(error) => error,
-        };
-        Ok(Err(match &error {
-            ReadError::Missing => fail(format_args!("PostgreSQL setting is missing")),
-            ReadError::Duplicate => fail(format_args!("PostgreSQL setting is duplicated")),
-            ReadError::Decode(cause) => fail(format_args!("decode PostgreSQL setting: {cause:?}")),
-            ReadError::Read(cause) => {
-                fail(format_args!("read PostgreSQL setting: {:?}", cause.kind()))
-            }
-        }))
-    }
-}
-
-pg_instance! { Database: Setting }
+use database::{Schema, Setting};
 
 const CONNECTION_COUNT: usize = 1;
 const REQUEST_FRAMES: usize = 16;
@@ -303,7 +186,7 @@ fn main() -> ExitCode {
                     fail(format_args!("read {}: {cause}", variable))
                 }
                 InputError::Host { value, cause } => {
-                    fail(format_args!("parse host {value:?}: {cause:?}"))
+                    fail(format_args!("resolve host {value:?}: {cause:?}"))
                 }
                 InputError::Port { value, cause } => {
                     fail(format_args!("parse port {value:?}: {cause:?}"))

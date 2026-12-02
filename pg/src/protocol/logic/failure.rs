@@ -3,7 +3,7 @@ use o3::{
     base::cell::region,
     buffer::{hold, resident, storage::provided::account},
 };
-use resident::copy;
+use o3::buffer::storage::alloc as copy;
 
 use crate::{
     port::{Disposition, Instance, runtime::Shared},
@@ -71,7 +71,6 @@ impl crate::Error {
             | Self::GroupDiagnosticRecords { .. }
             | Self::GroupDiagnosticBytes(_)
             | Self::ReplyFront(_)
-            | Self::ReplyFootprint { .. }
             | Self::ResponseRetention(
                 hold::Error::Range(_)
                 | hold::Error::Resident(

@@ -23,7 +23,7 @@ pub const fn format_codes<const PARAMETERS: bool>(values: &'static [u16]) -> &'s
 }
 
 #[doc(hidden)]
-pub const fn result_formats<R: crate::schema::Project, const N: usize>() -> &'static [u16] {
+pub const fn result_formats<R: crate::schema::Row, const N: usize>() -> &'static [u16] {
     use crate::schema::desc::Validate as _;
     // Query admission reports a custom declaration with too many or too few fields.
     const {
@@ -50,9 +50,7 @@ pub struct Position {
 }
 
 use cartel_core::frame;
-use o3::buffer::{
-    write::{self, Sink as _, SpareExt as _, edit::Edit},
-};
+use o3::buffer::write::{self, Sink as _, SpareExt as _, edit::Edit};
 
 use crate::protocol::{messages, scram};
 
@@ -106,10 +104,14 @@ fn write_search_path(out: &mut Writer<'_>, schema: &str) -> Result<(), Error> {
 
 #[repr(transparent)]
 #[doc(hidden)]
-pub struct Writer<'a>(pub(crate) write::Spare<'a>);
+pub struct Writer<'a>(pub(crate) write::raw::Spare<'a>);
 
 impl write::Sink for Writer<'_> {
     type Error = Error;
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.0.write_slice(bytes).map_err(Error::capacity)
+    }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Error> {
         self.0.write_slices(slices).map_err(Error::capacity)
@@ -133,12 +135,10 @@ impl Writer<'_> {
         prefix: &mut [u8; 4],
         result: Result<T, Error>,
     ) -> Result<T, Error> {
-        let result = result.and_then(|value| {
-            Ok((value, wire_length(self.0.len() + BASE)?))
-        });
+        let result = result.and_then(|value| Ok((value, wire_length(self.0.len() + BASE)?)));
         match result {
             Ok((value, length)) => {
-                self.0.commit();
+                write::Commit::commit(self.0);
                 *prefix = length.to_be_bytes();
                 Ok(value)
             }
@@ -271,6 +271,6 @@ impl Writer<'_> {
     }
 }
 
-const _: () = assert!(size_of::<Writer<'_>>() == size_of::<write::Spare<'_>>());
+const _: () = assert!(size_of::<Writer<'_>>() == size_of::<write::raw::Spare<'_>>());
 const _: () = assert!(size_of::<Writer<'_>>() <= size_of::<frame::Buffer>());
 const _: () = assert!(size_of::<Position>() == size_of::<u64>());

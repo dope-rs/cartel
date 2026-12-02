@@ -32,7 +32,7 @@ pub enum Error {
     Input(scope::Error),
     Closed,
     Retirement {
-        slot: bounded::U32<0, { route::SLOT_MASK as u32 }>,
+        slot: bounded::raw::U32<0, { route::SLOT_MASK as u32 }>,
         phase: port::Retirement,
     },
     Connection(close::Reason),
@@ -172,10 +172,6 @@ pub enum Error {
     Request(encode::Error),
     ReplyCapacity(usage::Capacity),
     ReplyFront(order::Front),
-    ReplyFootprint {
-        declared: usage::Usage,
-        actual: usage::Usage,
-    },
     Reply(attach::Error),
     ResponseRetention(hold::Error),
     ResponseRetain(rc::Error),

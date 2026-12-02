@@ -1,10 +1,10 @@
 use cartel_pg::port::{self, config};
 use common::{
-    counted::Counted,
     port::Queries,
     postgres::{notice, startup::Stream},
     topology,
 };
+use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::{
     core::driver::route::Id,
     core::executor::session::Completion,
@@ -12,9 +12,8 @@ use dope::{
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
 };
-use dope_fiber::{abi::Join, task::time::sleep::Sleep};
 use dope_test::{
-    fibers,
+    fibers::{self, Counted},
     harness::{GUARD, peer::AcceptScript},
     reclaim::Reports,
 };
@@ -46,29 +45,27 @@ fn notification_waiters_finish_each_wake_round() {
             ).expect("PG topology");
             let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
             let mut report = Completion::new();
-            dope_test::scope::Driver::new(prepared.0).run(
-                (), dope_test::scope::Run::new(|_, mut stage| {
+            dope::core::driver::life::creation::try_run(
+                prepared.0,
+                (),
+                (),
+                |(), _, stage| {
                     let node = prepared.1;
                     let cartel_pg::port::Node { settings, set, plan } = node;
-                    let (port, logic, ingress) = settings.prepare(&mut stage.driver())
+                    let (port, logic, ingress) = settings.prepare(stage.driver())
                         .map_err(dope::manifold::BuildError::Factory)?;
                     let port = std::pin::pin!(port);
                     let port = port.as_ref().get_ref();
-                    let pg_bound = dope::manifold::service::bindings::Bound::bind(port, logic);
-                    let pg_setup = dope::manifold::client::session::Setup::new(pg_bound, ingress);
-                    let mode = dope::manifold::client::side::Enabled::new(port.cancellations());
-                    let wire = dope::manifold::network::wire::domain::Local::new(Identity);
-                    let hash = dope::runtime::random::HashState::new(&mut stage.driver(), dope::manifold::service::health::Domain::for_id(0));
-                    let host = plan.bind(wire, hash)
-                        .prepare::<_, _, _, dope::manifold::service::sync::Replace, _, Bundle<Tcp, Identity, Throughput>, 16>(
-                            pg_setup, mode, set, &mut stage.driver(),
+                    let host = port
+                        .try_bind::<Bundle<Tcp, Identity, Throughput>>(
+                            logic, ingress, plan, set, stage.driver(),
                         )
                         .map_err(dope::manifold::BuildError::Create)?;
                     Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
-                        stage.with_quiesce(&mut report, host, GUARD, |mut runtime| {
+                        stage.with_quiesce(&mut report, host, GUARD, |runtime| {
                             let client = runtime.root_client();
-                            assert!(matches!(fibers::TEST.try_run(&mut runtime, client.status().wait_ready()), Ok(Ok(()))));
+                            assert!(matches!(fibers::TEST.try_run(runtime, client.wait_ready()), Ok(Ok(()))));
                             let polls = [Cell::new(0), Cell::new(0), Cell::new(0)];
                             let first = Counted::new(client.next(), &polls[0]);
                             let second = Counted::new(client.next(), &polls[1]);
@@ -85,13 +82,13 @@ fn notification_waiters_finish_each_wake_round() {
                                 assert!(client.command(notice::COMMAND).await.is_ok());
                             });
                             let ((first, second), (third, ())) = fibers::TEST.try_run(
-                                &mut runtime, Join::new(Join::new(first, second), Join::new(third, notify)),
+                                runtime, Join::new(Join::new(first, second), Join::new(third, notify)),
                             ).expect("subsequent notifications wake remaining waiters");
                             assert!(first.is_ok() && second.is_ok() && third.is_ok());
                         })
                     })
-                }),
-                |event| reports.push(event),
+                },
+                &mut reports,
                 |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
             );
             assert!(reports.events().expect("reclamation events").is_empty());

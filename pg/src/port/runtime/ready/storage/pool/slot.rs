@@ -2,11 +2,11 @@ use std::{cell, marker::PhantomData, mem::MaybeUninit, num};
 
 use dope::{
     core::driver::{route::KeyTag, schedule::ready},
-    manifold::client::{conn, session::turns},
+    manifold::client::conn,
 };
 use o3::base::num::bounded;
 use o3::depot::{self, index::Initialized};
-use o3::mem::slot::Storage;
+use o3::mem;
 
 use crate::{
     api::{self, task::lease},
@@ -17,7 +17,7 @@ use cartel_core::reply::order;
 
 pub(crate) mod access;
 
-type Pending = bounded::U32<0, { u32::MAX / 2 + 1 }>;
+type Pending = bounded::raw::U32<0, { u32::MAX / 2 + 1 }>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Sync {
@@ -86,7 +86,7 @@ pub(crate) struct Slot<'d, const ID: u8> {
     bound: cell::Cell<MaybeUninit<Bound<'d, ID>>>,
     phase: cell::Cell<Option<Lifecycle>>,
     value: cell::UnsafeCell<Value>,
-    pub(super) key: cell::UnsafeCell<Storage<backend::Key>>,
+    pub(super) key: cell::UnsafeCell<mem::raw::Storage<backend::Key>>,
     sync: cell::Cell<Sync>,
     batch: cell::Cell<replies::Batch>,
     pending: cell::Cell<Pending>,
@@ -107,13 +107,9 @@ pub(crate) struct Permit<'a, 'd, const ID: u8> {
 }
 
 impl<'a, 'd, const ID: u8, S> Ready<'a, 'd, ID, S> {
-    fn binding(&self) -> Bound<'d, ID> {
-        // SAFETY: every Ready constructor retains its original initialized binding.
-        Slot::bound(unsafe { depot::raw::Proof::new(self.slot) })
-    }
-
     pub(crate) fn connection(&self) -> conn::Id<'d, KeyTag<ID>> {
-        self.binding().token
+        // SAFETY: this Ready retains its initialized binding for this field copy.
+        unsafe { (&*self.slot.bound.as_ptr()).assume_init_ref().token }
     }
 
     fn commit_sync<P: protocol::runtime::ready::Policy>(
@@ -132,14 +128,16 @@ impl<'a, 'd, const ID: u8, S> Ready<'a, 'd, ID, S> {
         let count = self.slot.pending.get().get() + 1;
         // SAFETY: each future Sync retains a live order. Only the current
         // parsed Sync can outlive its orders, so the bounded count fits.
-        self.slot.pending.set(unsafe { bounded::raw::u32(count) });
+        self.slot.pending.set(unsafe { bounded::raw::U32::from_proven(count) });
         if change.is_some() {
             core.wake_ready();
         }
     }
 
     pub(crate) fn wake(self) {
-        self.binding().ready.wake();
+        // SAFETY: copy the retained binding's wake target before calling it.
+        let target = unsafe { (&*self.slot.bound.as_ptr()).assume_init_ref().ready };
+        target.wake();
     }
 }
 
@@ -211,7 +209,7 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         self.pending.set(Pending::exact::<0>());
         // SAFETY: key borrows end within PID lookup or packet admission. Drop the
         // installed secret in its physical slot before publishing Closing.
-        unsafe { *self.key.get() = Storage::new(()) };
+        unsafe { *self.key.get() = mem::raw::Storage::new(()) };
         // SAFETY: no value loan survives this synchronous owner transition.
         unsafe { (*self.value.get()).failure = *cause };
         self.phase
@@ -223,11 +221,6 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         // SAFETY: bind initializes the binding before publishing a live phase.
         // Retirement leaves it initialized until the next binding replaces it.
         Some((unsafe { self.bound.get().assume_init() }, phase))
-    }
-
-    fn bound(proof: depot::raw::Proof<&Self, Initialized<Bound<'d, ID>>>) -> Bound<'d, ID> {
-        // SAFETY: the synchronous Ready proof retains this exact initialized binding.
-        unsafe { proof.into_inner().bound.get().assume_init() }
     }
 
     pub(in crate::port) fn failure(
@@ -246,7 +239,7 @@ impl<'d, const ID: u8> Slot<'d, ID> {
             bound: cell::Cell::new(MaybeUninit::uninit()),
             phase: cell::Cell::new(None),
             value: cell::UnsafeCell::new(Value { empty: () }),
-            key: cell::UnsafeCell::new(Storage::new(())),
+            key: cell::UnsafeCell::new(mem::raw::Storage::new(())),
             sync: cell::Cell::new(Sync::Synced),
             batch: cell::Cell::new(replies::Batch::INITIAL),
             pending: cell::Cell::new(Pending::exact::<0>()),
@@ -297,7 +290,7 @@ impl<'d, const ID: u8> Slot<'d, ID> {
     pub(super) fn try_settle(&self) -> Option<()> {
         let next = self.pending.get().get().checked_sub(1)?;
         // SAFETY: checked subtraction preserves the retained inclusive upper bound.
-        self.pending.set(unsafe { bounded::raw::u32(next) });
+        self.pending.set(unsafe { bounded::raw::U32::from_proven(next) });
         Some(())
     }
 
@@ -317,7 +310,7 @@ impl<'d, const ID: u8> Slot<'d, ID> {
 impl<'d, I: port::Instance, const ID: u8> port::Port<'d, I, ID> {
     pub(crate) fn deactivate(
         &self,
-        drain: turns::Drained<'d, KeyTag<ID>, protocol::logic::Owner<'_, 'd, I, ID>>,
+        drain: conn::Retired<'d, KeyTag<ID>, protocol::logic::Session<'_, 'd, I, ID>>,
     ) {
         let token = drain.connection();
         self.shared.wake_all();
@@ -396,10 +389,9 @@ impl<'d, const ID: u8, P: protocol::runtime::ready::Policy> protocol::runtime::S
         }
         slot.start_close(cause, Disposition::Reconnect);
         entry.remove_transaction::<FINAL>(conn, generation);
-        // SAFETY: the matching Ready generation keeps its binding throughout synchronous close.
-        Slot::bound(unsafe { depot::raw::Proof::new(slot) })
-            .ready
-            .wake();
+        // SAFETY: the matching generation retains this initialized binding through close.
+        let target = unsafe { (&*slot.bound.as_ptr()).assume_init_ref().ready };
+        target.wake();
     }
 
     pub(crate) fn wake_connection(&self, id: conn::Id<'d, KeyTag<ID>>) {
@@ -479,9 +471,9 @@ pub trait Route<'d, const ID: u8>: api::traits::sealed::Sealed + Copy {
         'd: 'p;
     type Pinned: Route<'d, ID> + lease::Target<'d, ID>;
     const POOLED: bool;
-    fn select<'p, B: ?Sized, I: Instance>(
+    fn select<'p, I: Instance>(
         self,
-        client: &api::Context<'_, 'p, 'd, B, I, ID>,
+        port: &'p Port<'d, I, ID>,
     ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>>;
     fn pin(self, selected: conn::Id<'d, KeyTag<ID>>) -> Self::Pinned;
 }
@@ -489,10 +481,7 @@ pub trait Route<'d, const ID: u8>: api::traits::sealed::Sealed + Copy {
 pub(crate) mod raw {
     use super::*;
     use crate::{
-        api::{
-            self,
-            task::{lease, raw::Values},
-        },
+        api::{self, task::lease},
         port::{
             Instance, Port,
             pool::slot,
@@ -506,10 +495,10 @@ pub(crate) mod raw {
         order,
         recv::{Accepted, attach},
     };
-    use dope_fiber::{context, wait};
+    use dope::core::executor::task::{self as fiber, wait};
     use o3::{
         base::cell::region,
-        depot::arena::pool::{Unique, shared},
+        depot::arena::{self, pool::shared},
         mem::credit::fair,
     };
     use ready::storage::Order;
@@ -521,10 +510,11 @@ pub(crate) mod raw {
         task::Poll,
     };
 
-    pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>> {
+    pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>>:
+        lease::Target<'d, ID>
+    {
         type Step;
         type Rejected;
-        type Target: lease::Target<'d, ID>;
         const BEGIN: bool;
         fn prepare(selected: &R::Selected<'p, P>) -> Result<Self::Step, Self::Rejected>;
         fn discard<I: Instance<Policy = P>>(
@@ -543,14 +533,17 @@ pub(crate) mod raw {
             change: Option<slot::Sync>,
             batch: replies::Batch,
             depth: order::Depth,
-            output: &mut MaybeUninit<Self::Target>,
+            output: &mut MaybeUninit<Self>,
         );
     }
 
-    pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
+    pub trait Mode<'p, 'd: 'p, const N: usize> {
         type Observer;
         type Credit;
         const ACCEPTED: Accepted;
+        fn release(observer: Self::Observer, _: replies::Orders<'p, 'd>) {
+            drop(observer);
+        }
         fn boundary(&self) -> requests::Boundary;
         fn credit(&mut self, lane: replies::Orders<'p, 'd>) -> Result<Self::Credit, attach::Error>;
         fn publish(
@@ -623,11 +616,11 @@ pub(crate) mod raw {
             'd: 'p;
         type Pinned = conn::Id<'d, KeyTag<ID>>;
         const POOLED: bool = true;
-        fn select<'p, B: ?Sized, I: Instance>(
+        fn select<'p, I: Instance>(
             self,
-            client: &api::Context<'_, 'p, 'd, B, I, ID>,
+            port: &'p Port<'d, I, ID>,
         ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
-            Ok(client.port.shared.pick())
+            Ok(port.shared.pick())
         }
         fn pin(self, selected: Self::Pinned) -> Self::Pinned {
             selected
@@ -641,11 +634,11 @@ pub(crate) mod raw {
             'd: 'p;
         type Pinned = Self;
         const POOLED: bool = false;
-        fn select<'p, B: ?Sized, I: Instance>(
+        fn select<'p, I: Instance>(
             self,
-            client: &api::Context<'_, 'p, 'd, B, I, ID>,
+            port: &'p Port<'d, I, ID>,
         ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
-            let core = &client.port.shared;
+            let core = &port.shared;
             let error = api::Target::new(self);
             let entry = core.entry(self.index().into_usize()).ok_or(error)?;
             let slot = entry.slot();
@@ -688,11 +681,11 @@ pub(crate) mod raw {
             'd: 'p;
         type Pinned = Self;
         const POOLED: bool = false;
-        fn select<'p, B: ?Sized, I: Instance>(
+        fn select<'p, I: Instance>(
             self,
-            client: &api::Context<'_, 'p, 'd, B, I, ID>,
+            port: &'p Port<'d, I, ID>,
         ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
-            let core = &client.port.shared;
+            let core = &port.shared;
             let error = api::Target::from(self);
             let entry = core.entry(self.conn.index().into_usize()).ok_or(error)?;
             let slot = entry.slot();
@@ -725,10 +718,11 @@ pub(crate) mod raw {
         }
     }
 
-    impl<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>> Start<'p, 'd, ID, P, R> for () {
+    impl<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>> Start<'p, 'd, ID, P, R>
+        for conn::Id<'d, KeyTag<ID>>
+    {
         type Step = ();
         type Rejected = Infallible;
-        type Target = conn::Id<'d, KeyTag<ID>>;
         const BEGIN: bool = false;
         fn prepare(_: &R::Selected<'p, P>) -> Result<(), Infallible> {
             Ok(())
@@ -747,11 +741,11 @@ pub(crate) mod raw {
             selected: R::Selected<'p, P>,
             (): (),
             port: &Port<'d, I, ID>,
-            id: Self::Target,
+            id: Self,
             change: Option<slot::Sync>,
             batch: replies::Batch,
             depth: order::Depth,
-            output: &mut MaybeUninit<Self::Target>,
+            output: &mut MaybeUninit<Self>,
         ) {
             output.write(id);
             selected.ready().commit_sync(&port.shared, change, batch);
@@ -764,7 +758,6 @@ pub(crate) mod raw {
     {
         type Step = access::Generation;
         type Rejected = ();
-        type Target = Self;
         const BEGIN: bool = true;
         fn prepare(selected: &ready::Listed<'p, 'd, ID, P>) -> Result<Self::Step, ()> {
             // Listed is the exact Shared slot, with no callback or yield before commit.
@@ -814,7 +807,7 @@ pub(crate) mod raw {
             }));
             unsafe { core.index.order.remove(index, rank) };
             let blockers = &core.index.blockers;
-            blockers.set(unsafe { bounded::raw::u32(blockers.get().get() + 1) });
+            blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() + 1) });
             output.write(Self { conn, generation });
             ready.commit_sync(core, change, batch);
             ready.wake();
@@ -826,7 +819,6 @@ pub(crate) mod raw {
     {
         type Step = ();
         type Rejected = Infallible;
-        type Target = Self;
         const BEGIN: bool = false;
         fn prepare(_: &slot::Ready<'p, 'd, ID, access::Generation>) -> Result<(), Infallible> {
             Ok(())
@@ -857,7 +849,7 @@ pub(crate) mod raw {
                 receiving: false,
             }));
             let blockers = &core.index.blockers;
-            blockers.set(unsafe { bounded::raw::u32(blockers.get().get() - 1) });
+            blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
             output.write(access::Finalizing(origin));
             ready.commit_sync(core, change, batch);
             ready.wake();
@@ -909,11 +901,14 @@ pub(crate) mod raw {
     }
 
     impl<'p, 'd: 'p, const N: usize> Mode<'p, 'd, N>
-        for Unique<'p, shared::Resident<groups::State<'d>>, (), shared::Initialized>
+        for arena::pool::raw::Unique<'p, shared::Resident<groups::State<'d>>, (), shared::Initialized>
     {
         type Observer = groups::Owner<'p, 'd>;
         type Credit = dope_fiber::reply::retain::Reservation<'p, 'd>;
         const ACCEPTED: Accepted = Accepted::Unit;
+        fn release(observer: Self::Observer, lane: replies::Orders<'p, 'd>) {
+            groups::Access::release(observer, lane);
+        }
         fn boundary(&self) -> requests::Boundary {
             requests::Boundary::Group
         }
@@ -953,6 +948,11 @@ pub(crate) mod raw {
         }
     }
 
+    pub(crate) union Transfer<F, R> {
+        pub(crate) encoded: mem::ManuallyDrop<F>,
+        pub(crate) receiving: mem::ManuallyDrop<R>,
+    }
+
     pub(crate) type Receiving<'p, 'd, T, O, const N: usize> = (
         T,
         O,
@@ -960,49 +960,51 @@ pub(crate) mod raw {
         replies::Registration<'p, 'd>,
     );
 
+    /// # Safety
+    /// This request owns its encoded field with no surviving field loans.
+    /// Pending and rejection retain it; success installs Receiving in the same value.
     pub(crate) unsafe fn register<
-        'slot,
         'target,
-        'p: 'slot + 'target,
+        'p: 'target,
         'd: 'p,
-        B: ?Sized,
         I: Instance<Queries: 'd> + 'd,
-        P,
         R: Route<'d, ID>,
+        B: crate::schema::Wire,
         M: Mode<'p, 'd, N>,
         A: Start<'p, 'd, ID, I::Policy, R>,
-        E: Copy,
         const ID: u8,
         const N: usize,
     >(
-        client: &api::Context<'_, 'p, 'd, B, I, ID>,
-        value: &'slot mut Values<
-            P,
-            (R, requests::Complete<'d>, M),
-            Receiving<'p, 'd, A::Target, M::Observer, N>,
-            E,
+        port: &'p Port<'d, I, ID>,
+        storage: &mut Transfer<
+            (
+                R,
+                dope::manifold::network::connection::egress::NonEmpty<B>,
+                M,
+            ),
+            Receiving<'p, 'd, A, M::Observer, N>,
         >,
-        mut cx: Pin<&mut context::Context<'_, 'd>>,
+        cx: &mut fiber::Context<'_, 'd>,
         waiter: Pin<&wait::Waiter<'target, 'd>>,
-    ) -> Poll<Result<&'slot mut Receiving<'p, 'd, A::Target, M::Observer, N>, Error<'d, ID>>> {
-        let port = client.port;
-        let storage = ptr::from_mut(value);
-        let (origin, frame, mode) = unsafe { &mut *(*storage).encoded };
+    ) -> Poll<Result<(), Error<'d, ID>>> {
         let boundary = if A::BEGIN {
             requests::Boundary::Begin
         } else {
-            mode.boundary()
+            unsafe { (&*storage.encoded).2.boundary() }
         };
-        port.maintain(cx.as_ref().work(), cx.as_mut().region_token());
+        port.maintain(cx.work(), cx.region_token());
         let core = &port.shared;
         let error = 'failed: {
             if let Some(error) = core.failure() {
                 break 'failed error;
             }
-            let mut selected = match origin.select(client) {
+            let origin = unsafe { (&*storage.encoded).0 };
+            let mut selected = match origin.select(port) {
                 Ok(selected) => selected,
                 Err(target) => break 'failed Error::Pinned(target),
             };
+            let storage = ptr::from_mut(&mut *storage);
+            let (origin, frame, mode) = unsafe { &mut *(*storage).encoded };
             let mut remaining = None;
             let mut pressure = None;
             'select: while let Some(view) = selected {
@@ -1020,13 +1022,8 @@ pub(crate) mod raw {
                     let step = match A::prepare(&view) {
                         Ok(step) => step,
                         Err(error) => {
-                            selected = A::discard(
-                                error,
-                                view,
-                                port,
-                                &mut remaining,
-                                cx.as_mut().region_token(),
-                            );
+                            selected =
+                                A::discard(error, view, port, &mut remaining, cx.region_token());
                             continue 'select;
                         }
                     };
@@ -1037,7 +1034,7 @@ pub(crate) mod raw {
                     };
                     let batch = ready.slot.batch.get();
                     let queue = port.request_lane(id);
-                    let token = cx.as_mut().region_token();
+                    let token = cx.region_token();
                     let cause = 'attempt: {
                         let reserved = match queue.reserve() {
                             Ok(reserved) => reserved,
@@ -1068,7 +1065,7 @@ pub(crate) mod raw {
                             };
                             let mut vacancies = MaybeUninit::uninit();
                             let (commands, mut terminal, plan) =
-                                match lane.reserve::<N>(&mut vacancies) {
+                                match lane.reserve::<N>(token, &mut vacancies) {
                                     Ok(admitted) => admitted,
                                     Err(cause) => break 'reply cause,
                                 };
@@ -1077,19 +1074,21 @@ pub(crate) mod raw {
                             let origin = *origin;
                             let mode = unsafe { ptr::read(mode) };
                             let frame = unsafe {
-                                o3::mem::slot::Vacant::new(
-                                    &mut *ptr::from_mut(frame)
-                                        .cast::<MaybeUninit<requests::Complete<'d>>>(),
+                                o3::mem::slot::raw::Vacant::new(
+                                    &mut *ptr::from_mut(frame).cast::<MaybeUninit<
+                                        dope::manifold::network::connection::egress::NonEmpty<B>,
+                                    >>(
+                                    ),
                                 )
                                 .assume_init()
                             };
-                            reserved.push_from(token, frame);
+                            reserved.push_from::<B, 1>(token, frame);
                             mem::forget(credit);
                             let output = unsafe {
                                 ptr::addr_of_mut!((*storage).receiving).cast::<Receiving<
                                     'p,
                                     'd,
-                                    A::Target,
+                                    A,
                                     M::Observer,
                                     N,
                                 >>(
@@ -1108,14 +1107,14 @@ pub(crate) mod raw {
                                 .enumerate()
                             {
                                 unsafe {
-                                    let tag = lane.prepare(&mut vacant, Accepted::First);
+                                    let tag = lane.prepare(&mut vacant, [Accepted::First]);
                                     mode.member(index, batch, tag);
                                     lane.install::<N>(destination, vacant, &plan, &mut previous)
                                         .into_uninit();
                                 }
                             }
                             unsafe {
-                                let tag = lane.prepare(&mut terminal, M::ACCEPTED);
+                                let tag = lane.prepare(&mut terminal, [M::ACCEPTED]);
                                 mode.publish(observer, batch, boundary, tag);
                                 // SAFETY: the original N destinations were each installed above.
                                 let commands = &*ptr::from_ref(destinations)
@@ -1131,8 +1130,7 @@ pub(crate) mod raw {
                                 .into_uninit();
                             }
                             let target = unsafe {
-                                &mut *ptr::addr_of_mut!((*output).0)
-                                    .cast::<MaybeUninit<A::Target>>()
+                                &mut *ptr::addr_of_mut!((*output).0).cast::<MaybeUninit<A>>()
                             };
                             A::commit(
                                 origin,
@@ -1145,8 +1143,7 @@ pub(crate) mod raw {
                                 lane.depth(token),
                                 target,
                             );
-                            waiter.unregister();
-                            return Poll::Ready(Ok(unsafe { &mut *output }));
+                            return Poll::Ready(Ok(()));
                         };
                         match rejected {
                             attach::Error::Full { len, capacity } => {
@@ -1197,9 +1194,9 @@ pub(crate) mod raw {
                 Some((cause, conn)) => core
                     .signals
                     .egress
-                    .try_register(waiter, cx.as_ref())
+                    .try_register(waiter, cx)
                     .map_err(|error| Error::Admission { conn, cause, error }),
-                None => core.try_register(waiter, cx.as_ref()).map_err(Error::Wait),
+                None => core.try_register(waiter, cx).map_err(Error::Wait),
             };
             match registered {
                 Ok(()) => return Poll::Pending,

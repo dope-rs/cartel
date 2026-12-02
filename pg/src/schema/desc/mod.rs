@@ -1,4 +1,4 @@
-use crate::protocol::Reason;
+use crate::protocol::{Reason, value::decode::RowReader};
 use crate::schema::{self, result};
 use std::{mem, num};
 mod formats;
@@ -133,12 +133,17 @@ pub trait Validate {
     const FORMATS: Formats = Formats::Value(Self::FORMAT);
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error>;
+    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), crate::Error>;
 }
 
 impl Validate for () {
     const FORMATS: Formats = Formats::Row(&[]);
 
     fn validate(_: &mut Types<'_>) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    fn validate_values(_: &mut RowReader<'_>) -> Result<(), crate::Error> {
         Ok(())
     }
 }
@@ -151,11 +156,21 @@ impl<A: Validate, B: Validate> Validate for (A, B) {
         A::validate(types)?;
         B::validate(types)
     }
+
+    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
+        A::validate_values(reader)?;
+        B::validate_values(reader)
+    }
 }
 
 impl<T: schema::Field> Validate for T {
     const DYNAMIC_TYPES: u8 = T::DYNAMIC_TYPES;
     const FORMAT: u16 = T::FORMAT;
+
+    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
+        let _ = <T as schema::Row>::decode(reader)?;
+        Ok(())
+    }
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error> {
         let actual = types.next_oid()?;

@@ -37,7 +37,7 @@ pub struct Configuration<P: ready::Policy> {
     request_frame_bytes: usize,
     response_items: usize,
     response_wire:
-        bounded::NonZeroU32<{ FRAME_HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
+        bounded::raw::NonZeroU32<{ FRAME_HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
     pub(super) operation_window: Positive,
     memory_bound: Memory,
     layouts: Layouts<P>,
@@ -179,7 +179,7 @@ impl<P: ready::Policy> Configuration<P> {
         if bytes == 0 {
             return Err(Error::ResponseBytesZero);
         }
-        let bound = bounded::NonZeroU32::from_usize(wire).ok_or(Error::ResponseFrameBytes {
+        let bound = bounded::raw::NonZeroU32::from_usize(wire).ok_or(Error::ResponseFrameBytes {
             actual: wire,
             minimum: FRAME_HEADER_BYTES,
             maximum: transfer::MAX_BYTES,

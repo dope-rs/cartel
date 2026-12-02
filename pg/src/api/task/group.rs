@@ -1,154 +1,29 @@
 use crate::port::Instance;
 use crate::{
     api::{
-        self,
         results::{GroupFailure, GroupResult, Row, group::Outcome},
+        task::raw::{Group, Phase},
     },
     port::{
+        pool::slot::raw::Receiving as Registered,
         replies::{self, groups},
-        requests,
     },
     reply::{Error, group::Ledger},
 };
 use cartel_core::deadline;
-use dope::{
-    core::driver::{route::KeyTag, schedule::clock::timer},
-    manifold::client::conn,
-};
-use dope_fiber::{abi, context, wait};
-use o3::{
-    base::cell::region,
-    depot::{
-        arena::pool::{Unique, shared},
-        array::init,
-    },
-};
+use dope::core::executor::task as fiber;
+use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use o3::{base::cell::region, depot::array::init};
 use std::{
-    convert::Infallible,
-    marker::PhantomData,
     mem::{ManuallyDrop, MaybeUninit},
     ops::ControlFlow,
-    pin::Pin,
     task::{Poll, ready},
 };
 
 type Output<'port, 'd, T, const ID: u8, const N: usize> = GroupResult<'port, 'd, T, N, ID>;
 type Command<'port, 'd, T> = Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>>;
-type Encoded<'port, 'd, D> = (
-    D,
-    requests::Complete<'d>,
-    Unique<'port, shared::Resident<groups::State<'d>>, (), shared::Initialized>,
-);
-type Receiving<'port, 'd, const ID: u8, const N: usize> = (
-    conn::Id<'d, KeyTag<ID>>,
-    groups::Owner<'port, 'd>,
-    [replies::Registration<'port, 'd>; N],
-    replies::Registration<'port, 'd>,
-);
-
-#[repr(u8)]
-enum Phase {
-    Empty = 0,
-    Encoded = Active::Encoded as u8,
-    Receiving = Active::Receiving as u8,
-    Failed = Active::Failed as u8,
-}
-#[repr(u8)]
-enum Active {
-    Encoded = 1,
-    Receiving = 2,
-    Failed = 3,
-}
-
-#[pin_project::pin_project(PinnedDrop)]
-pub(in crate::api) struct Group<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    B: ?Sized,
-    I: Instance<Queries: 'd> + 'd,
-    T,
-    const ID: u8,
-    const N: usize,
-    D: crate::api::Route<'d, ID>,
-> {
-    client: api::Context<'app, 'port, 'd, B, I, ID>,
-    phase: Phase,
-    value: crate::api::task::raw::Values<
-        Infallible,
-        Encoded<'port, 'd, D>,
-        Receiving<'port, 'd, ID, N>,
-        crate::Error,
-    >,
-    alarm: MaybeUninit<timer::Alarm<'d>>,
-    schema: PhantomData<fn() -> T>,
-    #[pin]
-    waiter: wait::Waiter<'app, 'd>,
-}
-
-impl<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    B: ?Sized,
-    I: Instance<Queries: 'd> + 'd,
-    T,
-    const ID: u8,
-    const N: usize,
-    D: crate::api::Route<'d, ID>,
-> Group<'app, 'port, 'd, B, I, T, ID, N, D>
-{
-    pub(in crate::api) fn new(
-        client: api::Context<'app, 'port, 'd, B, I, ID>,
-        target: D,
-        next: Result<
-            (
-                requests::Complete<'d>,
-                Unique<'port, shared::Resident<groups::State<'d>>, (), shared::Initialized>,
-            ),
-            crate::Error,
-        >,
-        clock: impl deadline::Start<'d>,
-    ) -> Self {
-        const { assert!(N > 0 && N < u32::MAX as usize) };
-        match next {
-            Err(error) => Self {
-                client,
-                phase: Phase::Failed,
-                value: crate::api::task::raw::Values { failed: error },
-                alarm: MaybeUninit::uninit(),
-                schema: PhantomData,
-                waiter: wait::Waiter::new(),
-            },
-            Ok((frame, collector)) => match clock.reserve() {
-                Ok(alarm) => Self {
-                    client,
-                    phase: Phase::Encoded,
-                    value: crate::api::task::raw::Values {
-                        encoded: ManuallyDrop::new((target, frame, collector)),
-                    },
-                    alarm: MaybeUninit::new(alarm),
-                    schema: PhantomData,
-                    waiter: wait::Waiter::new(),
-                },
-                Err(cause) => {
-                    drop(frame);
-                    drop(collector);
-                    Self {
-                        client,
-                        phase: Phase::Failed,
-                        value: crate::api::task::raw::Values {
-                            failed: crate::Error::Deadline(cause),
-                        },
-                        alarm: MaybeUninit::uninit(),
-                        schema: PhantomData,
-                        waiter: wait::Waiter::new(),
-                    }
-                }
-            },
-        }
-    }
-}
+type Receiving<'port, 'd, const ID: u8, const N: usize> =
+    Registered<'port, 'd, conn::Id<'d, KeyTag<ID>>, groups::Owner<'port, 'd>, N>;
 
 impl<'d> From<replies::ReplyFailure<'d>>
     for Outcome<std::convert::Infallible, replies::ReplyFailure<'d>>
@@ -206,47 +81,45 @@ mod raw {
         'app,
         'port: 'app,
         'd: 'port,
-        B: ?Sized,
         I: Instance<Queries: 'd> + 'd,
         T,
         const ID: u8,
         const N: usize,
         D: crate::api::Route<'d, ID>,
-    > abi::Fiber<'d> for Group<'app, 'port, 'd, B, I, T, ID, N, D>
+    > fiber::Fiber<'d> for Group<'app, 'port, 'd, I, T, D, ID, N>
     {
         type Output = Output<'port, 'd, T, ID, N>;
 
-        fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-            let (this, mut cx) = call.into_parts();
+        fn poll(call: fiber::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+            let (this, cx) = call.into_parts();
             let this = this.project();
-            let client = *this.client;
-            let port = client.port;
+            let port = *this.port;
             let waiter = this.waiter.as_ref();
-            // SAFETY: the sealed one-shot PollCall never invokes this task after Ready.
-            let active = unsafe { ptr::read(ptr::from_ref(&*this.phase).cast::<Active>()) };
             let receiving: &mut Receiving<'port, 'd, ID, N>;
             let lane;
             let mut sync = None;
             let cause = 'response: {
                 'admitted: {
-                    let error = match active {
-                        Active::Failed => {
+                    let error = match *this.phase {
+                        Phase::Failed => {
                             // SAFETY: the matched constructor-error phase contains only this Copy error.
                             let error = unsafe { this.value.failed };
                             *this.phase = Phase::Empty;
                             Error::from(error)
                         }
-                        Active::Encoded => {
+                        Phase::Encoded => {
                             let error = 'encoded: {
                                 // SAFETY: Encoded owns its initialized alarm.
                                 if deadline::poll(
                                     unsafe { this.alarm.assume_init_ref() },
                                     Some(&port.deadline.window),
-                                    cx.as_mut(),
+                                    cx,
                                 )
                                 .is_ready()
                                 {
                                     waiter.unregister();
+                                    *this.phase = Phase::Empty;
+                                    unsafe { ManuallyDrop::drop(&mut this.value.active.encoded) };
                                     break 'encoded crate::Error::RequestTimeout(
                                         deadline::Elapsed::new(deadline::RequestPhase::Admission),
                                     )
@@ -254,44 +127,41 @@ mod raw {
                                 }
                                 match ready!(unsafe {
                                     crate::port::pool::slot::raw::register::<
-                                        B,
                                         I,
-                                        Infallible,
                                         D,
+                                        o3::buffer::pool::Span,
                                         _,
-                                        (),
-                                        crate::Error,
+                                        conn::Id<'d, KeyTag<ID>>,
                                         ID,
                                         N,
                                     >(
-                                        &client, this.value, cx.as_mut(), waiter
+                                        port, &mut *this.value.active, cx, waiter
                                     )
                                 }) {
-                                    Ok(value) => {
+                                    Ok(()) => {
                                         *this.phase = Phase::Receiving;
-                                        receiving = value;
+                                        waiter.unregister();
+                                        receiving = unsafe { &mut *this.value.active.receiving };
                                         break 'admitted;
                                     }
-                                    Err(error) => error,
+                                    Err(error) => {
+                                        *this.phase = Phase::Empty;
+                                        unsafe {
+                                            ManuallyDrop::drop(&mut this.value.active.encoded)
+                                        };
+                                        error
+                                    }
                                 }
                             };
-                            *this.phase = Phase::Empty;
-                            // SAFETY: every rejected candidate leaves both original fields initialized.
-                            unsafe {
-                                ManuallyDrop::drop(&mut this.value.encoded);
-                                this.alarm.assume_init_drop();
-                            }
+                            // Timeout and failed registration have discharged the encoded owner.
+                            unsafe { this.alarm.assume_init_drop() };
                             error
                         }
-                        Active::Receiving => {
-                            // SAFETY: this matched phase owns these fields and its alarm.
-                            receiving = unsafe { &mut *this.value.receiving };
-                            if deadline::poll(
-                                unsafe { this.alarm.assume_init_ref() },
-                                None,
-                                cx.as_mut(),
-                            )
-                            .is_ready()
+                        _ => {
+                            // SAFETY: Group's private transitions and affine polling leave only Receiving.
+                            receiving = unsafe { &mut *this.value.active.receiving };
+                            if deadline::poll(unsafe { this.alarm.assume_init_ref() }, None, cx)
+                                .is_ready()
                             {
                                 lane = receiving.3.lane();
                                 break 'response Some(crate::Error::RequestTimeout(
@@ -309,12 +179,8 @@ mod raw {
                     }));
                 }
                 lane = receiving.3.lane();
-                let wake = cx.as_ref().completion();
-                let result = ready!(
-                    receiving
-                        .3
-                        .poll_unit(cx.as_mut().region_token(), Some(wake),)
-                );
+                let wake = cx.completion();
+                let result = ready!(receiving.3.poll_unit(cx.region_token(), Some(wake),));
                 sync = Some(result.map_err(Error::from));
                 // SAFETY: Ready consumes this exact registration; no later await can repeat it.
                 unsafe { ptr::read(&receiving.3) }.retire();
@@ -367,15 +233,16 @@ mod raw {
                 // SAFETY: a pending Sync was not consumed by either observation above.
                 unsafe { ptr::read(terminal) }.retire();
             }
-            *this.phase = Phase::Empty;
+            let id = *id;
             // SAFETY: command and Sync ownership is discharged; this is the sole observer edge.
             let observer = unsafe { ptr::read(observer) };
+            *this.phase = Phase::Empty;
             let cause = match cause {
                 Some(error) => {
                     // SAFETY: timeout retains the initialized alarm until this original release point.
                     unsafe { this.alarm.assume_init_drop() };
                     groups::Access::release(observer, lane);
-                    port.shared.reconnect(*id, error);
+                    port.shared.reconnect(id, error);
                     Some(Error::from(error))
                 }
                 None => {
@@ -410,48 +277,6 @@ mod raw {
                 sync,
                 cause,
             }))
-        }
-    }
-
-    #[pin_project::pinned_drop]
-    impl<
-        'app,
-        'port: 'app,
-        'd: 'port,
-        B: ?Sized,
-        I: Instance<Queries: 'd> + 'd,
-        T,
-        const ID: u8,
-        const N: usize,
-        D: crate::api::Route<'d, ID>,
-    > PinnedDrop for Group<'app, 'port, 'd, B, I, T, ID, N, D>
-    {
-        fn drop(self: Pin<&mut Self>) {
-            let this = self.project();
-            match *this.phase {
-                Phase::Encoded => {
-                    *this.phase = Phase::Empty;
-                    // SAFETY: this phase owns the original encoded tuple and its initialized alarm.
-                    unsafe {
-                        ManuallyDrop::drop(&mut this.value.encoded);
-                        this.alarm.assume_init_drop();
-                    }
-                }
-                Phase::Receiving => {
-                    // SAFETY: this phase owns every registration and its observer.
-                    let (_, observer, commands, terminal) = unsafe { &mut *this.value.receiving };
-                    let lane = terminal.lane();
-                    *this.phase = Phase::Empty;
-                    groups::Access::release(unsafe { ptr::read(observer) }, lane);
-                    // SAFETY: pending Drop preserves observer, alarm, commands, Sync order.
-                    unsafe { this.alarm.assume_init_drop() };
-                    for command in commands {
-                        unsafe { ptr::read(command) }.retire();
-                    }
-                    unsafe { ptr::read(terminal) }.retire();
-                }
-                Phase::Empty | Phase::Failed => {}
-            }
         }
     }
 }
