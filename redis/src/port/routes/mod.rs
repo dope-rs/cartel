@@ -6,7 +6,7 @@ use dope::{
     core::driver::{route, schedule::ready},
     manifold::client::{
         close,
-        conn::{Id, Retired},
+        conn::{self, Id, Retired},
     },
 };
 use o3::{
@@ -14,12 +14,15 @@ use o3::{
     depot::{index::Initialized, queue::indexed::fifo::store},
 };
 
-use crate::client;
+use crate::protocol::parser::frame::Plan;
+use crate::{
+    client,
+    port::{RESPONSE_TIMEOUT, Release, app::Root},
+};
+use o3::base::cell::region;
 
-mod conn;
 pub(crate) mod slot;
 
-pub(crate) use conn::Conn;
 use slot::Slot;
 
 /// Counts exactly the shared or exclusive connections owned by these routes.
@@ -68,9 +71,9 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         self.conns
             .queue::<P>()
             .next()
-            .map(|(slot, connection)| slot::Bound {
+            .map(|(slot, id)| slot::Bound {
                 slot: Slot(slot),
-                connection,
+                connection: id,
             })
     }
 
@@ -87,11 +90,11 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         token: Id<'d, route::KeyTag<ID>>,
     ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let connection = conn.mark_ready(token)?;
+        let id = conn.mark_ready(token)?;
         self.active.set(Active(self.active.get().0.wrapping_add(1)));
         Some(slot::Bound {
             slot: conn,
-            connection,
+            connection: id,
         })
     }
 
@@ -101,7 +104,7 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         fail: client::Failure<'d>,
     ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let connection = {
+        let id = {
             // SAFETY: this thread-local leaf replaces only Copy Bound variants
             // or a resource-free remote-close cause refined by EOF validation.
             // No callback runs while phase is borrowed; rejected owners remain untouched.
@@ -121,11 +124,11 @@ impl<'d, const ID: u8> Routes<'d, ID> {
                             ) | client::Failure::ResponseFrameCapacity(_)
                         ) =>
                 {
-                    let connection = closing.bound.connection;
+                    let id = closing.bound.connection;
                     closing.failure = fail;
                     return Some(slot::Bound {
                         slot: conn,
-                        connection,
+                        connection: id,
                     });
                 }
                 State::Initializing(bound) if bound.connection == token => {
@@ -155,7 +158,7 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         self.active.set(Active(self.active.get().0.wrapping_sub(1)));
         Some(slot::Bound {
             slot: conn,
-            connection,
+            connection: id,
         })
     }
 
@@ -186,15 +189,11 @@ impl<'d, const ID: u8> Routes<'d, ID> {
     /// Rejected activations never attach; the immutable root cannot replace this FIFO.
     pub(crate) fn retire<'r, 's, P, I: Unpin, const EXPECTED: i64, const COUNT: usize>(
         &self,
-        proof: Retired<
-            'd,
-            route::KeyTag<ID>,
-            client::settings::init::Plan<I, EXPECTED, COUNT, &'r P>,
-        >,
+        proof: Retired<'d, route::KeyTag<ID>, Plan<I, EXPECTED, COUNT, &'r P>>,
     ) where
         'd: 's,
         's: 'r,
-        P: client::Root<'d, ID, Port = crate::Port<'s, 'd, ID>>,
+        P: Root<'d, ID, Port = crate::Port<'s, 'd, ID>>,
     {
         let index = proof.connection().index().into_usize();
         // SAFETY: the invariant source is this Port domain. Its unique admitted
@@ -213,14 +212,41 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         token: Id<'d, route::KeyTag<ID>>,
     ) -> Option<(slot::Bound<'_, 'd, ID>, Option<[Cutoff; 2]>)> {
         let conn = self.get(token.index().into_usize())?;
-        let (connection, frontier) = conn.0.state().bound(token)?;
+        let (id, frontier) = conn.0.state().bound(token)?;
         Some((
             slot::Bound {
                 slot: conn,
-                connection,
+                connection: id,
             },
             frontier,
         ))
+    }
+
+    pub(crate) fn received<'s>(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+        cutoff: Cutoff,
+        prefix: bool,
+        region: &region::Token<region::Identity<'d>>,
+        port: &crate::Port<'s, 'd, ID>,
+    ) {
+        let Some(conn) = self.get(token.index().into_usize()) else {
+            return;
+        };
+        // SAFETY: this closed transition borrows the phase only through the non-reentrant cutoff read.
+        let phase = unsafe { &mut *conn.phase.get() };
+        let Some((id, _, [first, last])) = phase.frontier(token) else {
+            return;
+        };
+        // SAFETY: the received cutoff and accepted id belong to this exact Port.
+        *last = if unsafe { port.lane(id).contains_cutoff(cutoff, region) } {
+            cutoff
+        } else {
+            Cutoff::EMPTY
+        };
+        if !prefix {
+            *first = *last;
+        }
     }
 
     pub(super) fn exclusive(
@@ -228,23 +254,23 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         token: Id<'d, route::KeyTag<ID>>,
     ) -> Option<slot::Bound<'_, 'd, ID>> {
         let conn = self.get(token.index().into_usize())?;
-        let (connection, access) = conn.access()?;
-        (connection == token && access == Access::Exclusive).then_some(slot::Bound {
+        let (id, access) = conn.access()?;
+        (id == token && access == Access::Exclusive).then_some(slot::Bound {
             slot: conn,
-            connection,
+            connection: id,
         })
     }
 
-    pub(super) fn failure(
+    pub(crate) fn failure(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
     ) -> Option<(slot::Bound<'_, 'd, ID>, client::Failure<'d>)> {
         let conn = self.get(token.index().into_usize())?;
-        let (connection, failure) = conn.failure(token)?;
+        let (id, failure) = conn.failure(token)?;
         Some((
             slot::Bound {
                 slot: conn,
-                connection,
+                connection: id,
             },
             failure,
         ))
@@ -266,19 +292,19 @@ struct Closing<'d, const ID: u8> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::port::schedule) enum Bind {
+pub(in crate::port) enum Bind {
     Bound,
     Occupied,
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::port::schedule) enum Acquire {
+pub(in crate::port) enum Acquire {
     Acquired,
     Stale,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::port::schedule) enum Access {
+pub(crate) enum Access {
     Shared,
     Exclusive,
 }
@@ -316,3 +342,192 @@ impl<'d, const ID: u8> State<'d, ID> {
         })
     }
 }
+
+pub(crate) struct Conn<'d, const ID: u8> {
+    phase: cell::UnsafeCell<State<'d, ID>>,
+}
+
+impl<'d, const ID: u8> Default for Conn<'d, ID> {
+    fn default() -> Self {
+        Self {
+            phase: cell::UnsafeCell::new(State::Vacant),
+        }
+    }
+}
+
+impl<'d, const ID: u8> Conn<'d, ID> {
+    pub(in crate::port) fn wake(&self) {
+        // SAFETY: this thread-local leaf only copies the ready capability.
+        // The phase borrow ends before invoking the external wake operation.
+        let ready = unsafe { &*self.phase.get() }
+            .bound()
+            .map(|bound| bound.ready);
+        if let Some(ready) = ready {
+            ready.wake();
+        }
+    }
+
+    pub(in crate::port) fn target(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+    ) -> Option<ready::Target<'d>> {
+        // SAFETY: this thread-local leaf only reads Copy identity fields;
+        // no callback runs and no reference into the phase escapes.
+        unsafe { &*self.phase.get() }
+            .bound()
+            .filter(|bound| bound.connection == token)
+            .map(|bound| bound.ready)
+    }
+
+    fn bound(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+    ) -> Option<(conn::Id<'d, route::KeyTag<ID>>, Option<[Cutoff; 2]>)> {
+        let (id, frontier) = {
+            // SAFETY: this thread-local leaf copies the phase fields before
+            // invoking its private projection; no phase reference escapes.
+            let (bound, frontier) = match unsafe { &*self.phase.get() } {
+                State::Vacant => return None,
+                State::Shared(bound, frontier) | State::Exclusive(bound, frontier) => {
+                    (bound, Some(*frontier))
+                }
+                State::Initializing(bound) | State::Reconnecting(bound) => (bound, None),
+                State::Closing(closing) => (&closing.bound, None),
+            };
+            (bound.connection, frontier)
+        };
+        if id != token {
+            return None;
+        }
+        Some((id, frontier))
+    }
+}
+
+impl<'d, const ID: u8> Conn<'d, ID> {
+    pub(in crate::port) fn bind(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        ready: ready::Target<'d>,
+    ) -> Bind {
+        // SAFETY: this closed transition changes only Copy fields before any external effect.
+        let phase = unsafe { &mut *self.phase.get() };
+        match phase {
+            State::Vacant => {
+                *phase = State::Initializing(Bound {
+                    connection: id,
+                    ready,
+                });
+                Bind::Bound
+            }
+            _ => Bind::Occupied,
+        }
+    }
+
+    fn mark_ready(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+    ) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
+        // SAFETY: this closed transition changes only Copy fields before any external effect.
+        let phase = unsafe { &mut *self.phase.get() };
+        match phase {
+            State::Initializing(bound) if bound.connection == token => {
+                let bound = *bound;
+                *phase = State::Shared(bound, [Cutoff::EMPTY; 2]);
+                Some(bound.connection)
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::port) fn access(&self) -> Option<(conn::Id<'d, route::KeyTag<ID>>, Access)> {
+        // SAFETY: this thread-local leaf only returns Copy fields;
+        // no callback runs and the phase reference stays within this match.
+        match unsafe { &*self.phase.get() } {
+            State::Shared(bound, _) => Some((bound.connection, Access::Shared)),
+            State::Exclusive(bound, _) => Some((bound.connection, Access::Exclusive)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn publish(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+        finality: bool,
+    ) -> Option<Access> {
+        // SAFETY: this closed transition changes Copy fields and calls no external code.
+        let phase = unsafe { &mut *self.phase.get() };
+        let (_, access, [first, last]) = phase.frontier(token)?;
+        if finality {
+            *last = Cutoff::EMPTY;
+        }
+        *first = *last;
+        Some(access)
+    }
+
+    /// The caller just removed this route from the idle FIFO. Publication checks
+    /// both lanes are empty; shared admission and withdrawal unlink that FIFO.
+    pub(in crate::port) fn acquire(&self, token: conn::Id<'d, route::KeyTag<ID>>) -> Acquire {
+        // SAFETY: this closed transition changes only Copy fields before any external effect.
+        let phase = unsafe { &mut *self.phase.get() };
+        match phase {
+            State::Shared(bound, frontier) if bound.connection == token => {
+                *phase = State::Exclusive(*bound, *frontier);
+                Acquire::Acquired
+            }
+            _ => Acquire::Stale,
+        }
+    }
+
+    /// The affine lease may outlive retirement; only its own live generation becomes shared.
+    pub(in crate::port) fn release(&self, token: conn::Id<'d, route::KeyTag<ID>>) -> Release {
+        // SAFETY: this closed transition changes only Copy fields before any external effect.
+        let phase = unsafe { &mut *self.phase.get() };
+        match phase {
+            State::Exclusive(bound, frontier) if bound.connection == token => {
+                *phase = State::Shared(*bound, *frontier);
+                Release::Shared
+            }
+            _ => Release::Retired,
+        }
+    }
+
+    pub(in crate::port) fn failure(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+    ) -> Option<(conn::Id<'d, route::KeyTag<ID>>, client::Failure<'d>)> {
+        // SAFETY: this thread-local observation only retains the same immutable owner;
+        // no callback runs and no reference into the phase escapes.
+        match unsafe { &*self.phase.get() } {
+            State::Closing(closing) if closing.bound.connection == token => Some((
+                closing.bound.connection,
+                client::Failure::from(&closing.failure),
+            )),
+            State::Reconnecting(bound) if bound.connection == token => Some((
+                bound.connection,
+                client::Failure::RequestTimeout(RESPONSE_TIMEOUT),
+            )),
+            _ => None,
+        }
+    }
+
+    pub(in crate::port) fn retry_reason(
+        &self,
+        token: conn::Id<'d, route::KeyTag<ID>>,
+    ) -> Option<close::Reason> {
+        // SAFETY: this thread-local read only inspects the phase and its Copy identity.
+        match unsafe { &*self.phase.get() } {
+            State::Reconnecting(bound) if bound.connection == token => {
+                Some(client::Failure::RequestTimeout(RESPONSE_TIMEOUT).close_reason())
+            }
+            _ => None,
+        }
+    }
+}
+
+const _: () = {
+    let closing = mem::size_of::<Closing<'_, 0>>();
+    assert!(mem::size_of::<Bound<'_, 0>>() == 4 * mem::size_of::<usize>());
+    assert!(closing == 11 * mem::size_of::<usize>());
+    assert!(mem::size_of::<State<'_, 0>>() == closing);
+    assert!(mem::size_of::<Conn<'_, 0>>() == closing);
+};

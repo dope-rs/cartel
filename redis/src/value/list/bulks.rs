@@ -1,4 +1,4 @@
-use crate::protocol::parser::frame::raw;
+use crate::protocol::parser::frame;
 use o3::depot::array;
 
 #[derive(Debug)]
@@ -25,19 +25,19 @@ impl<E, D, const N: usize> Select<E, D, N> {
 
 const _: () = {
     assert!(
-        size_of::<raw::Groups<'_, '_, '_, 1>>()
-            == size_of::<crate::value::Reply<'_, '_, '_>>() + size_of::<usize>() + 8
+        size_of::<frame::Groups<'_, '_, '_, 1>>()
+            == size_of::<frame::Reply<'_, '_, '_>>() + size_of::<usize>() + 8
     );
     assert!(
-        size_of::<Option<raw::Groups<'_, '_, '_, 1>>>() == size_of::<raw::Groups<'_, '_, '_, 1>>()
+        size_of::<Option<frame::Groups<'_, '_, '_, 1>>>() == size_of::<frame::Groups<'_, '_, '_, 1>>()
     );
     assert!(
-        size_of::<raw::Groups<'_, '_, '_, 1, raw::Maybe>>()
-            == size_of::<raw::Groups<'_, '_, '_, 1>>()
+        size_of::<frame::Groups<'_, '_, '_, 1, frame::Maybe>>()
+            == size_of::<frame::Groups<'_, '_, '_, 1>>()
     );
     assert!(
-        size_of::<Option<raw::Groups<'_, '_, '_, 1, raw::Maybe>>>()
-            == size_of::<raw::Groups<'_, '_, '_, 1, raw::Maybe>>()
+        size_of::<Option<frame::Groups<'_, '_, '_, 1, frame::Maybe>>>()
+            == size_of::<frame::Groups<'_, '_, '_, 1, frame::Maybe>>()
     );
-    assert!(size_of::<raw::Exact<'_, '_, '_, 2>>() == size_of::<raw::Groups<'_, '_, '_, 1>>());
+    assert!(size_of::<frame::Exact<'_, '_, '_, 2>>() == size_of::<frame::Groups<'_, '_, '_, 1>>());
 };

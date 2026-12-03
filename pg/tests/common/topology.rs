@@ -2,6 +2,7 @@ use crate::common::postgres;
 use cartel_pg::port::{self, config};
 use dope::{
     core::{
+        client::provider,
         driver::{life::creation, route::Id, settings, settings::claim, settings::errors::Claim},
         executor::{
             Build as _,
@@ -96,18 +97,21 @@ pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R, T>(
     address: SocketAddr,
     (base_ms, max_ms): (u64, u64),
     _: Timing,
-    scenario: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
+    scenario: impl for<'app, 'life, 'port, 'd> FnOnce(
         &mut session::App<
             'app,
             'life,
             'd,
-            port::Host<'port, 'w, 'd, I, 0, Bundle<Tcp, Identity, Throughput, Timing>>,
+            <port::Port<'d, I> as provider::Bind<
+                'd,
+                port::Prepared<0, Bundle<Tcp, Identity, Throughput, Timing>>,
+            >>::Root<'port>,
             Reports<1>,
         >,
     ) -> R,
     finish: impl for<'error> FnOnce(
         Result<
-            Result<session::Result<R>, manifold::BuildError<port::Build>>,
+            Result<Result<R, session::Error<R>>, manifold::BuildError<port::Build>>,
             creation::Cause<'error, &'error Infallible>,
         >,
     ) -> T,

@@ -2,13 +2,11 @@ use crate::common::connect;
 use crate::common::session;
 use cartel_redis::client;
 use cartel_redis::client::plan;
+use cartel_redis::protocol::parser::frame::{Plan, Step};
 use cartel_redis::protocol::parser::storage;
 use cartel_redis::value::reply;
 use cartel_redis::{
-    client::settings::{
-        self, Builder,
-        init::{Plan, Step},
-    },
+    client::settings::{self, Builder},
     init, value,
 };
 use common::{
@@ -48,14 +46,20 @@ fn reconnect_replays_init() {
             for epoch in 0..2 {
                 let socket = peer.accept()?;
                 for (request, step) in REQUESTS {
-                    assert_eq!(read_request(&socket, request.len())?, request, "{step:?}");
+                    {
+                        let mut bytes = vec![0; request.len()];
+                        socket.read_exact(&mut bytes)?;
+                        assert_eq!(bytes, request, "{step:?}");
+                    }
                     socket.write_all(if step == Step::Eval {
                         b":0\r\n"
                     } else {
                         b"+OK\r\n"
                     })?;
                 }
-                assert_eq!(read_request(&socket, PING.len())?, PING);
+                let mut ping = [0; PING.len()];
+                socket.read_exact(&mut ping)?;
+                assert_eq!(ping.as_slice(), PING);
                 socket.write_all(b"+PONG\r\n")?;
                 if epoch == 1 {
                     socket.read_wait(Some(GUARD))?;
@@ -194,11 +198,11 @@ fn rejection_stops_init() {
             move |peer| {
                 let socket = peer.accept()?;
                 for (request, step) in REQUESTS {
-                    assert_eq!(
-                        read_request(&socket, request.len())?,
-                        request,
-                        "{step:?}"
-                    );
+                    {
+                        let mut bytes = vec![0; request.len()];
+                        socket.read_exact(&mut bytes)?;
+                        assert_eq!(bytes, request, "{step:?}");
+                    }
                     if step == expected {
                         socket.write_all(response)?;
                         socket.read_wait(Some(GUARD))?;

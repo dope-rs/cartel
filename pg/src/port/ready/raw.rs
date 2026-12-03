@@ -1,14 +1,146 @@
-use crate::port::{
-    ready::{self, layout},
-    ready::{Error, Part},
-};
-use dope_fiber::reply::layout::Layout;
+use crate::port::ready::{Error, Part, layout};
+use cartel_core::reply::layout::Layout;
 use o3::depot::{
     self,
-    index::bitmap::{self, Access as _},
+    index::bitmap::{self, Access},
     queue::links,
 };
 use std::{alloc, cell::Cell, num::NonZero, ptr::NonNull, slice};
+
+/// Storage and transitions belonging to one installed policy.
+#[doc(hidden)]
+pub trait Order: Sized {
+    const RANKED: bool;
+    type Layout: Copy;
+    type Rank: Copy;
+    type End;
+
+    fn layout(
+        values: alloc::Layout,
+        slots: usize,
+        replies: Layout,
+    ) -> Result<(alloc::Layout, Self::Layout), Error>;
+
+    /// # Safety
+    /// The allocation was admitted with this exact plan and slot count.
+    unsafe fn install(ptr: NonNull<u8>, slots: usize, layout: Self::Layout) -> Self;
+
+    fn pick(&self) -> Option<(links::Index, Self::Rank)>;
+    /// # Safety
+    /// The caller retains this exact index in the policy's installed slot range.
+    unsafe fn rank(&self, index: links::Index) -> Option<Self::Rank>;
+    /// # Safety
+    /// None proves detached membership; Some retains the exact current rank.
+    unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, depth: usize);
+    unsafe fn remove(&self, index: links::Index, rank: Self::Rank);
+    unsafe fn remaining(
+        &self,
+        index: links::Index,
+        rank: Self::Rank,
+    ) -> (Option<(links::Index, Self::Rank)>, Self::End);
+    unsafe fn following(
+        &self,
+        index: links::Index,
+        rank: Self::Rank,
+        end: &Self::End,
+    ) -> Option<(links::Index, Self::Rank)>;
+}
+
+pub struct Round {
+    hooks: NonNull<links::Hook>,
+    head: links::Cycle,
+}
+
+// SAFETY: this plane is the fixed hook array of its original ready slots.
+unsafe impl depot::raw::Hooks for Round {
+    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
+        unsafe { self.hooks.add(index.get()).as_ref() }
+    }
+}
+
+impl Order for Round {
+    const RANKED: bool = false;
+    type Layout = usize;
+    type Rank = ();
+    type End = links::Index;
+
+    fn layout(
+        values: alloc::Layout,
+        slots: usize,
+        _: Layout,
+    ) -> Result<(alloc::Layout, usize), Error> {
+        layout::append::<links::Hook>(values, slots, Part::Nodes)
+    }
+
+    unsafe fn install(ptr: NonNull<u8>, slots: usize, offset: usize) -> Self {
+        use o3::depot::raw::Word as _;
+        // SAFETY: the selected plan bound and aligned exactly this many hooks.
+        let hooks: NonNull<links::Hook> = unsafe { ptr.add(offset).cast() };
+        for i in 0..slots {
+            unsafe {
+                hooks
+                    .add(i)
+                    .write(links::Hook::new(links::Index::from_offset(i)))
+            };
+        }
+        Self {
+            hooks,
+            head: links::Cycle::new(),
+        }
+    }
+
+    fn pick(&self) -> Option<(links::Index, Self::Rank)> {
+        use o3::depot::raw::Hooks as _;
+        let first = self.head.first()?;
+        // SAFETY: this is the observed front of the retained cycle.
+        unsafe { self.cycle_step(&self.head, first) };
+        Some((first, ()))
+    }
+
+    unsafe fn rank(&self, index: links::Index) -> Option<Self::Rank> {
+        use o3::depot::raw::Hooks as _;
+        index
+            .is_linked(unsafe { self.hook_raw(index) })
+            .then_some(())
+    }
+
+    unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, _: usize) {
+        use o3::depot::raw::Hooks as _;
+        if rank.is_none() {
+            unsafe { self.cycle_push(&self.head, index) };
+        }
+    }
+
+    unsafe fn remove(&self, index: links::Index, (): ()) {
+        use o3::depot::raw::Hooks as _;
+        unsafe { self.cycle_unlink(&self.head, index) };
+    }
+
+    unsafe fn remaining(
+        &self,
+        first: links::Index,
+        (): (),
+    ) -> (Option<(links::Index, Self::Rank)>, links::Index) {
+        (
+            self.head
+                .first()
+                .filter(|index| *index != first)
+                .map(|index| (index, ())),
+            first,
+        )
+    }
+
+    unsafe fn following(
+        &self,
+        index: links::Index,
+        (): (),
+        first: &links::Index,
+    ) -> Option<(links::Index, Self::Rank)> {
+        use o3::depot::raw::Hooks as _;
+        let next = unsafe { self.cycle_step(&self.head, index) };
+        (next != *first).then_some((next, ()))
+    }
+}
 
 type Shape = bitmap::Shape<NonZero<u32>>;
 
@@ -94,7 +226,7 @@ impl Buckets {
     }
 }
 
-impl ready::raw::Order for Buckets {
+impl Order for Buckets {
     const RANKED: bool = true;
     type Layout = Offsets;
     type Rank = NonZero<u32>;
@@ -160,8 +292,15 @@ impl ready::raw::Order for Buckets {
         unsafe { self.nodes.add(index.get()).as_ref() }.rank.get()
     }
 
-    unsafe fn insert(&self, index: links::Index, depth: usize) {
-        unsafe { self.attach(index, bitmap::raw::Row::clamp(self, depth)) };
+    unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, depth: usize) {
+        let row = bitmap::raw::Row::clamp(self, depth);
+        if let Some(rank) = rank {
+            if row.position() == rank && self.head(rank).front() == Some(index.get()) {
+                return;
+            }
+            unsafe { self.remove(index, rank) };
+        }
+        unsafe { self.attach(index, row) };
     }
 
     unsafe fn remove(&self, index: links::Index, rank: Self::Rank) {
@@ -178,16 +317,6 @@ impl ready::raw::Order for Buckets {
                     self.find((), rank.get() as usize)
                         .map(|next| next.position()),
                 );
-            }
-        }
-    }
-
-    unsafe fn reprioritize(&self, index: links::Index, rank: Self::Rank, depth: usize) {
-        let row = bitmap::raw::Row::clamp(self, depth);
-        if row.position() != rank || self.head(rank).front() != Some(index.get()) {
-            unsafe {
-                self.remove(index, rank);
-                self.attach(index, row);
             }
         }
     }

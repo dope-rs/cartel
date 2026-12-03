@@ -1,5 +1,5 @@
 use cartel_redis::{
-    protocol::parser::frame::raw::{self, Groups},
+    protocol::parser::frame::{self, Groups},
     value,
     value::reply,
 };
@@ -47,7 +47,7 @@ fn scored_reply_contracts() {
 
                                 assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                                 let result = runtime
-                                    .drive(redis.range::<Groups<'_, '_, '_, 2, raw::Scored>, _>(
+                                    .drive(redis.range::<Groups<'_, '_, '_, 2, frame::Scored>, _>(
                                         b"ZREVRANGE",
                                         &[b"WITHSCORES"],
                                         b"board",

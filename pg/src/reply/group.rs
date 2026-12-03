@@ -65,22 +65,19 @@ impl Records {
         })
     }
 
-    pub(crate) fn resolve(&mut self, position: Position) -> bool {
-        let Some(index) = self.unknown.take() else {
-            return false;
-        };
+    pub(crate) fn unresolved(&mut self) -> Option<&mut Position> {
+        let index = self.unknown.take()?;
         let index = index.get() - 1;
         // SAFETY: commit alone records this prefix length, after writing this exact
         // backing's next record. No operation removes records before clear,
         // which clears the unknown position along with the published length.
-        unsafe {
+        let record = unsafe {
             self.slots
                 .as_mut()
                 .get_unchecked_mut(index)
                 .assume_init_mut()
-        }
-        .position = position;
-        true
+        };
+        Some(&mut record.position)
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::protocol::parser::frame::raw;
+use crate::protocol::parser::frame;
 use cartel_core::reply::retain;
 use std::mem;
 
@@ -9,7 +9,7 @@ pub enum VisitError<B, E, D> {
 
 pub struct Rejected<'arena, 'region, E> {
     pub(crate) frame: (
-        raw::Selected<'region, 2>,
+        frame::Selected<'region, 2>,
         Option<retain::Bytes<'arena, 'region>>,
     ),
     pub(crate) index: usize,
@@ -31,17 +31,17 @@ impl<E> Rejected<'_, '_, E> {
     }
 }
 
-const _: [(); mem::size_of::<raw::Groups<'_, '_, '_, 1>>()] =
-    [(); mem::size_of::<raw::Groups<'_, '_, '_, 2, raw::Scored>>()];
-const _: [(); mem::size_of::<raw::Groups<'_, '_, '_, 1>>()] =
-    [(); mem::size_of::<Option<raw::Groups<'_, '_, '_, 2, raw::Scored>>>()];
+const _: [(); mem::size_of::<frame::Groups<'_, '_, '_, 1>>()] =
+    [(); mem::size_of::<frame::Groups<'_, '_, '_, 2, frame::Scored>>()];
+const _: [(); mem::size_of::<frame::Groups<'_, '_, '_, 1>>()] =
+    [(); mem::size_of::<Option<frame::Groups<'_, '_, '_, 2, frame::Scored>>>()];
 const _: () = {
     assert!(
-        mem::size_of::<raw::Groups<'_, '_, '_, 2, raw::Scored<true>>>()
-            == mem::size_of::<raw::Groups<'_, '_, '_, 2, raw::Scored>>()
+        mem::size_of::<frame::Groups<'_, '_, '_, 2, frame::Scored<true>>>()
+            == mem::size_of::<frame::Groups<'_, '_, '_, 2, frame::Scored>>()
     );
     assert!(
-        mem::size_of::<Option<raw::Groups<'_, '_, '_, 2, raw::Scored<true>>>>()
-            == mem::size_of::<raw::Groups<'_, '_, '_, 2, raw::Scored<true>>>()
+        mem::size_of::<Option<frame::Groups<'_, '_, '_, 2, frame::Scored<true>>>>()
+            == mem::size_of::<frame::Groups<'_, '_, '_, 2, frame::Scored<true>>>()
     );
 };

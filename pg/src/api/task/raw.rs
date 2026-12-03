@@ -1,10 +1,13 @@
 use crate::api::results::{GroupFailure, Row, group::Outcome};
 use crate::api::{self, request, results, task::lease};
-use crate::port::replies::groups::{self, Release};
-use crate::port::{self, Instance, access, replies};
+use crate::port::replies::groups;
+use crate::port::{self, Instance, replies};
 use crate::reply::{Error, group::Ledger};
 use crate::schema::{self, groups::List};
-use cartel_core::{deadline, reply::order};
+use cartel_core::{
+    deadline,
+    reply::{order, recv, usage},
+};
 use dope::core::client::Bound;
 use dope::core::driver::{route::KeyTag, schedule::clock::timer};
 use dope::core::executor::task::{
@@ -12,7 +15,7 @@ use dope::core::executor::task::{
     context::{Context, PollCall},
     wait,
 };
-use dope::manifold::{client::conn, network::connection::egress::NonEmpty};
+use dope::manifold::{client::conn, network::conn::egress::NonEmpty};
 use o3::base::cell::region;
 use o3::buffer::pool::Span;
 use o3::depot::{
@@ -81,6 +84,8 @@ type Single<
     G = conn::Id<'d, KeyTag<ID>>,
 > = Operation<'app, 'port, 'd, I, D, B, PhantomData<fn() -> X>, G, RECOVER, ID, 0, ()>;
 
+type State<'d> = region::Value<region::Identity<'d, 1>, groups::Collector>;
+
 type Group<'app, 'port, 'd, I, T, D, const ID: u8, const N: usize> = Operation<
     'app,
     'port,
@@ -88,7 +93,7 @@ type Group<'app, 'port, 'd, I, T, D, const ID: u8, const N: usize> = Operation<
     I,
     D,
     Span,
-    pool::raw::Unique<'port, shared::Resident<groups::State<'d>>, (), shared::Initialized>,
+    pool::raw::Unique<'port, shared::Resident<State<'d>>, (), shared::Initialized>,
     conn::Id<'d, KeyTag<ID>>,
     false,
     ID,
@@ -226,7 +231,7 @@ pub(in crate::api) fn begin<
     true,
     ID,
     Span,
-    access::Transaction<'d, ID>,
+    port::Transaction<'d, ID>,
 > {
     match stmt.encode(&port.requests.frames, ()) {
         Ok(frame) => Operation::encoded(port, api::Pooled, frame, PhantomData, port.deadline),
@@ -295,7 +300,9 @@ pub(in crate::api) unsafe fn cancel<
                 received.target.abort(port, crate::Error::Closed);
             }
             let lane = received.terminal.lane();
-            Release::release(unsafe { ptr::read(&received.observer) }, lane);
+            for owner in unsafe { ptr::read(&received.observer) } {
+                groups::Collector::release(owner, lane);
+            }
             for command in &mut received.commands {
                 unsafe { ptr::read(command) }.retire();
             }
@@ -384,10 +391,9 @@ impl<
                 _ => {
                     let received = unsafe { &mut *value.active.receiving };
                     let target = received.target;
-                    Release::release(
-                        unsafe { ptr::read(&received.observer) },
-                        received.terminal.lane(),
-                    );
+                    for owner in unsafe { ptr::read(&received.observer) } {
+                        groups::Collector::release(owner, received.terminal.lane());
+                    }
                     let entry = unsafe { ptr::read(&received.terminal) };
                     let restart = if RECOVER {
                         entry.retire();
@@ -698,7 +704,14 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, D: Copy, const
 }
 
 fn take<'port, 'd, T>(
-    command: replies::Registration<'port, 'd>,
+    command: recv::Registration<
+        'port,
+        'd,
+        replies::Row<'d>,
+        usage::Counted,
+        replies::ReplyFailure<'d>,
+        replies::Tag<'d>,
+    >,
     token: &mut region::Token<region::Identity<'d>>,
 ) -> Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>> {
     let outcome =
@@ -734,7 +747,7 @@ impl<
     D: port::Route<'d, ID>,
 > Fiber<'d> for Group<'app, 'port, 'd, I, T, D, ID, N>
 {
-    type Output = results::GroupResult<'port, 'd, T, N, ID>;
+    type Output = Result<[Row<'port, 'd, T>; N], GroupFailure<'port, 'd, T, N, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
@@ -745,7 +758,7 @@ impl<
             'port,
             'd,
             conn::Id<'d, KeyTag<ID>>,
-            groups::Owner<'port, 'd>,
+            [pool::raw::Shared<'port, State<'d>>; 1],
             N,
         >;
         let lane;
@@ -836,6 +849,7 @@ impl<
             commands,
             terminal,
         } = active;
+        let [observer] = observer;
         let (token, state) = cx.driver().regions_mut();
         if sync.is_none()
             && let Poll::Ready(result) = terminal.poll_unit(token, None)
@@ -875,7 +889,7 @@ impl<
             }
         };
         waiter.unregister();
-        let notes = groups::Access::snapshot(state, observer, lane);
+        let notes = groups::Collector::snapshot(state, observer, lane);
         if sync.is_none() {
             // SAFETY: a pending Sync was not consumed by either observation above.
             unsafe { ptr::read(terminal) }.retire();
@@ -888,12 +902,12 @@ impl<
             Some(error) => {
                 // SAFETY: timeout retains the initialized alarm until this original release point.
                 unsafe { this.alarm.assume_init_drop() };
-                Release::release(observer, lane);
+                groups::Collector::release(observer, lane);
                 port.shared.reconnect(id, error);
                 Some(Error::from(error))
             }
             None => {
-                Release::release(observer, lane);
+                groups::Collector::release(observer, lane);
                 // SAFETY: ordinary completion drops the alarm after its observer.
                 unsafe { this.alarm.assume_init_drop() };
                 None

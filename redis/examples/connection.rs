@@ -6,14 +6,28 @@ use std::{
     str,
 };
 
+use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     client::{
-        ReplyError, plan,
-        settings::{self, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, init},
+        Node, plan,
+        settings::{self, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM},
     },
-    value::Bytes,
+    value::{Bytes, reply},
 };
-use dope::manifold::service;
+use dope::{
+    core::io::{Reclaimed, Report},
+    manifold::service,
+};
+
+struct Diagnostic(ExitCode);
+
+impl Report for Diagnostic {
+    fn report(&mut self, event: Reclaimed) {
+        if fail(format_args!("Redis completion: {event:?}")) == ExitCode::from(2) {
+            self.0 = ExitCode::from(2);
+        }
+    }
+}
 
 fn fail(message: fmt::Arguments<'_>) -> ExitCode {
     match writeln!(io::stderr().lock(), "{message}") {
@@ -32,7 +46,7 @@ fn main() -> ExitCode {
         Err(error) => return fail(format_args!("REDIS_ADDR: {error:?}")),
     };
 
-    let config = match settings::Config::new(settings::Capacities {
+    let config = match settings::Builder::new(settings::Capacities {
         connections: 1,
         admission_waiters: 16,
         inflight: 256,
@@ -41,7 +55,9 @@ fn main() -> ExitCode {
         response_values: 65_536,
         response_frame_bytes: 16 * 1024 * 1024,
         response_frame_values: 65_536,
-    }) {
+    })
+    .build()
+    {
         Ok(config) => config,
         Err(error) => return fail(format_args!("Redis configuration: {error:?}")),
     };
@@ -49,16 +65,17 @@ fn main() -> ExitCode {
         service::Revision::new(1),
         service::Endpoint::new(addr, addr),
     );
-    let plan: cartel_redis::client::Node = match plan::Plan::<0>::new(config).assemble(
+    let plan: Node = match plan::Plan::<0>::new(config).assemble(
         snap,
         DEFAULT_BACKOFF,
         DEFAULT_BACKOFF_MAXIMUM,
-        init::Plan::new(),
+        frame::Plan::new(),
     ) {
         Ok(plan) => plan,
         Err(cause) => return fail(format_args!("Redis topology: {cause:?}")),
     };
-    let outcome = dope_fiber::fiber!(plan => |app| {
+    let mut report = Diagnostic(ExitCode::SUCCESS);
+    let outcome = dope_fiber::fiber!((plan, &mut report) => |app| {
             let redis = app.root_client();
             let probe = dope_fiber::fiber!('_ => async move {
                 redis.wait_active().await.map_err(Error::Ready)?;
@@ -88,7 +105,7 @@ fn main() -> ExitCode {
             })
         }
     );
-    match outcome {
+    let code = match outcome {
         Ok(code) => code,
         Err(error) => {
             let code = fail(format_args!(
@@ -105,7 +122,11 @@ fn main() -> ExitCode {
                 _ => code,
             }
         }
+    };
+    if report.0 == ExitCode::SUCCESS {
+        report.0 = code;
     }
+    report.0
 }
 
 #[derive(Debug)]
@@ -117,7 +138,9 @@ enum Error<D, E> {
     Info(E),
 }
 
-impl<'app, 'd> Error<cartel_redis::Error<'d>, ReplyError<'app, 'd>> {
+impl<'app, 'd>
+    Error<cartel_redis::Error<'d>, reply::Failure<cartel_redis::Error<'d>, Bytes<'app, 'd>>>
+{
     fn diagnostic(&self) -> impl fmt::Debug + '_ {
         match self {
             Self::Ready(error) => Error::Ready(error.diagnostic()),

@@ -4,7 +4,7 @@ use crate::protocol::{
     value::encode::{bind, sealed::Sealed as _},
 };
 use crate::schema::{Bind, TypedQuery};
-use dope::manifold::network::connection::egress::NonEmpty;
+use dope::manifold::network::conn::egress::NonEmpty;
 use o3::buffer::{
     self, pool,
     write::{self, Sink as _, SpareExt as _, consume, edit::Edit},

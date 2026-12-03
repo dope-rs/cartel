@@ -1,7 +1,7 @@
 mod limits;
 use crate::common::{env, topology};
 use cartel_pg::port::config;
-use dope::core::{executor::drive, random::Seed};
+use dope::core::{driver::Seed, executor::drive};
 pub use limits::Limits;
 use std::num::NonZero;
 #[derive(Debug)]

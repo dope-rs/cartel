@@ -3,40 +3,6 @@ mod error;
 
 pub use error::Error;
 
-#[doc(hidden)]
-pub const fn format_codes<const PARAMETERS: bool>(values: &'static [u16]) -> &'static [u16] {
-    let [first, ..] = values else {
-        return if PARAMETERS { &[] } else { &[1] };
-    };
-    let mut index = 1;
-    while index < values.len() {
-        if values[index] != *first {
-            return values;
-        }
-        index += 1;
-    }
-    match *first {
-        1 => &[1],
-        0 if PARAMETERS => &[],
-        _ => values,
-    }
-}
-
-#[doc(hidden)]
-pub const fn result_formats<R: crate::schema::Row, const N: usize>() -> &'static [u16] {
-    use crate::schema::desc::Validate as _;
-    // Query admission reports a custom declaration with too many or too few fields.
-    const {
-        format_codes::<false>(
-            &const {
-                let mut codes = [1; N];
-                R::Description::FORMATS.write(&mut codes, 0);
-                codes
-            },
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
     Frame,
@@ -53,6 +19,7 @@ use cartel_core::frame;
 use o3::buffer::write::{self, Sink as _, SpareExt as _, edit::Edit};
 
 use crate::protocol::{messages, scram};
+use std::{fmt::NumBuffer, mem, num::NonZero};
 
 pub(crate) const SYNC: &[u8; 5] = &[messages::Fe::SYNC, 0, 0, 0, 4];
 const EXECUTE: &[u8; 10] = &[messages::Fe::EXECUTE, 0, 0, 0, 9, 0, 0, 0, 0, 0];
@@ -70,7 +37,7 @@ pub(crate) const COPY_DONE_SYNC: &[u8; 10] = &[
 ];
 
 pub(crate) const fn put(out: &mut &mut [u8], bytes: &[u8]) {
-    let (dest, rest) = std::mem::replace(out, &mut []).split_at_mut(bytes.len());
+    let (dest, rest) = mem::replace(out, &mut []).split_at_mut(bytes.len());
     dest.copy_from_slice(bytes);
     *out = rest;
 }
@@ -119,12 +86,11 @@ impl write::Sink for Writer<'_> {
 }
 
 impl Writer<'_> {
-    #[inline]
     pub(in crate::protocol) fn write_words(&mut self, words: &[[u8; 4]]) -> Result<(), Error> {
         self.0.write_slice(words.as_flattened()).map_err(|error| {
             let (_, room) = error.into_parts();
             Error::Capacity {
-                required: std::num::NonZero::<usize>::MIN.saturating_add(3),
+                required: NonZero::<usize>::MIN.saturating_add(3),
                 capacity: room % 4,
             }
         })
@@ -191,7 +157,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn write_u32(&mut self, value: u32) -> Result<(), Error> {
-        let mut digits = core::fmt::NumBuffer::new();
+        let mut digits = NumBuffer::new();
         self.write_slice(value.format_into(&mut digits).as_bytes())
     }
 

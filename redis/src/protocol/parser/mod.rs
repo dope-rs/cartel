@@ -12,7 +12,7 @@ pub mod storage;
 #[doc(hidden)]
 pub const MAX_DEPTH: usize = 64;
 
-pub(crate) type Kind = crate::value::Event<Span, u32>;
+type Kind = crate::value::Event<Span, u32>;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -329,5 +329,21 @@ impl Span {
     fn range(self) -> ops::Range<usize> {
         let (start, end) = self.parts();
         start..end
+    }
+    pub(in crate::protocol::parser) const fn terminated(body: limit::Body) -> Self {
+        let raw = if body.start() == body.stop() {
+            0
+        } else {
+            body.raw().get()
+        };
+        // SAFETY: Body admits trailing CRLF within the frame bound; its packed
+        // range cannot be u64::MAX. Empty ranges use the canonical [0, 0].
+        Self(unsafe { num::NonZero::new_unchecked(raw + 1) })
+    }
+
+    pub(in crate::protocol::parser) const fn from_stored(stored: u64) -> Self {
+        // SAFETY: only unchanged span nodes are decoded here. Typed numeric
+        // nodes are consumed exclusively as their validated float payload.
+        Self(unsafe { num::NonZero::new_unchecked(stored) })
     }
 }

@@ -1,8 +1,6 @@
 use crate::{client::GeoCoord, protocol::parser::storage};
 use cartel_core::reply::retain;
 
-pub use crate::protocol::parser::storage::CoordinateIter as Iter;
-
 /// Optional coordinates retaining a validated parser tape and its value credits.
 pub struct Coordinates<'s, 'arena, 'region> {
     pub(crate) coordinates: storage::Region<'s, storage::Coordinate>,
@@ -18,14 +16,14 @@ impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
         self.len() == 0
     }
 
-    pub fn iter(&self) -> Iter<'_, 's> {
-        Iter::new(&self.coordinates)
+    pub fn iter(&self) -> storage::Iter<'_, 's> {
+        storage::Iter::new(&self.coordinates)
     }
 }
 
 impl<'a, 's, 'arena, 'region> IntoIterator for &'a Coordinates<'s, 'arena, 'region> {
     type Item = Option<GeoCoord>;
-    type IntoIter = Iter<'a, 's>;
+    type IntoIter = storage::Iter<'a, 's>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()

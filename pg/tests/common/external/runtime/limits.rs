@@ -6,6 +6,7 @@ use cartel_pg::{
 };
 use dope::{
     core::{
+        client::provider,
         driver::life::creation,
         executor::{drive, session, task::Ready},
     },
@@ -86,12 +87,15 @@ impl Limits {
         config: cartel_pg::Config,
         schema: String,
         cleanup: bool,
-        f: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
+        f: impl for<'app, 'life, 'port, 'd> FnOnce(
             &mut session::App<
                 'app,
                 'life,
                 'd,
-                port::Host<'port, 'w, 'd, (I, RoundRobin), 0, Bundle<Tcp, Identity, Throughput>>,
+                <port::Port<'d, (I, RoundRobin)> as provider::Bind<
+                    'd,
+                    port::Prepared<0, Bundle<Tcp, Identity, Throughput>>,
+                >>::Root<'port>,
                 Reports<1>,
             >,
             api::Client<'app, 'port, 'd, (I, RoundRobin)>,
@@ -100,7 +104,10 @@ impl Limits {
         finish: impl for<'error> FnOnce(
             Result<
                 Result<
-                    session::Result<(Result<(), drive::Error>, Result<(), drive::Error>)>,
+                    Result<
+                        (Result<(), drive::Error>, Result<(), drive::Error>),
+                        session::Error<(Result<(), drive::Error>, Result<(), drive::Error>)>,
+                    >,
                     manifold::BuildError<port::Build>,
                 >,
                 creation::Cause<'error, &'error Infallible>,

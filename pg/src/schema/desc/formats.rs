@@ -1,12 +1,37 @@
 use crate::protocol::encode::Error;
 
 #[doc(hidden)]
-pub enum Formats {
+pub enum Formats<'a> {
     Value(u16),
-    Row(&'static [Formats]),
+    Row(&'a [Formats<'a>]),
 }
 
-impl Formats {
+impl Formats<'_> {
+    #[doc(hidden)]
+    pub const fn codes<const PARAMETERS: bool>(values: &[u16]) -> &[u16] {
+        let [first, ..] = values else {
+            return if PARAMETERS { &[] } else { &[1] };
+        };
+        let mut index = 1;
+        while index < values.len() {
+            if values[index] != *first {
+                return values;
+            }
+            index += 1;
+        }
+        match *first {
+            1 => &[1],
+            0 if PARAMETERS => &[],
+            _ => values,
+        }
+    }
+
+    pub const fn array<const N: usize>(&self) -> [u16; N] {
+        let mut codes = [1; N];
+        self.write(&mut codes, 0);
+        codes
+    }
+
     pub(crate) const fn write(&self, codes: &mut [u16], mut at: usize) -> usize {
         match self {
             Self::Value(code) => {
@@ -50,7 +75,7 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    const fn read(&mut self, formats: &Formats) -> Result<(), Error> {
+    const fn read(&mut self, formats: &Formats<'_>) -> Result<(), Error> {
         match formats {
             Formats::Value(expected) => self.take(*expected),
             Formats::Row(fields) => {

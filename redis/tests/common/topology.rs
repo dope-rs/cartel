@@ -5,28 +5,38 @@ use dope::core::driver::settings::claim;
 use std::pin::pin;
 use std::{convert::Infallible, net::SocketAddr};
 
+use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     client,
     client::plan,
-    client::settings::{Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, init},
+    client::settings::{Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM},
 };
 use dope::{
     core::{
-        driver::{life::creation, route::Id},
+        driver::{
+            life::creation,
+            route::{Id, KeyTag},
+        },
         executor::{
             Build as _,
             session::{self, Session},
         },
     },
-    manifold::network::wire::Identity,
-    manifold::{self, app::env, service, timing::Throughput},
+    manifold::{
+        self,
+        app::env,
+        client::conn::engine::Machine,
+        network::wire::Identity,
+        service::{self, discover, sync},
+        timing::Throughput,
+    },
     net::tcp::Tcp,
 };
 use dope_test::{harness::GUARD, reclaim::Reports};
 
 type Env = env::Bundle<Tcp, Identity, Throughput>;
 
-pub struct Prepared<Init = init::Plan> {
+pub struct Prepared<Init = frame::Plan> {
     layout: settings::Config,
     node: client::Node<0, Env, Init>,
 }
@@ -36,12 +46,12 @@ impl<Init> Prepared<Init> {
     }
 }
 impl<I: scripts::Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>
-    Prepared<init::Plan<I, EXPECTED, COUNT>>
+    Prepared<frame::Plan<I, EXPECTED, COUNT>>
 {
     pub fn try_new(
         config: Config,
         address: SocketAddr,
-        init: init::Plan<I, EXPECTED, COUNT>,
+        init: frame::Plan<I, EXPECTED, COUNT>,
     ) -> Result<Self, plan::Error> {
         let snapshot = service::Snapshot::from_one(
             service::Revision::new(1),
@@ -62,7 +72,7 @@ impl<I: scripts::Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>
 impl TryFrom<(Config, SocketAddr)> for Prepared {
     type Error = plan::Error;
     fn try_from((config, address): (Config, SocketAddr)) -> Result<Self, Self::Error> {
-        Self::try_new(config, address, init::Plan::new())
+        Self::try_new(config, address, frame::Plan::new())
     }
 }
 impl Prepared {
@@ -73,19 +83,28 @@ impl Prepared {
                 'app,
                 'life,
                 'd,
-                client::Host<
+                Machine<
                     'port,
                     'd,
-                    0,
+                    KeyTag<0>,
+                    frame::Plan<Infallible, 0, 0, &'port cartel_redis::Port<'parser, 'd>>,
+                    service::Pool<
+                        'd,
+                        KeyTag<0>,
+                        Tcp,
+                        sync::Replace,
+                        SocketAddr,
+                        16,
+                        discover::Silent<{ u32::MAX as usize }>,
+                    >,
                     Env,
-                    init::Plan<Infallible, 0, 0, &'port cartel_redis::Port<'parser, 'd, 0>>,
                 >,
                 Reports<1>,
             >,
         ),
         finish: impl for<'error> FnOnce(
             Result<
-                Result<session::Result<()>, manifold::BuildError<plan::Error>>,
+                Result<Result<(), session::Error<()>>, manifold::BuildError<plan::Error>>,
                 creation::Cause<'error, &'error Infallible>,
             >,
         ) -> (),

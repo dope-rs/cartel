@@ -2,26 +2,32 @@
 
 use crate::{
     api::results::group::Position,
-    port::config::{Error, Groups},
+    port::{
+        Build,
+        config::{Error, Groups},
+        replies::Orders,
+    },
     reply::group,
 };
 use cartel_core::reply::usage;
 use o3::{
     alloc::array,
     base::cell::region,
-    buffer::pool,
+    buffer::pool::{Layout, Pool, Span},
     depot::{
-        arena::{
-            self,
-            pool::{recycle, shared},
-        },
+        arena::pool::{self, recycle, shared},
         capacity,
     },
 };
-use std::{mem::MaybeUninit, num::NonZero, slice};
+use std::{
+    mem::{ManuallyDrop, MaybeUninit},
+    num::NonZero,
+    ptr::{self, NonNull},
+    slice,
+};
 
 pub(crate) struct Access<'d> {
-    bytes: pool::Pool,
+    bytes: Pool,
     owners: recycle::Store<shared::Resident<State<'d>>>,
     records: recycle::Store<group::Records>,
     _backing: array::raw::Block<MaybeUninit<group::Record>, NonZero<usize>>,
@@ -30,8 +36,8 @@ pub(crate) struct Access<'d> {
 }
 
 struct Active {
-    records: std::ptr::NonNull<arena::pool::raw::Entry<group::Records>>,
-    bytes: pool::Span,
+    records: NonNull<pool::raw::Entry<group::Records>>,
+    bytes: Span,
 }
 
 pub(crate) struct Collector {
@@ -39,37 +45,25 @@ pub(crate) struct Collector {
     active: Option<Active>,
 }
 
-pub(crate) type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
-pub(crate) type Owner<'a, 'd> = arena::pool::raw::Shared<'a, State<'d>>;
-
-pub(crate) trait Release<'a, 'd> {
-    fn release(self, lane: super::Orders<'a, 'd>);
-}
-
-impl<'a, 'd> Release<'a, 'd> for () {
-    fn release(self, _: super::Orders<'a, 'd>) {}
-}
+type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
+type Owner<'a, 'd> = pool::raw::Shared<'a, State<'d>>;
 
 impl<'d> Access<'d> {
-    pub(crate) fn try_new(
-        layout: Layout,
-        region: region::Identity<'d, 1>,
-    ) -> Result<Self, crate::port::Build> {
+    pub(crate) fn try_new(layout: Plan, region: region::Identity<'d, 1>) -> Result<Self, Build> {
         let mut backing = layout
             .records
             .try_allocate(())
-            .map_err(crate::port::Build::GroupRecords)?;
+            .map_err(Build::GroupRecords)?;
         let records = backing.as_mut_ptr();
         let width = layout.limits.records.get();
         let records = recycle::Store::try_from_fn(layout.groups, |index| {
             let chunk =
                 unsafe { slice::from_raw_parts_mut(records.add(index as usize * width), width) };
-            unsafe { group::Records::new(std::ptr::NonNull::from(chunk)) }
+            unsafe { group::Records::new(NonNull::from(chunk)) }
         })
-        .map_err(crate::port::Build::GroupRecordPool)?;
-        let owners =
-            recycle::Store::try_new(layout.groups).map_err(crate::port::Build::GroupOwners)?;
-        let bytes = pool::Pool::try_from(layout.bytes).map_err(crate::port::Build::GroupBytes)?;
+        .map_err(Build::GroupRecordPool)?;
+        let owners = recycle::Store::try_new(layout.groups).map_err(Build::GroupOwners)?;
+        let bytes = Pool::try_from(layout.bytes).map_err(Build::GroupBytes)?;
         Ok(Self {
             bytes,
             owners,
@@ -83,7 +77,7 @@ impl<'d> Access<'d> {
     pub(crate) fn prepare(
         &self,
     ) -> Result<
-        arena::pool::raw::Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>,
+        pool::raw::Unique<'_, shared::Resident<State<'d>>, (), shared::Initialized>,
         crate::Error,
     > {
         let owner = self
@@ -113,7 +107,7 @@ impl<'d> Access<'d> {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        unsafe { drop(arena::pool::raw::Unique::from_raw(self.records)) };
+        unsafe { drop(pool::raw::Unique::from_raw(self.records)) };
     }
 }
 
@@ -154,30 +148,28 @@ impl Collector {
         Ok(())
     }
 
-    pub(crate) fn resolve(&mut self, position: Position) -> bool {
-        let Some(active) = self.active.as_mut() else {
-            return false;
-        };
+    pub(crate) fn unresolved(&mut self) -> Option<&mut Position> {
+        let active = self.active.as_mut()?;
         // SAFETY: this collector owns the entry whose repr(C) first field is Records.
-        unsafe { active.records.cast::<group::Records>().as_mut() }.resolve(position)
+        unsafe { active.records.cast::<group::Records>().as_mut() }.unresolved()
     }
 }
 
-impl<'d> Access<'d> {
-    pub(crate) fn snapshot<'a>(
+impl Collector {
+    pub(crate) fn snapshot<'a, 'd>(
         token: &mut region::Token<region::Identity<'d, 1>>,
         owner: &Owner<'a, 'd>,
-        lane: super::Orders<'a, 'd>,
+        lane: Orders<'a, 'd>,
     ) -> group::Ledger<'a> {
-        let collector = token.borrow_mut(owner);
-        let Some(active) = collector.active.take() else {
+        let state = token.borrow_mut(owner);
+        let Some(active) = state.active.take() else {
             return group::Ledger::empty();
         };
-        let usage = collector.usage();
-        let active = std::mem::ManuallyDrop::new(active);
+        let usage = state.usage();
+        let active = ManuallyDrop::new(active);
         // SAFETY: the observer's original Access loan keeps the same record store live; active is consumed once.
-        let records = unsafe { arena::pool::raw::Unique::from_raw(active.records) };
-        let bytes = unsafe { std::ptr::read(&active.bytes) };
+        let records = unsafe { pool::raw::Unique::from_raw(active.records) };
+        let bytes = unsafe { ptr::read(&active.bytes) };
         // SAFETY: taking active consumes this group's unchanged reservation on this original lane.
         unsafe { lane.release_reserved(usage) };
         if records.get().get_ref().len() == 0 {
@@ -192,14 +184,14 @@ impl<'d> Access<'d> {
     }
 }
 
-impl<'a, 'd> Release<'a, 'd> for Owner<'a, 'd> {
-    fn release(self, lane: super::Orders<'a, 'd>) {
-        let Some(mut owner) = self.into_unique() else {
+impl Collector {
+    pub(crate) fn release<'a, 'd>(owner: Owner<'a, 'd>, lane: Orders<'a, 'd>) {
+        let Some(mut owner) = owner.into_unique() else {
             return;
         };
-        let collector = owner.get_mut();
-        if let Some(active) = collector.active.take() {
-            let usage = collector.usage();
+        let state = owner.get_mut();
+        if let Some(active) = state.active.take() {
+            let usage = state.usage();
             drop(active);
             // SAFETY: last-edge active owns this group's sole unchanged reservation.
             unsafe { lane.release_reserved(usage) };
@@ -207,14 +199,14 @@ impl<'a, 'd> Release<'a, 'd> for Owner<'a, 'd> {
     }
 }
 #[derive(Clone, Copy)]
-pub(crate) struct Layout {
+pub(crate) struct Plan {
     limits: Groups,
     groups: capacity::Count,
     records: array::Plan<group::Record, NonZero<usize>>,
-    bytes: pool::Layout,
+    bytes: Layout,
 }
 
-impl Layout {
+impl Plan {
     pub(crate) const fn limits(self) -> Groups {
         self.limits
     }
@@ -243,7 +235,7 @@ impl Layout {
                 bytes: limits.bytes,
             })?;
         let bytes =
-            pool::Layout::new(limits.active.get(), limits.bytes.get()).map_err(Error::GroupPool)?;
+            Layout::new(limits.active.get(), limits.bytes.get()).map_err(Error::GroupPool)?;
         Ok(Self {
             limits,
             groups,

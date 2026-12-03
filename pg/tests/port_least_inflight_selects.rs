@@ -1,6 +1,6 @@
 use cartel_pg::{
     port,
-    port::{config, ready::LeastInflight},
+    port::{config, ready::LeastLoad},
 };
 use common::{
     port::*,
@@ -52,7 +52,7 @@ fn least_inflight_selects() {
                         bytes: 128,
                     },
                 };
-                let config = config::Configuration::<LeastInflight>::new(capacity);
+                let config = config::Config::<LeastLoad>::new(capacity);
                 let config = config.expect("valid pg configuration");
                 {
                     let plan = port::Port::<Queries>::plan(

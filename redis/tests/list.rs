@@ -1,5 +1,5 @@
 use cartel_redis::protocol::parser::{
-    frame::raw::{Groups, Maybe},
+    frame::{Groups, Maybe, Tail},
     storage,
 };
 use std::convert::Infallible;
@@ -109,13 +109,13 @@ fn array() {
                         assert_eq!(iter.next(), None);
                         drop(iter);
                         let exact = values.try_exact::<3>().ok().expect("one triple");
-                        let row = exact.row();
+                        let row = exact.select::<3, 0>();
                         let [a, b, c] = row.values();
                         assert_eq!(a.len() + b.len() + c.len(), 11);
-                        let mut row = row.into_inner().first();
+                        let mut row = row.into_inner().select::<1, 1>();
                         let [a] = row.values();
                         assert_eq!(a, b"one");
-                        let tail = row.tail();
+                        let tail = Tail::from(&mut row);
                         let (b, tail) = tail.next();
                         let c = tail.last();
                         assert_eq!((b, c), (&b"two"[..], &b"three"[..]));

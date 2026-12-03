@@ -6,6 +6,10 @@ use cartel_pg::{
 
 pub struct Reject;
 
+impl Reject {
+    const ERROR: cartel_pg::Error = cartel_pg::Error::Protocol(Reason::ColumnNull { column: 0 });
+}
+
 impl desc::Validate for Reject {
     const FORMAT: u16 = 0;
 
@@ -13,9 +17,8 @@ impl desc::Validate for Reject {
         <i64 as desc::Validate>::validate(types)
     }
 
-    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), cartel_pg::Error> {
-        Self::decode(reader)?;
-        Ok(())
+    fn values(_: &mut RowReader<'_>) -> Result<(), cartel_pg::Error> {
+        Err(Self::ERROR)
     }
 }
 
@@ -24,11 +27,11 @@ impl Row for Reject {
     type View<'row> = Self;
 
     fn decode<'row>(_: &mut RowReader<'row>) -> Result<Self, cartel_pg::Error> {
-        Err(cartel_pg::Error::Protocol(Reason::ColumnNull { column: 0 }))
+        Err(Self::ERROR)
     }
 
-    fn decode_owned(reader: &mut RowReader<'_>) -> Result<Self, cartel_pg::Error> {
-        Self::decode(reader)
+    fn decode_owned(_: &mut RowReader<'_>) -> Result<Self, cartel_pg::Error> {
+        Err(Self::ERROR)
     }
 }
 

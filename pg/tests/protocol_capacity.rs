@@ -50,7 +50,7 @@ fn bounds_collected_rows() {
         let wire = [first.as_slice(), second.as_slice(), suffix].concat();
         let len = Codec::required(12, &wire).expect("complete first row") as usize;
         let tail = Wire::try_new(&wire[len..]).expect("bounded remaining wire");
-        let (left, rows) = Codec::following_rows(12, tail);
+        let (left, rows) = Codec::rows(12, tail);
         assert_eq!((wire.len() - left, rows.get()), (22, 2));
     }
 }

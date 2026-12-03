@@ -1,8 +1,8 @@
 use crate::{
-    protocol::{Length, Reason, Wire},
+    protocol::{Length, Reason, Text, Wire},
     schema::{Field, Row, array},
 };
-use std::ops;
+use std::{mem, ops};
 
 pub struct RowReader<'a> {
     buf: Wire<'a>,
@@ -29,14 +29,12 @@ fn width<const N: usize>() -> Result<Length, Reason> {
 impl<'a> RowReader<'a> {
     pub(crate) fn for_row<P: Row>(bytes: Wire<'a>) -> Result<Self, crate::Error> {
         use crate::schema::desc::Validate as _;
-        // Query admission matched this field count to the declared PostgreSQL Int16.
         Self::new(
             bytes,
             const { P::Description::FORMATS.write(&mut [], 0) as u16 },
         )
     }
 
-    #[inline(always)]
     pub(crate) fn view<P: Row>(mut self) -> Result<P::View<'a>, crate::Error> {
         let fields = P::decode(&mut self)?;
         self.finish()?;
@@ -51,11 +49,10 @@ impl<'a> RowReader<'a> {
 
     pub(crate) fn validate<P: Row>(mut self) -> Result<(), crate::Error> {
         use crate::schema::desc::Validate as _;
-        P::Description::validate_values(&mut self)?;
+        P::Description::values(&mut self)?;
         self.finish()
     }
 
-    #[inline]
     pub(crate) fn new(bytes: Wire<'a>, want: u16) -> Result<Self, crate::Error> {
         let Some((head, tail)) = bytes.split_array::<2>() else {
             return Err(crate::Error::Protocol(Reason::RowTruncated {
@@ -106,8 +103,7 @@ impl<'a> RowReader<'a> {
         Ok(())
     }
 
-    #[inline]
-    fn column(&mut self) -> Result<(u16, Option<Wire<'a>>), Reason> {
+    pub(crate) fn read<T: Field>(&mut self) -> Result<T::View<'a>, Reason> {
         let index = self.columns.start;
         if self.columns.is_empty() {
             return Err(Reason::RowDecoderColumns {
@@ -125,7 +121,7 @@ impl<'a> RowReader<'a> {
         let length = i32::from_be_bytes(*head);
         let Ok(n) = u32::try_from(length) else {
             return if length == -1 {
-                Ok((index, None))
+                T::null(index)
             } else {
                 Err(Reason::NegativeColumnLength {
                     column: index,
@@ -133,40 +129,19 @@ impl<'a> RowReader<'a> {
                 })
             };
         };
-        let Some((buf, remaining)) = tail.split_at(n as usize) else {
+        let Some((buf, rest)) = tail.split_at(n as usize) else {
             return Err(Reason::ColumnBytes {
                 column: index,
                 actual: tail.length(),
                 required: Length::from_u32(n),
             });
         };
-        self.buf = remaining;
-        Ok((index, Some(buf)))
-    }
-}
-
-impl<T: Field> Row for T {
-    type Description = Self;
-    type View<'row> = T::View<'row>;
-
-    #[inline(always)]
-    fn decode<'row>(reader: &mut RowReader<'row>) -> Result<T::View<'row>, crate::Error> {
-        let (index, bytes) = reader.column().map_err(crate::Error::Protocol)?;
-        match bytes {
-            Some(buf) => T::read(Column { buf, index }),
-            None => T::null(index),
-        }
-        .map_err(crate::Error::Protocol)
-    }
-
-    #[inline(always)]
-    fn decode_owned(reader: &mut RowReader<'_>) -> Result<Self, crate::Error> {
-        T::into_owned(T::decode(reader)?)
+        self.buf = rest;
+        T::read(Column { buf, index })
     }
 }
 
 impl<'row> Column<'row> {
-    #[inline(always)]
     pub(crate) fn fixed<const N: usize>(self) -> Result<&'row [u8; N], Reason> {
         if let Ok(bytes) = self.buf.as_slice().try_into() {
             return Ok(bytes);
@@ -178,7 +153,6 @@ impl<'row> Column<'row> {
         })
     }
 
-    #[inline]
     pub(crate) fn read_bool(self) -> Result<bool, Reason> {
         let column = self.index;
         match *self.fixed::<1>()? {
@@ -200,7 +174,6 @@ impl<'row> Column<'row> {
         Ok(*head)
     }
 
-    #[inline]
     fn array_header(&mut self, want: ArrayElement) -> Result<usize, Reason> {
         let [a, b, c, d, e, f, g, h, i, j, k, l] = self.take_fixed::<12>()?;
         let ndim = i32::from_be_bytes([a, b, c, d]);
@@ -268,10 +241,9 @@ impl<'row> Column<'row> {
         self.buf.as_slice()
     }
 
-    #[inline]
-    pub(crate) fn text(self) -> Result<&'row str, Reason> {
+    pub(crate) fn text(self) -> Result<Text<'row>, Reason> {
         match self.buf.try_text() {
-            Ok(value) => Ok(value.as_str()),
+            Ok(value) => Ok(value),
             Err(error) => Err(Reason::TextUtf8 {
                 column: self.index,
                 valid: error.valid,
@@ -280,8 +252,7 @@ impl<'row> Column<'row> {
         }
     }
 
-    #[inline]
-    pub(crate) fn json(self) -> Result<&'row str, Reason> {
+    pub(crate) fn json(self) -> Result<Text<'row>, Reason> {
         let Some((version, value)) = self.buf.split_first() else {
             return Err(Reason::JsonTruncated {
                 column: self.index,
@@ -295,7 +266,7 @@ impl<'row> Column<'row> {
             });
         }
         match value.try_text() {
-            Ok(value) => Ok(value.as_str()),
+            Ok(value) => Ok(value),
             Err(error) => Err(Reason::JsonUtf8 {
                 column: self.index,
                 valid: error.valid,
@@ -305,5 +276,5 @@ impl<'row> Column<'row> {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<RowReader<'_>>() == 3 * std::mem::size_of::<usize>());
-const _: () = assert!(std::mem::size_of::<Column<'_>>() == 3 * std::mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<RowReader<'_>>() == 3 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Column<'_>>() == 3 * mem::size_of::<usize>());

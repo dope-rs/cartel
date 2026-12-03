@@ -1,8 +1,9 @@
 use crate::common::connect::App;
 use crate::common::connect::expect;
 use crate::common::session;
+use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
-    client::{connect, settings::init},
+    client::connect,
     protocol::parser::storage::Storage,
     value::{Bytes, reply},
 };
@@ -45,8 +46,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn keeps_first_refusal() {
     let config = session::config(Positive::from_secs::<1>()).expect("Redis config");
-    let plan = connect::Plan::<0>::new(config, init::Plan::new()).expect("one connection");
-    let second = connect::Plan::<1>::new(config, init::Plan::new()).expect("second source");
+    let plan = connect::Plan::<0>::new(config, frame::Plan::new()).expect("one connection");
+    let second = connect::Plan::<1>::new(config, frame::Plan::new()).expect("second source");
     let layout = claim::Needs::from_tree(&(&plan, &second))
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("topology");
@@ -131,7 +132,7 @@ fn initialization_lifetime() {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let addr = bound.local_addr();
         let config = session::config(Positive::from_secs::<1>()).expect("Redis config");
-        let init = init::Plan::new()
+        let init = frame::Plan::new()
             .user(b"user", b"secret")
             .expect("ACL auth")
             .select(3);
@@ -197,7 +198,7 @@ fn initialization_lifetime() {
                         None => assert!(matches!(result, Err(connect::Error::Ready(cartel_redis::Error::Closed(close::Reason::Remote))))),
                         Some(reply) if reply[0] == b'-' => assert!(matches!(result,
                             Err(connect::Error::Ready(cartel_redis::Error::Handshake(error)))
-                            if error.step == init::Step::Authenticate && error.kind == cartel_redis::init::Kind::Rejected
+                            if error.step == frame::Step::Authenticate && error.kind == cartel_redis::init::Kind::Rejected
                                 && matches!(&error.frame, Ok(frame) if frame.as_ref() == b"-WRONGPASS invalid user\r\n")
                         )),
                         Some(reply) if reply != b"+OK\r\n" => assert!(matches!(result,

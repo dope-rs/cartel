@@ -1,4 +1,5 @@
-use crate::port::{Instance, Port, access};
+use crate::port::{self, Instance, Port};
+use dope::core::client::Bound;
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use std::mem::ManuallyDrop;
 
@@ -17,7 +18,7 @@ impl<'d, const ID: u8> Target<'d, ID> for conn::Id<'d, KeyTag<ID>> {
     }
 }
 
-impl<'d, const ID: u8> Target<'d, ID> for access::Transaction<'d, ID> {
+impl<'d, const ID: u8> Target<'d, ID> for port::Transaction<'d, ID> {
     fn connection(self) -> conn::Id<'d, KeyTag<ID>> {
         self.conn
     }
@@ -28,7 +29,7 @@ impl<'d, const ID: u8> Target<'d, ID> for access::Transaction<'d, ID> {
     }
 }
 
-impl<'d, const ID: u8> Target<'d, ID> for access::Finalizing<'d, ID> {
+impl<'d, const ID: u8> Target<'d, ID> for port::Finalizing<'d, ID> {
     fn connection(self) -> conn::Id<'d, KeyTag<ID>> {
         self.0.conn
     }
@@ -45,7 +46,7 @@ where
     T: Target<'d, ID>,
 {
     pub(in crate::api) port: &'port Port<'d, I, ID>,
-    pub(in crate::api) bound: dope::core::client::Bound<'app, 'd, &'port Port<'d, I, ID>>,
+    pub(in crate::api) bound: Bound<'app, 'd, &'port Port<'d, I, ID>>,
     target: T,
 }
 
@@ -56,7 +57,7 @@ where
 {
     pub(in crate::api) fn new(
         port: &'port Port<'d, I, ID>,
-        bound: dope::core::client::Bound<'app, 'd, &'port Port<'d, I, ID>>,
+        bound: Bound<'app, 'd, &'port Port<'d, I, ID>>,
         target: T,
     ) -> Self {
         Self {

@@ -1,12 +1,12 @@
 use crate::{
-    port::{self, Entry, Instance, poll, ready, replies},
+    port::{self, Entry, Instance, ready, replies},
     protocol::{
         Reason,
         logic::{State, drain},
     },
     reply::server::Diagnostic,
 };
-use cartel_core::reply::{Failure, order::Front, usage};
+use cartel_core::reply::{Failure, Lane, order::Front, usage};
 use dope::{
     core::{driver, driver::route::KeyTag},
     manifold::client::{
@@ -33,7 +33,7 @@ pub struct Pending<'d>(Kind<'d>);
 enum Kind<'d> {
     Row(MaybeUninit<replies::Row<'d>>),
     Diagnostic(MaybeUninit<Diagnostic<'d>>),
-    Ready(poll::Status),
+    Ready(port::Status),
 }
 
 impl Drop for Pending<'_> {
@@ -53,7 +53,7 @@ impl Drop for Pending<'_> {
 }
 
 impl<'d> Pending<'d> {
-    pub(super) fn ready(pending: &mut flow::Pending<Self>, status: poll::Status) {
+    pub(super) fn ready(pending: &mut flow::Pending<Self>, status: port::Status) {
         *pending = flow::Pending::Ready(Self(Kind::Ready(status)));
     }
 
@@ -240,7 +240,14 @@ impl<'d> Pending<'d> {
     pub(super) fn try_publish<'port, P: ready::Policy, const ID: u8>(
         pending: &mut flow::Pending<Self>,
         mut entry: Entry<'_, 'd, ID, P>,
-        lane: replies::Orders<'port, 'd>,
+        lane: Lane<
+            'port,
+            'd,
+            replies::Row<'d>,
+            usage::Counted,
+            replies::ReplyFailure<'d>,
+            replies::Tag<'d>,
+        >,
         slot: Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
         report: Diagnostic<'d>,
     ) -> Result<(), crate::Error> {

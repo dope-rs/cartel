@@ -1,4 +1,4 @@
-use cartel_redis::protocol::parser::frame::raw::Groups;
+use cartel_redis::protocol::parser::frame::Groups;
 use std::{mem::MaybeUninit, ops::ControlFlow, time::Duration};
 
 use common::{command::list::*, topology};

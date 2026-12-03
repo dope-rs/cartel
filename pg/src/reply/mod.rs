@@ -5,7 +5,10 @@ use dope::{
     core::driver::route::KeyTag,
     manifold::client::{attempt, conn, open},
 };
-use o3::{depot::capacity, mem::credit::fair};
+use o3::{
+    depot::capacity,
+    mem::{credit::fair, rc},
+};
 
 pub use code::Code;
 pub use context::Context;
@@ -160,6 +163,12 @@ pub enum Open<'d, const ID: u8> {
 }
 
 const _: () = {
-    assert!(size_of::<Open<'static, 0>>() <= 4 * size_of::<usize>());
-    assert!(align_of::<Open<'static, 0>>() == align_of::<usize>());
+    assert!(size_of::<Open<'_, 0>>() <= 4 * size_of::<usize>());
+    assert!(align_of::<Open<'_, 0>>() == align_of::<usize>());
 };
+
+impl<const ID: u8> From<rc::Error> for Error<'_, ID> {
+    fn from(cause: rc::Error) -> Self {
+        Self::Driver(crate::Error::ResponseRetain(cause))
+    }
+}

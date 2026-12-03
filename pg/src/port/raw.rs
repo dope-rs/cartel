@@ -1,7 +1,7 @@
 use crate::{
     api::{self, task::lease},
     port::{
-        self, Candidate, Instance, Listed, Port, Ready, Route, Sync, access, ready,
+        self, Candidate, Instance, Listed, Orders, Port, Ready, Route, Sync, ready,
         replies::{self, groups},
         requests,
     },
@@ -9,14 +9,15 @@ use crate::{
 };
 use cartel_core::reply::{
     LaneIndex, order,
-    recv::{Accepted, attach},
+    recv::{self, Accepted, attach},
+    usage,
 };
 use dope::{
     core::{
         driver::route::KeyTag,
         executor::task::{context, wait},
     },
-    manifold::{client::conn, network::connection::egress},
+    manifold::{client::conn, network::conn::egress},
 };
 use dope_fiber::reply::retain;
 use o3::{
@@ -33,7 +34,7 @@ use std::{
     task::Poll,
 };
 
-pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>>:
+pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>>:
     lease::Target<'d, ID>
 {
     type Step;
@@ -61,11 +62,11 @@ pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, 
 }
 
 pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
-    type Observer: groups::Release<'p, 'd>;
+    type Observer: IntoIterator<Item = pool::raw::Shared<'p, State<'d>>>;
     type Credit;
     const ACCEPTED: Accepted;
     fn boundary(&self) -> requests::Boundary;
-    fn credit(&mut self, lane: replies::Orders<'p, 'd>) -> Result<Self::Credit, attach::Error>;
+    fn credit(&mut self, lane: Orders<'p, 'd>) -> Result<Self::Credit, attach::Error>;
     fn publish(
         self,
         observer: &mut MaybeUninit<Self::Observer>,
@@ -83,7 +84,7 @@ pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
     }
 }
 
-impl<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>> Start<'p, 'd, ID, P, R>
+impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>> Start<'p, 'd, ID, P, R>
     for conn::Id<'d, KeyTag<ID>>
 {
     type Step = ();
@@ -118,10 +119,10 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy, R: Route<'d, ID>> Start<'p, 'd,
     }
 }
 
-impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, api::Pooled>
-    for access::Transaction<'d, ID>
+impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::Pooled>
+    for port::Transaction<'d, ID>
 {
-    type Step = access::Generation;
+    type Step = port::Generation;
     type Rejected = ();
     const BEGIN: bool = true;
     fn prepare(selected: &Listed<'p, 'd, ID, P>) -> Result<Self::Step, ()> {
@@ -141,7 +142,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, api::Poole
         let Listed { ready, index, rank } = selected;
         let id = ready.connection();
         ready.slot.phase.set(Some(port::Lifecycle::Ready {
-            access: access::Kind::Draining,
+            access: port::Kind::Draining,
             receiving: false,
         }));
         unsafe { port.shared.index.order.remove(index, rank) };
@@ -156,7 +157,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, api::Poole
     fn commit<I: Instance<Policy = P>>(
         _: api::Pooled,
         selected: Listed<'p, 'd, ID, P>,
-        epoch: access::Generation,
+        epoch: port::Generation,
         port: &Port<'d, I, ID>,
         conn: conn::Id<'d, KeyTag<ID>>,
         change: Option<Sync>,
@@ -169,7 +170,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, api::Poole
         let Listed { ready, index, rank } = selected;
         unsafe { (*ready.slot.value.get()).generation = epoch };
         ready.slot.phase.set(Some(port::Lifecycle::Ready {
-            access: access::Kind::Reserved,
+            access: port::Kind::Reserved,
             receiving: false,
         }));
         unsafe { core.index.order.remove(index, rank) };
@@ -184,27 +185,27 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, api::Poole
     }
 }
 
-impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, access::Transaction<'d, ID>>
-    for access::Finalizing<'d, ID>
+impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p>
+    Start<'p, 'd, ID, P, port::Transaction<'d, ID>> for port::Finalizing<'d, ID>
 {
     type Step = ();
     type Rejected = Infallible;
     const BEGIN: bool = false;
-    fn prepare(_: &Ready<'p, 'd, ID, access::Generation>) -> Result<(), Infallible> {
+    fn prepare(_: &Ready<'p, 'd, ID, port::Generation>) -> Result<(), Infallible> {
         Ok(())
     }
     fn discard<I: Instance<Policy = P>>(
         error: Infallible,
-        _: Ready<'p, 'd, ID, access::Generation>,
+        _: Ready<'p, 'd, ID, port::Generation>,
         _: &'p Port<'d, I, ID>,
-        _: &mut Option<impl Iterator<Item = Ready<'p, 'd, ID, access::Generation>>>,
+        _: &mut Option<impl Iterator<Item = Ready<'p, 'd, ID, port::Generation>>>,
         _: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Ready<'p, 'd, ID, access::Generation>> {
+    ) -> Option<Ready<'p, 'd, ID, port::Generation>> {
         match error {}
     }
     fn commit<I: Instance<Policy = P>>(
-        origin: access::Transaction<'d, ID>,
-        ready: Ready<'p, 'd, ID, access::Generation>,
+        origin: port::Transaction<'d, ID>,
+        ready: Ready<'p, 'd, ID, port::Generation>,
         (): (),
         port: &Port<'d, I, ID>,
         _: conn::Id<'d, KeyTag<ID>>,
@@ -215,71 +216,71 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Start<'p, 'd, ID, P, access::Tr
     ) {
         let core = &port.shared;
         ready.slot.phase.set(Some(port::Lifecycle::Ready {
-            access: access::Kind::Finalizing,
+            access: port::Kind::Finalizing,
             receiving: false,
         }));
         let blockers = &core.index.blockers;
         blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
-        output.write(access::Finalizing(origin));
+        output.write(port::Finalizing(origin));
         ready.commit_sync(core, change, batch);
         ready.wake();
     }
 }
 
 impl<'p, 'd: 'p, X: api::Sync> Mode<'p, 'd, 0> for PhantomData<fn() -> X> {
-    type Observer = ();
+    type Observer = [pool::raw::Shared<'p, State<'d>>; 0];
     type Credit = ();
     const ACCEPTED: Accepted = X::ACCEPTED;
     fn boundary(&self) -> requests::Boundary {
         X::BOUNDARY
     }
-    fn credit(&mut self, _: replies::Orders<'p, 'd>) -> Result<(), attach::Error> {
+    fn credit(&mut self, _: Orders<'p, 'd>) -> Result<(), attach::Error> {
         Ok(())
     }
     fn publish(
         self,
-        observer: &mut MaybeUninit<()>,
+        observer: &mut MaybeUninit<Self::Observer>,
         batch: replies::Batch,
         boundary: requests::Boundary,
         tag: &mut MaybeUninit<Option<replies::Tag<'d>>>,
     ) {
-        observer.write(());
+        observer.write([]);
         tag.write(Some(replies::Tag::new(batch, boundary)));
     }
 }
 
 impl<'p, 'd: 'p> Mode<'p, 'd, 0> for requests::Boundary {
-    type Observer = ();
+    type Observer = [pool::raw::Shared<'p, State<'d>>; 0];
     type Credit = ();
     const ACCEPTED: Accepted = Accepted::Unit;
     fn boundary(&self) -> Self {
         *self
     }
-    fn credit(&mut self, _: replies::Orders<'p, 'd>) -> Result<(), attach::Error> {
+    fn credit(&mut self, _: Orders<'p, 'd>) -> Result<(), attach::Error> {
         Ok(())
     }
     fn publish(
         self,
-        observer: &mut MaybeUninit<()>,
+        observer: &mut MaybeUninit<Self::Observer>,
         batch: replies::Batch,
         _: requests::Boundary,
         tag: &mut MaybeUninit<Option<replies::Tag<'d>>>,
     ) {
-        observer.write(());
+        observer.write([]);
         tag.write(Some(replies::Tag::new(batch, self)));
     }
 }
 
 impl<'p, 'd: 'p, const N: usize> Mode<'p, 'd, N>
-    for pool::raw::Unique<'p, shared::Resident<groups::State<'d>>, (), shared::Initialized>
+    for pool::raw::Unique<'p, shared::Resident<State<'d>>, (), shared::Initialized>
 {
-    type Observer = groups::Owner<'p, 'd>;
+    type Observer = [pool::raw::Shared<'p, State<'d>>; 1];
     type Credit = retain::Reservation<'p, 'd>;
     const ACCEPTED: Accepted = Accepted::Unit;
     fn boundary(&self) -> requests::Boundary {
         requests::Boundary::Group
     }
-    fn credit(&mut self, lane: replies::Orders<'p, 'd>) -> Result<Self::Credit, attach::Error> {
+    fn credit(&mut self, lane: Orders<'p, 'd>) -> Result<Self::Credit, attach::Error> {
         lane.try_reserve(self.get_mut().usage())
             .map_err(attach::Error::Payload)
     }
@@ -291,7 +292,7 @@ impl<'p, 'd: 'p, const N: usize> Mode<'p, 'd, N>
         tag: &mut MaybeUninit<Option<replies::Tag<'d>>>,
     ) {
         let (observed, owner) = self.freeze_pair();
-        observer.write(observed);
+        observer.write([observed]);
         tag.write(Some(replies::Tag {
             batch,
             kind: replies::Kind::Sync(owner.into_raw()),
@@ -323,8 +324,8 @@ pub(crate) union Transfer<F, R> {
 pub(crate) struct Receiving<'p, 'd, T, O, const N: usize> {
     pub(crate) target: T,
     pub(crate) observer: O,
-    pub(crate) commands: [replies::Registration<'p, 'd>; N],
-    pub(crate) terminal: replies::Registration<'p, 'd>,
+    pub(crate) commands: [Registration<'p, 'd>; N],
+    pub(crate) terminal: Registration<'p, 'd>,
 }
 
 /// # Safety
@@ -452,7 +453,7 @@ pub(crate) unsafe fn register<
                             &mut *ptr::addr_of_mut!((*output).observer)
                                 .cast::<MaybeUninit<M::Observer>>()
                         };
-                        let outputs: &mut [MaybeUninit<replies::Registration<'p, 'd>>; N] =
+                        let outputs: &mut [MaybeUninit<Registration<'p, 'd>>; N] =
                             unsafe { &mut *ptr::addr_of_mut!((*output).commands).cast() };
                         let mut previous = None;
                         for (index, (mut vacant, output)) in
@@ -469,8 +470,8 @@ pub(crate) unsafe fn register<
                             let tag = lane.prepare(&mut terminal, [M::ACCEPTED]);
                             mode.publish(observer, batch, boundary, tag);
                             // SAFETY: the original N outputs were each installed above.
-                            let commands = &*ptr::from_ref(outputs)
-                                .cast::<[replies::Registration<'p, 'd>; N]>();
+                            let commands =
+                                &*ptr::from_ref(outputs).cast::<[Registration<'p, 'd>; N]>();
                             lane.append(
                                 &mut *ptr::addr_of_mut!((*output).terminal)
                                     .cast::<MaybeUninit<_>>(),
@@ -548,7 +549,8 @@ pub(crate) unsafe fn register<
                 .try_register(waiter, cx)
                 .map_err(|error| Error::Admission { conn, cause, error }),
             None => core
-                .ready_waiters
+                .signals
+                .ready
                 .try_register(waiter, cx)
                 .map_err(Error::Wait),
         };
@@ -560,3 +562,13 @@ pub(crate) unsafe fn register<
     waiter.unregister();
     Poll::Ready(Err(error))
 }
+
+type State<'d> = region::Value<region::Identity<'d, 1>, groups::Collector>;
+type Registration<'a, 'd> = recv::Registration<
+    'a,
+    'd,
+    replies::Row<'d>,
+    usage::Counted,
+    replies::ReplyFailure<'d>,
+    replies::Tag<'d>,
+>;

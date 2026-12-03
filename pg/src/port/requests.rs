@@ -1,4 +1,8 @@
-use std::{mem, pin::Pin, task::Poll};
+use std::{
+    mem::{MaybeUninit, align_of, size_of},
+    pin::Pin,
+    task::Poll,
+};
 
 use cartel_core::{frame, queue, reply};
 use dope::{
@@ -8,15 +12,15 @@ use dope::{
     },
     manifold::{
         client::{app::request, close, conn},
-        network::connection::egress::{NonEmpty, Queue},
+        network::conn::egress::{NonEmpty, Queue},
     },
-    net::link::egress,
+    net::link::egress::{self, data},
 };
 use o3::{
     base::cell::region,
     buffer::{Residency, pool},
-    depot,
-    mem::slot,
+    depot::{self, queue::pool::fair},
+    mem::{self, slot},
 };
 
 use crate::{
@@ -26,8 +30,6 @@ use crate::{
     },
     protocol::encode,
 };
-
-mod raw;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -42,8 +44,8 @@ pub enum Boundary {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Boundary>() == mem::size_of::<bool>());
-    assert!(mem::align_of::<Boundary>() == mem::align_of::<bool>());
+    assert!(size_of::<Boundary>() == size_of::<bool>());
+    assert!(align_of::<Boundary>() == align_of::<bool>());
 };
 
 pub(crate) fn try_acquire(pool: &pool::Pool) -> Result<pool::Span, error::Error> {
@@ -61,6 +63,13 @@ pub(crate) fn try_insert<'d>(
             cause: rejected.cause,
         })
     })
+}
+
+#[derive(Clone)]
+pub(super) struct Plan {
+    pub(super) frames: pool::Layout,
+    pub(super) controls: pool::Layout,
+    pub(super) queue: fair::Plan,
 }
 
 pub(crate) struct Storage<'d> {
@@ -82,7 +91,8 @@ impl<'d> Storage<'d> {
             return Poll::Ready(Ok(frame));
         }
         shared
-            .frame_waiters
+            .signals
+            .frames
             .try_register(waiter, cx)
             .map_err(crate::reply::Error::Wait)?;
         Poll::Pending
@@ -161,7 +171,7 @@ impl<'d> Storage<'d> {
         token: conn::Id<'d, KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), error::Error> {
-        let mut storage = mem::MaybeUninit::uninit();
+        let mut storage = MaybeUninit::uninit();
         let bytes = NonEmpty::try_new(encode::COPY_DONE_SYNC.as_slice())
             .map_err(|rejected| error::Error::RequestLoad(rejected.discard()))?;
         let bytes = slot::raw::Vacant::new(&mut storage).insert(bytes);
@@ -208,14 +218,32 @@ impl Residency for Frame<'_> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Frame<'static>>() == mem::size_of::<frame::Buffer>());
-    assert!(mem::align_of::<Frame<'static>>() == mem::align_of::<frame::Buffer>());
+    assert!(size_of::<Frame<'static>>() == size_of::<frame::Buffer>());
+    assert!(align_of::<Frame<'static>>() == align_of::<frame::Buffer>());
     assert!(
-        mem::size_of::<NonEmpty<Frame<'static>>>()
-            == mem::size_of::<Frame<'static>>() + mem::size_of::<egress::Geometry>()
+        size_of::<NonEmpty<Frame<'static>>>()
+            == size_of::<Frame<'static>>() + size_of::<egress::Geometry>()
     );
-    assert!(
-        mem::size_of::<Option<NonEmpty<Frame<'static>>>>()
-            == mem::size_of::<NonEmpty<Frame<'static>>>()
-    );
+    assert!(size_of::<Option<NonEmpty<Frame<'static>>>>() == size_of::<NonEmpty<Frame<'static>>>());
 };
+
+// SAFETY: each variant fixes a contiguous slice and its exact retained charge while borrowed.
+unsafe impl<'d> data::raw::Contiguous<'d> for Frame<'d> {}
+
+// SAFETY: the same span, visible range and resident capacity are retained.
+// Plain adds no clearing action; this is the first mixed-queue representation.
+unsafe impl<'d> mem::raw::Convert<Frame<'d>> for pool::Span {
+    fn into(self) -> Frame<'d> {
+        Frame(Body::Owned(frame::Buffer::new(
+            self,
+            frame::Sensitivity::Plain,
+        )))
+    }
+}
+
+// SAFETY: the same immutable range and lifetime are retained, with no resident allocation.
+unsafe impl<'d, 'source: 'd> mem::raw::Convert<Frame<'d>> for &'source [u8] {
+    fn into(self) -> Frame<'d> {
+        Frame(Body::Borrowed(self))
+    }
+}

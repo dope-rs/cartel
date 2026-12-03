@@ -10,6 +10,24 @@ pub struct Tape<'a> {
 }
 
 impl<'a> Tape<'a> {
+    pub(in crate::protocol::parser) fn read(
+        &self,
+        key: parser::Key<parser::Occupied>,
+    ) -> parser::Node {
+        // SAFETY: every key comes from this same nonempty child chain; empty
+        // cursors cannot yield a key, so their uninitialized pool is never read.
+        unsafe { self.pool.assume_init() }.node(key).get()
+    }
+
+    pub(in crate::protocol::parser) fn write(
+        &self,
+        key: parser::Key<parser::Occupied>,
+        node: parser::Node,
+    ) {
+        // SAFETY: validated numeric children keep their same chain and key.
+        unsafe { self.pool.assume_init() }.node(key).set(node);
+    }
+
     pub(in crate::protocol::parser) fn empty() -> Self {
         Self {
             pool: mem::MaybeUninit::uninit(),
@@ -73,3 +91,12 @@ impl<'a> Tape<'a> {
 }
 
 const _: [(); 16] = [(); mem::size_of::<Tape<'_>>()];
+
+impl Drop for Tape<'_> {
+    fn drop(&mut self) {
+        if let Some(tail) = self.tail {
+            // SAFETY: a stored tail is minted only with this initialized pool.
+            unsafe { self.pool.assume_init() }.release(Some(tail));
+        }
+    }
+}

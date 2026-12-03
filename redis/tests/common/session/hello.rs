@@ -1,7 +1,5 @@
-use dope_test::harness::peer;
-
 use cartel_redis::client::ops::scripts::Invocation;
-use cartel_redis::client::settings::init::Step;
+use cartel_redis::protocol::parser::frame::Step;
 
 const AUTH: &[u8] = b"*3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$9\r\nswordfish\r\n";
 
@@ -14,7 +12,7 @@ const EVAL: &[u8] = b"*4\r\n$4\r\nEVAL\r\n$8\r\nreturn 0\r\n$1\r\n0\r\n$5\r\nsco
 pub struct Verify<'a>(pub [&'a [u8]; 1]);
 
 impl<'a> Invocation for Verify<'a> {
-    type Key = &'static [u8];
+    type Key = &'a [u8];
     type Argument = &'a [u8];
 
     fn script(&self) -> &[u8] {
@@ -41,9 +39,3 @@ pub const REQUESTS: [(&[u8], Step); 4] = [
     (SETNAME, Step::SetClientName),
     (EVAL, Step::Eval),
 ];
-
-pub fn read_request(socket: &peer::Stream<'_>, len: usize) -> Result<Vec<u8>, peer::Error> {
-    let mut bytes = vec![0; len];
-    socket.read_exact(&mut bytes)?;
-    Ok(bytes)
-}

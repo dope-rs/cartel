@@ -1,9 +1,9 @@
 use dope::core::driver;
 use dope::core::executor::task::wait::Capacity;
 use dope::core::executor::task::{context::Context, wait};
-use o3::alloc;
+use o3::alloc::Error;
 use o3::base::cell::region;
-use o3::buffer::{resident, storage::alloc as copy};
+use o3::buffer::{resident, storage::alloc};
 use std::{cell, num::NonZero, pin};
 
 mod buffer;
@@ -22,7 +22,7 @@ impl<'d> Queue<'d> {
         bytes: usize,
         waiters: Capacity,
         proof: region::Identity<'d>,
-    ) -> Result<Self, alloc::Error> {
+    ) -> Result<Self, Error> {
         Ok(Self {
             buffer: proof.bind(buffer::Buffer::try_new(items, bytes)?),
             capacity: bytes,
@@ -54,8 +54,8 @@ impl<'d> Queue<'d> {
             Err(error) => {
                 self.try_reject()?;
                 return match error {
-                    copy::Error::Budget(_) => Ok(()),
-                    copy::Error::Allocation(error) => Err(crate::Error::StorageExhausted(error)),
+                    alloc::Error::Budget(_) => Ok(()),
+                    alloc::Error::Allocation(error) => Err(crate::Error::StorageExhausted(error)),
                 };
             }
         };

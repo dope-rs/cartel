@@ -1,52 +1,135 @@
-use o3::buffer::storage::Shared;
-use super::{Array, Stored};
 use crate::value::{
-    list::{bulks, coords, pair},
+    list::{Scan, bulks, coords, pair},
     reply, scalar,
 };
 use crate::{
     Port,
     client::{
         self,
-        logic::{Root, init, reply as response_reply},
-        ops::scripts::Invocation,
-        settings::init::{Plan, Step},
+        ops::scripts::{Invocation, Prepared},
     },
-    port::{self, schedule},
+    init, port,
+    port::{
+        Ready,
+        app::{
+            Root,
+            reply::{can_read, reject},
+        },
+        routes::Access,
+    },
     protocol::{
         self, Failure, Phase,
         parser::{self, limit, number, state::Mode, storage},
     },
+    request::encode,
     value,
 };
-use cartel_core::reply::retain;
 use cartel_core::reply::{
+    Progress,
     order::{self, Cutoff},
-    usage,
+    retain, usage,
 };
+use cartel_core::{frame::Buffer, memory};
+use dope::net::link::egress::Rejection;
 use dope::{
-    core::{driver, driver::route, io::transfer},
+    core::{
+        Errno, driver,
+        driver::{
+            route,
+            schedule::{self, app::Work, clock, ready},
+        },
+        io::transfer,
+    },
     manifold::{
         app::receive,
         client::{
+            app::{self, connect::Full, request, resume::Retained},
             close::{self, Request as _},
             conn,
-            session::{self, response},
+            session::{
+                self,
+                response::{flow, work},
+            },
         },
-        network::{connection::egress, wire},
+        network::{
+            conn::egress::{self, Queue},
+            wire,
+        },
     },
 };
-use o3::buffer::{self, hold, resident};
+use o3::buffer::{
+    self, hold, resident,
+    storage::{AllocError, Shared},
+};
 use o3::mem::{Rejected, slot};
-use std::{iter, marker, mem, ops::ControlFlow, str};
-use std::{mem::MaybeUninit, ptr};
+use o3::{
+    alloc::{self, BoxSliceExt},
+    base::{cell::region, time::Positive},
+};
+use std::{
+    convert::Infallible, iter, marker, mem, mem::MaybeUninit, num, ops::ControlFlow, ptr, str,
+    task::Poll,
+};
+use zeroize::Zeroizing;
 
-pub(super) fn bytes(frame: &[u8], span: parser::Span) -> &[u8] {
+type Stored<'s, 'd> = value::Event<Shared<resident::State<'d>>, Array<'s, 'd>>;
+
+pub struct Array<'s, 'd> {
+    frame: Shared<resident::State<'d>>,
+    nodes: storage::Tape<'s>,
+    len: u32,
+}
+
+impl Array<'_, '_> {
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn node_count(&self) -> u32 {
+        self.nodes.len
+    }
+}
+
+const _: [(); 2 * mem::size_of::<usize>()] = [(); mem::size_of::<Reader<'_, '_, '_>>()];
+
+/// One validated response in its original reply node.
+pub struct Reply<'s, 'arena, 'region, const ID: u8 = 0>(
+    pub(crate)  retain::Node<
+        'arena,
+        'region,
+        Stored<'s, 'region>,
+        usage::Counted,
+        retain::Held<'arena, 'region>,
+    >,
+);
+
+impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
+    pub fn value(&self) -> &value::Event<impl AsRef<[u8]>, Array<'s, 'region>> {
+        self.0.get()
+    }
+
+    pub fn decode<R>(
+        self,
+    ) -> Result<R, reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>>
+    where
+        R: TryFrom<Self>,
+        R::Error: Into<reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>>,
+    {
+        R::try_from(self).map_err(Into::into)
+    }
+}
+
+const _: [(); 4 * mem::size_of::<usize>()] = [(); mem::size_of::<Reply<'_, '_, '_>>()];
+
+fn bytes(frame: &[u8], span: parser::Span) -> &[u8] {
     // SAFETY: each private caller uses its original immutable frame and span.
     unsafe { frame.get_unchecked(span.range()) }
 }
 
-pub(super) fn project<'d>(
+fn project<'d>(
     mut frame: Shared<resident::State<'d>>,
     span: parser::Span,
 ) -> Shared<resident::State<'d>> {
@@ -57,63 +140,30 @@ pub(super) fn project<'d>(
     frame
 }
 
-impl parser::Span {
-    pub(in crate::protocol::parser) const fn terminated(body: parser::limit::Body) -> Self {
-        let raw = if body.start() == body.stop() {
-            0
-        } else {
-            body.raw().get()
-        };
-        // SAFETY: Body admits trailing CRLF within the frame bound; its packed
-        // range cannot be u64::MAX. Empty ranges use the canonical [0, 0].
-        Self(unsafe { std::num::NonZero::new_unchecked(raw + 1) })
-    }
-
-    pub(in crate::protocol::parser) const fn from_stored(stored: u64) -> Self {
-        // SAFETY: only unchanged span nodes are decoded here. Typed numeric
-        // nodes are consumed exclusively as their validated float payload.
-        Self(unsafe { std::num::NonZero::new_unchecked(stored) })
-    }
-}
-
-impl<K> storage::Cursor<K> {
-    pub(in crate::protocol::parser) fn pop(
-        &mut self,
-    ) -> Option<&mut parser::Key<parser::Occupied>> {
-        let remaining = std::num::NonZero::new(self.remaining)?;
-        self.remaining = remaining.get() - 1;
-        // SAFETY: positive remaining is created only with a real key from this
-        // owner's validated child chain. Empty cursors have remaining zero.
-        Some(unsafe { self.next.assume_init_mut() })
-    }
-}
-
-impl<'a> storage::Tape<'a> {
-    pub(in crate::protocol::parser) fn read(
-        &self,
-        key: parser::Key<parser::Occupied>,
-    ) -> parser::Node {
-        // SAFETY: every key comes from this same nonempty child chain; empty
-        // cursors cannot yield a key, so their uninitialized pool is never read.
-        unsafe { self.pool.assume_init() }.node(key).get()
-    }
-
-    pub(in crate::protocol::parser) fn write(
-        &self,
-        key: parser::Key<parser::Occupied>,
-        node: parser::Node,
-    ) {
-        // SAFETY: validated numeric children keep their same chain and key.
-        unsafe { self.pool.assume_init() }.node(key).set(node);
-    }
-}
-
-impl Drop for storage::Tape<'_> {
-    fn drop(&mut self) {
-        if let Some(tail) = self.tail {
-            // SAFETY: a stored tail is minted only with this initialized pool.
-            unsafe { self.pool.assume_init() }.release(Some(tail));
+unsafe fn discard(
+    storage: &storage::Storage<'_>,
+    root: parser::Kind,
+    frame: &mut MaybeUninit<Shared<resident::State<'_>>>,
+    tail: &mut Option<parser::Key<parser::Occupied>>,
+    extent: u32,
+) {
+    match root {
+        parser::Kind::Status(span) | parser::Kind::Bulk(span) | parser::Kind::Error(span) => {
+            if span.parts().1 != 0 {
+                // SAFETY: this root retained its nonempty payload once.
+                unsafe { frame.assume_init_drop() };
+            }
         }
+        parser::Kind::Array(len) => {
+            if extent != 0 {
+                // SAFETY: the original child extent retained this frame.
+                unsafe { frame.assume_init_drop() };
+            }
+            if len != 0 {
+                storage.tapes.release(tail.take());
+            }
+        }
+        parser::Kind::Nil | parser::Kind::Ok | parser::Kind::Integer(_) => {}
     }
 }
 
@@ -126,42 +176,18 @@ pub struct Pending<'s, 'd> {
     storage: &'s storage::Storage<'d>,
 }
 
-impl storage::Storage<'_> {
-    unsafe fn discard(
-        &self,
-        root: parser::Kind,
-        frame: &mut MaybeUninit<Shared<resident::State<'_>>>,
-        tail: &mut Option<parser::Key<parser::Occupied>>,
-        extent: u32,
-    ) {
-        match root {
-            parser::Kind::Status(span) | parser::Kind::Bulk(span) | parser::Kind::Error(span) => {
-                if span.parts().1 != 0 {
-                    // SAFETY: this root retained its nonempty payload once.
-                    unsafe { frame.assume_init_drop() };
-                }
-            }
-            parser::Kind::Array(len) => {
-                if extent != 0 {
-                    // SAFETY: the original child extent retained this frame.
-                    unsafe { frame.assume_init_drop() };
-                }
-                if len != 0 {
-                    self.tapes.release(tail.take());
-                }
-            }
-            parser::Kind::Nil | parser::Kind::Ok | parser::Kind::Integer(_) => {}
-        }
-    }
-}
-
 impl Drop for Pending<'_, '_> {
     fn drop(&mut self) {
         // SAFETY: only completed retention installs Pending. Publication
         // consumes these same fields and ends the parent before another Drop.
         unsafe {
-            self.storage
-                .discard(self.root, &mut self.frame, &mut self.tail, self.extent)
+            discard(
+                self.storage,
+                self.root,
+                &mut self.frame,
+                &mut self.tail,
+                self.extent,
+            )
         };
         if matches!(self.root, parser::Kind::Array(len) if len != 0) {
             self.storage.release();
@@ -169,119 +195,114 @@ impl Drop for Pending<'_, '_> {
     }
 }
 
-impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
-    unsafe fn publish_reply(
-        &self,
-        root: parser::Kind,
-        frame: &mut MaybeUninit<Shared<resident::State<'d>>>,
-        tail: &mut Option<parser::Key<parser::Occupied>>,
-        extent: u32,
-        amount: usage::Counted,
-        storage: &'s storage::Storage<'d>,
-        token: conn::Id<'d, route::KeyTag<ID>>,
-        state: &crate::protocol::ConnState,
-        close: &impl close::Request,
-        driver: &mut driver::Local<'d>,
-    ) -> bool {
-        let Some((conn, frontier)) = self.routes.bound(token) else {
-            self.fail_reply(
-                client::Failure::UnexpectedResponse,
-                token,
-                state,
-                close,
-                driver,
-            );
-            unsafe { storage.discard(root, frame, tail, extent) };
-            return true;
-        };
-        if frontier.is_some_and(|[first, _]| first.is_empty()) {
-            self.fail_reply(
-                client::Failure::ResponseFront(order::Front::Empty),
-                token,
-                state,
-                close,
-                driver,
-            );
-            unsafe { storage.discard(root, frame, tail, extent) };
-            return true;
-        }
-        let reps = self.lane(conn.connection());
-        let failure = 'publication: {
-            let region = driver.region_token();
-            let selected = reps.select(region);
-            // SAFETY: both frontiers were observed from this Port's original arena.
-            let last =
-                unsafe { selected.is_cutoff(frontier.map_or(Cutoff::EMPTY, |[_, last]| last)) };
-            match selected.input() {
-                Ok(target) => {
-                    let mut held = match target.reserve(amount) {
-                        Ok(held) => held,
-                        Err(usage::Acquire::Backpressure(_)) => return false,
-                        Err(usage::Acquire::Capacity(cause)) => {
-                            break 'publication client::Failure::ResponseCapacity(cause);
-                        }
-                    };
-                    // SAFETY: both concrete callers lend the same completed fields
-                    // and original Counted amount. No failure follows first write.
-                    held.get_mut().write(match root {
-                        parser::Kind::Nil => value::Event::Nil,
-                        parser::Kind::Ok => value::Event::Ok,
-                        parser::Kind::Integer(value) => value::Event::Integer(value),
-                        parser::Kind::Status(span) => {
-                            value::Event::Status(if span.parts().1 == 0 {
-                                Shared::<resident::State<'_>>::default()
-                            } else {
-                                unsafe { frame.assume_init_read() }
-                            })
-                        }
-                        parser::Kind::Bulk(span) => value::Event::Bulk(if span.parts().1 == 0 {
-                            Shared::<resident::State<'_>>::default()
-                        } else {
-                            unsafe { frame.assume_init_read() }
-                        }),
-                        parser::Kind::Error(span) => value::Event::Error(if span.parts().1 == 0 {
-                            Shared::<resident::State<'_>>::default()
-                        } else {
-                            unsafe { frame.assume_init_read() }
-                        }),
-                        parser::Kind::Array(len) => value::Event::Array(Array {
-                            frame: if extent == 0 {
-                                Shared::<resident::State<'_>>::default()
-                            } else {
-                                unsafe { frame.assume_init_read() }
-                            },
-                            nodes: storage::Tape {
-                                pool: MaybeUninit::new(&storage.tapes),
-                                tail: tail.take(),
-                                len: amount.values().get() - 1,
-                            },
-                            len,
-                        }),
-                    });
-                    unsafe { held.assume_init() };
-                }
-                Err(order::Front::Detached) => {
-                    unsafe { storage.discard(root, frame, tail, extent) };
-                }
-                Err(front) => break 'publication client::Failure::ResponseFront(front),
-            }
-            let depth = reps.complete(region);
-            self.activity.wake_send();
-            let shared = conn.published(token, last);
-            if shared
-                && matches!(
-                    schedule::publish(&conn, depth, self.request_lane(conn.connection()), region),
-                    schedule::Link::Added
-                )
-            {
-                self.activity.wake_lease();
-            }
-            return true;
-        };
-        self.fail_reply(failure, token, state, close, driver);
-        unsafe { storage.discard(root, frame, tail, extent) };
-        true
+unsafe fn publish_reply<'s, 'd, const ID: u8>(
+    port: &Port<'s, 'd, ID>,
+    root: parser::Kind,
+    frame: &mut MaybeUninit<Shared<resident::State<'d>>>,
+    tail: &mut Option<parser::Key<parser::Occupied>>,
+    extent: u32,
+    amount: usage::Counted,
+    storage: &'s storage::Storage<'d>,
+    token: conn::Id<'d, route::KeyTag<ID>>,
+    state: &protocol::ConnState,
+    close: &impl close::Request,
+    driver: &mut driver::Local<'d>,
+) -> Poll<()> {
+    let Some((conn, frontier)) = port.routes.bound(token) else {
+        port.fail_reply(
+            client::Failure::UnexpectedResponse,
+            token,
+            state,
+            close,
+            driver,
+        );
+        unsafe { discard(storage, root, frame, tail, extent) };
+        return Poll::Ready(());
+    };
+    if frontier.is_some_and(|[first, _]| first.is_empty()) {
+        port.fail_reply(
+            client::Failure::ResponseFront(order::Front::Empty),
+            token,
+            state,
+            close,
+            driver,
+        );
+        unsafe { discard(storage, root, frame, tail, extent) };
+        return Poll::Ready(());
     }
+    let reps = port.lane(conn.connection());
+    let failure = 'publication: {
+        let region = driver.region_token();
+        let selected = reps.select(region);
+        // SAFETY: both frontiers were observed from this Port's original arena.
+        let last = unsafe { selected.is_cutoff(frontier.map_or(Cutoff::EMPTY, |[_, last]| last)) };
+        match selected.input() {
+            Ok(target) => {
+                let mut held = match target.reserve(amount) {
+                    Ok(held) => held,
+                    Err(usage::Acquire::Backpressure(_)) => return Poll::Pending,
+                    Err(usage::Acquire::Capacity(cause)) => {
+                        break 'publication client::Failure::ResponseCapacity(cause);
+                    }
+                };
+                // SAFETY: both concrete callers lend the same completed fields
+                // and original Counted amount. No failure follows first write.
+                held.get_mut().write(match root {
+                    parser::Kind::Nil => value::Event::Nil,
+                    parser::Kind::Ok => value::Event::Ok,
+                    parser::Kind::Integer(value) => value::Event::Integer(value),
+                    parser::Kind::Status(span) => value::Event::Status(if span.parts().1 == 0 {
+                        Shared::<resident::State<'_>>::default()
+                    } else {
+                        unsafe { frame.assume_init_read() }
+                    }),
+                    parser::Kind::Bulk(span) => value::Event::Bulk(if span.parts().1 == 0 {
+                        Shared::<resident::State<'_>>::default()
+                    } else {
+                        unsafe { frame.assume_init_read() }
+                    }),
+                    parser::Kind::Error(span) => value::Event::Error(if span.parts().1 == 0 {
+                        Shared::<resident::State<'_>>::default()
+                    } else {
+                        unsafe { frame.assume_init_read() }
+                    }),
+                    parser::Kind::Array(len) => value::Event::Array(Array {
+                        frame: if extent == 0 {
+                            Shared::<resident::State<'_>>::default()
+                        } else {
+                            unsafe { frame.assume_init_read() }
+                        },
+                        nodes: storage::Tape {
+                            pool: MaybeUninit::new(&storage.tapes),
+                            tail: tail.take(),
+                            len: amount.values().get() - 1,
+                        },
+                        len,
+                    }),
+                });
+                unsafe { held.assume_init() };
+            }
+            Err(order::Front::Detached) => {
+                unsafe { discard(storage, root, frame, tail, extent) };
+            }
+            Err(front) => break 'publication client::Failure::ResponseFront(front),
+        }
+        let depth = reps.complete(region);
+        port.activity.wake_send();
+        let shared = matches!(conn.publish(token, last), Some(Access::Shared));
+        if shared
+            && matches!(
+                port::publish(&conn, depth, port.request_lane(conn.connection()), region),
+                port::Link::Added
+            )
+        {
+            port.activity.wake_lease();
+        }
+        return Poll::Ready(());
+    };
+    port.fail_reply(failure, token, state, close, driver);
+    unsafe { discard(storage, root, frame, tail, extent) };
+    Poll::Ready(())
 }
 
 impl<'w, 'r: 'w, 's: 'r, 'd: 's, P, I, W, const ID: u8, const EXPECTED: i64, const COUNT: usize>
@@ -298,14 +319,14 @@ where
         &self.root.port().codec
     }
 
-    fn decode<A: response::work::Admission>(
+    fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
         id: conn::Id<'d, route::KeyTag<ID>>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: driver::schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
@@ -577,11 +598,12 @@ where
                 };
 
                 parser.reset();
-                response_reply::reject(port, failure, id, state, close, driver);
+                reject(port, failure, id, state, close, driver);
                 // SAFETY: all grammar failure counts are within this unchanged
                 // observed input and the admitted frame/MAX bound.
                 unsafe {
-                    buffer::raw::Input::from(source).prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                    buffer::raw::Input::from(source)
+                        .prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
                 }
                 .commit();
                 conn.direct();
@@ -591,7 +613,7 @@ where
                 if let Some(target) = port.routes.target(id) {
                     match builder.wait(id, target) {
                         Ok(()) => {
-                            *conn.direct() = response::flow::Pending::InputBlocked;
+                            *conn.direct() = flow::Pending::InputBlocked;
                             return Ok(false);
                         }
                         Err(cause) => port.activity.record_stop(port::Stop::ParserWait(cause)),
@@ -610,16 +632,16 @@ where
         builder.declared = 0;
         builder.retained = 0;
         grammar.reset();
-        if response_reply::accepts_frame(&close.status()) {
+        if can_read(&close.status()) {
             match state.phase() {
                 Phase::Init(step) => {
                     'response: {
                         let kind = match root {
                             parser::Kind::Integer(actual) if COUNT != 0 && step == Step::Eval => {
                                 if actual != EXPECTED {
-                                    init::fail(
+                                    fail(
                                         port,
-                                        client::Failure::InitReply(crate::init::Mismatch {
+                                        client::Failure::InitReply(init::Mismatch {
                                             expected: EXPECTED,
                                             actual,
                                         }),
@@ -636,8 +658,8 @@ where
                                 state.advance_init(step);
                                 break 'response;
                             }
-                            parser::Kind::Error(_) => crate::init::Kind::Rejected,
-                            _ => crate::init::Kind::Unexpected,
+                            parser::Kind::Error(_) => init::Kind::Rejected,
+                            _ => init::Kind::Unexpected,
                         };
                         // SAFETY: count was emitted by this unchanged input's grammar.
                         let view = unsafe {
@@ -647,7 +669,7 @@ where
                             )
                         };
                         let mut frame = MaybeUninit::<Shared<resident::State<'d>>>::uninit();
-                        match if cartel_core::memory::RETENTION.can_share(count, &view) {
+                        match if memory::RETENTION.can_share(count, &view) {
                             <_ as hold::raw::Retain<'d>>::try_retain(view, budget, &mut frame)
                         } else {
                             <_ as hold::raw::Retain<'d>>::try_copy(view, budget, &mut frame)
@@ -656,9 +678,9 @@ where
                                 // SAFETY: successful retention initialized this Shared once.
                                 let frame = unsafe { frame.assume_init() };
                                 storage.tapes.release(tail);
-                                init::fail(
+                                fail(
                                     port,
-                                    client::Failure::Handshake(crate::init::Failure {
+                                    client::Failure::Handshake(init::Failure {
                                         step,
                                         kind,
                                         frame: Ok(frame),
@@ -682,8 +704,11 @@ where
                                 );
                                 // SAFETY: the same complete prefix is consumed on retention failure.
                                 unsafe {
-                                    buffer::raw::Input::from(&mut *source)
-                                        .prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                                    buffer::raw::Input::from(&mut *source).prefix::<{
+                                        transfer::MAX_BYTES as u32
+                                    }>(
+                                        0, count
+                                    )
                                 }
                                 .commit();
                                 conn.direct();
@@ -709,13 +734,11 @@ where
                                 origin,
                             )
                         };
-                        if let Err(cause) =
-                            if cartel_core::memory::RETENTION.can_share(view.len(), &view) {
-                                <_ as hold::raw::Retain<'d>>::try_retain(view, budget, &mut frame)
-                            } else {
-                                <_ as hold::raw::Retain<'d>>::try_copy(view, budget, &mut frame)
-                            }
-                        {
+                        if let Err(cause) = if memory::RETENTION.can_share(view.len(), &view) {
+                            <_ as hold::raw::Retain<'d>>::try_retain(view, budget, &mut frame)
+                        } else {
+                            <_ as hold::raw::Retain<'d>>::try_copy(view, budget, &mut frame)
+                        } {
                             storage.tapes.release(tail);
                             if matches!(root, parser::Kind::Array(len) if len != 0) {
                                 storage.release();
@@ -739,12 +762,14 @@ where
                     }
                     let amount = usage::Counted::new(count.get() as u32, values);
                     // SAFETY: frame and child tail retain this root and original amount.
-                    if !unsafe {
-                        port.publish_reply(
-                            root, &mut frame, &mut tail, extent, amount, storage, id, state, close,
-                            driver,
+                    if unsafe {
+                        publish_reply(
+                            port, root, &mut frame, &mut tail, extent, amount, storage, id, state,
+                            close, driver,
                         )
-                    } {
+                    }
+                    .is_pending()
+                    {
                         let pending = Pending {
                             root,
                             frame,
@@ -759,7 +784,7 @@ where
                                 .prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
                         }
                         .commit();
-                        *conn.direct() = response::flow::Pending::Blocked(pending);
+                        *conn.direct() = flow::Pending::Blocked(pending);
                         return Ok(false);
                     }
                 }
@@ -781,20 +806,22 @@ where
             storage.release();
         }
         // SAFETY: complete root/count originate in this unchanged input.
-        unsafe { buffer::raw::Input::from(source).prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) }
-            .commit();
+        unsafe {
+            buffer::raw::Input::from(source).prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        }
+        .commit();
         conn.direct();
         Ok(true)
     }
 
-    fn decode_eof<A: response::work::Admission>(
+    fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
         id: conn::Id<'d, route::KeyTag<ID>>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: driver::schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
@@ -805,19 +832,19 @@ where
         let (source, parser, state, _) = conn.parts();
         let failure = parser.eof(source.as_ref().len(), port.codec.frame);
         if let Some(failure) = failure {
-            response_reply::reject(port, failure, id, state, close, driver);
+            reject(port, failure, id, state, close, driver);
         }
-        *conn.clear(&port.codec) = response::flow::Pending::default();
+        *conn.clear(&port.codec) = flow::Pending::default();
         Ok(true)
     }
 
-    fn resume<A: response::work::Admission>(
+    fn resume<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
         id: conn::Id<'d, route::KeyTag<ID>>,
         work: &mut A,
         close: &impl close::Request,
-        _: driver::schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
@@ -828,9 +855,7 @@ where
         let (_, _, state, pending) = conn.parts();
         let whole = ptr::from_mut(pending);
         let record = match pending {
-            response::flow::Pending::Ready(record) | response::flow::Pending::Blocked(record) => {
-                record
-            }
+            flow::Pending::Ready(record) | flow::Pending::Blocked(record) => record,
             _ => return,
         };
         let root = record.root;
@@ -838,7 +863,8 @@ where
         // SAFETY: only the original initialized fields and their captured amount
         // are lent. Rejection leaves all fields intact; success consumes them.
         let consumed = unsafe {
-            port.publish_reply(
+            publish_reply(
+                port,
                 root,
                 &mut record.frame,
                 &mut record.tail,
@@ -851,13 +877,13 @@ where
                 driver,
             )
         };
-        if consumed {
+        if consumed.is_ready() {
             // SAFETY: publication ended the frame/child ownership. No Flow/P
             // access or fallible operation occurs before ending the same parent.
             if matches!(root, parser::Kind::Array(len) if len != 0) {
                 storage.release();
             }
-            unsafe { ptr::write(whole, response::flow::Pending::default()) };
+            unsafe { ptr::write(whole, flow::Pending::default()) };
         } else {
             pending.block();
         }
@@ -956,17 +982,15 @@ impl<'a> Reader<'a, '_, '_> {
                 value::Event::Error(bytes(self.source.frame.as_ref(), span))
             }
             parser::Kind::Integer(value) => value::Event::Integer(value),
-            parser::Kind::Bulk(span) => {
-                value::Event::Bulk(bytes(self.source.frame.as_ref(), span))
-            }
+            parser::Kind::Bulk(span) => value::Event::Bulk(bytes(self.source.frame.as_ref(), span)),
             parser::Kind::Array(len) => value::Event::Array(len as usize),
         })
     }
 
-    pub fn finish(self) -> Result<(), crate::protocol::Error> {
-        match std::num::NonZero::<u32>::new(self.cursor.remaining()) {
+    pub fn finish(self) -> Result<(), protocol::Error> {
+        match num::NonZero::<u32>::new(self.cursor.remaining()) {
             None => Ok(()),
-            Some(left) => Err(crate::protocol::Error::Values { remaining: left }),
+            Some(left) => Err(protocol::Error::Values { remaining: left }),
         }
     }
 }
@@ -1245,15 +1269,7 @@ impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
         }
     }
 
-    pub fn row(self) -> ExactRow<'s, 'arena, 'region, N> {
-        self.select::<N, 0>()
-    }
-
-    pub fn first(self) -> ExactRow<'s, 'arena, 'region, N, 1, 1> {
-        self.select::<1, 1>()
-    }
-
-    fn select<const W: usize, const NEXT: usize>(
+    pub fn select<const W: usize, const NEXT: usize>(
         self,
     ) -> ExactRow<'s, 'arena, 'region, N, W, NEXT> {
         const {
@@ -1298,18 +1314,16 @@ impl<'s, 'arena, 'region, const N: usize, const W: usize, const NEXT: usize>
     }
 }
 
-mod arity {
-    pub trait Count {
-        const LEN: usize;
-    }
+trait Count {
+    const LEN: usize;
+}
 
-    impl Count for () {
-        const LEN: usize = 0;
-    }
+impl Count for () {
+    const LEN: usize = 0;
+}
 
-    impl<R: Count> Count for (R,) {
-        const LEN: usize = R::LEN + 1;
-    }
+impl<R: Count> Count for (R,) {
+    const LEN: usize = R::LEN + 1;
 }
 
 pub struct Tail<'a, 's, 'd, R> {
@@ -1328,15 +1342,19 @@ impl<'s, 'arena, 'region, const N: usize> ExactRow<'s, 'arena, 'region, N, 1, 1>
         let keep = unsafe { owner.owner.recycle() };
         Rejected::new(take(stored, keep, span), error)
     }
+}
 
+impl<'a, 's, 'arena, 'region, const N: usize, R: Count>
+    From<&'a mut ExactRow<'s, 'arena, 'region, N, 1, 1>> for Tail<'a, 's, 'region, R>
+{
     /// Borrows the original tail after the first field.
-    pub fn tail<R: arity::Count>(&mut self) -> Tail<'_, 's, 'region, R> {
+    fn from(row: &'a mut ExactRow<'s, 'arena, 'region, N, 1, 1>) -> Self {
         const { assert!(N > 0 && R::LEN == N - 1) };
-        let [next] = self.after;
-        let [selected] = &mut self.spans;
+        let [next] = row.after;
+        let [selected] = &mut row.spans;
         // SAFETY: the owner keeps this original Array alive throughout both loans.
-        let source = unsafe { self.owner.array.assume_init().as_ref() };
-        Tail {
+        let source = unsafe { row.owner.array.assume_init().as_ref() };
+        Self {
             source,
             selected,
             next,
@@ -1346,14 +1364,10 @@ impl<'s, 'arena, 'region, const N: usize> ExactRow<'s, 'arena, 'region, N, 1, 1>
 }
 
 impl<'a, 's, 'd, R> Tail<'a, 's, 'd, (R,)> {
-    fn read(&mut self) -> &'a [u8] {
+    pub fn next(mut self) -> (&'a [u8], Tail<'a, 's, 'd, R>) {
         let [span] = self.source.nodes.bulks::<1>(&mut self.next);
         *self.selected = span;
-        bytes(self.source.frame.as_ref(), span)
-    }
-
-    pub fn next(mut self) -> (&'a [u8], Tail<'a, 's, 'd, R>) {
-        let value = self.read();
+        let value = bytes(self.source.frame.as_ref(), span);
         (
             value,
             Tail {
@@ -1368,7 +1382,9 @@ impl<'a, 's, 'd, R> Tail<'a, 's, 'd, (R,)> {
 
 impl<'a> Tail<'a, '_, '_, ((),)> {
     pub fn last(mut self) -> &'a [u8] {
-        self.read()
+        let [span] = self.source.nodes.bulks::<1>(&mut self.next);
+        *self.selected = span;
+        bytes(self.source.frame.as_ref(), span)
     }
 }
 
@@ -1404,7 +1420,7 @@ fn failure<'arena, 'region, E, D, const W: usize>(
 }
 
 /// A prior pair retained only after an actual application failure.
-pub struct SelectedPending<'p, 's, 'arena, 'region, E> {
+pub struct Remembered<'p, 's, 'arena, 'region, E> {
     owner: slot::Occupied<'p, Groups<'s, 'arena, 'region, 2>>,
     cursor: storage::Cursor<Bulk<2>>,
     spans: [parser::Span; 2],
@@ -1415,12 +1431,12 @@ pub struct SelectedPending<'p, 's, 'arena, 'region, E> {
 impl<'p, 's, 'arena, 'region> Row<'p, 's, 'arena, 'region, 2> {
     pub fn reject<E>(self, error: E) -> pair::Rejected<'arena, 'region, E> {
         let index = self.index();
-        reject(self.owner, self.spans, index, error)
+        rejected(self.owner, self.spans, index, error)
     }
 
-    pub fn remember<E>(self, error: E) -> SelectedPending<'p, 's, 'arena, 'region, E> {
+    pub fn remember<E>(self, error: E) -> Remembered<'p, 's, 'arena, 'region, E> {
         let index = self.index();
-        SelectedPending {
+        Remembered {
             owner: self.owner,
             cursor: self.cursor,
             spans: self.spans,
@@ -1431,11 +1447,11 @@ impl<'p, 's, 'arena, 'region> Row<'p, 's, 'arena, 'region, 2> {
 }
 
 pub struct PendingRow<'a, 'p, 's, 'arena, 'region, E> {
-    pending: &'a mut SelectedPending<'p, 's, 'arena, 'region, E>,
+    pending: &'a mut Remembered<'p, 's, 'arena, 'region, E>,
     spans: [parser::Span; 2],
 }
 
-impl<'p, 's, 'arena, 'region, E> SelectedPending<'p, 's, 'arena, 'region, E> {
+impl<'p, 's, 'arena, 'region, E> Remembered<'p, 's, 'arena, 'region, E> {
     pub fn following(&mut self) -> Option<PendingRow<'_, 'p, 's, 'arena, 'region, E>> {
         let next = self.cursor.pop()?;
         // SAFETY: this following row still borrows the same original Node.
@@ -1449,7 +1465,7 @@ impl<'p, 's, 'arena, 'region, E> SelectedPending<'p, 's, 'arena, 'region, E> {
     }
 
     pub fn reject(self) -> pair::Rejected<'arena, 'region, E> {
-        reject(self.owner, self.spans, self.index, self.error)
+        rejected(self.owner, self.spans, self.index, self.error)
     }
 }
 
@@ -1469,7 +1485,7 @@ impl<E> PendingRow<'_, '_, '_, '_, '_, E> {
     }
 }
 
-fn reject<'arena, 'region, E>(
+fn rejected<'arena, 'region, E>(
     owner: slot::Occupied<'_, Groups<'_, 'arena, 'region, 2>>,
     spans: [parser::Span; 2],
     index: usize,
@@ -1497,7 +1513,7 @@ fn actual<'s, 'arena, 'region, const ID: u8>(
         retain::Held<'arena, 'region>,
     >,
     expected: reply::Expectation,
-) -> client::ReplyError<'arena, 'region, ID> {
+) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
     let actual = match owner.get() {
         value::Event::Nil => reply::Actual::Nil,
         value::Event::Ok => reply::Actual::Ok,
@@ -1572,7 +1588,7 @@ impl Fault {
         self,
         frame: Shared<resident::State<'region>>,
         keep: retain::Held<'arena, 'region>,
-    ) -> client::ReplyError<'arena, 'region, ID> {
+    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         let (credit, _) = keep.into_parts();
         match self {
             Self::NegativeCursor(value) => reply::Decode::NegativeCursor(value).into(),
@@ -1639,12 +1655,12 @@ impl<'s, 'region> Array<'s, 'region> {
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region, ID> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
     fn failure(
         self,
         array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
         error: Fault,
-    ) -> client::ReplyError<'arena, 'region, ID> {
+    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         // SAFETY: each caller selected this same Array before reporting its child.
         let Array { frame, nodes, .. } = unsafe { array.assume_init().as_ptr().read() };
         let keep = unsafe { self.0.recycle() };
@@ -1657,7 +1673,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
         self,
         array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
         error: Fault,
-    ) -> client::ReplyError<'arena, 'region, ID> {
+    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         // SAFETY: a positive child cursor produced this fault from the same Array.
         let Array { frame, nodes, .. } = unsafe { array.assume_init().as_ptr().read() };
         let keep = unsafe { self.0.recycle() };
@@ -1669,7 +1685,10 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
         self,
         array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
         start: storage::Array,
-    ) -> Result<Groups<'s, 'arena, 'region, W, K>, client::ReplyError<'arena, 'region, ID>> {
+    ) -> Result<
+        Groups<'s, 'arena, 'region, W, K>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
+    > {
         const { assert!(W != 0 && W <= u32::MAX as usize) };
         let actual = start.len as usize;
         if !actual.is_multiple_of(W) {
@@ -1681,10 +1700,10 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
             drop(keep);
             return Err(reply::Decode::ArrayMultiple { width: W, actual }.into());
         }
-        let remaining = (actual / W) as u32;
+        let left = (actual / W) as u32;
         let mut cursor: storage::Cursor = storage::Cursor {
             next: start.next,
-            remaining: if K::SCORED { remaining } else { start.len },
+            remaining: if K::SCORED { left } else { start.len },
             state: marker::PhantomData,
         };
         while let Some(next) = cursor.pop() {
@@ -1711,7 +1730,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
             array,
             cursor: storage::Cursor {
                 next: start.next,
-                remaining,
+                remaining: left,
                 state: marker::PhantomData,
             },
         })
@@ -1721,8 +1740,10 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
         self,
         array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
         start: storage::Array,
-    ) -> Result<coords::Coordinates<'s, 'arena, 'region>, client::ReplyError<'arena, 'region, ID>>
-    {
+    ) -> Result<
+        coords::Coordinates<'s, 'arena, 'region>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
+    > {
         let mut cursor: storage::Cursor = storage::Cursor {
             next: start.next,
             remaining: start.len,
@@ -1775,7 +1796,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region, ID> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
     fn discard(self) -> Result<(), value::Bytes<'arena, 'region>> {
         match self.0.get() {
             value::Event::Error(frame) => {
@@ -1800,21 +1821,16 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
         }
     }
 
-    pub(crate) fn bytes<const TYPE_NAME: bool>(
+    pub fn type_name(
         self,
-    ) -> Result<value::Bytes<'arena, 'region>, client::ReplyError<'arena, 'region, ID>> {
+    ) -> Result<
+        value::Bytes<'arena, 'region>,
+        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
+    > {
         let frame = match self.0.get() {
-            value::Event::Bulk(frame) => frame,
-            value::Event::Status(frame) if TYPE_NAME => frame,
+            value::Event::Bulk(frame) | value::Event::Status(frame) => frame,
             _ => {
-                return Err(actual(
-                    self.0,
-                    if TYPE_NAME {
-                        reply::Expectation::TypeName
-                    } else {
-                        reply::Expectation::Bulk
-                    },
-                ));
+                return Err(actual(self.0, reply::Expectation::TypeName));
             }
         };
         // SAFETY: the selected Shared is this variant's entire owning payload.
@@ -1822,37 +1838,18 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> value::Reply<'s, 'arena, 'region
         let keep = unsafe { self.0.recycle() };
         Ok(value::Bytes::new(frame, keep.into_parts().0))
     }
-
-    fn optional_bytes(
-        self,
-    ) -> Result<Option<value::Bytes<'arena, 'region>>, client::ReplyError<'arena, 'region, ID>>
-    {
-        let frame = match self.0.get() {
-            value::Event::Nil => return Ok(None),
-            value::Event::Bulk(frame) => frame,
-            _ => return Err(actual(self.0, reply::Expectation::BulkOrNil)),
-        };
-        // SAFETY: the selected Shared is this variant's entire owning payload.
-        let frame = unsafe { ptr::read(frame) };
-        let keep = unsafe { self.0.recycle() };
-        Ok(Some(value::Bytes::new(frame, keep.into_parts().0)))
-    }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
-    for ()
-{
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>> for () {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         wire.discard().map_err(reply::Failure::Server)
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
-    for i64
-{
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>> for i64 {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let value = match wire.0.get() {
             value::Event::Integer(value) => *value,
             value::Event::Bulk(frame) | value::Event::Status(frame) => {
@@ -1878,11 +1875,9 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
-    for u64
-{
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>> for u64 {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let value = match wire.0.get() {
             value::Event::Integer(value) => {
                 if *value < 0 {
@@ -1917,11 +1912,9 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
-    for f64
-{
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>> for f64 {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let value = match wire.0.get() {
             value::Event::Integer(value) => *value as f64,
             value::Event::Bulk(frame) | value::Event::Status(frame) => {
@@ -1947,11 +1940,11 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for Option<u64>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let value = match wire.0.get() {
             value::Event::Nil => return Ok(None),
             value::Event::Integer(value) => {
@@ -1987,11 +1980,11 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for Option<f64>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let value = match wire.0.get() {
             value::Event::Nil => return Ok(None),
             value::Event::Integer(value) => *value as f64,
@@ -2018,11 +2011,9 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
-    for bool
-{
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>> for bool {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let value = match wire.0.get() {
             value::Event::Integer(value) => *value != 0,
             value::Event::Ok => true,
@@ -2036,30 +2027,47 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for Option<value::Bytes<'arena, 'region>>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        wire.optional_bytes()
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+        let frame = match wire.0.get() {
+            value::Event::Nil => return Ok(None),
+            value::Event::Bulk(frame) => frame,
+            _ => return Err(actual(wire.0, reply::Expectation::BulkOrNil)),
+        };
+        // SAFETY: the selected Shared is this variant's entire owning payload.
+        let frame = unsafe { ptr::read(frame) };
+        let keep = unsafe { wire.0.recycle() };
+        Ok(Some(value::Bytes::new(frame, keep.into_parts().0)))
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for value::Bytes<'arena, 'region>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        wire.bytes::<false>()
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+        let frame = match wire.0.get() {
+            value::Event::Bulk(frame) => frame,
+            _ => {
+                return Err(actual(wire.0, reply::Expectation::Bulk));
+            }
+        };
+        // SAFETY: the selected Shared is this variant's entire owning payload.
+        let frame = unsafe { ptr::read(frame) };
+        let keep = unsafe { wire.0.recycle() };
+        Ok(value::Bytes::new(frame, keep.into_parts().0))
     }
 }
 
 impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Collection<W>>
-    TryFrom<value::Reply<'s, 'arena, 'region, ID>> for Groups<'s, 'arena, 'region, W, K>
+    TryFrom<Reply<'s, 'arena, 'region, ID>> for Groups<'s, 'arena, 'region, W, K>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let (array, start) = match wire.0.get() {
             value::Event::Array(array) => (
                 MaybeUninit::new(ptr::NonNull::from(array)),
@@ -2083,11 +2091,11 @@ impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Collection<W>
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for coords::Coordinates<'s, 'arena, 'region>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let (array, start) = match wire.0.get() {
             value::Event::Array(array) => (
                 MaybeUninit::new(ptr::NonNull::from(array)),
@@ -2115,14 +2123,11 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
     pub fn try_exact<const N: usize>(
         self,
-    ) -> Result<Exact<'s, 'arena, 'region, N>, o3::mem::Rejected<Self, storage::Length>> {
+    ) -> Result<Exact<'s, 'arena, 'region, N>, Rejected<Self, storage::Length>> {
         const { assert!(N != 0 && N <= u32::MAX as usize) };
         let actual = self.len();
         if actual != N {
-            return Err(o3::mem::Rejected::new(
-                self,
-                storage::Length { width: N, actual },
-            ));
+            return Err(Rejected::new(self, storage::Length { width: N, actual }));
         }
         // SAFETY: N is positive and equals the validated remaining bulk count.
         let first = unsafe { self.cursor.next.assume_init() };
@@ -2137,11 +2142,11 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1, Maybe> {
     pub fn try_array<const N: usize>(
         &self,
-    ) -> Result<[Option<&[u8]>; N], value::reply::Decode<value::Bytes<'arena, 'region>>> {
+    ) -> Result<[Option<&[u8]>; N], reply::Decode<value::Bytes<'arena, 'region>>> {
         const { assert!(N != 0 && N <= u32::MAX as usize) };
         let actual = self.len();
         if actual != N {
-            return Err(value::reply::Decode::ArrayLength {
+            return Err(reply::Decode::ArrayLength {
                 expected: N,
                 actual,
             });
@@ -2154,12 +2159,12 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1, Maybe> {
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for (value::Bytes<'arena, 'region>, value::Bytes<'arena, 'region>)
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let array = match wire.0.get() {
             value::Event::Array(array) => array,
             value::Event::Nil => {
@@ -2182,8 +2187,8 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
         }
         let selected = MaybeUninit::new(ptr::NonNull::from(array));
         // SAFETY: the original complete array has two children.
-        let first_key = unsafe { array.nodes.cursor().next.assume_init() };
-        let member = array.nodes.read(first_key);
+        let first = unsafe { array.nodes.cursor().next.assume_init() };
+        let member = array.nodes.read(first);
         let first = match member.kind() {
             parser::Kind::Bulk(span) => span,
             value => {
@@ -2203,7 +2208,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
         // SAFETY: validation selected this Array and all field loans have ended.
         let Array { frame, nodes, .. } = unsafe { selected.assume_init().as_ptr().read() };
         let keep = unsafe { wire.0.recycle() };
-        let cloned_frame = match frame.try_clone() {
+        let cloned = match frame.try_clone() {
             Ok(frame) => frame,
             Err(error) => {
                 drop(frame);
@@ -2213,11 +2218,11 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
             }
         };
         let (credit, _) = keep.into_parts();
-        let cloned_credit = match credit.as_ref().map(retain::Bytes::try_clone).transpose() {
+        let retained = match credit.as_ref().map(retain::Bytes::try_clone).transpose() {
             Ok(credit) => credit,
             Err(error) => {
                 drop(credit);
-                drop(cloned_frame);
+                drop(cloned);
                 drop(frame);
                 drop(nodes);
                 return Err(crate::Error::ResponseRetain(error).into());
@@ -2225,19 +2230,19 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
         };
         let pair = (
             value::Bytes::new(project(frame, first), credit),
-            value::Bytes::new(project(cloned_frame, second), cloned_credit),
+            value::Bytes::new(project(cloned, second), retained),
         );
         drop(nodes);
         Ok(pair)
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for client::GeoCoord
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let array = match wire.0.get() {
             value::Event::Array(array) => array,
             value::Event::Nil => {
@@ -2260,8 +2265,8 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
         }
         let selected = MaybeUninit::new(ptr::NonNull::from(array));
         // SAFETY: the same parsed array's declared positive length includes this key.
-        let first_key = unsafe { array.nodes.cursor().next.assume_init() };
-        let member = array.nodes.read(first_key);
+        let first = unsafe { array.nodes.cursor().next.assume_init() };
+        let member = array.nodes.read(first);
         let first = match array.number(member.kind()) {
             Ok(value) => value,
             Err(error) => {
@@ -2279,12 +2284,12 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
     }
 }
 
-impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena, 'region, ID>>
-    for value::list::Scan<'s, 'arena, 'region>
+impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
+    for Scan<'s, 'arena, 'region>
 {
-    type Error = client::ReplyError<'arena, 'region, ID>;
+    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
-    fn try_from(wire: value::Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
+    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let array = match wire.0.get() {
             value::Event::Array(array) => array,
             value::Event::Nil => {
@@ -2316,8 +2321,8 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
         }
         let selected = MaybeUninit::new(ptr::NonNull::from(array));
         // SAFETY: the complete root has two children in this original node.
-        let first_key = unsafe { array.nodes.cursor().next.assume_init() };
-        let member = array.nodes.read(first_key);
+        let first = unsafe { array.nodes.cursor().next.assume_init() };
+        let member = array.nodes.read(first);
         let span = match member.kind() {
             parser::Kind::Bulk(span) => span,
             value => {
@@ -2354,5 +2359,589 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<value::Reply<'s, 'arena,
         };
         let keys = wire.groups::<1, Bulk<1>>(selected, keys)?;
         Ok(Self { cursor, keys })
+    }
+}
+
+type Secret = Zeroizing<Box<[u8]>>;
+
+fn try_secret(value: &[u8]) -> Result<Secret, alloc::Error> {
+    Ok(Zeroizing::new(Box::try_copy(value)?))
+}
+
+enum Auth {
+    Password(Secret),
+    User { username: Shared, password: Secret },
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Username(AllocError),
+    Password(alloc::Error),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Authenticate,
+    Select,
+    SetClientName,
+    Eval,
+}
+
+enum Command<'a> {
+    Authenticate(&'a Auth),
+    Select(u32),
+    Name(&'a [u8]),
+}
+
+/// State replayed on every physical Redis connection before pool admission.
+pub struct Plan<I: Unpin = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0, P = ()> {
+    pub(crate) root: P,
+    auth: Option<Auth>,
+    database: Option<u32>,
+    client_name: Option<Shared>,
+    eval: [I; COUNT],
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plan {
+    pub const fn new() -> Self {
+        Self {
+            root: (),
+            auth: None,
+            database: None,
+            client_name: None,
+            eval: [],
+        }
+    }
+
+    /// Requires this EVAL integer reply before each physical connection is admitted.
+    pub fn eval<const EXPECTED: i64, I: Invocation + Unpin>(self, call: I) -> Plan<I, EXPECTED, 1> {
+        Plan {
+            root: self.root,
+            auth: self.auth,
+            database: self.database,
+            client_name: self.client_name,
+            eval: [call],
+        }
+    }
+}
+
+impl<I: Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT> {
+    pub fn password(mut self, password: impl AsRef<[u8]>) -> Result<Self, alloc::Error> {
+        self.auth = Some(Auth::Password(try_secret(password.as_ref())?));
+        Ok(self)
+    }
+
+    pub fn user(
+        mut self,
+        username: impl AsRef<[u8]>,
+        password: impl AsRef<[u8]>,
+    ) -> Result<Self, Error> {
+        self.auth = Some(Auth::User {
+            username: Shared::try_copy(username.as_ref()).map_err(Error::Username)?,
+            password: try_secret(password.as_ref()).map_err(Error::Password)?,
+        });
+        Ok(self)
+    }
+
+    pub const fn select(mut self, database: u32) -> Self {
+        self.database = Some(database);
+        self
+    }
+
+    pub fn name(mut self, name: impl AsRef<[u8]>) -> Result<Self, AllocError> {
+        self.client_name = Some(Shared::try_copy(name.as_ref())?);
+        Ok(self)
+    }
+
+    pub fn bind<P>(self, root: P) -> Plan<I, EXPECTED, COUNT, P> {
+        Plan {
+            root,
+            auth: self.auth,
+            database: self.database,
+            client_name: self.client_name,
+            eval: self.eval,
+        }
+    }
+}
+
+impl<I: Unpin, const EXPECTED: i64, const COUNT: usize, P> Plan<I, EXPECTED, COUNT, P> {
+    pub const fn database(&self) -> Option<u32> {
+        self.database
+    }
+
+    pub fn client_name(&self) -> Option<&[u8]> {
+        self.client_name.as_ref().map(AsRef::as_ref)
+    }
+
+    fn invocation(&self) -> Option<&I> {
+        self.eval.first()
+    }
+
+    fn first(&self) -> Option<Command<'_>> {
+        self.auth
+            .as_ref()
+            .map(Command::Authenticate)
+            .or_else(|| self.next(Step::Authenticate))
+    }
+
+    fn next(&self, step: Step) -> Option<Command<'_>> {
+        match step {
+            Step::Authenticate => match self.database {
+                Some(database) => Some(Command::Select(database)),
+                None => self.client_name().map(Command::Name),
+            },
+            Step::Select => self.client_name().map(Command::Name),
+            Step::SetClientName | Step::Eval => None,
+        }
+    }
+}
+
+fn fail<'s, 'd, const ID: u8>(
+    port: &crate::Port<'s, 'd, ID>,
+    cause: client::Failure<'d>,
+    id: conn::Id<'d, route::KeyTag<ID>>,
+    close: &conn::Closing,
+    driver: &mut driver::Local<'d>,
+) {
+    let policy = cause.start_policy();
+    close.request(close::Directive::with_policy(cause.close_reason(), policy));
+    port.fail(id, cause, driver.region_token());
+}
+
+fn ready<'s, 'd, const ID: u8>(
+    port: &crate::Port<'s, 'd, ID>,
+    id: conn::Id<'d, route::KeyTag<ID>>,
+    state: &mut protocol::ConnState,
+    close: &conn::Closing,
+    driver: &mut driver::Local<'d>,
+) {
+    if matches!(port.mark_ready(id, driver.region_token()), Ready::Rejected) {
+        fail(port, client::Failure::UnexpectedResponse, id, close, driver);
+        return;
+    }
+    state.mark_ready();
+}
+
+impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize, P>
+    Plan<I, EXPECTED, COUNT, P>
+{
+    fn begin<'s, 'd, const ID: u8>(
+        &self,
+        port: &crate::Port<'s, 'd, ID>,
+        command: Option<Command<'_>>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut protocol::ConnState,
+        close: &conn::Closing,
+        queue: Queue<'_, 'd, Buffer>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        let frame = if let Some(command) = command {
+            state.begin_init(match &command {
+                Command::Authenticate(_) => Step::Authenticate,
+                Command::Select(_) => Step::Select,
+                Command::Name(_) => Step::SetClientName,
+            });
+            let out = match port.requests.frame() {
+                Ok(frame) => encode::Encoder::new(frame),
+                Err(cause) => {
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
+            };
+            let frame = match command {
+                Command::Authenticate(Auth::Password(pass)) => out.auth(pass),
+                Command::Authenticate(Auth::User { username, password }) => {
+                    out.auth_user(username.as_ref(), password)
+                }
+                Command::Select(database) => out.select(database),
+                Command::Name(name) => out.set_name(name),
+            };
+            match frame {
+                Ok(frame) => frame,
+                Err(cause) => {
+                    port.activity.wake_send();
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
+            }
+        } else if let Some(call) = self.invocation() {
+            state.begin_init(Step::Eval);
+            let Prepared {
+                source,
+                keys,
+                args,
+                length,
+            } = match call.prepare() {
+                Ok(call) => call,
+                Err(cause) => {
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
+            };
+            let out = match port.requests.sized(length) {
+                Ok(out) => encode::Writer::new(out),
+                Err(cause) => {
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
+            };
+            match out.eval(source, keys, args) {
+                Ok(frame) => frame,
+                Err(cause) => {
+                    port.activity.wake_send();
+                    return fail(port, client::Failure::Request(cause), id, close, driver);
+                }
+            }
+        } else {
+            return ready(port, id, state, close, driver);
+        };
+        if let Err(rejected) = queue.try_insert(driver.region_token(), frame.into()) {
+            let cause = Rejection::Capacity {
+                charge: rejected.load.charge(),
+                cause: rejected.cause,
+            };
+            drop(rejected.load);
+            fail(
+                port,
+                client::Failure::RequestEgress(cause),
+                id,
+                close,
+                driver,
+            );
+        }
+    }
+
+    fn advance<'s, 'd, const ID: u8>(
+        &self,
+        port: &crate::Port<'s, 'd, ID>,
+        step: Step,
+        input: session::Input,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut protocol::ConnState,
+        close: &conn::Closing,
+        queue: Queue<'_, 'd, Buffer>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        if !matches!(close.status(), conn::CloseStatus::Open) {
+            return;
+        }
+        match input {
+            session::Input::Empty if COUNT != 0 && step == Step::Eval => {
+                ready(port, id, state, close, driver)
+            }
+            session::Input::Empty => {
+                self.begin(port, self.next(step), id, state, close, queue, driver)
+            }
+            session::Input::Partial => {
+                fail(port, client::Failure::UnexpectedResponse, id, close, driver);
+            }
+            session::Input::Yield | session::Input::Blocked => {}
+        }
+    }
+
+    pub(crate) fn start<'s, 'd, const ID: u8>(
+        &self,
+        port: &crate::Port<'s, 'd, ID>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut protocol::ConnState,
+        close: &conn::Closing,
+        queue: Queue<'_, 'd, Buffer>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        state.reset();
+        self.begin(port, self.first(), id, state, close, queue, driver);
+    }
+}
+
+impl<
+    'w,
+    'r,
+    's,
+    'd: 'w,
+    P: 'r,
+    I: Invocation + Unpin + 'r,
+    W,
+    const ID: u8,
+    const EXPECTED: i64,
+    const COUNT: usize,
+> app::Application<'w, 'd, W, route::KeyTag<ID>> for Plan<I, EXPECTED, COUNT, &'r P>
+where
+    'd: 's,
+    's: 'r,
+    W: wire::Spec + 'd,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
+{
+    type ConnState = protocol::ConnState;
+    type Continuation = Retained;
+    type Receipt = (Option<Step>, Cutoff);
+    type Connect = Full;
+    type Failure = P::Failure;
+    type Send = Buffer;
+    type Requests = request::Enabled;
+
+    fn receipt(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &Self::ConnState,
+        region: &region::Token<region::Identity<'d>>,
+    ) -> Self::Receipt {
+        let step = match state.phase() {
+            Phase::Init(step) => Some(step),
+            _ => None,
+        };
+        let cutoff = self
+            .root
+            .port()
+            .responses(id)
+            .map_or(Cutoff::EMPTY, |lane| lane.cutoff(region));
+        (step, cutoff)
+    }
+
+    fn received(
+        &mut self,
+        (step, cutoff): Self::Receipt,
+        prefix: bool,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut Self::ConnState,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        state.received(step, prefix);
+        let port = self.root.port();
+        port.routes
+            .received(id, cutoff, prefix, driver.region_token(), port);
+    }
+
+    fn sent(
+        &mut self,
+        _: conn::Id<'d, route::KeyTag<ID>>,
+        _: egress::Pending,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        self.root.port().activity.wake_send();
+    }
+
+    fn flush(
+        &mut self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut Self::ConnState,
+        close: &conn::Closing,
+        _: ready::Target<'d>,
+        queue: Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
+        input: session::Input,
+        _: &W::Connection<'w, route::KeyTag<ID>>,
+    ) {
+        let port = self.root.port();
+        if let Phase::Advance(step) = state.phase() {
+            self.advance(port, step, input, id, state, close, queue, driver);
+            return;
+        }
+        if matches!(state.phase(), Phase::Unsolicited) {
+            if matches!(input, session::Input::Partial)
+                && matches!(close.status(), conn::CloseStatus::Open)
+            {
+                port.fail_reply(
+                    client::Failure::UnexpectedResponse,
+                    id,
+                    state,
+                    close,
+                    driver,
+                );
+            }
+            return;
+        }
+        if matches!(input, session::Input::Partial)
+            && port
+                .routes
+                .bound(id)
+                .is_some_and(|(_, frontier)| frontier.is_some_and(|[first, _]| first.is_empty()))
+        {
+            port.fail_reply(
+                client::Failure::UnexpectedResponse,
+                id,
+                state,
+                close,
+                driver,
+            );
+        } else {
+            port.activity.wake_send();
+        }
+    }
+
+    fn cancel(
+        &mut self,
+        payload: slot::Occupied<'_, Self::Send>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        drop(payload);
+        self.root.port().activity.wake_send();
+    }
+
+    fn transmit_failed(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        failure: conn::Transmit,
+        regions: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) -> Option<conn::Transmit> {
+        self.root
+            .port()
+            .fail(id, client::Failure::Transmit(failure), &mut regions.0);
+        None
+    }
+
+    fn io_fail(
+        &mut self,
+        error: Errno,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &mut Self::ConnState,
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        self.root
+            .port()
+            .fail(id, client::Failure::Receive(error), driver.region_token());
+    }
+
+    fn disconnect(
+        &mut self,
+        proof: conn::Retired<'d, route::KeyTag<ID>, Self>,
+        _: &mut Self::ConnState,
+        reason: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.root.port().routes.retire(proof);
+        self.root.retired(*reason);
+    }
+
+    fn quarantine(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &mut Self::ConnState,
+        reason: close::Reason,
+        regions: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        self.root
+            .port()
+            .withdraw(id, client::Failure::from_close(reason), &mut regions.0);
+    }
+
+    fn clear_send(
+        &mut self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &Self::ConnState,
+        _: close::Reason,
+        work: Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
+        let port = self.root.port();
+        let Some((conn, _)) = port.routes.bound(id) else {
+            return egress::Cleared::Done;
+        };
+        port.request_lane(conn.connection()).clear(
+            work,
+            driver.region_token(),
+            &port.activity.dispatch,
+        )
+    }
+
+    fn clear_recv(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: close::Reason,
+        work: Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
+        let port = self.root.port();
+        let Some((conn, cause)) = port.routes.failure(id) else {
+            return egress::Cleared::Done;
+        };
+        match port
+            .lane(conn.connection())
+            .fail(work, driver.region_token(), &cause)
+        {
+            Progress::Pending(_) => egress::Cleared::Retry,
+            Progress::Complete(_) => egress::Cleared::Done,
+        }
+    }
+
+    fn fence(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &Self::ConnState,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Fence {
+        use cartel_core::reply::order::Depth;
+
+        match self.root.port().responses(id) {
+            Some(reps) if reps.depth(region) != Depth::ZERO => app::Fence::Pending,
+            Some(_) | None => app::Fence::Ready,
+        }
+    }
+
+    fn park(
+        &mut self,
+        work: Work<'_, 'd>,
+        region: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        let port = self.root.port();
+        if let Some(_freed) = port.responses.maintain(work, &mut region.0) {
+            port.activity.wake_all();
+        }
+        port.activity.flush(work);
+    }
+
+    fn shutdown(&mut self) {
+        self.root.port().activity.wake_all();
+    }
+
+    fn progress(
+        &self,
+        _: &region::Token<region::Identity<'d>>,
+        _clock: clock::Clock<'_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        use cartel_core::reply::Work;
+
+        let port = self.root.port();
+        match port.responses.work() {
+            Work::Pending => ControlFlow::Break(()),
+            Work::Idle if port.activity.is_pending() => ControlFlow::Break(()),
+            Work::Idle => ControlFlow::Continue(()),
+        }
+    }
+
+    fn inbound(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &Self::ConnState,
+        base: Positive,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Inbound {
+        use cartel_core::reply::order::Depth;
+
+        match state.phase() {
+            Phase::Init(_) | Phase::Advance(_) | Phase::Unsolicited => app::Inbound::Awaiting(base),
+            Phase::Offline | Phase::Ready => match self.root.port().responses(id) {
+                Some(reps) if reps.depth(region) != Depth::ZERO => app::Inbound::Awaiting(base),
+                Some(_) | None => app::Inbound::Quiescent,
+            },
+        }
     }
 }

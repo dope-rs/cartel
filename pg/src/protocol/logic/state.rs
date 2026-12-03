@@ -1,8 +1,8 @@
 use crate::port::Shared;
-use crate::port::{Entry, Key, poll};
+use crate::port::{Entry, Key};
 use crate::{
     port::{
-        self, Disposition, Instance, access,
+        self, Disposition, Instance,
         replies::{self, Kind, Tag},
         requests::{self, Body},
     },
@@ -26,12 +26,12 @@ use dope::{
             conn,
             session::{Input, response::flow},
         },
-        network::connection::egress,
+        network::conn::egress,
     },
 };
 use o3::{
     base::cell::region,
-    buffer::{self, hold, resident, write::Commit},
+    buffer::{hold, resident, write::Commit},
     depot::{self, queue::links},
 };
 
@@ -208,7 +208,7 @@ impl<I: Instance> State<I> {
                     Input::Partial => lane.current(self.batch)?.is_none(),
                     Input::Yield | Input::Blocked => true,
                 };
-                lane.set_receiving(receive);
+                lane.set_receive(receive);
                 if matches!(self.phase, state::Phase::Ready(_))
                     && let Err(error) = lane.try_flush(port, &sink)
                 {
@@ -379,7 +379,7 @@ impl<I: Instance> State<I> {
                 return Err(crate::Error::Protocol(Reason::BackendKeyBeforeAuth));
             }
             (Be::READY_FOR_QUERY, Phase::AwaitingReady)
-                if matches!(payloads::ready_status(data)?, poll::Status::Idle) =>
+                if matches!(payloads::ready_status(data)?, port::Status::Idle) =>
             {
                 let frame = Body::Borrowed(<I::Queries as schema::QuerySet>::PREPARE.wire())
                     .try_complete()?;
@@ -401,7 +401,7 @@ impl<I: Instance> State<I> {
         token: &mut region::Token<region::Identity<'d>>,
         data: Wire<'_>,
     ) -> Result<(), crate::Error> {
-        if !matches!(payloads::ready_status(data)?, poll::Status::Idle) {
+        if !matches!(payloads::ready_status(data)?, port::Status::Idle) {
             return Err(crate::Error::Protocol(Reason::ReadyUnknown));
         }
         let Some(depth) = port.depth(id, token) else {
@@ -498,7 +498,7 @@ impl<I: Instance> State<I> {
                         b"COMMIT\0" => self.progress = state::Progress::Complete,
                         b"ROLLBACK\0" => {
                             let depth = Tag::fail(selected, lane, &crate::Error::CommitRolledBack);
-                            queue.after_failure(depth);
+                            queue.failed(depth);
                             self.progress = state::Progress::Skipping;
                         }
                         _ => return Err(crate::Error::Protocol(Reason::CommitTag)),
@@ -523,28 +523,28 @@ impl<I: Instance> State<I> {
         token: &mut region::Token<region::Identity<'d>>,
         data: Wire<'_>,
         entry: Entry<'_, 'd, ID, I::Policy>,
-    ) -> Result<poll::Status, crate::Error> {
+    ) -> Result<port::Status, crate::Error> {
         let copy = matches!(
             self.phase,
             state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
         );
         let status = payloads::ready_status(data)?;
         match (status, entry.slot().access(id)) {
-            (poll::Status::Transaction, Some(access::State::Reserved(_))) => {
+            (port::Status::Transaction, Some(port::State::Reserved(_))) => {
                 let batch = self.batch;
                 let queue = replies::Lane::new(port, id, entry, token);
                 if !matches!(queue.current(batch)?.map(Tag::kind), Some(Kind::Begin)) {
                     return Err(crate::Error::Protocol(Reason::TransactionLease));
                 }
             }
-            (poll::Status::Transaction, Some(access::State::Held(_))) => {}
-            (poll::Status::Transaction, Some(access::State::Finalizing(_))) => {
+            (port::Status::Transaction, Some(port::State::Held(_))) => {}
+            (port::Status::Transaction, Some(port::State::Finalizing(_))) => {
                 return Err(crate::Error::Protocol(Reason::TransactionOpen));
             }
-            (poll::Status::Transaction, _) | (poll::Status::Idle, Some(access::State::Held(_))) => {
+            (port::Status::Transaction, _) | (port::Status::Idle, Some(port::State::Held(_))) => {
                 return Err(crate::Error::Protocol(Reason::TransactionLease));
             }
-            (poll::Status::Idle, _) => {}
+            (port::Status::Idle, _) => {}
         }
         if copy {
             self.phase = state::Phase::Ready(entry.index());
@@ -613,7 +613,7 @@ impl<I: Instance> State<I> {
                         queue.reindex(depth);
                     } else {
                         let depth = Tag::fail(selected, lane, &replies::GroupServer);
-                        queue.after_failure(depth);
+                        queue.failed(depth);
                     }
                 }
                 Position::Sync | Position::Connection => {}

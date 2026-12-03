@@ -2,7 +2,8 @@ use o3::buffer::{self, resident};
 
 use std::{mem, num};
 
-use crate::client::settings::init::Step;
+use crate::protocol::parser::frame::Step;
+use cartel_core::memory;
 use codec::staging::{Buffered, Policy};
 use codec::storage;
 use dope::manifold::client::session::codec;
@@ -120,8 +121,8 @@ impl ConnState {
         self.phase = Phase::Advance(step);
     }
 
-    pub(crate) fn received(&mut self, step: Option<Step>, has_prefix: bool) {
-        if !has_prefix
+    pub(crate) fn received(&mut self, step: Option<Step>, prefix: bool) {
+        if !prefix
             && match self.phase {
                 Phase::Init(expected) => step != Some(expected),
                 Phase::Advance(_) => true,
@@ -168,15 +169,15 @@ impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
     type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
-        cartel_core::memory::try_staging(self.frame.get())
+        memory::try_staging(self.frame.get())
     }
 
-    fn state<'d>(&self, _: resident::Budget<'d>) -> parser::Parser<'storage, 'g> {
-        parser::Parser::new(self.store)
-    }
-
-    fn storage<'d, S>(&self, source: S, _: &Self::State<'d>) -> S {
-        source
+    fn input<'d, S>(
+        &self,
+        source: S,
+        _: resident::Budget<'d>,
+    ) -> (S, parser::Parser<'storage, 'g>) {
+        (source, parser::Parser::new(self.store))
     }
 
     fn source<S: buffer::raw::Source>(storage: &S) -> &S {

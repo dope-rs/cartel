@@ -6,8 +6,6 @@ use std::ops;
 
 use cartel_core::reply::retain;
 
-use crate::value::{self, reply};
-
 /// Driver-retained Redis bytes whose clones and slices remain zero-copy.
 pub struct Bytes<'arena, 'region> {
     inner: Shared<resident::State<'region>>,
@@ -23,12 +21,6 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
         Self { inner, credit }
     }
 
-    pub fn try_decode<'s, const TYPE_NAME: bool, const ID: u8>(
-        reply: value::Reply<'s, 'arena, 'region, ID>,
-    ) -> Result<Self, reply::Failure<crate::Error<'region, ID>, Self>> {
-        reply.bytes::<TYPE_NAME>()
-    }
-
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
             inner: self.inner.try_clone()?,
@@ -40,7 +32,6 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
         })
     }
 
-    #[inline]
     pub fn try_owned(self) -> Result<storage::Shared, Self> {
         match self.inner.try_owned() {
             Ok(bytes) => Ok(bytes),

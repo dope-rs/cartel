@@ -1,20 +1,21 @@
-use crate::api::traits::sealed;
+use crate::api::traits::Sealed;
 use crate::schema::result;
 use crate::{
-    port::Instance,
+    port::{Instance, Port},
     reply::{Error, server},
 };
-use dope::core::executor::task::{self as fiber, context, wait};
+use dope::core::executor::task::{Fiber, context, wait};
 use std::{marker::PhantomData, task::Poll};
 pub mod group;
+use crate::reply::group::Ledger;
 use crate::{
     port::replies,
-    protocol::{self, value::decode},
+    protocol::{self, frame, value::decode},
     schema,
 };
 use cartel_core::reply::{self, usage};
 use group::{Outcome, Position, Sync};
-use o3::buffer::bytes::bounded;
+use o3::{alloc, buffer::bytes::bounded};
 
 type Storage<'port, 'd> = reply::Batch<
     'port,
@@ -122,7 +123,7 @@ impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
                         Err(error) => break 'decode Err(error),
                     };
                     // SAFETY: the completed batch's value credits bound all initialized appends.
-                    let insert = unsafe { o3::alloc::raw::Vacant::new(&mut rows) };
+                    let insert = unsafe { alloc::raw::Vacant::new(&mut rows) };
                     insert.insert(value);
                     if let Err(error) = reader.finish() {
                         break 'decode Err(error);
@@ -151,7 +152,7 @@ impl<'a> Iterator for Frames<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (header, tail) = self.0.split_first_chunk::<5>()?;
-        let length = protocol::frame::declared(header).wrapping_sub(4);
+        let length = frame::declared(header).wrapping_sub(4);
         // SAFETY: Complete::collected admitted this entire frame in the same immutable
         // run. Its body is within tail and inherits the run's u32 extent.
         let row = unsafe {
@@ -171,7 +172,6 @@ struct Rows<'a, 'd> {
 impl<'a, 'd> Iterator for Rows<'a, 'd> {
     type Item = protocol::Wire<'a>;
 
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(row) = self.frames.next() {
@@ -182,17 +182,14 @@ impl<'a, 'd> Iterator for Rows<'a, 'd> {
     }
 }
 
-pub(in crate::api) type GroupResult<'port, 'd, T, const N: usize, const ID: u8> =
-    Result<[Row<'port, 'd, T>; N], GroupFailure<'port, 'd, T, N, ID>>;
-
-pub trait First<'port, 'd>: sealed::Sealed + Sized {
+pub trait First<'port, 'd>: Sealed + Sized {
     type Row: schema::Row;
     type Shape: result::Shape;
     fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error>;
 }
 
-impl<T, const SCALAR: bool> sealed::Sealed for Row<'_, '_, T, SCALAR> {}
-impl<T, const SCALAR: bool> sealed::Sealed for Option<Row<'_, '_, T, SCALAR>> {}
+impl<T, const SCALAR: bool> Sealed for Row<'_, '_, T, SCALAR> {}
+impl<T, const SCALAR: bool> Sealed for Option<Row<'_, '_, T, SCALAR>> {}
 
 impl<'port, 'd, T: schema::Row, const SCALAR: bool> First<'port, 'd>
     for Option<Row<'port, 'd, T, SCALAR>>
@@ -217,12 +214,12 @@ pub struct Next<'app, 'port: 'app, 'd: 'port, I, const ID: u8 = 0>
 where
     I: Instance<Queries: 'd> + 'd,
 {
-    pub(super) port: &'port crate::port::Port<'d, I, ID>,
+    pub(super) port: &'port Port<'d, I, ID>,
     #[pin]
     pub(super) waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> fiber::Fiber<'d>
+impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> Fiber<'d>
     for Next<'app, 'port, 'd, I, ID>
 {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
@@ -256,7 +253,7 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> 
 /// command and server failures, even when all commands completed before timeout.
 pub struct GroupFailure<'port, 'd, T, const N: usize, const ID: u8 = 0> {
     pub(crate) outcomes: [Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>>; N],
-    pub(crate) diagnostics: crate::reply::group::Ledger<'port>,
+    pub(crate) diagnostics: Ledger<'port>,
     pub(crate) sync: Option<Result<(), Error<'d, ID>>>,
     pub(crate) cause: Option<Error<'d, ID>>,
 }
@@ -266,7 +263,7 @@ impl<'port, 'd, T, const N: usize, const ID: u8> GroupFailure<'port, 'd, T, N, I
         &self.outcomes
     }
 
-    pub fn diagnostics(&self) -> &crate::reply::group::Ledger<'port> {
+    pub fn diagnostics(&self) -> &Ledger<'port> {
         &self.diagnostics
     }
 

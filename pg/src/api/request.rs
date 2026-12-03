@@ -1,12 +1,13 @@
 use crate::api::{self, sql, tx};
-use crate::port::replies::groups::State;
+use crate::port::replies::groups::Collector;
 use crate::port::{self, Instance};
 use crate::protocol::encode::{
     self,
     bind::{unnamed, write},
 };
 use crate::schema::{self, groups};
-use dope::manifold::network::connection::egress::NonEmpty;
+use dope::manifold::network::conn::egress::NonEmpty;
+use o3::base::cell::region;
 use o3::buffer::{
     pool::{Pool, Span},
     write::{Commit, Sink as _, SpareExt as _},
@@ -207,7 +208,12 @@ pub(in crate::api) fn group<
 ) -> Result<
     (
         NonEmpty<Span>,
-        pool::raw::Unique<'port, shared::Resident<State<'d>>, (), shared::Initialized>,
+        pool::raw::Unique<
+            'port,
+            shared::Resident<region::Value<region::Identity<'d, 1>, Collector>>,
+            (),
+            shared::Initialized,
+        >,
     ),
     crate::Error,
 >

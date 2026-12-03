@@ -9,6 +9,7 @@ use cartel_sqlite::{
 };
 use dope_core::driver::{Driver, life::domain};
 use dope_core::executor::{
+    drive::{self, clock},
     session::{Completed, Session},
     task::Task,
 };
@@ -195,7 +196,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
                             drop(tx);
                             Ok::<(), cartel_sqlite::Error>(())
                         });
-                        scope.with_app(late::Held::new(Box::pin(Task::new(waiting))), |app| {
+                        scope.with_app::<clock::Wall, _, _, _, drive::Error>(late::Held::new(Box::pin(Task::new(waiting))), clock::Wall, |app| {
                             let mut task = app.inspect().tail().task.borrow_mut().take()
                                 .expect("tail task owner");
                             let pending = &mut task;

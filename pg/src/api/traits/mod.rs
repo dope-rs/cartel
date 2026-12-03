@@ -1,8 +1,8 @@
 use crate::reply::Error;
 use dope::core::executor::task::Fiber;
 
-pub(crate) mod sealed;
-use sealed::Sealed;
+mod sealed;
+pub(crate) use sealed::Sealed;
 
 /// One COPY IN operation; each write borrows its sink and input together.
 pub trait Sink<'d, const ID: u8 = 0>: Sealed + Sized {

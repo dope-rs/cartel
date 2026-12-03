@@ -412,7 +412,10 @@ impl Database {
         finish: impl for<'error> FnOnce(
             Result<
                 Result<
-                    session::Result<Result<[usize; 4], drive::Error>>,
+                    Result<
+                        Result<[usize; 4], drive::Error>,
+                        session::Error<Result<[usize; 4], drive::Error>>,
+                    >,
                     manifold::BuildError<port::Build>,
                 >,
                 creation::Cause<'error, &'error Infallible>,
@@ -444,7 +447,9 @@ impl Database {
                         let (result, counts) = Tracker::measure(|| {
                             let row = match ready {
                                 Ok(()) => app.drive(
-                                    client.run_first::<Q, GroupPath, ItemPath, Row<'_, '_, _>>(Default::default()),
+                                    client.run_first::<Q, GroupPath, ItemPath, Row<'_, '_, _>>(
+                                        Default::default(),
+                                    ),
                                 )?,
                                 Err(error) => Err(error),
                             };

@@ -2,13 +2,14 @@ use crate::common::session;
 use crate::common::topology;
 use cartel_redis::client;
 use cartel_redis::client::plan;
+use cartel_redis::protocol::parser::frame::Plan;
 use cartel_redis::protocol::parser::storage;
-use cartel_redis::{Error, client::settings::init::Plan, request, value::reply::Failure};
+use cartel_redis::{Error, request, value::reply::Failure};
 use dope::core::executor::Build as _;
 use dope::manifold;
 use dope::{
     core::driver::{route::Id, schedule::clock::timer::Exhausted},
-    core::executor::session::Completion,
+    core::executor::session::Session,
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
@@ -28,13 +29,12 @@ fn encoding_precedes_timer() {
             .expect("Redis topology")
             .into_parts();
     let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-    let mut report = Completion::new();
     ().run(
         prepared.0,
         (),
-        (prepared.1, &mut report),
+        prepared.1,
         &mut reports,
-        |(node, report), _, core| {
+        |node, _, core| {
             let client::Node {
                 config,
                 set,
@@ -57,16 +57,16 @@ fn encoding_precedes_timer() {
                 .map_err(manifold::BuildError::Create)?;
             Ok::<_, manifold::BuildError<plan::Error>>({
                 let timer = core.driver().driver_ref().timer();
-                core.with_quiesce(report, host, GUARD, |runtime| {
+                Session::run_for(core, host, GUARD, |runtime| {
                     let redis = runtime.root_client();
                     let mut alarms = Vec::new();
                     while let Ok(alarm) = timer.try_alarm() {
                         alarms.push(alarm);
                     }
-                    let invalid = redis.pairs::<u64, _>(
+                    let invalid = redis.sequence::<u64, _, 2>(
                         &[b"HSET", b"key"],
                         2,
-                        [(b"field", b"value")].into_iter(),
+                        [[b"field", b"value"]].into_iter(),
                     );
                     assert!(matches!(
                         runtime.drive(invalid),

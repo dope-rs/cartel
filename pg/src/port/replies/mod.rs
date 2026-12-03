@@ -1,21 +1,28 @@
 use o3::buffer::storage::Shared;
-use std::{cmp::Ordering, num::NonZero, ptr::NonNull};
+use std::{cmp::Ordering, mem::MaybeUninit, num::NonZero, ptr::NonNull};
 
-use cartel_core::reply::{self, order, retain, usage};
-use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use cartel_core::{
+    memory,
+    reply::{self, order, retain, usage},
+};
+use dope::{
+    core::driver::route::KeyTag,
+    manifold::{client::conn, network::conn::egress},
+};
 use o3::{
     base::cell::region,
     buffer,
-    buffer::{Residency as _, bytes::bounded, hold, resident},
+    buffer::{bytes::bounded, hold, resident},
+    depot::arena::pool::{self, shared},
 };
 
 use crate::{
     api::results::group::Position,
     port::{
-        self, Entry, poll, ready,
+        self, Entry, ready,
         requests::{self, Boundary},
     },
-    protocol::{self, Reason},
+    protocol::{self, Reason, encode},
     reply::{Error, server},
 };
 
@@ -24,11 +31,7 @@ pub(crate) mod groups;
 
 pub(crate) use batch::Batch;
 
-pub(crate) type Orders<'port, 'd> =
-    reply::Lane<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
-
-pub(crate) type Registration<'port, 'd> =
-    reply::recv::Registration<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
+type Orders<'port, 'd> = reply::Lane<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
 
 pub struct Tag<'d> {
     pub(crate) batch: Batch,
@@ -41,12 +44,18 @@ pub(crate) enum Kind<'d> {
     Required,
     Begin,
     Commit,
-    Group(u32, NonNull<groups::State<'d>>),
-    Last(u32, NonNull<groups::State<'d>>),
+    Group(
+        u32,
+        NonNull<region::Value<region::Identity<'d, 1>, groups::Collector>>,
+    ),
+    Last(
+        u32,
+        NonNull<region::Value<region::Identity<'d, 1>, groups::Collector>>,
+    ),
     Sync(
         NonNull<
-            o3::depot::arena::pool::raw::Entry<
-                o3::depot::arena::pool::shared::Resident<groups::State<'d>>,
+            pool::raw::Entry<
+                shared::Resident<region::Value<region::Identity<'d, 1>, groups::Collector>>,
             >,
         >,
     ),
@@ -83,193 +92,173 @@ impl<'d> Tag<'d> {
     }
 }
 
-mod raw {
-    use super::{
-        Kind, Lane, NonZero, Orders, Position, Row, Shared, Tag, bounded, buffer, groups, hold,
-        order, protocol, ready, reply, resident, usage,
-    };
-
-    impl<'d> Tag<'d> {
-        pub(crate) fn diagnostic(&self) -> Option<(&groups::State<'d>, Position)> {
-            match &self.kind {
-                Kind::Group(index, group) | Kind::Last(index, group) => {
-                    // SAFETY: this ordered command precedes its same collector's live Sync edge.
-                    Some((
-                        unsafe { group.as_ref() },
-                        Position::Command(*index as usize),
-                    ))
-                }
-                Kind::Sync(edge) => {
-                    // SAFETY: this Tag owns the same initialized collector edge throughout the borrow.
-                    Some((
-                        unsafe { o3::depot::arena::pool::raw::Shared::value_ptr(*edge).as_ref() },
-                        Position::Sync,
-                    ))
-                }
-                Kind::Command | Kind::Ready | Kind::Required | Kind::Begin | Kind::Commit => None,
+impl<'d> Tag<'d> {
+    pub(crate) fn diagnostic(
+        &self,
+    ) -> Option<(
+        &region::Value<region::Identity<'d, 1>, groups::Collector>,
+        Position,
+    )> {
+        match &self.kind {
+            Kind::Group(index, group) | Kind::Last(index, group) => {
+                // SAFETY: this ordered command precedes its same collector's live Sync edge.
+                Some((
+                    unsafe { group.as_ref() },
+                    Position::Command(*index as usize),
+                ))
             }
-        }
-    }
-
-    impl<'d> groups::Access<'d> {
-        pub(crate) fn release_tag<'a>(tag: Tag<'d>, lane: Orders<'a, 'd>) {
-            if let Kind::Sync(edge) = tag.kind {
-                // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
-                let owner = unsafe { o3::depot::arena::pool::raw::Shared::from_raw(edge) };
-                groups::Release::release(owner, lane);
+            Kind::Sync(edge) => {
+                // SAFETY: this Tag owns the same initialized collector edge throughout the borrow.
+                Some((
+                    unsafe { pool::raw::Shared::value_ptr(*edge).as_ref() },
+                    Position::Sync,
+                ))
             }
-        }
-    }
-    impl<'d> Tag<'d> {
-        pub(crate) fn finish<'s>(
-            order: reply::raw::Order<'_, 's, 'd, Self>,
-            signal: &mut reply::raw::Signal<'d>,
-            lane: Orders<'s, 'd>,
-        ) -> order::Depth {
-            order.cancel_entry();
-            let (depth, tag) = order.take();
-            if let Some(tag) = tag {
-                groups::Access::release_tag(tag, lane);
-            }
-            signal.notify();
-            depth
-        }
-
-        fn closed<'s>(
-            order: reply::raw::Order<'_, 's, 'd, Self>,
-            end: &reply::raw::End<super::ReplyFailure<'d>>,
-            lane: Orders<'s, 'd>,
-        ) -> order::Depth {
-            if matches!(end, reply::raw::End::Drained) {
-                // SAFETY: this exact selected end is Drained.
-                let (depth, tag, retired) = unsafe { order.retire() };
-                if let Some(tag) = tag {
-                    groups::Access::release_tag(tag, lane);
-                }
-                if let Some(retired) = retired {
-                    unsafe { lane.defer_retire(retired) };
-                }
-                depth
-            } else {
-                let (depth, tag) = order.take();
-                if let Some(tag) = tag {
-                    groups::Access::release_tag(tag, lane);
-                }
-                depth
-            }
-        }
-
-        pub(crate) fn complete<'s>(
-            selected: reply::Push<
-                '_,
-                's,
-                'd,
-                super::Row<'d>,
-                usage::Counted,
-                super::ReplyFailure<'d>,
-                Self,
-            >,
-            lane: Orders<'s, 'd>,
-        ) -> order::Depth {
-            let Some((order, end, signal)) = (unsafe { selected.parts() }) else {
-                return order::Depth::ZERO;
-            };
-            match end {
-                reply::raw::End::Open => {
-                    *end = reply::raw::End::Complete;
-                    Self::finish(order, signal, lane)
-                }
-                end => Self::closed(order, end, lane),
-            }
-        }
-
-        pub(crate) fn fail<'s, C>(
-            selected: reply::Push<
-                '_,
-                's,
-                'd,
-                super::Row<'d>,
-                usage::Counted,
-                super::ReplyFailure<'d>,
-                Self,
-            >,
-            lane: Orders<'s, 'd>,
-            cause: &C,
-        ) -> Option<order::Depth>
-        where
-            super::ReplyFailure<'d>: for<'a> From<&'a C>,
-        {
-            let (order, end, signal) = unsafe { selected.parts() }?;
-            Some(match end {
-                reply::raw::End::Open => {
-                    // SAFETY: the selected Open end consumes this zero-resource typed error.
-                    unsafe { end.fail_zero(cause) };
-                    Self::finish(order, signal, lane)
-                }
-                end => Self::closed(order, end, lane),
-            })
-        }
-    }
-
-    impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
-        pub(crate) fn complete(mut self) {
-            let lane = self.lane;
-            let depth = Tag::complete(lane.select(self.region), lane);
-            self.reindex(depth);
-        }
-    }
-
-    impl<'d> Row<'d> {
-        pub(crate) fn wire(&self) -> protocol::Wire<'_> {
-            // SAFETY: retention preserves the admitted frame's unchanged bytes and u32 extent.
-            protocol::Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_ref()) })
-        }
-
-        pub(crate) fn as_slice(&self) -> &[u8] {
-            self.0.as_ref()
-        }
-
-        #[inline(always)]
-        pub(crate) fn try_retain<S, const COLLECTED: bool>(
-            place: &mut std::mem::MaybeUninit<Self>,
-            payload: buffer::View<'_, S>,
-            budget: &resident::Budget<'d>,
-            logical: u32,
-            headroom: usize,
-        ) -> Result<(), hold::Error>
-        where
-            S: hold::raw::Retain<'d> + ?Sized,
-        {
-            // SAFETY: this is the sole field of the exclusive, uninitialized Row.
-            // The raw projection reads no value and borrows only that field.
-            let place = unsafe {
-                &mut *(&raw mut (*place.as_mut_ptr()).0)
-                    .cast::<std::mem::MaybeUninit<Shared<hold::Owner<'d>>>>()
-            };
-            if let Some(logical) = NonZero::new(logical as usize) {
-                if cartel_core::memory::RETENTION.can_share(logical, &payload) {
-                    S::try_retain(payload, budget, place)
-                } else if let Ok(true) = S::try_share(payload, budget, headroom, place) {
-                    Ok(())
-                } else {
-                    S::try_copy(payload, budget, place)
-                }
-            } else if COLLECTED {
-                S::try_copy(payload, budget, place)
-            } else {
-                place.write(Shared::<hold::Owner<'_>>::EMPTY);
-                Ok(())
-            }
+            Kind::Command | Kind::Ready | Kind::Required | Kind::Begin | Kind::Commit => None,
         }
     }
 }
 
-const _: [(); std::mem::size_of::<Tag<'static>>()] = [(); 3 * std::mem::size_of::<usize>()];
+impl<'d> Tag<'d> {
+    pub(crate) fn release<'a>(self, lane: Orders<'a, 'd>) {
+        if let Kind::Sync(edge) = self.kind {
+            // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
+            let owner = unsafe { pool::raw::Shared::from_raw(edge) };
+            groups::Collector::release(owner, lane);
+        }
+    }
+}
+impl<'d> Tag<'d> {
+    pub(crate) fn finish<'s>(
+        order: reply::raw::Order<'_, 's, 'd, Self>,
+        signal: &mut reply::raw::Signal<'d>,
+        lane: Orders<'s, 'd>,
+    ) -> order::Depth {
+        order.cancel_entry();
+        let (depth, tag) = order.take();
+        if let Some(tag) = tag {
+            tag.release(lane);
+        }
+        signal.notify();
+        depth
+    }
+
+    fn closed<'s>(
+        order: reply::raw::Order<'_, 's, 'd, Self>,
+        end: &reply::raw::End<ReplyFailure<'d>>,
+        lane: Orders<'s, 'd>,
+    ) -> order::Depth {
+        if matches!(end, reply::raw::End::Drained) {
+            // SAFETY: this exact selected end is Drained.
+            let (depth, tag, retired) = unsafe { order.retire() };
+            if let Some(tag) = tag {
+                tag.release(lane);
+            }
+            if let Some(retired) = retired {
+                unsafe { lane.defer_retire(retired) };
+            }
+            depth
+        } else {
+            let (depth, tag) = order.take();
+            if let Some(tag) = tag {
+                tag.release(lane);
+            }
+            depth
+        }
+    }
+
+    pub(crate) fn complete<'s>(
+        selected: reply::Push<'_, 's, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Self>,
+        lane: Orders<'s, 'd>,
+    ) -> order::Depth {
+        let Some((order, end, signal)) = (unsafe { selected.parts() }) else {
+            return order::Depth::ZERO;
+        };
+        match end {
+            reply::raw::End::Open => {
+                *end = reply::raw::End::Complete;
+                Self::finish(order, signal, lane)
+            }
+            end => Self::closed(order, end, lane),
+        }
+    }
+
+    pub(crate) fn fail<'s, C>(
+        selected: reply::Push<'_, 's, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Self>,
+        lane: Orders<'s, 'd>,
+        cause: &C,
+    ) -> Option<order::Depth>
+    where
+        ReplyFailure<'d>: for<'a> From<&'a C>,
+    {
+        let (order, end, signal) = unsafe { selected.parts() }?;
+        Some(match end {
+            reply::raw::End::Open => {
+                // SAFETY: the selected Open end consumes this zero-resource typed error.
+                unsafe { end.fail_zero(cause) };
+                Self::finish(order, signal, lane)
+            }
+            end => Self::closed(order, end, lane),
+        })
+    }
+}
+
+impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
+    pub(crate) fn complete(mut self) {
+        let lane = self.lane;
+        let depth = Tag::complete(lane.select(self.region), lane);
+        self.reindex(depth);
+    }
+}
+
+impl<'d> Row<'d> {
+    pub(crate) fn wire(&self) -> protocol::Wire<'_> {
+        // SAFETY: retention preserves the admitted frame's unchanged bytes and u32 extent.
+        protocol::Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_ref()) })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+
+    pub(crate) fn try_retain<S, const COLLECTED: bool>(
+        place: &mut MaybeUninit<Self>,
+        payload: buffer::View<'_, S>,
+        budget: &resident::Budget<'d>,
+        logical: u32,
+        headroom: usize,
+    ) -> Result<(), hold::Error>
+    where
+        S: hold::raw::Retain<'d> + ?Sized,
+    {
+        // SAFETY: this is the sole field of the exclusive, uninitialized Row.
+        // The raw projection reads no value and borrows only that field.
+        let place = unsafe {
+            &mut *(&raw mut (*place.as_mut_ptr()).0).cast::<MaybeUninit<Shared<hold::Owner<'d>>>>()
+        };
+        if let Some(logical) = NonZero::new(logical as usize) {
+            if memory::RETENTION.can_share(logical, &payload) {
+                S::try_retain(payload, budget, place)
+            } else if let Ok(true) = S::try_share(payload, budget, headroom, place) {
+                Ok(())
+            } else {
+                S::try_copy(payload, budget, place)
+            }
+        } else if COLLECTED {
+            S::try_copy(payload, budget, place)
+        } else {
+            place.write(Shared::<hold::Owner<'_>>::EMPTY);
+            Ok(())
+        }
+    }
+}
+
+const _: [(); size_of::<Tag<'_>>()] = [(); 3 * size_of::<usize>()];
 
 #[doc(hidden)]
 pub struct Row<'d>(Shared<hold::Owner<'d>>);
 
-const _: [(); size_of::<Row<'static>>()] = [(); size_of::<Shared<resident::State<'static>>>()];
+const _: [(); size_of::<Row<'_>>()] = [(); size_of::<Shared<resident::State<'_>>>()];
 
 #[doc(hidden)]
 pub enum ReplyFailure<'d> {
@@ -301,14 +290,6 @@ impl AsRef<[u8]> for Payload<'_, '_> {
     }
 }
 
-impl std::ops::Deref for Payload<'_, '_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_ref()
-    }
-}
-
 impl<'d> ReplyFailure<'d> {
     pub fn kind(&self) -> crate::reply::Kind<'_, 'd> {
         match self {
@@ -331,28 +312,11 @@ impl<'d, const ID: u8> From<ReplyFailure<'d>> for Error<'d, ID> {
     }
 }
 
-impl<const ID: u8> From<o3::mem::rc::Error> for Error<'_, ID> {
-    fn from(cause: o3::mem::rc::Error) -> Self {
-        crate::Error::ResponseRetain(cause).into()
-    }
-}
-
 impl usage::Footprint for Row<'_> {
     type Amount = usage::Counted;
 
     fn footprint(&self) -> Self::Amount {
         usage::Counted::new(self.0.as_ref().len() as u32, NonZero::<u32>::MIN)
-    }
-}
-
-impl usage::Footprint for server::Diagnostic<'_> {
-    type Amount = usage::Usage;
-
-    fn footprint(&self) -> usage::Usage {
-        usage::Usage::new(
-            usage::Bytes::new(self.payload.resident()),
-            usage::Values::new(1),
-        )
     }
 }
 
@@ -399,8 +363,8 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
         }
     }
 
-    pub(crate) fn set_receiving(&mut self, receiving: bool) {
-        self.entry.set_receive(receiving, self.lane, self.region);
+    pub(crate) fn set_receive(&mut self, active: bool) {
+        self.entry.set_receive(active, self.lane, self.region);
     }
 
     pub(crate) fn depth(&mut self) -> order::Depth {
@@ -410,12 +374,12 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn try_flush<I: port::Instance<Policy = P>>(
         self,
         port: &port::Port<'d, I, ID>,
-        sink: &dope::manifold::network::connection::egress::Queue<'_, 'd, requests::Frame<'d>>,
+        sink: &egress::Queue<'_, 'd, requests::Frame<'d>>,
     ) -> Result<(), crate::Error> {
         if let Some(sync) = self.entry.slot().auto_sync()
             && port.requests.lane(self.lane.index()).is_empty(self.region)
         {
-            let frame = requests::Body::Borrowed(protocol::encode::SYNC).try_complete()?;
+            let frame = requests::Body::Borrowed(encode::SYNC).try_complete()?;
             requests::try_insert(sink, self.region, frame)?;
             sync.commit(&port.shared);
         }
@@ -428,13 +392,13 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
 
     pub(crate) fn settle(
         mut self,
-        status: poll::Status,
+        status: port::Status,
         depth: order::Depth,
-    ) -> Option<poll::Readiness> {
+    ) -> Option<port::Readiness> {
         self.entry.try_settle(status, depth)
     }
 
-    pub(crate) fn after_failure(&mut self, changed: Option<order::Depth>) {
+    pub(crate) fn failed(&mut self, changed: Option<order::Depth>) {
         let depth = changed.unwrap_or_else(|| self.depth());
         self.reindex(depth);
     }

@@ -1,4 +1,4 @@
-use crate::port::{Entry, poll};
+use crate::port::{Entry, Readiness, Status};
 use cartel_core::reply::order::Front;
 use dope::{
     core::{driver, driver::route::KeyTag},
@@ -19,7 +19,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
     conn: conn::Id<'d, KeyTag<ID>>,
     state: &mut State<I>,
     driver: &mut driver::Local<'d>,
-    status: poll::Status,
+    status: Status,
     work: &mut impl work::Admission,
 ) -> Result<bool, crate::Error> {
     use state::Progress::{Complete, Missing, Running, Skipping, Unknown};
@@ -59,7 +59,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             };
             let mut fault = if matches!(progress, Unknown) {
                 Some(
-                    tag.fault()
+                    tag.diagnostic()
                         .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                 )
             } else {
@@ -70,8 +70,14 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             }
             loop {
                 let sync = matches!(tag.kind(), Kind::Sync(_));
-                let server = fault
-                    .is_some_and(|(group, position)| regions.1.borrow_mut(group).resolve(position));
+                let server = if let Some((group, position)) = fault
+                    && let Some(target) = regions.1.borrow_mut(group).unresolved()
+                {
+                    *target = position;
+                    true
+                } else {
+                    false
+                };
                 if sync {
                     break Some(replies::Tag::complete(selected, orders));
                 }
@@ -82,7 +88,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                 } else {
                     replies::Tag::fail(selected, orders, &crate::Error::Skipped)
                 };
-                lane.after_failure(depth);
+                lane.failed(depth);
                 selected = lane.ordered();
                 let Some(next) = replies::Tag::current(selected.tag(), batch)? else {
                     break None;
@@ -90,7 +96,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                 tag = next;
                 fault = if matches!(progress, Unknown) {
                     Some(
-                        tag.fault()
+                        tag.diagnostic()
                             .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                     )
                 } else {
@@ -108,7 +114,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
         .ok_or(crate::Error::Protocol(protocol::Reason::ReadyUnknown))?;
     state.progress = Running;
     state.batch = batch.next();
-    if matches!(settled, poll::Readiness::Pending) {
+    if matches!(settled, Readiness::Pending) {
         return Err(crate::Error::Protocol(protocol::Reason::TransactionOpen));
     }
     Ok(true)

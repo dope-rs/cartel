@@ -14,28 +14,20 @@ use cartel_pg::{
     reply,
 };
 use dope::{
+    core::io::{Reclaimed, Report},
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, service, timing::Throughput},
     net::tcp::Tcp,
 };
 
-enum InputError {
-    Environment {
-        variable: &'static str,
-        cause: VarError,
-    },
-    Host {
-        value: String,
-        cause: io::Error,
-    },
-    Port {
-        value: String,
-        cause: ParseIntError,
-    },
+enum InputError<'a> {
+    Environment { variable: &'a str, cause: VarError },
+    Host { value: String, cause: io::Error },
+    Port { value: String, cause: ParseIntError },
     Config(cartel_pg::ConfigError),
 }
 
-fn read_env(variable: &'static str, default: &str) -> Result<String, InputError> {
+fn read_env<'a>(variable: &'a str, default: &str) -> Result<String, InputError<'a>> {
     match env::var(variable) {
         Ok(value) => Ok(value),
         Err(VarError::NotPresent) => Ok(default.to_owned()),
@@ -49,7 +41,7 @@ struct Input {
 }
 
 impl Input {
-    fn from_env() -> Result<Self, InputError> {
+    fn from_env<'a>() -> Result<Self, InputError<'a>> {
         let host = read_env("PG_HOST", "127.0.0.1")?;
         let port = read_env("PG_PORT", "5432")?;
         let port = match port.parse::<u16>() {
@@ -58,8 +50,8 @@ impl Input {
         };
         let address = (host.as_str(), port)
             .to_socket_addrs()
-            .and_then(|mut addresses| {
-                addresses.next().ok_or_else(|| {
+            .and_then(|mut addrs| {
+                addrs.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::AddrNotAvailable, "PG_HOST resolved empty")
                 })
             })
@@ -76,7 +68,7 @@ impl Input {
         })
     }
 
-    fn run(self, cfg: config::Config) -> Result<Setting, ExitCode> {
+    fn run(self, cfg: config::Config, report: &mut Diagnostic) -> Result<Setting, ExitCode> {
         let Self {
             address,
             credentials: auth,
@@ -92,7 +84,7 @@ impl Input {
                 Duration::from_secs(512),
             )
             .map_err(|cause| fail(format_args!("PostgreSQL topology: {cause:?}")))?;
-        let outcome = dope_fiber::fiber!(assembly => async |db| {
+        let outcome = dope_fiber::fiber!((assembly, report) => async |db| {
                     let mut rows = Setting::by_name(&db, "server_version");
                     let result = match rows.next().await {
                         Ok(Some(row)) => match rows.next().await {
@@ -166,6 +158,16 @@ const WAITERS: usize = 16;
 const NOTIFICATIONS: usize = 1024;
 const NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
 
+struct Diagnostic(ExitCode);
+
+impl Report for Diagnostic {
+    fn report(&mut self, event: Reclaimed) {
+        if fail(format_args!("PostgreSQL completion: {event:?}")) == ExitCode::from(2) {
+            self.0 = ExitCode::from(2);
+        }
+    }
+}
+
 fn fail(message: fmt::Arguments<'_>) -> ExitCode {
     match writeln!(io::stderr().lock(), "{message}") {
         Ok(()) => ExitCode::FAILURE,
@@ -222,13 +224,18 @@ fn main() -> ExitCode {
             ));
         }
     };
-    let version = match input.run(cfg) {
-        Ok(version) => version,
-        Err(failed) => return failed,
+    let mut report = Diagnostic(ExitCode::SUCCESS);
+    let code = match input.run(cfg, &mut report) {
+        Ok(version) => {
+            match writeln!(io::stdout().lock(), "{}={}", version.name, version.setting) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(format_args!("write PostgreSQL setting: {error}")),
+            }
+        }
+        Err(failed) => failed,
     };
-
-    if let Err(error) = writeln!(io::stdout().lock(), "{}={}", version.name, version.setting) {
-        return fail(format_args!("write PostgreSQL setting: {error}"));
+    if report.0 == ExitCode::SUCCESS {
+        report.0 = code;
     }
-    ExitCode::SUCCESS
+    report.0
 }

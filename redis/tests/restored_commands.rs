@@ -2,8 +2,7 @@ use crate::common::session::held;
 use std::{num::NonZero, time::Duration};
 
 use cartel_redis::{
-    protocol::parser::frame::raw::Groups,
-    request::encode::format_float,
+    protocol::parser::frame::Groups,
     value::{
         Bytes, Reply,
         list::{Scan, coords::Coordinates},
@@ -63,19 +62,12 @@ fn preserves_wire_and_geo() {
                     assert!(matches!(runtime.drive(redis.command::<bool, _>(&[b"SET", b"key", b"val", b"NX"])), Ok(Ok(true))));
                     assert!(matches!(runtime.drive(redis.command::<bool, _>(&[b"SET", b"key", b"val", b"NX"])), Ok(Ok(false))));
                     assert!(matches!(runtime.drive(redis.command::<bool, _>(&[b"EXPIRE", b"key", b"60"])), Ok(Ok(true))));
-                    assert!(matches!(runtime.drive({
-                        let mut number = ryu::Buffer::new();
-                        redis.command::<f64, _>(&[b"INCRBYFLOAT", b"key", format_float(&mut number, 1.25)])
-                    }), Ok(Ok(value)) if value == 2.5));
-                    assert!(matches!(runtime.drive({
-                        let mut first = ryu::Buffer::new();
-                        let mut last = ryu::Buffer::new();
-                        redis.command::<Groups<'_, '_, '_, 1>, _>(&[
+                    assert!(matches!(runtime.drive(redis.command::<f64, _>(&[b"INCRBYFLOAT", b"key", b"1.25"])), Ok(Ok(value)) if value == 2.5));
+                    assert!(matches!(runtime.drive(redis.command::<Groups<'_, '_, '_, 1>, _>(&[
                             b"ZRANGEBYSCORE", b"board",
-                            format_float(&mut first, f64::NEG_INFINITY),
-                            format_float(&mut last, f64::INFINITY),
-                        ])
-                    }),
+                            b"-inf",
+                            b"inf",
+                        ])),
                         Ok(Ok(found)) if found.iter().eq(values.map(|value| [value]))));
                     assert!(matches!(runtime.drive(redis.command::<Option<Bytes<'_, '_>>, _>(&[b"RPOP", b"list"])), Ok(Ok(None))));
                     assert!(matches!(runtime.drive(redis.range::<Groups<'_, '_, '_, 1>, _>(b"LRANGE", &[], b"list", 0, -1)),
@@ -86,16 +78,11 @@ fn preserves_wire_and_geo() {
                     let coords = runtime.drive(redis.slices::<Coordinates<'_, '_, '_>, _>(&[b"GEOPOS", b"map"], values))
                         .expect("coordinate operation").ok().expect("coordinate reply");
                     assert!(matches!(runtime.drive(redis.command::<(), _>(&[b"PING"])), Ok(Ok(()))));
-                    assert!(matches!(runtime.drive({
-                        let mut longitude = ryu::Buffer::new();
-                        let mut latitude = ryu::Buffer::new();
-                        let mut radius = ryu::Buffer::new();
-                        redis.command::<Groups<'_, '_, '_, 1>, _>(&[
+                    assert!(matches!(runtime.drive(redis.command::<Groups<'_, '_, '_, 1>, _>(&[
                             b"GEOSEARCH", b"map", b"FROMLONLAT",
-                            format_float(&mut longitude, 1.25), format_float(&mut latitude, -2.5),
-                            b"BYRADIUS", format_float(&mut radius, 3.5), b"km",
-                        ])
-                    }),
+                            b"1.25", b"-2.5",
+                            b"BYRADIUS", b"3.5", b"km",
+                        ])),
                         Ok(Ok(found)) if found.iter().eq(values.map(|value| [value]))));
                     let usage = Tracker::begin();
                     assert_eq!(coords.len(), 2);
@@ -130,11 +117,11 @@ fn preserves_wire_and_geo() {
                         }) if value.as_ref() == b"x.y"));
                     let kind = runtime.drive(redis.command::<Reply<'_, '_, '_>, _>(&[b"TYPE", b"key"]))
                         .expect("TYPE operation").ok().expect("TYPE reply");
-                    assert!(matches!(Bytes::try_decode::<true, 0>(kind),
+                    assert!(matches!(kind.type_name(),
                         Ok(value) if value.as_ref() == b"string"));
                     let kind = runtime.drive(redis.command::<Reply<'_, '_, '_>, _>(&[b"TYPE", b"key"]))
                         .expect("TYPE operation").ok().expect("TYPE reply");
-                    assert!(matches!(Bytes::try_decode::<true, 0>(kind),
+                    assert!(matches!(kind.type_name(),
                         Err(reply::Failure::Decode(reply::Decode::Expected {
                             expected: reply::Expectation::TypeName,
                             actual: reply::Actual::Ok,
@@ -162,7 +149,7 @@ fn preserves_wire_and_geo() {
                     assert!(matches!(runtime.drive(redis.command::<Bytes<'_, '_>, _>(&[b"XADD", b"key", b"*", field])), Ok(Err(reply::Failure::Server(value)))
                         if value.as_ref() == b"ERR wrong number of arguments for 'xadd' command"));
                     let ids = [String::from("1-0"), String::from("2-0")];
-                    assert!(matches!(runtime.drive(redis.items::<u64, _>(&[b"XDEL", b"key"], ids.len(), ids.iter())), Ok(Ok(2))));
+                    assert!(matches!(runtime.drive(redis.sequence::<u64, _, 1>(&[b"XDEL", b"key"], ids.len(), ids.iter().map(|id| [id]))), Ok(Ok(2))));
                     assert!(matches!(runtime.drive(redis.float::<u64, true>(b"ZADD", b"board", 0.0, b"missing")), Ok(Ok(0))));
                     assert!(matches!(runtime.drive(redis.command::<Option<Bytes<'_, '_>>, _>(&[b"DUMP", b"key"])),
                         Ok(Ok(Some(value))) if value.as_ref() == b"\0\xff"));

@@ -219,6 +219,19 @@ impl<A: Row, B: Row> Row for (A, B) {
     }
 }
 
+impl<T: Field> Row for T {
+    type Description = Self;
+    type View<'row> = T::View<'row>;
+
+    fn decode<'row>(reader: &mut decode::RowReader<'row>) -> Result<T::View<'row>, crate::Error> {
+        reader.read::<T>().map_err(crate::Error::Protocol)
+    }
+
+    fn decode_owned(reader: &mut decode::RowReader<'_>) -> Result<Self, crate::Error> {
+        T::into_owned(T::decode(reader)?)
+    }
+}
+
 #[doc(hidden)]
 pub trait Field: sealed::Sealed + Sized {
     type View<'row>;
@@ -233,7 +246,7 @@ pub trait Field: sealed::Sealed + Sized {
     fn into_owned<'row>(value: Self::View<'row>) -> Result<Self, crate::Error>;
 }
 
-impl<T: Field + sealed::Nullable> Field for Option<T> {
+impl<T: Field + Nullable> Field for Option<T> {
     type View<'row> = Option<T::View<'row>>;
     const TARGET: desc::Target = T::TARGET;
     const FORMAT: u16 = T::FORMAT;
@@ -251,6 +264,15 @@ impl<T: Field + sealed::Nullable> Field for Option<T> {
         value.map(T::into_owned).transpose()
     }
 }
+
+trait Nullable {}
+
+impl<T: Scalar> Nullable for T {}
+impl Nullable for String {}
+impl Nullable for crate::Text {}
+impl Nullable for crate::Jsonb {}
+impl Nullable for crate::Ltree {}
+impl Nullable for Vec<u8> {}
 
 trait Scalar: Copy {
     fn read(column: decode::Column<'_>) -> Result<Self, Reason>;
@@ -310,7 +332,7 @@ impl Field for String {
     const TARGET: desc::Target = desc::Target::String;
 
     fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        column.text()
+        Ok(column.text()?.as_str())
     }
 
     fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
@@ -323,7 +345,7 @@ impl Field for crate::Text {
     const TARGET: desc::Target = desc::Target::String;
 
     fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        column.text()
+        Ok(column.text()?.as_str())
     }
 
     fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
@@ -336,7 +358,7 @@ impl Field for crate::Jsonb {
     const TARGET: desc::Target = desc::Target::Exact(desc::JSONB);
 
     fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        column.json()
+        Ok(column.json()?.as_str())
     }
 
     fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
@@ -351,7 +373,7 @@ impl Field for crate::Ltree {
     const DYNAMIC_TYPES: u8 = desc::DYNAMIC_LTREE;
 
     fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        column.text()
+        Ok(column.text()?.as_str())
     }
 
     fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {

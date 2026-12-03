@@ -3,7 +3,7 @@ use std::{mem, ops};
 use dope::{core::driver::route, manifold::client::conn};
 use o3::depot::queue::indexed::fifo::store;
 
-use crate::port::schedule::routes::Conn;
+use crate::port::routes::Conn;
 
 pub(crate) struct Slot<'a, 'd, const ID: u8>(
     pub(super) store::Entry<'a, conn::Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2, ()>,
@@ -29,7 +29,7 @@ impl<'a, 'd, const ID: u8> ops::Deref for Bound<'a, 'd, ID> {
 }
 
 impl<'a, 'd, const ID: u8> Slot<'a, 'd, ID> {
-    pub(in crate::port::schedule) fn schedule<const P: usize>(
+    pub(in crate::port) fn schedule<const P: usize>(
         &self,
         target: conn::Id<'d, route::KeyTag<ID>>,
     ) {
@@ -38,10 +38,7 @@ impl<'a, 'd, const ID: u8> Slot<'a, 'd, ID> {
         }
     }
 
-    pub(in crate::port::schedule) fn unlink<const P: usize>(
-        &self,
-        target: conn::Id<'d, route::KeyTag<ID>>,
-    ) {
+    pub(in crate::port) fn unlink<const P: usize>(&self, target: conn::Id<'d, route::KeyTag<ID>>) {
         if self.0.get::<P>() == Some(target) {
             self.0.clear::<P>();
         }

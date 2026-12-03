@@ -21,7 +21,7 @@ use common::{port::*, topology};
 use dope::core::executor::task::{Join, PollFn, Task};
 use dope::{
     core::driver::{route::Id, schedule::LIMIT},
-    manifold::network::{connection::event::ConnectError, wire::Identity},
+    manifold::network::{conn::event::ConnectError, wire::Identity},
     manifold::{app::env::Bundle, client::attempt::ConnectFault, timing::Throughput},
     net::tcp::Tcp,
 };

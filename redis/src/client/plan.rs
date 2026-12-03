@@ -5,12 +5,14 @@ use o3::alloc;
 use std::time;
 
 use crate::client;
-use crate::client::settings::{Config, init};
+use crate::client::ops::scripts::Invocation;
+use crate::client::settings::Config;
+use crate::protocol::parser::frame;
 use dope::manifold::app::env;
 use dope::manifold::network::client::topology::plan;
+use dope::manifold::network::wire::Identity;
 use dope::manifold::service::health;
 use dope::net;
-use dope::manifold::network::wire::Identity;
 
 #[derive(Debug)]
 pub enum Error {
@@ -49,23 +51,23 @@ impl<const ID: u8> Plan<ID> {
         .map_err(Error::Connector)
     }
 
-    pub fn assemble<
-        E,
-        I: client::ops::scripts::Invocation + Unpin,
-        const EXPECTED: i64,
-        const COUNT: usize,
-    >(
+    pub fn assemble<E, I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>(
         self,
         set: client::Snapshot<E>,
         base: time::Duration,
         max: time::Duration,
-        init: init::Plan<I, EXPECTED, COUNT>,
-    ) -> Result<client::Node<ID, E, init::Plan<I, EXPECTED, COUNT>>, Error>
+        init: frame::Plan<I, EXPECTED, COUNT>,
+    ) -> Result<client::Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>, Error>
     where
         E: env::Spec<Wire = Identity>,
         E::Transport: net::Transport,
     {
         let plan = self.plan(base, max)?;
-        Ok(client::Node::new(self.config, set, plan, init))
+        Ok(client::Node {
+            config: self.config,
+            set,
+            plan,
+            init,
+        })
     }
 }

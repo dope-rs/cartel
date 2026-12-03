@@ -1,30 +1,35 @@
+use crate::reply::server;
 use crate::{
-    api::{self, task::lease},
+    api::{self, task::lease, traits::Sealed},
     port::replies::groups,
-    protocol::{self, encode, logic, scram},
+    protocol::{self, encode, logic, messages::Fe, scram},
     schema,
 };
-use access::{Kind, State};
 use cartel_core::{deadline, frame::Sensitivity, queue, reply};
 use dope::core::driver::route::table::conn::Capacity;
 use dope::{core::driver::schedule::ready::Target, manifold::client::app::Admission};
 use dope::{
     core::{
-        client,
+        client::{self, provider},
         driver::{
             self,
             route::{self, KeyTag},
             schedule::app::{self, Work},
+            settings::{self, claim, errors},
         },
         executor::task::{context::Context, wait},
     },
     manifold::{
         app::{creation, env},
-        client::{close, conn, session, side, side::registry},
-        network::{client::topology, connection::egress, wire::Identity},
-        service::{self, bindings::failures, health, sync},
+        client::{
+            attempt, close, conn, conn::engine::Machine, open, session::ingress, side,
+            side::registry,
+        },
+        network::{client::topology::plan, conn::egress, wire::Identity},
+        service::{self, bindings::failures, discover, health, sync},
+        timing::Throughput,
     },
-    net,
+    net::{self, link::egress::data, tcp::Tcp},
     runtime::random,
 };
 use o3::depot::queue::indexed::fifo::store;
@@ -32,46 +37,39 @@ use o3::mem;
 use o3::{
     alloc,
     base::{cell::region, marker::ThreadBound, num::bounded},
-    buffer::{self, pool::CreateError},
+    buffer::{
+        Residency, pool,
+        pool::{CreateError, owners, state},
+        write::Commit,
+    },
     depot::{self, capacity, index::Initialized, queue::links},
 };
 use ready::Policy;
-use reply::{layout, order, order::Depth};
+use reply::{layout, order, order::Depth, usage};
 use requests::Body;
 use std::ops::ControlFlow;
 use std::{
     alloc::Layout,
-    cell,
+    cell, iter,
     marker::{self, PhantomData},
-    mem::{MaybeUninit, size_of},
+    mem::{MaybeUninit, align_of, forget, needs_drop, size_of},
     num::{self, NonZero},
     pin,
     ptr::{self, NonNull},
     slice,
     task::Poll,
+    time,
 };
 use zeroize::Zeroize;
 
-pub(crate) mod access;
-mod backend;
 pub mod config;
 pub(crate) mod keys;
-mod node;
 pub(crate) mod notify;
-mod plan;
-pub(crate) mod poll;
 pub(crate) mod raw;
 pub mod ready;
 pub mod replies;
 #[doc(hidden)]
 pub mod requests;
-mod states;
-
-#[doc(hidden)]
-pub use backend::Payload;
-pub(crate) use backend::Storage;
-pub use node::{Host, Node, Prepared};
-pub use plan::Plan;
 
 pub trait Instance {
     type Queries: schema::QuerySet;
@@ -105,7 +103,7 @@ pub enum Build {
 
 pub(super) struct Cancel<'d, const ID: u8> {
     pub(super) cancel: registry::Registry<'d, Payload, KeyTag<ID>>,
-    pub(super) buffer: backend::Storage,
+    pub(super) buffer: Storage,
 }
 
 pub struct Port<'d, I: Instance, const ID: u8 = 0> {
@@ -118,7 +116,7 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     responses: reply::Arena<
         'd,
         replies::Row<'d>,
-        cartel_core::reply::usage::Counted,
+        usage::Counted,
         replies::ReplyFailure<'d>,
         replies::Tag<'d>,
     >,
@@ -152,17 +150,13 @@ impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
 impl<'d, Q: schema::QuerySet, const ID: u8> Port<'d, Q, ID> {
     pub fn plan<P: ready::Policy>(
         database: crate::Config,
-        config: config::Configuration<P>,
+        config: config::Config<P>,
     ) -> Plan<(Q, P), ID> {
         Plan { database, config }
     }
 }
 
 impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
-    pub fn cancellations(&self) -> &registry::Registry<'d, Payload, KeyTag<ID>> {
-        &self.lifecycle.cancel
-    }
-
     pub(super) fn backpressure(&self, held: num::NonZero<usize>) -> crate::Error {
         crate::Error::Backpressure {
             inflight: self.responses.inflight(),
@@ -224,13 +218,13 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
 }
 
 impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
-    pub(crate) fn lane(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> replies::Orders<'_, 'd> {
+    pub(crate) fn lane(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Orders<'_, 'd> {
         let index = reply::LaneIndex::from_conn(lane);
         // SAFETY: this Port admitted and privately retains both physical lane extents.
         reply::Arena::lane(unsafe { depot::raw::Proof::new((&self.responses, index)) })
     }
 
-    pub(crate) fn retire_replies(
+    pub(crate) fn retire(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
         work: Work<'_, 'd>,
@@ -258,7 +252,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
                     // SAFETY: this exact selected entry is drained; PG tags hold no payload on this entry.
                     let (_, tag, retired) = unsafe { entry.retire() };
                     if let Some(tag) = tag {
-                        replies::groups::Access::release_tag(tag, lane);
+                        tag.release(lane);
                     }
                     if let Some(retired) = retired {
                         // SAFETY: this retirement came from the same original lane and is consumed once.
@@ -271,7 +265,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
                     entry.cancel_entry();
                     let (_, tag) = entry.take();
                     if let Some(tag) = tag {
-                        replies::groups::Access::release_tag(tag, lane);
+                        tag.release(lane);
                     }
                     signal.notify();
                 }
@@ -281,7 +275,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
                 | reply::raw::End::DrainingFailed(_) => {
                     let (_, tag) = entry.take();
                     if let Some(tag) = tag {
-                        replies::groups::Access::release_tag(tag, lane);
+                        tag.release(lane);
                     }
                 }
             }
@@ -306,7 +300,7 @@ impl<I: Instance, const ID: u8> Drop for Port<'_, I, ID> {
                     let lane = reply::Arena::lane(unsafe {
                         depot::raw::Proof::new((&self.responses, index))
                     });
-                    replies::groups::Access::release_tag(tag, lane);
+                    tag.release(lane);
                 }
             }
         }
@@ -360,10 +354,10 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         let mut frame = self.requests.control(Sensitivity::Secret)?;
         let mut out = encode::Writer(frame.spare());
         let result = out.sasl_final(derive, keys);
-        buffer::write::Commit::commit(out.0);
-        let signature = result?;
+        Commit::commit(out.0);
+        let sign = result?;
         let frame = Body::Owned(frame).try_complete()?;
-        scram.await_final(signature);
+        scram.await_final(sign);
         requests::try_insert(sink, region, frame)
     }
 }
@@ -372,15 +366,11 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     pub fn try_bind<'port, E>(
         &'port self,
         protocol: crate::protocol::Codec,
-        ingress: session::ingress::Plan<session::ingress::Local>,
-        plan: topology::plan::Plan<
-            KeyTag<ID>,
-            { CONNECTOR_CONNECTION_LIMIT },
-            topology::plan::Side,
-        >,
+        ingress: ingress::Plan<ingress::Local>,
+        plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
         set: Snapshot<E>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<node::Host<'port, 'd, 'd, I, ID, E>, creation::Error>
+    ) -> Result<<Self as provider::Bind<'d, Prepared<ID, E>>>::Root<'port>, creation::Error>
     where
         I: 'port,
         E: env::Spec<Wire = Identity> + 'd,
@@ -405,8 +395,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     }
 }
 
-impl<'d, I, const ID: u8, E> dope::core::client::provider::Bind<'d, node::Prepared<ID, E>>
-    for Port<'d, I, ID>
+impl<'d, I, const ID: u8, E> provider::Bind<'d, Prepared<ID, E>> for Port<'d, I, ID>
 where
     I: Instance,
     E: env::Spec<Wire = Identity> + 'd,
@@ -414,19 +403,35 @@ where
 {
     type Error = creation::Error;
     type Root<'port>
-        = node::Host<'port, 'd, 'd, I, ID, E>
+        = Machine<
+        'd,
+        'd,
+        KeyTag<ID>,
+        logic::Session<'port, 'd, I, ID>,
+        service::Pool<
+            'd,
+            KeyTag<ID>,
+            <E as env::Spec>::Transport,
+            sync::Replace,
+            <E::Transport as net::Transport>::Addr,
+            16,
+            discover::Silent<{ CONNECTOR_CONNECTION_LIMIT }>,
+        >,
+        E,
+        side::Enabled<&'port registry::Registry<'d, Payload, KeyTag<ID>>>,
+    >
     where
         Self: 'port,
         'd: 'port;
 
     fn bind<'port>(
         &'port self,
-        node::Prepared {
+        Prepared {
             protocol,
             ingress,
             plan,
             set,
-        }: node::Prepared<ID, E>,
+        }: Prepared<ID, E>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'port>, Self::Error>
     where
@@ -442,15 +447,15 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         work: Work<'_, 'd>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        self.notify_frames();
+        self.notify_frame();
         let shared = &self.shared;
         if work.remaining() >= 6 {
             self.maintain(work, region);
-            shared.ready_waiters.flush(work);
+            shared.signals.ready.flush(work);
             shared.transactions.flush(work);
             shared.notifications.waiters.flush(work);
             shared.signals.egress.flush(work);
-            shared.frame_waiters.flush(work);
+            shared.signals.frames.flush(work);
             return;
         }
         let first = match work.remaining() {
@@ -465,11 +470,11 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         loop {
             match step {
                 Step::Retire => self.maintain(work, region),
-                Step::Ready => shared.ready_waiters.flush(work),
+                Step::Ready => shared.signals.ready.flush(work),
                 Step::Transaction => shared.transactions.flush(work),
                 Step::Notification => shared.notifications.waiters.flush(work),
                 Step::Admission => shared.signals.egress.flush(work),
-                Step::Frame => shared.frame_waiters.flush(work),
+                Step::Frame => shared.signals.frames.flush(work),
             }
             step = step.next();
             if step == first {
@@ -478,21 +483,21 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         }
     }
 
-    fn notify_frames(&self) {
+    fn notify_frame(&self) {
         if self.requests.frames.available() != 0 {
-            self.shared.frame_waiters.notify();
+            self.shared.signals.frames.notify();
         }
     }
 
     pub(crate) fn progress(&self) -> ControlFlow<()> {
-        self.notify_frames();
+        self.notify_frame();
         let shared = &self.shared;
         if matches!(self.responses.work(), reply::Work::Pending)
-            || shared.ready_waiters.is_pending()
+            || shared.signals.ready.is_pending()
             || shared.transactions.is_pending()
             || shared.notifications.waiters.is_pending()
             || shared.signals.egress.is_pending()
-            || shared.frame_waiters.is_pending()
+            || shared.signals.frames.is_pending()
         {
             ControlFlow::Break(())
         } else {
@@ -504,7 +509,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
 impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     pub(crate) fn poll_idle<'target>(
         &'target self,
-        target: access::Transaction<'d, ID>,
+        target: Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         cx: &mut Context<'_, 'd>,
     ) -> Poll<Result<(), crate::reply::Error<'d, ID>>> {
@@ -544,18 +549,16 @@ pub(crate) struct Shared<'d, const ID: u8, P: ready::Policy> {
     pub(crate) database: crate::Config,
     pub(crate) index: Index<'d, ID, P>,
     next: cell::Cell<Step>,
-    pub(crate) ready_waiters: wait::Notifier<'d>,
-    pub(crate) frame_waiters: wait::Notifier<'d>,
     transactions: Table<'d, ID>,
     pub(crate) notifications: notify::Queue<'d>,
-    pub(crate) signals: states::Signals<'d, ID>,
+    pub(crate) signals: Signals<'d, ID>,
     pub(crate) scram: scram::Runtime<'d, ID>,
 }
 
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     pub(crate) fn try_new(
         db: crate::Config,
-        config: &config::Configuration<P>,
+        config: &config::Config<P>,
         driver: driver::Reference<'d>,
         proof: region::Identity<'d>,
     ) -> Result<Self, alloc::Error> {
@@ -567,8 +570,6 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
             database: db,
             index: Index::try_new(layouts.ready)?,
             next: cell::Cell::new(Step::Retire),
-            ready_waiters: wait::Notifier::new(driver, wait),
-            frame_waiters: wait::Notifier::new(driver, wait),
             transactions: Table::try_new(driver, cap)?,
             notifications: notify::Queue::try_new(
                 driver,
@@ -577,9 +578,11 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
                 wait,
                 proof,
             )?,
-            signals: states::Signals {
+            signals: Signals {
                 cause: cell::Cell::new(None),
                 egress: wait::Notifier::new(driver, wait),
+                ready: wait::Notifier::new(driver, wait),
+                frames: wait::Notifier::new(driver, wait),
             },
             scram: scram::Runtime::try_new(cap, proof)?,
         })
@@ -599,7 +602,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     }
 
     pub(crate) fn wake_ready(&self) {
-        self.ready_waiters.notify();
+        self.signals.ready.notify();
         self.signals.egress.notify();
     }
 
@@ -687,7 +690,7 @@ impl<'d, const ID: u8, P: Policy> Index<'d, ID, P> {
 impl<const ID: u8, P: Policy> Drop for Index<'_, ID, P> {
     fn drop(&mut self) {
         use o3::alloc::raw::LayoutExt as _;
-        if std::mem::needs_drop::<Slot<'_, ID>>() {
+        if needs_drop::<Slot<'_, ID>>() {
             let values =
                 ptr::slice_from_raw_parts_mut(self.slots.as_ptr(), self.capacity.entries().get());
             unsafe { values.drop_in_place() };
@@ -747,7 +750,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
     pub(super) fn remove_tx<const FINAL: bool>(
         self,
         conn: conn::Id<'d, route::KeyTag<ID>>,
-        epoch: access::Generation,
+        epoch: Generation,
     ) {
         self.remove_live();
         if !FINAL {
@@ -758,18 +761,18 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         self.wake_tx(conn, epoch);
     }
 
-    pub(super) fn remove_ready(self, id: conn::Id<'d, route::KeyTag<ID>>, state: access::State) {
+    pub(super) fn remove_ready(self, id: conn::Id<'d, route::KeyTag<ID>>, state: State) {
         match state {
-            access::State::Reserved(epoch) | access::State::Held(epoch) => {
+            State::Reserved(epoch) | State::Held(epoch) => {
                 return self.remove_tx::<false>(id, epoch);
             }
-            access::State::Finalizing(epoch) => {
+            State::Finalizing(epoch) => {
                 return self.remove_tx::<true>(id, epoch);
             }
-            access::State::Shared | access::State::Draining => {}
+            State::Shared | State::Draining => {}
         }
         self.remove_live();
-        if matches!(state, access::State::Shared)
+        if matches!(state, State::Shared)
             && let Some(listed) = self.listed()
         {
             listed.remove(self.core);
@@ -803,7 +806,7 @@ pub(crate) struct Entry<'a, 'd, const ID: u8, P: Policy> {
 }
 
 pub struct Listed<'a, 'd, const ID: u8, P: Policy> {
-    pub(in crate::port) ready: Ready<'a, 'd, ID, access::Sequence>,
+    pub(in crate::port) ready: Ready<'a, 'd, ID, Sequence>,
     pub(in crate::port) index: links::Index,
     pub(in crate::port) rank: <P::Order as ready::raw::Order>::Rank,
 }
@@ -836,7 +839,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
     pub(super) fn insert(self, depth: usize) {
         use ready::raw::Order as _;
         // SAFETY: the successful slot transition admits this previously unlisted member.
-        unsafe { self.core.index.order.insert(self.index, depth) };
+        unsafe { self.core.index.order.insert(self.index, None, depth) };
     }
 }
 
@@ -854,20 +857,13 @@ impl<'a, 'd, const ID: u8, P: Policy> Listed<'a, 'd, ID, P> {
             index: self.index,
         }
     }
-
-    pub(crate) fn reprioritize(self, core: &Shared<'d, ID, P>, depth: Depth) {
-        use ready::raw::Order as _;
-        let load = depth.get() + self.slot().barriers();
-        // SAFETY: this witness retains the current member and its rank.
-        unsafe { core.index.order.reprioritize(self.index, self.rank, load) };
-    }
 }
 
 const _: () = {
-    use crate::port::ready::{LeastInflight, RoundRobin};
+    use crate::port::ready::{LeastLoad, RoundRobin};
     assert!(size_of::<Entry<'static, 'static, 0, RoundRobin>>() == 2 * size_of::<usize>());
     assert!(size_of::<Listed<'static, 'static, 0, RoundRobin>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Listed<'static, 'static, 0, LeastInflight>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Listed<'static, 'static, 0, LeastLoad>>() == 2 * size_of::<usize>());
 };
 
 impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
@@ -898,21 +894,16 @@ pub(crate) struct Bound<'d, const ID: u8> {
 #[repr(u8)]
 pub(in crate::port) enum Lifecycle {
     Handshaking,
-    Ready {
-        access: access::Kind,
-        receiving: bool,
-    },
-    Closing {
-        disposition: Disposition,
-    },
+    Ready { access: Kind, receiving: bool },
+    Closing { disposition: Disposition },
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 union Value {
     empty: (),
-    sequence: access::Sequence,
-    generation: access::Generation,
+    sequence: Sequence,
+    generation: Generation,
     failure: crate::Error,
 }
 
@@ -1040,11 +1031,11 @@ impl<'d, const ID: u8> Slot<'d, ID> {
             None => Ok(()),
             Some(Lifecycle::Handshaking) => Err(Retirement::Handshaking),
             Some(Lifecycle::Ready { access, .. }) => Err(match access {
-                access::Kind::Shared => Retirement::Shared,
-                access::Kind::Reserved => Retirement::Reserved,
-                access::Kind::Held => Retirement::Held,
-                access::Kind::Finalizing => Retirement::Finalizing,
-                access::Kind::Draining => Retirement::Draining,
+                Kind::Shared => Retirement::Shared,
+                Kind::Reserved => Retirement::Reserved,
+                Kind::Held => Retirement::Held,
+                Kind::Finalizing => Retirement::Finalizing,
+                Kind::Draining => Retirement::Draining,
             }),
         }
     }
@@ -1059,29 +1050,29 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         )
     }
 
-    fn set_access(&self, access: access::Kind) {
+    fn set_access(&self, access: Kind) {
         self.phase.set(Some(Lifecycle::Ready {
             access,
             receiving: self.is_receiving(),
         }));
     }
 
-    fn access_value(&self, kind: access::Kind) -> access::State {
+    fn access_value(&self, kind: Kind) -> State {
         match kind {
-            access::Kind::Shared => access::State::Shared,
-            access::Kind::Reserved => {
+            Kind::Shared => State::Shared,
+            Kind::Reserved => {
                 // SAFETY: Reserved publishes the generation initialized by commit.
-                access::State::Reserved(unsafe { (*self.value.get()).generation })
+                State::Reserved(unsafe { (*self.value.get()).generation })
             }
-            access::Kind::Held => {
+            Kind::Held => {
                 // SAFETY: Held retains that same committed generation.
-                access::State::Held(unsafe { (*self.value.get()).generation })
+                State::Held(unsafe { (*self.value.get()).generation })
             }
-            access::Kind::Finalizing => {
+            Kind::Finalizing => {
                 // SAFETY: Finalizing retains that same committed generation.
-                access::State::Finalizing(unsafe { (*self.value.get()).generation })
+                State::Finalizing(unsafe { (*self.value.get()).generation })
             }
-            access::Kind::Draining => access::State::Draining,
+            Kind::Draining => State::Draining,
         }
     }
 
@@ -1147,9 +1138,9 @@ impl<'d, const ID: u8> Slot<'d, ID> {
             return Err(protocol::Reason::PrepareReady);
         }
         // SAFETY: Handshaking has no value borrower; initialize before Ready publication.
-        unsafe { (*self.value.get()).sequence = access::Sequence::INITIAL };
+        unsafe { (*self.value.get()).sequence = Sequence::INITIAL };
         self.phase.set(Some(Lifecycle::Ready {
-            access: access::Kind::Shared,
+            access: Kind::Shared,
             receiving: false,
         }));
         Ok(())
@@ -1194,7 +1185,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     pub(crate) fn abort<const FINAL: bool>(
         &self,
         conn: conn::Id<'d, KeyTag<ID>>,
-        epoch: access::Generation,
+        epoch: Generation,
         cause: &crate::Error,
     ) {
         let Some(entry) = Entry::lookup(self, conn.index().into_usize()) else {
@@ -1202,8 +1193,8 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         };
         let slot = entry.slot();
         match (FINAL, slot.access(conn)) {
-            (true, Some(access::State::Finalizing(current)))
-            | (false, Some(access::State::Reserved(current) | access::State::Held(current)))
+            (true, Some(State::Finalizing(current)))
+            | (false, Some(State::Reserved(current) | State::Held(current)))
                 if current == epoch => {}
             _ => return,
         }
@@ -1283,8 +1274,8 @@ pub trait Candidate<'p, 'd: 'p, const ID: u8, P: ready::Policy>: Sized {
     fn publish<I: Instance<Policy = P>>(self, port: &Port<'d, I, ID>, depth: order::Depth);
 }
 
-pub trait Route<'d, const ID: u8>: api::traits::sealed::Sealed + Copy {
-    type Selected<'p, P: ready::Policy>: Candidate<'p, 'd, ID, P>
+pub trait Route<'d, const ID: u8>: Sealed + Copy {
+    type Selected<'p, P: ready::Policy + 'p>: Candidate<'p, 'd, ID, P>
     where
         'd: 'p;
     type Pinned: Route<'d, ID> + lease::Target<'d, ID>;
@@ -1313,7 +1304,7 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
     ) -> Result<Self, crate::Error> {
         let slot = core.slot(token.lane()).ok_or(crate::Error::Closed)?;
         match slot.access(token) {
-            Some(access::State::Draining) | None => Err(crate::Error::Closed),
+            Some(State::Draining) | None => Err(crate::Error::Closed),
             Some(_) => Ok(Ready {
                 slot,
                 proof: PhantomData,
@@ -1336,7 +1327,7 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
     pub(crate) fn set_receive(
         &mut self,
         recv: bool,
-        orders: replies::Orders<'_, 'd>,
+        orders: Orders<'_, 'd>,
         token: &region::Token<region::Identity<'d>>,
     ) {
         let slot = self.slot();
@@ -1385,7 +1376,14 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
                 if P::Order::RANKED
                     && let Some(listed) = self.listed()
                 {
-                    listed.reprioritize(self.core, depth);
+                    let load = depth.get() + listed.slot().barriers();
+                    // SAFETY: this witness retains the exact current member and rank.
+                    unsafe {
+                        self.core
+                            .index
+                            .order
+                            .insert(listed.index, Some(listed.rank), load)
+                    };
                 }
             }
             Some(Lifecycle::Ready {
@@ -1412,11 +1410,7 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         }
     }
 
-    pub(crate) fn try_settle(
-        &mut self,
-        status: poll::Status,
-        depth: Depth,
-    ) -> Option<poll::Readiness> {
+    pub(crate) fn try_settle(&mut self, status: Status, depth: Depth) -> Option<Readiness> {
         use ready::raw::Order as _;
         let slot = self.slot();
         let (access, recv) = match slot.phase.get() {
@@ -1424,7 +1418,7 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
                 access,
                 receiving: recv,
             }) => (slot.access_value(access), recv),
-            Some(Lifecycle::Closing { .. }) => return Some(poll::Readiness::Ready),
+            Some(Lifecycle::Closing { .. }) => return Some(Readiness::Ready),
             None | Some(Lifecycle::Handshaking) => return None,
         };
         let next = slot.pending.get().get().checked_sub(1)?;
@@ -1434,21 +1428,21 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         let epoch = match (access, status) {
             (State::Shared, _) => {
                 self.reindex(depth);
-                return Some(poll::Readiness::Ready);
+                return Some(Readiness::Ready);
             }
             (State::Draining, _) => {
                 self.reindex(depth);
-                return Some(poll::Readiness::Ready);
+                return Some(Readiness::Ready);
             }
-            (State::Reserved(epoch), poll::Status::Transaction) => {
+            (State::Reserved(epoch), Status::Transaction) => {
                 slot.set_access(Kind::Held);
                 epoch
             }
             (State::Reserved(epoch) | State::Held(epoch), _) => epoch,
-            (State::Finalizing(_), poll::Status::Transaction) => {
-                return Some(poll::Readiness::Pending);
+            (State::Finalizing(_), Status::Transaction) => {
+                return Some(Readiness::Pending);
             }
-            (State::Finalizing(epoch), poll::Status::Idle) => {
+            (State::Finalizing(epoch), Status::Idle) => {
                 slot.set_access(Kind::Shared);
                 if !recv {
                     Self {
@@ -1467,12 +1461,12 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         // SAFETY: only the retained Ready transaction branches reach this wake.
         let conn = unsafe { (&*slot.bound.as_ptr()).assume_init_ref().token };
         self.wake_tx(conn, epoch);
-        Some(poll::Readiness::Ready)
+        Some(Readiness::Ready)
     }
 }
 
 impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
-    fn tx_slot(self) -> store::Entry<'a, access::Transaction<'d, ID>, Registration<'d, ID>, 1, ()> {
+    fn tx_slot(self) -> store::Entry<'a, Transaction<'d, ID>, Registration<'d, ID>, 1, ()> {
         let core = self.core;
         let index = self.index.get();
         // SAFETY: this entry comes from core's ready index. Its FIFO initializes every
@@ -1482,7 +1476,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
 
     pub(super) fn try_register(
         self,
-        target: access::Transaction<'d, ID>,
+        target: Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'a, 'd>>,
         context: &Context<'_, 'd>,
     ) -> Result<(), wait::Error<'d>> {
@@ -1496,9 +1490,9 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         Ok(())
     }
 
-    pub(super) fn wake_tx(self, conn: conn::Id<'d, KeyTag<ID>>, epoch: access::Generation) {
+    pub(super) fn wake_tx(self, conn: conn::Id<'d, KeyTag<ID>>, epoch: Generation) {
         let slot = self.tx_slot();
-        let target = access::Transaction {
+        let target = Transaction {
             conn,
             generation: epoch,
         };
@@ -1511,41 +1505,39 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
 
 impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
     pub(crate) fn wake_all(&self) {
-        self.ready_waiters.notify();
+        self.signals.ready.notify();
         self.transactions.wake_all();
         self.notifications.waiters.notify();
         self.signals.egress.notify();
-        self.frame_waiters.notify();
+        self.signals.frames.notify();
     }
 }
 
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
-    pub(crate) fn held(&self, id: access::Transaction<'d, ID>) -> Option<Entry<'_, 'd, ID, P>> {
+    pub(crate) fn held(&self, id: Transaction<'d, ID>) -> Option<Entry<'_, 'd, ID, P>> {
         let entry = Entry::lookup(self, id.conn.index().into_usize())?;
-        (entry.slot().access(id.conn) == Some(access::State::Held(id.generation))).then_some(entry)
+        (entry.slot().access(id.conn) == Some(State::Held(id.generation))).then_some(entry)
     }
 
     pub(crate) fn poll_settled<'target>(
         &'target self,
-        target: access::Transaction<'d, ID>,
+        target: Transaction<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         ctx: &Context<'_, 'd>,
-    ) -> Poll<Result<poll::Disposition, wait::Error<'d>>> {
+    ) -> Poll<Result<Settlement, wait::Error<'d>>> {
         if let Some(entry) = Entry::lookup(self, target.conn.index().into_usize()) {
             match entry.slot().access(target.conn) {
                 Some(
-                    access::State::Reserved(current)
-                    | access::State::Held(current)
-                    | access::State::Finalizing(current),
+                    State::Reserved(current) | State::Held(current) | State::Finalizing(current),
                 ) if current == target.generation => {
                     entry.try_register(target, waiter, ctx)?;
                     return Poll::Pending;
                 }
-                Some(_) => return Poll::Ready(Ok(poll::Disposition::Reusable)),
+                Some(_) => return Poll::Ready(Ok(Settlement::Reusable)),
                 None => {}
             }
         }
-        Poll::Ready(Ok(poll::Disposition::Lost))
+        Poll::Ready(Ok(Settlement::Lost))
     }
 }
 
@@ -1599,11 +1591,11 @@ impl Key {
     }
 }
 
-impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
+impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Candidate<'p, 'd, ID, P>
     for Listed<'p, 'd, ID, P>
 {
-    type State = access::Sequence;
-    fn ready(&self) -> &Ready<'p, 'd, ID, access::Sequence> {
+    type State = Sequence;
+    fn ready(&self) -> &Ready<'p, 'd, ID, Sequence> {
         &self.ready
     }
 
@@ -1623,16 +1615,16 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
         let Listed { ready, index, rank } = self;
         if P::Order::RANKED {
             let load = depth.get() + ready.slot.barriers();
-            unsafe { port.shared.index.order.reprioritize(index, rank, load) };
+            unsafe { port.shared.index.order.insert(index, Some(rank), load) };
         }
         ready.wake();
     }
 }
 
 impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
-    for Ready<'p, 'd, ID, access::Generation>
+    for Ready<'p, 'd, ID, Generation>
 {
-    type State = access::Generation;
+    type State = Generation;
     fn ready(&self) -> &Self {
         self
     }
@@ -1640,7 +1632,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
         self,
         _: &'p Port<'d, I, ID>,
     ) -> impl Iterator<Item = Self> {
-        std::iter::empty()
+        iter::empty()
     }
     fn publish<I: Instance<Policy = P>>(self, _: &Port<'d, I, ID>, _: order::Depth) {
         self.wake();
@@ -1648,7 +1640,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
 }
 
 impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
-    type Selected<'p, P: ready::Policy>
+    type Selected<'p, P: ready::Policy + 'p>
         = Listed<'p, 'd, ID, P>
     where
         'd: 'p;
@@ -1666,7 +1658,7 @@ impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
 }
 
 impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
-    type Selected<'p, P: ready::Policy>
+    type Selected<'p, P: ready::Policy + 'p>
         = Listed<'p, 'd, ID, P>
     where
         'd: 'p;
@@ -1687,7 +1679,7 @@ impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
         }
         match phase {
             Lifecycle::Ready {
-                access: access::Kind::Shared,
+                access: Kind::Shared,
                 receiving: recv,
             } => {
                 if recv {
@@ -1713,9 +1705,9 @@ impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
     }
 }
 
-impl<'d, const ID: u8> Route<'d, ID> for access::Transaction<'d, ID> {
-    type Selected<'p, P: ready::Policy>
-        = Ready<'p, 'd, ID, access::Generation>
+impl<'d, const ID: u8> Route<'d, ID> for Transaction<'d, ID> {
+    type Selected<'p, P: ready::Policy + 'p>
+        = Ready<'p, 'd, ID, Generation>
     where
         'd: 'p;
     type Pinned = Self;
@@ -1734,7 +1726,7 @@ impl<'d, const ID: u8> Route<'d, ID> for access::Transaction<'d, ID> {
         }
         match phase {
             Lifecycle::Ready {
-                access: access::Kind::Held,
+                access: Kind::Held,
                 receiving: recv,
             } => {
                 let current = unsafe { (*slot.value.get()).generation };
@@ -1757,13 +1749,13 @@ impl<'d, const ID: u8> Route<'d, ID> for access::Transaction<'d, ID> {
     }
 }
 struct Table<'d, const ID: u8> {
-    slots: store::Store<access::Transaction<'d, ID>, Registration<'d, ID>, 1, ()>,
+    slots: store::Store<Transaction<'d, ID>, Registration<'d, ID>, 1, ()>,
     driver: driver::Reference<'d>,
 }
 
 #[derive(Default)]
 struct Registration<'d, const ID: u8> {
-    target: cell::Cell<Option<access::Transaction<'d, ID>>>,
+    target: cell::Cell<Option<Transaction<'d, ID>>>,
     waiter: wait::Slot<'d>,
 }
 
@@ -1827,5 +1819,382 @@ impl Step {
             Self::Admission => Self::Frame,
             Self::Frame => Self::Retire,
         }
+    }
+}
+
+type Orders<'a, 'd> = reply::Lane<
+    'a,
+    'd,
+    replies::Row<'d>,
+    usage::Counted,
+    replies::ReplyFailure<'d>,
+    replies::Tag<'d>,
+>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Sequence(u64);
+
+impl Sequence {
+    pub(crate) const INITIAL: Self = Self(0);
+
+    const fn next(self) -> Option<Generation> {
+        match num::NonZero::<u64>::new(self.0.wrapping_add(1)) {
+            Some(next) => Some(Generation(next)),
+            None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Generation(num::NonZero<u64>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transaction<'d, const ID: u8> {
+    pub(crate) conn: conn::Id<'d, KeyTag<ID>>,
+    pub(crate) generation: Generation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct Finalizing<'d, const ID: u8>(pub(crate) Transaction<'d, ID>);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    Shared,
+    Reserved,
+    Held,
+    Finalizing,
+    Draining,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum State {
+    Shared,
+    Reserved(Generation),
+    Held(Generation),
+    Finalizing(Generation),
+    Draining,
+}
+
+const _: () = {
+    assert!(size_of::<Sequence>() == size_of::<u64>());
+    assert!(size_of::<Generation>() == size_of::<u64>());
+    assert!(size_of::<Option<Transaction<'static, 0>>>() == size_of::<Transaction<'static, 0>>());
+};
+
+pub(crate) enum Settlement {
+    Reusable,
+    Lost,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Status {
+    Idle,
+    Transaction,
+}
+
+pub(crate) enum Readiness {
+    Ready,
+    Pending,
+}
+
+const _: () = assert!(size_of::<Status>() == size_of::<bool>());
+const _: () = assert!(align_of::<Status>() == align_of::<bool>());
+
+enum Failure<'d, const ID: u8> {
+    Driver(crate::Error),
+    Open(crate::reply::Open<'d, ID>),
+    Server(server::Diagnostic<'d>),
+}
+
+pub(crate) struct Signals<'d, const ID: u8> {
+    cause: cell::Cell<Option<Failure<'d, ID>>>,
+    pub(crate) egress: wait::Notifier<'d>,
+    pub(crate) ready: wait::Notifier<'d>,
+    pub(crate) frames: wait::Notifier<'d>,
+}
+
+impl<'d, const ID: u8> Signals<'d, ID> {
+    pub(crate) fn is_failed(&self) -> bool {
+        // SAFETY: this observation neither mutates the cell nor calls user code.
+        unsafe { &*self.cause.as_ptr() }.is_some()
+    }
+
+    pub(crate) fn failure(&self) -> Option<crate::reply::Error<'d, ID>> {
+        // SAFETY: copying errors and retaining the local diagnostic neither mutate
+        // this cell nor call user code. No borrowed cause escapes this match.
+        match unsafe { &*self.cause.as_ptr() } {
+            Some(Failure::Driver(error)) => Some(crate::reply::Error::Driver(*error)),
+            Some(Failure::Open(cause)) => Some(crate::reply::Error::Open(*cause)),
+            Some(Failure::Server(error)) => Some(match error.try_clone() {
+                Ok(error) => crate::reply::Error::Server(error),
+                Err(error) => crate::reply::Error::Driver(crate::Error::ResponseRetain(error)),
+            }),
+            None => None,
+        }
+    }
+
+    pub(crate) fn clear_open(&self) {
+        // SAFETY: this observation ends before replacement and calls no user code.
+        let clear = matches!(unsafe { &*self.cause.as_ptr() }, Some(Failure::Open(_)));
+        if clear {
+            forget(self.cause.replace(None));
+        }
+    }
+
+    pub(crate) fn record_fatal(&self, error: crate::Error) {
+        self.record_cause(Failure::Driver(error));
+    }
+
+    pub(crate) fn record_reply(&self, error: server::Diagnostic<'d>) {
+        self.record_cause(Failure::Server(error));
+    }
+
+    fn record_cause(&self, failure: Failure<'d, ID>) {
+        // SAFETY: this observation ends before replacement or diagnostic destruction.
+        let replace = matches!(
+            unsafe { &*self.cause.as_ptr() },
+            None | Some(Failure::Open(_))
+        );
+        if replace {
+            forget(self.cause.replace(Some(failure)));
+        }
+    }
+
+    pub(crate) fn exhaust(&self, key: attempt::Id<'d, route::KeyTag<ID>>, cause: open::Exhaustion) {
+        self.record_cause(Failure::Open(crate::reply::Open::Exhaustion { key, cause }));
+    }
+
+    pub(crate) fn failed(
+        &self,
+        key: attempt::Id<'d, route::KeyTag<ID>>,
+        cause: attempt::ConnectFault,
+    ) {
+        self.record_cause(Failure::Open(crate::reply::Open::Transport { key, cause }));
+    }
+}
+
+pub struct Node<
+    I: Instance,
+    const ID: u8 = 0,
+    E: env::Spec = env::Bundle<Tcp, Identity, Throughput>,
+> {
+    pub settings: Plan<I, ID>,
+    pub set: Snapshot<E>,
+    pub plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
+}
+
+impl<I: Instance, const ID: u8, E: env::Spec> settings::Resource for Node<I, ID, E> {
+    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
+        self.plan.include_in(needs)
+    }
+}
+
+impl<I, const ID: u8, E> provider::Setup for Node<I, ID, E>
+where
+    I: Instance,
+    E: env::Spec<Wire = Identity>,
+    <E::Transport as net::Transport>::Addr: Eq,
+{
+    type Error = Build;
+    type NativeError = creation::Error;
+    type Profile = E::Driver;
+    type Pending<'d>
+        = Prepared<ID, E>
+    where
+        Self: 'd;
+    type Storage<'d>
+        = ()
+    where
+        Self: 'd;
+    type Port<'storage, 'd>
+        = Port<'d, I, ID>
+    where
+        Self: 'd,
+        'd: 'storage;
+
+    fn prepare<'storage, 'd: 'storage>(
+        self,
+        _: &'storage mut (),
+        driver: &mut driver::Local<'d>,
+    ) -> Result<(Self::Port<'storage, 'd>, Self::Pending<'d>), Self::Error>
+    where
+        Self: 'd,
+    {
+        let Self {
+            settings,
+            set,
+            plan,
+        } = self;
+        let (port, protocol, ingress) = settings.prepare(driver)?;
+        Ok((
+            port,
+            Prepared {
+                protocol,
+                ingress,
+                plan,
+                set,
+            },
+        ))
+    }
+}
+
+pub struct Prepared<const ID: u8, E: env::Spec> {
+    protocol: protocol::Codec,
+    ingress: ingress::Plan<ingress::Local>,
+    plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
+    set: Snapshot<E>,
+}
+
+pub struct Plan<I: Instance, const ID: u8 = 0> {
+    database: crate::Config,
+    config: config::Config<I::Policy>,
+}
+
+impl<I: Instance, const ID: u8> Plan<I, ID> {
+    pub fn config(&self) -> &config::Config<I::Policy> {
+        &self.config
+    }
+
+    pub fn assemble<E>(
+        self,
+        set: Snapshot<E>,
+        base: time::Duration,
+        max: time::Duration,
+    ) -> Result<Node<I, ID, E>, health::Error>
+    where
+        E: env::Spec<Wire = Identity>,
+    {
+        let plan =
+            plan::Layout::from_side(self.config.side()).into_plan(plan::Spec::new(base, max)?);
+        Ok(Node {
+            settings: self,
+            set,
+            plan,
+        })
+    }
+
+    pub fn prepare<'d>(
+        self,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        (
+            Port<'d, I, ID>,
+            protocol::Codec,
+            ingress::Plan<ingress::Local>,
+        ),
+        Build,
+    > {
+        let Self { database, config } = self;
+        let layouts = config.layouts();
+        let cap = config.side().primary();
+        let shared = Shared::try_new(
+            database,
+            &config,
+            driver.driver_ref(),
+            driver.region_token().proof(),
+        )
+        .map_err(Build::Runtime)?;
+        let frames = pool::Pool::try_from(layouts.requests.frames).map_err(Build::Requests)?;
+        let controls = pool::Pool::try_from(layouts.requests.controls).map_err(Build::Requests)?;
+        let cancel = registry::Registry::try_new(cap).map_err(Build::Cancel)?;
+        let buffer = Storage::try_new(cap).map_err(Build::CancelBuffer)?;
+        let queue = queue::Arena::try_new(layouts.requests.queue, driver.region_token())
+            .map_err(Build::Queue)?;
+        let deadline = deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
+        let proof = driver.region_token().proof();
+        let memory = config.memory_bound().ingress;
+        let ingress =
+            ingress::Plan::local(ingress::Bytes::from_limit(memory.retained), memory.owners);
+        let protocol = protocol::Codec::new(&config);
+        let storage =
+            reply::Storage::try_new(layouts.response_arena, proof).map_err(Build::Replies)?;
+        let reports = match layouts.groups {
+            Some(layout) => Some(groups::Access::try_new(
+                layout,
+                driver.state_token().proof(),
+            )?),
+            None => None,
+        };
+        let replies = storage
+            .try_arena::<replies::ReplyFailure<'d>, replies::Tag<'d>>()
+            .map_err(Build::Replies)?;
+        let queue = queue
+            .try_bind(replies.capacity())
+            .map_err(Build::QueueDomain)?;
+        let port = Port {
+            shared,
+            lifecycle: Cancel { cancel, buffer },
+            deadline,
+            inflight_limit: layouts.inflight,
+            retention_headroom: layouts.retention_headroom,
+            requests: requests::Storage {
+                queue,
+                frames,
+                controls,
+            },
+            responses: replies,
+            diagnostics: reports,
+        };
+        Ok((port, protocol, ingress))
+    }
+}
+
+#[repr(transparent)]
+#[doc(hidden)]
+pub struct Payload(pool::Span<owners::Plain<pool::Width<16>>, pool::Owned, state::Uninit>);
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Residency for Payload {
+    fn resident(&self) -> usize {
+        self.0.capacity().get() as usize
+    }
+}
+
+// SAFETY: The exclusive lease retains one immutable, fully initialized 16-byte
+// prefix until Drop clears it immediately before returning the pool slot.
+unsafe impl<'d> data::raw::Contiguous<'d> for Payload {}
+
+// SAFETY: the lease retains the pool allocation and the exclusive physical slot
+// across owner moves. Only destruction clears and returns that exact slot.
+unsafe impl<'d> data::raw::StableOwner<'d> for Payload {}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
+}
+
+const _: () = assert!(size_of::<Payload>() == 2 * size_of::<usize>());
+
+pub(crate) struct Storage {
+    pool: pool::Pool<state::Uninit, owners::Plain<pool::Width<16>>>,
+    slots: NonZero<usize>,
+}
+
+impl Storage {
+    pub(in crate::port) fn try_new(capacity: Capacity) -> Result<Self, pool::CreateError> {
+        let slots = capacity.nonzero();
+        let layout = pool::Width::new(slots.get()).map_err(pool::CreateError::Layout)?;
+        let pool = pool::Pool::try_from(layout).map_err(pool::CreateError::Exhausted)?;
+        Ok(Self { pool, slots })
+    }
+
+    pub(in crate::port) const fn capacity(&self) -> NonZero<usize> {
+        self.slots
+    }
+
+    pub(in crate::port) fn acquire(&self, key: &[u8; 8]) -> Option<Payload> {
+        const HEADER: [u8; 8] = ((16u64 << 32) | Fe::CANCEL_REQUEST as u64).to_be_bytes();
+        Some(Payload(self.pool.copy([&HEADER, key])?))
     }
 }

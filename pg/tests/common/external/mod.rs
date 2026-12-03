@@ -6,6 +6,7 @@ use cartel_pg::{
 };
 use dope::{
     core::{
+        client::provider,
         driver::life::creation,
         executor::{drive, session, task::Fiber},
     },
@@ -64,12 +65,15 @@ impl Db {
     pub fn try_run(
         values: [Option<std::ffi::OsString>; 6],
         limits: Limits,
-        f: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
+        f: impl for<'app, 'life, 'port, 'd> FnOnce(
             &mut session::App<
                 'app,
                 'life,
                 'd,
-                port::Host<'port, 'w, 'd, (Db, RoundRobin), 0, Bundle<Tcp, Identity, Throughput>>,
+                <port::Port<'d, (Db, RoundRobin)> as provider::Bind<
+                    'd,
+                    port::Prepared<0, Bundle<Tcp, Identity, Throughput>>,
+                >>::Root<'port>,
                 Reports<1>,
             >,
             api::Client<'app, 'port, 'd, (Db, RoundRobin)>,
@@ -78,7 +82,10 @@ impl Db {
         mut finish: impl for<'error> FnMut(
             Result<
                 Result<
-                    session::Result<(Result<(), drive::Error>, Result<(), drive::Error>)>,
+                    Result<
+                        (Result<(), drive::Error>, Result<(), drive::Error>),
+                        session::Error<(Result<(), drive::Error>, Result<(), drive::Error>)>,
+                    >,
                     manifold::BuildError<port::Build>,
                 >,
                 creation::Cause<'error, &'error Infallible>,

@@ -1,7 +1,7 @@
 use crate::{
     api::sql,
     port::{
-        self, Disposition, Entry, Instance, Port, config,
+        Disposition, Entry, Instance, Port, config,
         replies::{self, Kind, Tag},
         requests,
     },
@@ -33,7 +33,7 @@ use dope::{
                 response::{flow, work},
             },
         },
-        network::{connection::egress, wire},
+        network::{conn::egress, wire},
     },
 };
 use o3::{
@@ -178,7 +178,7 @@ where
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        self.port.retire_replies(id, work, driver.region_token())
+        self.port.retire(id, work, driver.region_token())
     }
 
     fn fence(
@@ -442,7 +442,7 @@ where
                                     let tail =
                                         Wire::from_raw(unsafe { bounded::raw::Input::new(tail) });
                                     let (rest, rows) =
-                                        frame::Codec::following_rows(codec.max_frame_bytes, tail);
+                                        frame::Codec::rows(codec.max_frame_bytes, tail);
                                     (bytes.len() - rest, rows)
                                 } else {
                                     (len, num::NonZero::<u32>::MIN)

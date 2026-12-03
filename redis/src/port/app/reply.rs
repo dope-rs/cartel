@@ -5,27 +5,7 @@ use dope::{
 
 use crate::{client, protocol};
 
-impl<'s, 'd, const ID: u8> crate::Port<'s, 'd, ID> {
-    pub(crate) fn fail_reply(
-        &self,
-        cause: client::Failure<'d>,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-        state: &protocol::ConnState,
-        close: &impl close::Request,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let policy = match state.phase() {
-            protocol::Phase::Init(_)
-            | protocol::Phase::Advance(_)
-            | protocol::Phase::Unsolicited => cause.start_policy(),
-            protocol::Phase::Offline | protocol::Phase::Ready => close::Policy::Reconnect,
-        };
-        close.request(close::Directive::with_policy(cause.close_reason(), policy));
-        self.fail(id, cause, driver.region_token());
-    }
-}
-
-pub(crate) fn accepts_frame(status: &conn::CloseStatus) -> bool {
+pub(crate) fn can_read(status: &conn::CloseStatus) -> bool {
     matches!(
         status,
         conn::CloseStatus::Open
@@ -47,7 +27,7 @@ pub(crate) fn reject<'d, const ID: u8>(
     driver: &mut driver::Local<'d>,
 ) {
     let status = close.status();
-    if accepts_frame(&status)
+    if can_read(&status)
         || matches!(status, conn::CloseStatus::Closing(conn::ClosePhase::Retiring, rule)
             if matches!(rule.reason(), close::Reason::Remote))
     {

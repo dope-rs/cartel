@@ -3,7 +3,7 @@
 //! A driver-owned port cannot mint a client directly:
 //!
 
-use crate::port::{Instance, Port, Route, access, replies, requests};
+use crate::port::{Generation, Instance, Port, Route, Transaction, replies, requests};
 use crate::protocol::{encode::bind::owned, value::encode::bind};
 use crate::schema::{self, groups, result};
 use crate::{Identifier, reply, reply::Error};
@@ -13,13 +13,13 @@ use dope::core::{
     client,
     driver::{route::KeyTag, schedule::clock::timer},
 };
-use dope::manifold::{client::conn, network::connection::egress::NonEmpty};
+use dope::manifold::{client::conn, network::conn::egress::NonEmpty};
 use dope::net::link::egress::data;
 use o3::{buffer::pool, mem};
 use std::{borrow::Borrow, marker, task::Poll};
 
-use crate::api::task::{lease::Lease, stream};
-use crate::api::traits::sealed;
+use crate::api::task::lease::Lease;
+use crate::api::traits::Sealed;
 
 #[derive(Clone, Copy)]
 pub struct Pooled;
@@ -28,7 +28,7 @@ pub struct Pooled;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target<'d, const ID: u8> {
     conn: conn::Id<'d, KeyTag<ID>>,
-    generation: Option<access::Generation>,
+    generation: Option<Generation>,
 }
 
 impl<'d, const ID: u8> Target<'d, ID> {
@@ -40,8 +40,8 @@ impl<'d, const ID: u8> Target<'d, ID> {
     }
 }
 
-impl<'d, const ID: u8> From<access::Transaction<'d, ID>> for Target<'d, ID> {
-    fn from(tx: access::Transaction<'d, ID>) -> Self {
+impl<'d, const ID: u8> From<Transaction<'d, ID>> for Target<'d, ID> {
+    fn from(tx: Transaction<'d, ID>) -> Self {
         Self {
             conn: tx.conn,
             generation: Some(tx.generation),
@@ -56,8 +56,8 @@ pub(crate) mod task;
 pub mod traits;
 pub mod tx;
 
-impl sealed::Sealed for Pooled {}
-impl sealed::Sealed for Acquired<'_> {}
+impl Sealed for Pooled {}
+impl Sealed for Acquired<'_> {}
 
 #[doc(hidden)]
 pub struct ExtractAll<T, const ID: u8 = 0>(marker::PhantomData<fn() -> T>);
@@ -90,7 +90,7 @@ pub struct Acquired<'d> {
     pub(in crate::api) alarm: timer::Alarm<'d, true>,
 }
 
-pub trait Input<'d>: sealed::Sealed + Sized {
+pub trait Input<'d>: Sealed + Sized {
     type Frame: Frame;
     type Clock: Into<task::Due<'d>> + deadline::Start<'d>;
 
@@ -115,7 +115,7 @@ impl<'d> Input<'d> for Acquired<'d> {
     }
 }
 
-pub trait Frame: sealed::Sealed {
+pub trait Frame: Sealed {
     type Body<'d, Q: schema::TypedQuery>: Wire<'d>;
 
     fn try_acquire(self, pool: &pool::Pool) -> Result<pool::Span, crate::Error>;
@@ -160,7 +160,7 @@ impl Frame for pool::Span {
 }
 
 pub trait Wire<'d>:
-    sealed::Sealed + data::raw::Contiguous<'d> + mem::raw::Convert<requests::Frame<'d>> + Sized
+    Sealed + data::raw::Contiguous<'d> + mem::raw::Convert<requests::Frame<'d>> + Sized
 {
     const BUFFERED: bool;
 
@@ -251,8 +251,13 @@ where
     pub fn run_group<Q, GroupPath, ItemPath, const N: usize>(
         self,
         params: [Q::Params<'_>; N],
-    ) -> impl Fiber<'d, Output = results::GroupResult<'port, 'd, Q::Row, N, ID>>
-    + use<'app, 'port, 'd, I, Q, GroupPath, ItemPath, ID, N, R, S>
+    ) -> impl Fiber<
+        'd,
+        Output = Result<
+            [results::Row<'port, 'd, Q::Row>; N],
+            results::GroupFailure<'port, 'd, Q::Row, N, ID>,
+        >,
+    > + use<'app, 'port, 'd, I, Q, GroupPath, ItemPath, ID, N, R, S>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
@@ -348,7 +353,7 @@ where
             input,
         } = self;
         let (frame, clock) = input.into_parts(port.deadline);
-        stream::raw::Stream::<
+        task::Stream::<
             I,
             R,
             results::Row<'port, 'd, Q::Row>,
@@ -357,7 +362,7 @@ where
             true,
             <S::Frame as Frame>::Body<'d, Q>,
         >::typed::<Q, GroupPath, ItemPath, S::Frame>(
-            port, bound, target, params, frame, clock,
+            port, bound, target, params, frame, clock
         )
     }
 
@@ -402,7 +407,7 @@ where
     ) -> impl traits::Sink<'d, ID> + use<'app, 'port, 'd, I, ID, R, S> {
         let req = request::Request::raw_extra(sql, request::Extra::CopyInOpen);
         let (frame, clock) = self.input.into_parts(self.port.deadline);
-        stream::raw::Stream::<I, R, (), ID, true, false>::new(
+        task::Stream::<I, R, (), ID, true, false>::new(
             self.port,
             self.bound,
             self.target,
@@ -419,7 +424,7 @@ where
     + use<'app, 'port, 'd, I, ID, R, S> {
         let (frame, clock) = self.input.into_parts(self.port.deadline);
         let stmt = request::Request::raw(sql);
-        stream::raw::Stream::<I, R, replies::Payload<'port, 'd>, ID, false, false>::new(
+        task::Stream::<I, R, replies::Payload<'port, 'd>, ID, false, false>::new(
             self.port,
             self.bound,
             self.target,
@@ -524,7 +529,7 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> 
             waiter.unregister();
             return Poll::Ready(Ok(()));
         }
-        match shared.ready_waiters.try_register(waiter, context) {
+        match shared.signals.ready.try_register(waiter, context) {
             Ok(()) => Poll::Pending,
             Err(error) => {
                 waiter.unregister();

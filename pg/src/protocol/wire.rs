@@ -13,7 +13,7 @@ impl<'a> Wire<'a> {
     pub(crate) const fn from_raw(
         value: bounded::raw::Input<&'a [u8], { u32::MAX as usize }>,
     ) -> Self {
-        Self(Prefix::from_raw(value))
+        Self(value.into_prefix())
     }
 
     pub fn try_new(bytes: &'a [u8]) -> Result<Self, crate::Error> {

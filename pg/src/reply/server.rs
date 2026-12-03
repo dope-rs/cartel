@@ -1,10 +1,11 @@
-use o3::buffer::storage::Shared;
 use crate::{
     protocol,
-    reply::{self, owned},
+    reply::{self, context, owned},
 };
+use cartel_core::reply::usage;
+use o3::buffer::storage::Shared;
 use o3::{
-    buffer::{resident, storage},
+    buffer::{Residency as _, resident, storage},
     mem::rc,
 };
 use protocol::{Length, Offset, Wire};
@@ -42,7 +43,7 @@ impl<'d> Diagnostic<'d> {
 }
 
 const _: () =
-    assert!(mem::size_of::<Diagnostic<'static>>() == mem::size_of::<Shared<resident::State<'static>>>());
+    assert!(mem::size_of::<Diagnostic<'_>>() == mem::size_of::<Shared<resident::State<'_>>>());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Fields<'a> {
@@ -161,13 +162,15 @@ impl<'a> Fields<'a> {
                     return Err(protocol::Reason::DuplicateDiagnostic { kind });
                 }
                 seen |= mask;
-                if field.selects_severity(seen & Field::NonlocalizedSeverity.mask() != 0) {
+                if field == Field::NonlocalizedSeverity
+                    || field == Field::Severity && seen & Field::NonlocalizedSeverity.mask() == 0
+                {
                     severity = Some(value.as_str());
                 } else {
                     match field {
                         Field::Code => code = Some(value),
                         Field::Position | Field::InnerPosition | Field::Line => {
-                            reply::context::try_number(kind, value)?;
+                            context::try_number(kind, value)?;
                         }
                         _ => {}
                     }
@@ -243,7 +246,6 @@ pub(super) enum Field {
 }
 
 impl Field {
-    #[inline]
     fn new(kind: u8) -> Option<Self> {
         Some(match kind {
             b'S' => Self::Severity,
@@ -271,8 +273,15 @@ impl Field {
     const fn mask(self) -> u32 {
         1 << self as u32
     }
+}
 
-    fn selects_severity(self, nonlocalized: bool) -> bool {
-        self == Self::NonlocalizedSeverity || self == Self::Severity && !nonlocalized
+impl usage::Footprint for Diagnostic<'_> {
+    type Amount = usage::Usage;
+
+    fn footprint(&self) -> usage::Usage {
+        usage::Usage::new(
+            usage::Bytes::new(self.payload.resident()),
+            usage::Values::new(1),
+        )
     }
 }

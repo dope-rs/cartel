@@ -13,7 +13,7 @@ use dope::{
     core::driver::schedule::clock::timer,
     manifold::{
         client::{close, conn, deadline},
-        network::connection::egress::reserve::exact,
+        network::conn::egress::reserve::exact,
     },
     net::link::egress::{self, load},
 };

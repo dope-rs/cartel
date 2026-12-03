@@ -37,26 +37,26 @@ fn unsigned_domain() {
                         Ok(Err(reply::Failure::Decode(reply::Decode::NegativeCursor(-1))))
                     ));
                     assert!(matches!(
-                        runtime.drive(redis.eval::<u64>(b"0", &[] as &[&[u8]], &[] as &[&[u8]])),
+                        runtime.drive(redis.eval::<u64>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
                         Ok(Ok(u64::MAX))
                     ));
                     assert!(matches!(
-                        runtime.drive(redis.eval::<Option<u64>>(b"0", &[] as &[&[u8]], &[] as &[&[u8]])),
+                        runtime.drive(redis.eval::<Option<u64>>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
                         Ok(Ok(Some(u64::MAX)))
                     ));
                     assert!(matches!(
-                        runtime.drive(redis.eval::<u64>(b"0", &[] as &[&[u8]], &[] as &[&[u8]])),
+                        runtime.drive(redis.eval::<u64>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
                         Ok(Err(reply::Failure::Number(reply::Number::Integer {
                             value,
                             cause: reply::Invalid::Overflow { offset: 19 },
                         }))) if value.as_ref() == b"18446744073709551616"
                     ));
                     assert!(matches!(
-                        runtime.drive(redis.eval::<Option<u64>>(b"0", &[] as &[&[u8]], &[] as &[&[u8]])),
+                        runtime.drive(redis.eval::<Option<u64>>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
                         Ok(Err(reply::Failure::Decode(reply::Decode::NegativeInteger(-1))))
                     ));
                     assert!(matches!(
-                        runtime.drive(redis.eval::<i64>(b"0", &[] as &[&[u8]], &[] as &[&[u8]])),
+                        runtime.drive(redis.eval::<i64>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
                         Ok(Ok(i64::MIN))
                     ));
                     for by in [i64::MIN, i64::MAX] {

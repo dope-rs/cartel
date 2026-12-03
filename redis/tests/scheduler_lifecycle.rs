@@ -1,7 +1,7 @@
 use crate::common::connect;
 use cartel_redis::client;
 use cartel_redis::client::plan;
-use cartel_redis::protocol::parser::frame::raw::Groups;
+use cartel_redis::protocol::parser::frame::Groups;
 use cartel_redis::protocol::parser::storage;
 use dope::core::executor::{Build as _, session::Session};
 use dope::manifold::network::listener::topology::Layout;
@@ -10,10 +10,11 @@ use dope_test::harness::peer;
 use std::pin::pin;
 use std::{net::Shutdown, time::Duration};
 
+use cartel_redis::protocol::parser::frame::Plan;
 use cartel_redis::{
     client::{
         settings,
-        settings::{Builder, Bulk, init::Plan},
+        settings::{Builder, Bulk},
     },
     value::{self, reply},
 };
@@ -299,7 +300,7 @@ fn mixed_close_drains() {
                             let args = [vec![b'x'; ARGUMENT_BYTES]];
                             let result = rt.drive(Join::new(
                                 redis.command::<(), _>(&[b"PING"]),
-                                redis.eval::<i64>(b"return 1", &keys, &args),
+                                redis.eval::<i64>(&(b"return 1", &keys, &args)),
                             ));
                             let (direct, bulk) = result.expect("drive direct and bulk requests");
                             assert_committed_close(direct);
@@ -381,7 +382,7 @@ fn bulk_admission() {
                             assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
                             let keys: [Vec<u8>; 0] = [];
                             let args = [vec![b'x'; ARGUMENT_BYTES]];
-                            let value = rt.drive(redis.eval::<i64>(b"return 1", &keys, &args));
+                            let value = rt.drive(redis.eval::<i64>(&(b"return 1", &keys, &args)));
                             assert!(
                                 matches!(value, Ok(Ok(1))),
                                 "a frame past the direct limit must be admitted through the bulk buffer"

@@ -196,7 +196,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> task::Fiber<'d>
 where
     P: Source<client::Redis<'app, 's, 'd, B, ID>>,
 {
-    type Output = Result<api::client::Acquired<'d, P::Frame>, crate::Error<'d, ID>>;
+    type Output = Result<api::Acquired<'d, P::Frame>, crate::Error<'d, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
@@ -227,7 +227,7 @@ where
             .into()));
         };
         if let Some(frame) = this.pool.acquire(redis) {
-            let acquired = api::client::Acquired {
+            let acquired = api::Acquired {
                 frame,
                 deadline: alarm,
             };

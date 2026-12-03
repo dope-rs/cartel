@@ -1,7 +1,7 @@
-use crate::port::Slot;
-use cartel_core::reply;
+use crate::{api::traits::Sealed, port::Slot};
+use cartel_core::reply::layout::Layout;
 use dope::core::driver::route::table::conn::Capacity;
-use std::alloc::Layout;
+use std::alloc;
 pub(crate) mod layout;
 pub mod raw;
 
@@ -33,29 +33,27 @@ pub struct RoundRobin;
 /// Selects an eligible connection with the fewest reply orders plus
 /// pending Sync boundaries, including the boundary of an open pipeline.
 #[derive(Clone, Copy, Debug)]
-pub struct LeastInflight;
+pub struct LeastLoad;
 
-pub trait Policy: sealed::Seal + Copy + 'static {
+pub trait Policy: Sealed + Copy {
     #[doc(hidden)]
     type Order: raw::Order;
 }
 
-mod sealed;
-
-impl sealed::Seal for RoundRobin {}
-impl sealed::Seal for LeastInflight {}
+impl Sealed for RoundRobin {}
+impl Sealed for LeastLoad {}
 
 impl Policy for RoundRobin {
-    type Order = raw::round::Round;
+    type Order = raw::Round;
 }
 
-impl Policy for LeastInflight {
-    type Order = raw::buckets::Buckets;
+impl Policy for LeastLoad {
+    type Order = raw::Buckets;
 }
 
 pub(crate) struct Plan<P: Policy = RoundRobin> {
     pub(in crate::port) capacity: Capacity,
-    pub(in crate::port) allocation: Layout,
+    pub(in crate::port) allocation: alloc::Layout,
     pub(in crate::port) offsets: <P::Order as raw::Order>::Layout,
 }
 
@@ -68,14 +66,14 @@ impl<P: Policy> Clone for Plan<P> {
 }
 
 impl<P: Policy> Plan<P> {
-    pub(crate) fn new(capacity: Capacity, replies: reply::layout::Layout) -> Result<Self, Error> {
-        use crate::port::ready::raw::Order as _;
+    pub(crate) fn new(capacity: Capacity, replies: Layout) -> Result<Self, Error> {
+        use raw::Order as _;
         let slots = capacity.entries().get();
         let values = layout::array::<Slot<'_, 0>>(slots, Part::Values)?;
-        let (allocation, offsets) = P::Order::layout(values, slots, replies)?;
+        let (alloc, offsets) = P::Order::layout(values, slots, replies)?;
         Ok(Self {
             capacity,
-            allocation: allocation.pad_to_align(),
+            allocation: alloc.pad_to_align(),
             offsets,
         })
     }

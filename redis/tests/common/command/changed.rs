@@ -1,8 +1,8 @@
 /// The measuring clone and the encoded iterator have equal wire byte lengths
 /// but different pair counts, so the frame-length check alone is insufficient.
 pub struct Changed<'a> {
-    pub(crate) measured: &'a [(&'a [u8], &'a [u8])],
-    pub(crate) emitted: &'a [(&'a [u8], &'a [u8])],
+    pub(crate) measured: &'a [[&'a [u8]; 2]],
+    pub(crate) emitted: &'a [[&'a [u8]; 2]],
 }
 
 impl Clone for Changed<'_> {
@@ -15,7 +15,7 @@ impl Clone for Changed<'_> {
 }
 
 impl<'a> Iterator for Changed<'a> {
-    type Item = (&'a [u8], &'a [u8]);
+    type Item = [&'a [u8]; 2];
 
     fn next(&mut self) -> Option<Self::Item> {
         let (pair, rest) = self.emitted.split_first()?;

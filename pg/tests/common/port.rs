@@ -139,7 +139,10 @@ impl Queries {
         finish: impl for<'error> FnOnce(
             Result<
                 Result<
-                    session::Result<Result<Option<cartel_pg::Error>, drive::Error>>,
+                    Result<
+                        Result<Option<cartel_pg::Error>, drive::Error>,
+                        session::Error<Result<Option<cartel_pg::Error>, drive::Error>>,
+                    >,
                     manifold::BuildError<port::Build>,
                 >,
                 creation::Cause<'error, &'error Infallible>,

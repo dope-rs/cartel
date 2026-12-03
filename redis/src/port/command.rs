@@ -8,8 +8,9 @@ use std::{
 use cartel_core::{
     deadline,
     reply::{
-        self, order,
+        order,
         recv::{self, attach},
+        usage::Counted,
     },
 };
 use dope::core::executor::task::{self, context::PollCall, wait};
@@ -17,11 +18,15 @@ use dope::{
     core::driver::{route, schedule::clock::timer},
     manifold::client::conn,
 };
-use o3::{base::cell::region, depot::arena::slab};
+use o3::{
+    base::cell::region,
+    buffer::{resident, storage::Shared},
+    depot::arena::slab,
+};
 
 use crate::{
-    client,
-    port::schedule::{self, routes::Access},
+    client::{self, conn::Connection},
+    port::{self, routes::Access},
     protocol::parser::frame,
     request,
     request::encode,
@@ -31,8 +36,8 @@ use crate::{
 type Admitted<'app, 's, 'd> = recv::Registration<
     'app,
     'd,
-    frame::Stored<'s, 'd>,
-    reply::usage::Counted,
+    value::Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
+    Counted,
     client::Failure<'d>,
     (),
     true,
@@ -69,7 +74,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), Reject<'d, ID>> {
         let port = self.port();
-        if port.is_exhausted() {
+        if port.responses.is_exhausted() {
             return Err(Reject::Failed(crate::Error::Reply(
                 attach::Error::IdentityExhausted,
             )));
@@ -83,8 +88,8 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                 continue;
             };
             let reps = port.lane(token);
-            let available = match reps.registration(region) {
-                Ok(available) => available,
+            let vacant = match reps.registration(region) {
+                Ok(vacant) => vacant,
                 Err(slab::Vacancy::Full) => continue,
                 Err(slab::Vacancy::IdentityExhausted) => {
                     return Err(Reject::Failed(crate::Error::Reply(
@@ -99,8 +104,8 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                     continue;
                 }
             };
-            let reply = available.register([], ());
-            slot.push(region, values.take_admission().into());
+            let reply = vacant.register([], ());
+            slot.push(region, values.take_input().into());
             conn.unlink::<0>(token);
             conn.wake();
             waiter.unregister();
@@ -119,10 +124,10 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
-    for &mut schedule::Connection<'app, 's, 'd, B, ID>
+    for &mut Connection<'app, 's, 'd, B, ID>
 {
     fn port(&self) -> &'app crate::Port<'s, 'd, ID> {
-        *schedule::Connection::redis(self).port
+        *Connection::redis(self).port
     }
 
     fn try_admit(
@@ -144,7 +149,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         let reply = reps
             .register(region, [], ())
             .map_err(|cause| Reject::Failed(crate::Error::Reply(cause)))?;
-        slot.push(region, values.take_admission().into());
+        slot.push(region, values.take_input().into());
         conn.wake();
         waiter.unregister();
         values.response = ManuallyDrop::new((token, reply));
@@ -177,7 +182,7 @@ union Values<'app, 's, 'd, const ID: u8> {
 }
 
 impl<const ID: u8> Values<'_, '_, '_, ID> {
-    fn take_admission(&mut self) -> encode::Complete {
+    fn take_input(&mut self) -> encode::Complete {
         // SAFETY: callers own the live admission; success consumes it once before installing response.
         unsafe { ManuallyDrop::take(&mut self.admission) }
     }
@@ -260,7 +265,7 @@ where
         match this.phase {
             Phase::Admission => {
                 // SAFETY: this phase owns the frame and initialized Alarm exactly once.
-                let frame = this.values.take_admission();
+                let frame = this.values.take_input();
                 this.target.as_ref().discard(frame);
                 unsafe { this.alarm.assume_init_drop() };
             }
@@ -279,7 +284,7 @@ impl<'app, 's: 'app, 'd: 's, T, R, E, const ID: u8> task::Fiber<'d>
     for Command<'app, 's, 'd, T, Result<R, E>, ID>
 where
     T: Target<'app, 's, 'd, ID>,
-    R: TryFrom<value::Reply<'s, 'app, 'd, ID>>,
+    R: TryFrom<frame::Reply<'s, 'app, 'd, ID>>,
     R::Error: Into<E>,
     crate::Error<'d, ID>: Into<E>,
 {
@@ -312,7 +317,7 @@ where
                 .is_ready();
                 if expired {
                     unsafe { this.alarm.assume_init_drop() };
-                    let frame = this.values.take_admission();
+                    let frame = this.values.take_input();
                     *this.phase = Phase::Empty;
                     waiter.unregister();
                     port.discard(frame);
@@ -327,7 +332,7 @@ where
                     Err(Reject::Blocked(cause)) => {
                         if let Err(error) = port.activity.try_dispatch(waiter, cx) {
                             waiter.unregister();
-                            let frame = this.values.take_admission();
+                            let frame = this.values.take_input();
                             *this.phase = Phase::Empty;
                             port.discard(frame);
                             unsafe { this.alarm.assume_init_drop() };
@@ -340,7 +345,7 @@ where
                         return Poll::Pending;
                     }
                     Err(Reject::Failed(error)) => {
-                        let frame = this.values.take_admission();
+                        let frame = this.values.take_input();
                         *this.phase = Phase::Empty;
                         drop(frame);
                         waiter.unregister();
@@ -364,11 +369,11 @@ where
                     if matches!(reply.retire_order(cx.region_token()), order::State::Linked,) {
                         port.reconnect(token, cx.region_token());
                     }
-                    return Poll::Ready(Err(crate::Error::from(schedule::RESPONSE_TIMEOUT).into()));
+                    return Poll::Ready(Err(crate::Error::from(port::RESPONSE_TIMEOUT).into()));
                 }
             }
         }
-        // Both live arms establish this same response; admission used this poll's clock sample.
+        // SAFETY: both live arms installed this response using the same poll clock sample.
         let reply = unsafe { &mut this.values.response.1 };
         let wake = cx.completion();
         let Poll::Ready(result) =
@@ -381,7 +386,7 @@ where
         reply.retire();
         unsafe { this.alarm.assume_init_drop() };
         Poll::Ready(match result {
-            Ok(Some(retained)) => R::try_from(value::Reply(retained)).map_err(Into::into),
+            Ok(Some(retained)) => R::try_from(frame::Reply(retained)).map_err(Into::into),
             Ok(None) => Err(crate::Error::ReplySlotEmpty.into()),
             Err(cause) => Err(cause.into()),
         })

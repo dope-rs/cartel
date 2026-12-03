@@ -20,18 +20,13 @@ use o3::{
 };
 use reply::{layout, usage};
 
-use crate::{
-    port::ready::{self},
-    port::replies::groups,
-};
+use crate::port::{ready, replies::groups, requests};
 
 pub(crate) const FRAME_HEADER_BYTES: usize = 5;
 pub const DEFAULT_OPERATION_WINDOW: Positive = Positive::from_secs::<30>();
 
-pub type Config = Configuration<ready::RoundRobin>;
-
 #[derive(Clone)]
-pub struct Configuration<P: ready::Policy> {
+pub struct Config<P: ready::Policy = ready::RoundRobin> {
     connections: side::Capacity,
     admission_waiters: usize,
     request_frame_bytes: usize,
@@ -46,14 +41,12 @@ pub struct Configuration<P: ready::Policy> {
 #[derive(Clone)]
 pub(super) struct Layouts<P: ready::Policy> {
     pub(super) inflight: layout::Entries,
-    pub(super) request_pool: pool::Layout,
-    pub(super) control_pool: pool::Layout,
-    pub(super) request_queue: fair::Plan,
+    pub(super) requests: requests::Plan,
     pub(super) response_arena: layout::Layout,
     pub(super) retention_headroom: usize,
     pub(super) ready: ready::Plan<P>,
     pub(super) notifications: NonZero<u32>,
-    pub(super) groups: Option<groups::Layout>,
+    pub(super) groups: Option<groups::Plan>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,7 +102,7 @@ pub struct Memory {
     pub total_bytes: limits::Bound,
 }
 
-impl<P: ready::Policy> Configuration<P> {
+impl<P: ready::Policy> Config<P> {
     pub fn new(caps: Capacities) -> Result<Self, Error> {
         Self::with_window(caps, DEFAULT_OPERATION_WINDOW)
     }
@@ -218,7 +211,6 @@ impl<P: ready::Policy> Configuration<P> {
                 available_payload_bytes: limit,
             });
         }
-        // Each admitted allocation fits isize::MAX, so their sum fits usize.
         let request = pool.bytes() + control.bytes();
         let cancel = conns
             .checked_mul(16)
@@ -236,7 +228,7 @@ impl<P: ready::Policy> Configuration<P> {
                 notifications: notices.get() as usize,
             })?;
         let owners = capacity::Count::try_from(owners).map_err(Error::Owners)?;
-        let retention_headroom = if payload < FRAME_HEADER_BYTES {
+        let headroom = if payload < FRAME_HEADER_BYTES {
             0
         } else {
             retained.admitted().bytes()
@@ -251,7 +243,7 @@ impl<P: ready::Policy> Configuration<P> {
             .map_err(Error::ResponseHeaders)?;
         ingress.retained = ingress
             .retained
-            .try_add(retention_headroom)
+            .try_add(headroom)
             .map_err(Error::RetentionHeadroom)?;
         let resident = ingress.try_resident(conns, wire).map_err(Error::Memory)?;
         let base = request
@@ -287,11 +279,13 @@ impl<P: ready::Policy> Configuration<P> {
             },
             layouts: Layouts {
                 inflight,
-                request_pool: pool,
-                control_pool: control,
-                request_queue: queue,
+                requests: requests::Plan {
+                    frames: pool,
+                    controls: control,
+                    queue,
+                },
                 response_arena: arena,
-                retention_headroom,
+                retention_headroom: headroom,
                 ready,
                 notifications: notices,
                 groups: None,
@@ -305,7 +299,7 @@ impl<P: ready::Policy> Configuration<P> {
             inflight: self.layouts.inflight.get(),
             admission_waiters: self.admission_waiters,
             requests: Request {
-                frames: self.layouts.request_pool.slots() as usize,
+                frames: self.layouts.requests.frames.slots() as usize,
                 frame_bytes: self.request_frame_bytes,
             },
             responses: Response {
@@ -324,7 +318,7 @@ impl<P: ready::Policy> Configuration<P> {
     /// Replacements debit the prior group bytes; diagnostics remain bounded by
     /// the checked total, preserving every previously validated base limit.
     pub fn with_groups(mut self, limits: Groups) -> Result<Self, Error> {
-        let layout = groups::Layout::try_new(limits)?;
+        let layout = groups::Plan::try_new(limits)?;
         let limit = self.layouts.response_arena.limit();
         if limits.records.get() > limit.values().get() {
             return Err(Error::GroupRecordsCapacity {

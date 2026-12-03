@@ -163,9 +163,13 @@ pub(crate) fn emit_query(
             const BIND: ::cartel_pg::schema::Bind<'static, Self> =
                 ::cartel_pg::schema::Bind::fixed::<{ ::cartel_pg::schema::Bind::<Self>::size() }>();
             const PARAM_FORMAT_CODES: &[u16] =
-                ::cartel_pg::protocol::encode::format_codes::<true>(&[#(#formats,)*]);
+                ::cartel_pg::schema::desc::Formats::codes::<true>(&[#(#formats,)*]);
             const RESULT_FORMAT_CODES: &[u16] =
-                ::cartel_pg::protocol::encode::result_formats::<Self::Row, { Self::N_RESULT_COLS as usize }>();
+                ::cartel_pg::schema::desc::Formats::codes::<false>(&const {
+                    <<Self::Row as ::cartel_pg::schema::Row>::Description as
+                        ::cartel_pg::schema::desc::Validate>::FORMATS
+                        .array::<{ Self::N_RESULT_COLS as usize }>()
+                });
 
 
         }

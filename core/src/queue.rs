@@ -9,7 +9,7 @@ use dope::{
     core::driver::{route::KeyTag, schedule::app},
     manifold::{
         client::app::request,
-        network::connection::egress::{self, Weight, reserve::exact},
+        network::conn::egress::{self, Weight, reserve::exact},
     },
     net::link::egress::data,
 };

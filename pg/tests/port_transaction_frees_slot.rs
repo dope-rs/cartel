@@ -15,7 +15,7 @@ use cartel_pg::{
     port,
     port::{
         config,
-        ready::{LeastInflight, Policy, RoundRobin},
+        ready::{LeastLoad, Policy, RoundRobin},
     },
     reply,
 };
@@ -45,7 +45,7 @@ fn isolates_open_stream() {
         peer::AcceptScript::with(transaction::streamed, |server| {
             let plan = port::Port::<Database>::plan(
                 Queries::try_config().expect("database config"),
-                config::Configuration::<P>::new(Queries::capacity()).expect("two in-flight replies"),
+                config::Config::<P>::new(Queries::capacity()).expect("two in-flight replies"),
             );
             topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
@@ -72,7 +72,7 @@ fn isolates_open_stream() {
         .expect("spawn transaction peer");
     }
     run::<RoundRobin>();
-    run::<LeastInflight>();
+    run::<LeastLoad>();
 }
 
 #[test]
@@ -625,7 +625,7 @@ fn transaction_frees_slot() {
     for failed in [false, true] {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let addr = bound.local_addr();
-        let config = config::Configuration::<LeastInflight>::with_window(
+        let config = config::Config::<LeastLoad>::with_window(
             config::Capacities {
                 connections: 2,
                 inflight: 2,

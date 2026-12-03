@@ -33,7 +33,7 @@ fn capacities_match() {
 }
 
 #[test]
-fn staging_resident_includes_warm_pool() {
+fn staging_counts_warm_pool() {
     let cap = settings::Capacities {
         connections: 1,
         admission_waiters: 1,
@@ -157,7 +157,7 @@ fn egress_credit_bounds() {
 #[test]
 fn invalid_capacity_fails() {
     assert!(matches!(
-        client::settings::Config::new(client::settings::Capacities {
+        client::settings::Builder::new(client::settings::Capacities {
             connections: 1,
             admission_waiters: usize::MAX / 4 + 2,
             inflight: 1,
@@ -166,7 +166,7 @@ fn invalid_capacity_fails() {
             response_values: 1,
             response_frame_bytes: 1,
             response_frame_values: 1,
-        }),
+        }).build(),
         Err(client::settings::Error::Above {
             field: client::settings::Field::Waiter,
             actual,
@@ -174,7 +174,7 @@ fn invalid_capacity_fails() {
         }) if actual == usize::MAX / 4 + 2 && maximum == usize::MAX / 4 + 1
     ));
     assert!(matches!(
-        client::settings::Config::new(client::settings::Capacities {
+        client::settings::Builder::new(client::settings::Capacities {
             connections: 0,
             admission_waiters: 1,
             inflight: 1,
@@ -183,13 +183,14 @@ fn invalid_capacity_fails() {
             response_values: 1,
             response_frame_bytes: 1,
             response_frame_values: 1,
-        }),
+        })
+        .build(),
         Err(client::settings::Error::Zero(
             client::settings::Field::Connection,
         ))
     ));
     assert!(matches!(
-        client::settings::Config::new(client::settings::Capacities {
+        client::settings::Builder::new(client::settings::Capacities {
             connections: 1,
             admission_waiters: 1,
             inflight: 1,
@@ -198,7 +199,7 @@ fn invalid_capacity_fails() {
             response_values: 1,
             response_frame_bytes: client::settings::MAX_FRAME_CAPACITY + 1,
             response_frame_values: 1,
-        }),
+        }).build(),
         Err(client::settings::Error::Above {
             field: client::settings::Field::ResponseFrame,
             actual,

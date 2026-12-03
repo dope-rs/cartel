@@ -1,7 +1,7 @@
 use crate::common::session::held;
 use cartel_redis::client;
 use cartel_redis::client::plan;
-use cartel_redis::client::settings::init::Plan;
+use cartel_redis::protocol::parser::frame::Plan;
 use cartel_redis::protocol::parser::storage;
 use common::{session, topology};
 use dope::core::executor::Build as _;

@@ -1,3 +1,4 @@
+use o3::base::num::Epoch;
 use dope::core::driver::route::indices::SlotIndex;
 use dope_test::reclaim;
 mod common;
@@ -13,7 +14,7 @@ use cartel_core::{
 use common::frame;
 use dope::core::executor::task::wait;
 use dope::{
-    core::driver::settings, manifold::network::connection::egress, net::link::egress::data,
+    core::driver::settings, manifold::network::conn::egress, net::link::egress::data,
 };
 use o3::{
     base::cell::region,
@@ -282,7 +283,7 @@ fn deadline_hits_limit() {
             let site = driver.driver_ref();
             let target = site
                 .targets::<route::KeyTag<0>>()
-                .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
+                .bind(SlotIndex::ZERO, Epoch::INITIAL);
             let ready = site
                 .ready()
                 .make_slot(target.dispatch())

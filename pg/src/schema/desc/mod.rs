@@ -1,16 +1,36 @@
 use crate::protocol::{Reason, value::decode::RowReader};
-use crate::schema::{self, result};
+use crate::schema::{self, Row, result};
 use std::{mem, num};
 mod formats;
-mod oids;
 mod registry;
 
 #[doc(hidden)]
 pub use formats::Formats;
-pub(crate) use oids::*;
 #[doc(hidden)]
 pub use registry::Registry;
 pub(crate) const DYNAMIC_LTREE: u8 = 1;
+
+pub(crate) const BOOL: u32 = 16;
+pub(crate) const BYTEA: u32 = 17;
+pub(crate) const NAME: u32 = 19;
+pub(crate) const INT8: u32 = 20;
+pub(crate) const INT2: u32 = 21;
+pub(crate) const INT4: u32 = 23;
+pub(crate) const TEXT: u32 = 25;
+pub(crate) const FLOAT4: u32 = 700;
+pub(crate) const FLOAT8: u32 = 701;
+pub(crate) const BPCHAR: u32 = 1042;
+pub(crate) const VARCHAR: u32 = 1043;
+pub(crate) const DATE: u32 = 1082;
+pub(crate) const TIMESTAMP: u32 = 1114;
+pub(crate) const NAME_ARRAY: u32 = 1003;
+pub(crate) const INT4_ARRAY: u32 = 1007;
+pub(crate) const TEXT_ARRAY: u32 = 1009;
+pub(crate) const BPCHAR_ARRAY: u32 = 1014;
+pub(crate) const VARCHAR_ARRAY: u32 = 1015;
+pub(crate) const INT8_ARRAY: u32 = 1016;
+pub(crate) const UUID: u32 = 2950;
+pub(crate) const JSONB: u32 = 3802;
 
 #[doc(hidden)]
 pub enum Target {
@@ -130,36 +150,36 @@ const _: () = assert!(mem::size_of::<Types<'_>>() == mem::size_of::<(&[u8], [u16
 pub trait Validate {
     const DYNAMIC_TYPES: u8 = 0;
     const FORMAT: u16 = 1;
-    const FORMATS: Formats = Formats::Value(Self::FORMAT);
+    const FORMATS: Formats<'_> = Formats::Value(Self::FORMAT);
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error>;
-    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), crate::Error>;
+    fn values(reader: &mut RowReader<'_>) -> Result<(), crate::Error>;
 }
 
 impl Validate for () {
-    const FORMATS: Formats = Formats::Row(&[]);
+    const FORMATS: Formats<'_> = Formats::Row(&[]);
 
     fn validate(_: &mut Types<'_>) -> Result<(), crate::Error> {
         Ok(())
     }
 
-    fn validate_values(_: &mut RowReader<'_>) -> Result<(), crate::Error> {
+    fn values(_: &mut RowReader<'_>) -> Result<(), crate::Error> {
         Ok(())
     }
 }
 
 impl<A: Validate, B: Validate> Validate for (A, B) {
     const DYNAMIC_TYPES: u8 = A::DYNAMIC_TYPES | B::DYNAMIC_TYPES;
-    const FORMATS: Formats = Formats::Row(&[A::FORMATS, B::FORMATS]);
+    const FORMATS: Formats<'_> = Formats::Row(&[A::FORMATS, B::FORMATS]);
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error> {
         A::validate(types)?;
         B::validate(types)
     }
 
-    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
-        A::validate_values(reader)?;
-        B::validate_values(reader)
+    fn values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
+        A::values(reader)?;
+        B::values(reader)
     }
 }
 
@@ -167,7 +187,7 @@ impl<T: schema::Field> Validate for T {
     const DYNAMIC_TYPES: u8 = T::DYNAMIC_TYPES;
     const FORMAT: u16 = T::FORMAT;
 
-    fn validate_values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
+    fn values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
         let _ = <T as schema::Row>::decode(reader)?;
         Ok(())
     }
@@ -260,7 +280,7 @@ impl Types<'_> {
             return Err(crate::Error::DescriptionUnexpectedRows);
         }
         let mut types = Types::new(payload, Q::N_RESULT_COLS, registry)?;
-        <Q::Row as schema::Row>::Description::validate(&mut types)?;
+        <Q::Row as Row>::Description::validate(&mut types)?;
         types.finish()
     }
 }
