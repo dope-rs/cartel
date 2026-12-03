@@ -2,7 +2,7 @@ use std::task::Poll;
 
 use cartel_core::deadline;
 use dope::core::driver::schedule::clock::{self, timer};
-use dope::core::executor::task::Context;
+use dope::core::executor::task::context::Context;
 
 pub enum Due<'d> {
     Fresh,

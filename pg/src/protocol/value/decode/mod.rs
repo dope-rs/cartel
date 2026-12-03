@@ -32,7 +32,7 @@ impl<'a> RowReader<'a> {
         // Query admission matched this field count to the declared PostgreSQL Int16.
         Self::new(
             bytes,
-            const { crate::schema::Description::<P>::FORMATS.write(&mut [], 0) as u16 },
+            const { P::Description::FORMATS.write(&mut [], 0) as u16 },
         )
     }
 

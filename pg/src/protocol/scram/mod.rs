@@ -76,9 +76,9 @@ impl Mechanism {
     }
 }
 
-pub(super) struct Signature(Secret32);
+pub(crate) struct Signature(Secret32);
 
-pub(in crate::protocol) struct Keys {
+pub(crate) struct Keys {
     client: Secret32,
     stored: Secret32,
     server: Secret32,
@@ -102,7 +102,7 @@ impl Keys {
     }
 }
 
-pub(super) struct Deriving {
+pub(crate) struct Deriving {
     server_first: parser::Retained,
     key: kdf::KdfKey,
 }
@@ -114,8 +114,8 @@ enum State {
     Complete,
 }
 
-pub(super) struct Scram {
-    pub(super) slot: links::Index,
+pub(crate) struct Scram {
+    pub(crate) slot: links::Index,
     state: State,
 }
 
@@ -177,14 +177,14 @@ impl Scram {
         Ok(())
     }
 
-    pub(super) fn deriving(&self) -> Option<&Deriving> {
+    pub(crate) fn deriving(&self) -> Option<&Deriving> {
         match &self.state {
             State::Deriving(state) => Some(state),
             State::AwaitServerFirst(_) | State::AwaitServerFinal(_) | State::Complete => None,
         }
     }
 
-    pub(super) fn await_final(&mut self, sig: Signature) {
+    pub(crate) fn await_final(&mut self, sig: Signature) {
         self.state = State::AwaitServerFinal(sig);
     }
 
@@ -231,7 +231,7 @@ impl Scram {
 }
 
 impl Deriving {
-    pub(super) const fn key(&self) -> &kdf::KdfKey {
+    pub(crate) const fn key(&self) -> &kdf::KdfKey {
         &self.key
     }
 

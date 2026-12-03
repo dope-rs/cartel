@@ -1,4 +1,7 @@
-use o3::buffer::storage;
+use o3::buffer::{
+    storage,
+    write::{self, SpareExt as _},
+};
 
 pub struct Frame<'a> {
     tag: u8,
@@ -12,7 +15,10 @@ impl<'a> Frame<'a> {
 
     pub fn try_ingress(self, capacity: usize) -> Result<storage::Shared, storage::AllocError> {
         let complete = self.body.len() + 5;
-        let mut ingress = storage::Owned::try_filled(capacity.max(complete), 0)?;
+        let mut ingress = storage::Owned::try_with(capacity.max(complete))?;
+        let mut bytes = ingress.spare();
+        bytes.fill(0);
+        write::Commit::commit(bytes);
         ingress[0] = self.tag;
         ingress[1..5].copy_from_slice(&((self.body.len() + 4) as u32).to_be_bytes());
         ingress[5..complete].copy_from_slice(self.body);

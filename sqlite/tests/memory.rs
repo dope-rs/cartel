@@ -1,6 +1,7 @@
 use cartel_sqlite::{Action, Error, Lookaside, OpenOptions, database, open, runtime};
 use common::{
     catalog::{self, Commands},
+    engine::memory,
     plan,
 };
 use std::path;
@@ -8,7 +9,7 @@ use std::path;
 pub mod common;
 
 #[test]
-fn validates_lookaside_layout() {
+fn validates_lookaside() {
     assert!(Lookaside::try_new(size_of::<usize>() as u16, 1).is_none());
     assert_eq!(Lookaside::try_new(16, 1).map(Lookaside::bytes), Some(16));
     assert!(Lookaside::try_new(65_528, 32_771).is_some());
@@ -32,7 +33,7 @@ fn native_profile() -> Result<(), plan::Error> {
     );
     let mut pages = [0; 64];
     assert_eq!(
-        unsafe { common::engine::memory::custom_cache(&mut pages) },
+        unsafe { memory::custom_cache(&mut pages) },
         libsqlite3_sys::SQLITE_OK
     );
     // SAFETY: this binary initializes alone; prior cache overrides are replaced
@@ -97,15 +98,18 @@ fn native_profile() -> Result<(), plan::Error> {
     ));
     let path = path::Path::new("file::memory:?vfs=unix&cache=shared");
     assert!(!path.exists());
-    let target = catalog::readonly(runtime, path)?;
-    let result =
-        plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install();
+    let target = OpenOptions::new()
+        .access(cartel_sqlite::Access::Read)
+        .open(runtime, path)
+        .map_err(plan::Error::Client)?;
+    let result = plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?
+        .try_install(|native| native.expect("native runtime"));
     assert!(matches!(result,
-        Err(plan::Failure::Install(
+        Err(plan::Cause::Start(plan::Failure::Install(
             open::Error::Step(Error::Sqlite {
                 action: Action::Open, code
             })
-        )) if code.primary() == libsqlite3_sys::SQLITE_CANTOPEN
+        ))) if code.primary() == libsqlite3_sys::SQLITE_CANTOPEN
     ));
     Ok(())
 }

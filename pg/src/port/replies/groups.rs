@@ -42,6 +42,14 @@ pub(crate) struct Collector {
 pub(crate) type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
 pub(crate) type Owner<'a, 'd> = arena::pool::raw::Shared<'a, State<'d>>;
 
+pub(crate) trait Release<'a, 'd> {
+    fn release(self, lane: super::Orders<'a, 'd>);
+}
+
+impl<'a, 'd> Release<'a, 'd> for () {
+    fn release(self, _: super::Orders<'a, 'd>) {}
+}
+
 impl<'d> Access<'d> {
     pub(crate) fn try_new(
         layout: Layout,
@@ -151,8 +159,7 @@ impl Collector {
             return false;
         };
         // SAFETY: this collector owns the entry whose repr(C) first field is Records.
-        unsafe { active.records.cast::<group::Records>().as_mut() }
-            .resolve(position)
+        unsafe { active.records.cast::<group::Records>().as_mut() }.resolve(position)
     }
 }
 
@@ -183,9 +190,11 @@ impl<'d> Access<'d> {
             }),
         }
     }
+}
 
-    pub(crate) fn release<'a>(owner: Owner<'a, 'd>, lane: super::Orders<'a, 'd>) {
-        let Some(mut owner) = owner.into_unique() else {
+impl<'a, 'd> Release<'a, 'd> for Owner<'a, 'd> {
+    fn release(self, lane: super::Orders<'a, 'd>) {
+        let Some(mut owner) = self.into_unique() else {
             return;
         };
         let collector = owner.get_mut();

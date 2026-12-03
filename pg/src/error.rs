@@ -19,6 +19,7 @@ use dope::{
 };
 use o3::base::num::bounded;
 use o3::buffer::write::consume::scope;
+use o3::buffer::{resident, storage::provided::account};
 use o3::depot::queue::indexed::shared;
 use o3::{
     alloc,
@@ -198,15 +199,6 @@ fn submit_cause(failure: &conn::Transmit) -> Option<SubmitCause> {
     }
 }
 
-impl port::Disposition {
-    pub(crate) fn transmit(failure: &conn::Transmit) -> Self {
-        match submit_cause(failure) {
-            Some(SubmitCause::IdentityExhausted) => Self::Permanent,
-            Some(SubmitCause::Full) | None => Self::Reconnect,
-        }
-    }
-}
-
 impl Error {
     pub(crate) fn close_reason(self) -> close::Reason {
         match self {
@@ -247,14 +239,12 @@ impl Error {
         }
     }
 
-    #[inline]
     pub(crate) fn try_copy(bytes: &[u8]) -> Result<Vec<u8>, Self> {
         let owned: Box<[u8]> =
             alloc::BoxSliceExt::try_copy(bytes).map_err(|error| Self::Allocation(error.into()))?;
         Ok(owned.into_vec())
     }
 
-    #[inline]
     pub(crate) fn try_string(value: &str) -> Result<String, Self> {
         alloc::StrExt::try_to_owned(value).map_err(|error| Self::Allocation(error.into()))
     }
@@ -276,3 +266,124 @@ impl From<storage::AllocError> for Error {
 }
 
 const _: () = assert!(size_of::<Error>() == size_of::<egress::Rejection>());
+
+impl Error {
+    pub(crate) fn startup(&self) -> port::Disposition {
+        use o3::buffer::storage::alloc;
+        match self {
+            Self::Transmit(failure) => match submit_cause(failure) {
+                Some(SubmitCause::IdentityExhausted) => port::Disposition::Permanent,
+                Some(SubmitCause::Full) | None => port::Disposition::Reconnect,
+            },
+            Self::Input(_)
+            | Self::Retirement { .. }
+            | Self::Scram(
+                scram::Error::InvalidEncoding
+                | scram::Error::ExtensionsNotSupported
+                | scram::Error::InvalidProof
+                | scram::Error::ChannelBindingsDontMatch
+                | scram::Error::ServerDoesSupportChannelBinding
+                | scram::Error::ChannelBindingNotSupported
+                | scram::Error::UnsupportedChannelBindingType
+                | scram::Error::UnknownUser
+                | scram::Error::InvalidUsernameEncoding
+                | scram::Error::Other,
+            )
+            | Self::Auth(_)
+            | Self::UnsupportedAuthMethod(_)
+            | Self::ServerFirst(_)
+            | Self::ServerFirstBase64(_)
+            | Self::ServerFinal(_)
+            | Self::ServerFinalBase64(_)
+            | Self::ScramSlot(_)
+            | Self::ScramIterations { .. }
+            | Self::Protocol(_)
+            | Self::DescriptionLtreeOidZero
+            | Self::DescriptionRowCountTruncated { .. }
+            | Self::DescriptionRowCountNegative { .. }
+            | Self::DescriptionColumnCount { .. }
+            | Self::DescriptionDecoderOverflow { .. }
+            | Self::DescriptionFieldName { .. }
+            | Self::DescriptionFieldMetadata { .. }
+            | Self::DescriptionFieldFormat { .. }
+            | Self::DescriptionOid { .. }
+            | Self::DescriptionStringOid { .. }
+            | Self::DescriptionStringArrayOid { .. }
+            | Self::DescriptionLtreeOid { .. }
+            | Self::DescriptionUnvalidated { .. }
+            | Self::DescriptionRowTrailing { .. }
+            | Self::DescriptionParameterCountTruncated { .. }
+            | Self::DescriptionParameterCountNegative { .. }
+            | Self::DescriptionParameterCount { .. }
+            | Self::DescriptionParameterOidTruncated { .. }
+            | Self::DescriptionParameterOid { .. }
+            | Self::DescriptionParameterTrailing { .. }
+            | Self::DescriptionUnexpectedRows
+            | Self::QueryMetadata
+            | Self::UnexpectedStartupMessage(_)
+            | Self::UnexpectedSaslMessage(_)
+            | Self::UnexpectedEagerPrepareMessage(_)
+            | Self::UnexpectedReadyMessage(_)
+            | Self::Request(_)
+            | Self::CopyFinishWithoutStart
+            | Self::CopyFinishDuringPipeline { .. }
+            | Self::ReplyCapacity(_)
+            | Self::GroupDiagnosticRecords { .. }
+            | Self::GroupDiagnosticBytes(_)
+            | Self::ReplyFront(_)
+            | Self::ResponseRetention(
+                hold::Error::Range(_)
+                | hold::Error::Resident(
+                    resident::AllocError::Capacity(_) | resident::AllocError::Layout(_),
+                )
+                | hold::Error::Account(account::Cause::Foreign),
+            )
+            | Self::StorageCapacity(_) => port::Disposition::Permanent,
+            Self::Scram(scram::Error::NoResources)
+            | Self::Closed
+            | Self::Connection(_)
+            | Self::Receive(_)
+            | Self::Timeout(_)
+            | Self::RequestTimeout(_)
+            | Self::Random(_)
+            | Self::NotFound
+            | Self::Deadline(_)
+            | Self::RequestEgress(_)
+            | Self::RequestLoad(_)
+            | Self::RequestReserve(_)
+            | Self::RequestCapacity
+            | Self::RequestDepthOverflow { .. }
+            | Self::GroupOpen { .. }
+            | Self::GroupDisabled
+            | Self::GroupOwnerCapacity
+            | Self::GroupRecordCapacity
+            | Self::GroupBytesCapacity
+            | Self::RequestCloseDuringCopy { .. }
+            | Self::RequestOpenDuringCopy { .. }
+            | Self::CopyDuringPipeline { .. }
+            | Self::CopyAlreadyOpen { .. }
+            | Self::RequestQueue { .. }
+            | Self::Reply(_)
+            | Self::ResponseRetention(
+                hold::Error::Resident(
+                    resident::AllocError::Budget(_)
+                    | resident::AllocError::Retain(_)
+                    | resident::AllocError::Exhausted(_),
+                )
+                | hold::Error::Copy(alloc::Error::Budget(_) | alloc::Error::Allocation(_))
+                | hold::Error::Account(
+                    account::Cause::Exhausted { .. }
+                    | account::Cause::Budget(_)
+                    | account::Cause::Retain(_),
+                ),
+            )
+            | Self::ResponseRetain(_)
+            | Self::Allocation(_)
+            | Self::StorageExhausted(_)
+            | Self::NotificationDropOverflow
+            | Self::Skipped
+            | Self::CommitRolledBack
+            | Self::Backpressure { .. } => port::Disposition::Reconnect,
+        }
+    }
+}

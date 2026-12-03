@@ -1,10 +1,13 @@
+use crate::common::postgres;
 use cartel_pg::port::{self, config};
 use common::{
     port::Queries,
     postgres::{notice, startup::Stream},
     topology,
 };
+use dope::core::executor::Build as _;
 use dope::core::executor::task::{Join, time::sleep::Sleep};
+use dope::manifold;
 use dope::{
     core::driver::route::Id,
     core::executor::session::Completion,
@@ -17,12 +20,13 @@ use dope_test::{
     harness::{GUARD, peer::AcceptScript},
     reclaim::Reports,
 };
+use std::pin::pin;
 use std::{cell::Cell, time::Duration};
 
 pub mod common;
 
 #[test]
-fn notification_waiters_finish_each_wake_round() {
+fn finishes_each_wake() {
     AcceptScript::with(
         |peer| {
             let mut socket = peer.accept()?;
@@ -30,7 +34,7 @@ fn notification_waiters_finish_each_wake_round() {
             notice::try_batch(&socket, &notice::SEED[..1])?;
             notice::try_batch(&socket, &notice::SEED[1..])?;
             assert_eq!(socket.read(&mut [0])?, 0);
-            Ok::<_, common::postgres::Error>(())
+            Ok::<_, postgres::Error>(())
         },
         |server| {
             let capacity = config::Config::new(config::Capacities {
@@ -45,23 +49,24 @@ fn notification_waiters_finish_each_wake_round() {
             ).expect("PG topology");
             let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
             let mut report = Completion::new();
-            dope::core::driver::life::creation::try_run(
+            ().run(
                 prepared.0,
                 (),
                 (),
+                &mut reports,
                 |(), _, stage| {
                     let node = prepared.1;
-                    let cartel_pg::port::Node { settings, set, plan } = node;
+                    let port::Node { settings, set, plan } = node;
                     let (port, logic, ingress) = settings.prepare(stage.driver())
-                        .map_err(dope::manifold::BuildError::Factory)?;
-                    let port = std::pin::pin!(port);
+                        .map_err(manifold::BuildError::Factory)?;
+                    let port = pin!(port);
                     let port = port.as_ref().get_ref();
                     let host = port
                         .try_bind::<Bundle<Tcp, Identity, Throughput>>(
                             logic, ingress, plan, set, stage.driver(),
                         )
-                        .map_err(dope::manifold::BuildError::Create)?;
-                    Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
+                        .map_err(manifold::BuildError::Create)?;
+                    Ok::<_, manifold::BuildError<port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
                         stage.with_quiesce(&mut report, host, GUARD, |runtime| {
                             let client = runtime.root_client();
@@ -88,7 +93,6 @@ fn notification_waiters_finish_each_wake_round() {
                         })
                     })
                 },
-                &mut reports,
                 |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
             );
             assert!(reports.events().expect("reclamation events").is_empty());

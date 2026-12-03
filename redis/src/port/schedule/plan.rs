@@ -12,7 +12,7 @@ use cartel_core::{
         recv::{self, attach},
     },
 };
-use dope::core::executor::task::{self, PollCall, wait};
+use dope::core::executor::task::{self, context::PollCall, wait};
 use dope::{
     core::driver::{route, schedule::clock::timer},
     manifold::client::conn,

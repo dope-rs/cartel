@@ -1,14 +1,19 @@
-use crate::common::external::runtime::fixtures;
+use crate::common::external::Db;
+use crate::common::port::Reply;
 use crate::{
     common::external::own::Convert as _, common::external::user::Lookup,
     common::external::user::Write,
 };
+use cartel_pg::api::tx::Builder;
 use cartel_pg::api::tx::control::error::Kind;
 use cartel_pg::port;
 use common::env::{self, Env};
-use common::external::runtime::limits::Limits;
+use common::external::runtime::Limits;
 use common::external::{Observer, own};
+use dope::core::executor::drive;
 use dope::core::executor::task::Join;
+use dope::core::executor::{Build as _, session::Session};
+use dope::manifold;
 use dope::{
     core::client::Pair,
     core::driver::{route::Id, settings::claim::Needs},
@@ -18,6 +23,7 @@ use dope::{
 };
 use dope_test::fibers;
 use dope_test::{harness::GUARD, reclaim::Reports};
+use std::pin::pin;
 use std::{env::var_os, num::NonZero, time::Duration};
 
 pub mod common;
@@ -25,41 +31,59 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn quarantines_transaction() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let mut tx = rt
-            .drive(client.transaction().begin())?
-            .ok()
-            .expect("tx begins");
-        assert!(
-            matches!(
-                rt.drive(Write::rename(tx.query(), 1, "outer".into()))?,
-                Ok(())
-            ),
-            "outer update succeeds"
-        );
-        {
-            let name = cartel_pg::Identifier::try_from(&mut String::from("drop_me"))
-                .expect("identifier storage must allocate");
-            let point = rt.drive(tx.savepoint(name))?.ok().expect("save opens");
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let mut tx = rt
+                .drive(Builder::new(client).begin())?
+                .ok()
+                .expect("tx begins");
             assert!(
                 matches!(
-                    rt.drive(Write::rename(point.query(), 1, "inner".into()))?,
+                    rt.drive(Write::rename(tx.query(), 1, "outer".into()))?,
                     Ok(())
                 ),
-                "inner update succeeds"
+                "outer update succeeds"
             );
-        }
-        drop(tx);
-        ::core::assert_eq!(
-            rt.drive(Lookup::by_id(client, 1))?
-                .try_own()
-                .ok()
-                .expect("successful typed query")
-                .name,
-            "alice"
-        );
-        Ok(())
-    });
+            {
+                let name = cartel_pg::Identifier::try_from(&mut String::from("drop_me"))
+                    .expect("identifier storage must allocate");
+                let point = rt.drive(tx.savepoint(name))?.ok().expect("save opens");
+                assert!(
+                    matches!(
+                        rt.drive(Write::rename(point.query(), 1, "inner".into()))?,
+                        Ok(())
+                    ),
+                    "inner update succeeds"
+                );
+            }
+            drop(tx);
+            ::core::assert_eq!(
+                rt.drive(Lookup::by_id(client, 1))?
+                    .try_own()
+                    .ok()
+                    .expect("successful typed query")
+                    .name,
+                "alice"
+            );
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
@@ -70,7 +94,7 @@ fn bounded_cancel_slots() {
     if let Some(database) = var_os("PG_OBSERVER_DATABASE") {
         inputs[5] = Some(database);
     }
-    let monitoring = Env::try_load(inputs).expect("observer PostgreSQL environment");
+    let monitor = Env::try_load(inputs).expect("observer PostgreSQL environment");
     for reused in [false, true] {
         let address = input.address();
         let settings = Limits::new(NonZero::<usize>::MIN)
@@ -93,7 +117,7 @@ fn bounded_cancel_slots() {
         )
         .expect("main plan");
         let observer = port::Port::<Observer, 1>::plan(
-            monitoring.try_config().expect("PostgreSQL config"),
+            monitor.try_config().expect("PostgreSQL config"),
             settings,
         )
         .assemble::<Bundle<Tcp, Identity, Throughput>>(
@@ -106,10 +130,11 @@ fn bounded_cancel_slots() {
             .and_then(|needs| needs.resolve::<Throughput>())
             .expect("paired topology");
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        match dope::core::driver::life::creation::try_run(
+        ().run(
             layout,
             (),
             (),
+            &mut reports,
             |(), _, stage| {
                 let port::Node {
                     settings,
@@ -118,8 +143,8 @@ fn bounded_cancel_slots() {
                 } = main;
                 let (main, logic, ingress) = settings
                     .prepare(stage.driver())
-                    .map_err(dope::manifold::BuildError::Factory)?;
-                let main = std::pin::pin!(main);
+                    .map_err(manifold::BuildError::Factory)?;
+                let main = pin!(main);
                 let main = main
                     .as_ref()
                     .get_ref()
@@ -130,7 +155,7 @@ fn bounded_cancel_slots() {
                         set,
                         stage.driver(),
                     )
-                    .map_err(dope::manifold::BuildError::Create)?;
+                    .map_err(manifold::BuildError::Create)?;
                 let port::Node {
                     settings,
                     set,
@@ -138,8 +163,8 @@ fn bounded_cancel_slots() {
                 } = observer;
                 let (observer, logic, ingress) = settings
                     .prepare(stage.driver())
-                    .map_err(dope::manifold::BuildError::Factory)?;
-                let observer = std::pin::pin!(observer);
+                    .map_err(manifold::BuildError::Factory)?;
+                let observer = pin!(observer);
                 let observer = observer
                     .as_ref()
                     .get_ref()
@@ -150,8 +175,9 @@ fn bounded_cancel_slots() {
                         set,
                         stage.driver(),
                     )
-                    .map_err(dope::manifold::BuildError::Create)?;
-                Ok::<_, dope::manifold::BuildError<port::Build>>(stage.with_quiesce(
+                    .map_err(manifold::BuildError::Create)?;
+                Ok::<_, manifold::BuildError<port::Build>>(Session::run_for(
+                    stage,
                     Pair::new(main, observer),
                     GUARD,
                     |runtime| {
@@ -161,7 +187,7 @@ fn bounded_cancel_slots() {
                             .ok()
                             .expect("PostgreSQL ready");
                         let tx = runtime
-                            .drive(client.transaction().begin())?
+                            .drive(Builder::new(client).begin())?
                             .ok()
                             .expect("tx begins");
                         let token = tx.cancel_token().expect("backend key data");
@@ -178,10 +204,10 @@ fn bounded_cancel_slots() {
                         let query = tx.query().command("SELECT pg_sleep(30)");
                         let pid = token.pid();
                         let request = &token;
-                        let (main_db, observer_db) = (input.database(), monitoring.database());
+                        let (main_db, other_db) = (input.database(), monitor.database());
                         let cancel = dope_fiber::fiber!('_ => async move {
                             let observed = Observer::observe(
-                                observer, pid, main_db, observer_db,
+                                observer, pid, main_db, other_db,
                             ).await;
                             if reused {
                                 assert!(
@@ -225,15 +251,12 @@ fn bounded_cancel_slots() {
                             "query must be cancelled"
                         );
                         assert!(matches!(rollback, Ok(())), "tx rolls back");
-                        Ok::<(), dope::core::executor::drive::Error>(())
+                        Ok::<(), drive::Error>(())
                     },
                 ))
             },
-            &mut reports,
-        ) {
-            Ok(output) => output,
-            Err(ref error) => Err(common::entry_error(error)).expect("application entry"),
-        }
+            |native| native.expect("application entry"),
+        )
         .expect("paired install")
         .expect("paired session")
         .expect("application driver");

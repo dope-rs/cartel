@@ -138,11 +138,12 @@ enum ReadError<'d> {
     Duplicate,
 }
 
-#[cartel_pg::database]
-mod database {
+cartel_pg::pg_database! {
+    #[catalog]
+    struct Schema;
     #[derive(Debug)]
     #[table("pg_catalog.pg_settings")]
-    pub(super) struct Setting {
+    struct Setting {
         pub name: String,
         pub setting: String,
     }
@@ -153,7 +154,6 @@ mod database {
         }
     }
 }
-use database::{Schema, Setting};
 
 const CONNECTION_COUNT: usize = 1;
 const REQUEST_FRAMES: usize = 16;

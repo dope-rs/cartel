@@ -1,5 +1,11 @@
+use crate::common::session;
+use crate::common::topology;
+use cartel_redis::client;
+use cartel_redis::client::plan;
+use cartel_redis::protocol::parser::storage;
 use cartel_redis::{Error, client::settings::init::Plan, request, value::reply::Failure};
-use dope::core::driver::life::creation;
+use dope::core::executor::Build as _;
+use dope::manifold;
 use dope::{
     core::driver::{route::Id, schedule::clock::timer::Exhausted},
     core::executor::session::Completion,
@@ -10,35 +16,35 @@ use dope::{
 use dope_test::{harness::GUARD, reclaim::Reports};
 use o3::base::time::Positive;
 use std::net::SocketAddr;
+use std::pin::pin;
 
 pub mod common;
 
 #[test]
-fn encoding_failure_precedes_timer_exhaustion() {
-    let config = common::session::config(Positive::from_secs::<1>()).expect("Redis configuration");
-    let prepared = common::topology::try_new::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-        config,
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        Plan::new(),
-    )
-    .expect("Redis topology");
+fn encoding_precedes_timer() {
+    let config = session::config(Positive::from_secs::<1>()).expect("Redis configuration");
+    let prepared =
+        topology::Prepared::try_new(config, SocketAddr::from(([127, 0, 0, 1], 0)), Plan::new())
+            .expect("Redis topology")
+            .into_parts();
     let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
     let mut report = Completion::new();
-    creation::try_run(
+    ().run(
         prepared.0,
         (),
         (prepared.1, &mut report),
+        &mut reports,
         |(node, report), _, core| {
-            let cartel_redis::client::Node {
+            let client::Node {
                 config,
                 set,
                 plan,
                 init,
             } = node;
-            let mut parser = cartel_redis::protocol::parser::storage::Storage::default();
+            let mut parser = storage::Storage::default();
             let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
-                .map_err(dope::manifold::BuildError::Factory)?;
-            let root = std::pin::pin!(root);
+                .map_err(manifold::BuildError::Factory)?;
+            let root = pin!(root);
             let root = root.as_ref().get_ref();
             let host = root
                 .try_bind::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
@@ -48,8 +54,8 @@ fn encoding_failure_precedes_timer_exhaustion() {
                     set,
                     &mut core.driver(),
                 )
-                .map_err(dope::manifold::BuildError::Create)?;
-            Ok::<_, dope::manifold::BuildError<cartel_redis::client::plan::Error>>({
+                .map_err(manifold::BuildError::Create)?;
+            Ok::<_, manifold::BuildError<plan::Error>>({
                 let timer = core.driver().driver_ref().timer();
                 core.with_quiesce(report, host, GUARD, |runtime| {
                     let redis = runtime.root_client();
@@ -78,12 +84,11 @@ fn encoding_failure_precedes_timer_exhaustion() {
                 })
             })
         },
-        &mut reports,
         |entry| {
             assert!(
                 matches!(entry, Ok(Ok(Ok(())))),
                 "Redis scope: {:?}",
-                entry.as_ref().err().map(creation::Error::cause),
+                entry.as_ref().err(),
             )
         },
     );

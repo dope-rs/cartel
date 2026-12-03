@@ -1,4 +1,4 @@
-use crate::protocol::runtime::{Shared, ready};
+use crate::port::{Shared, ready};
 use crate::protocol::scram::{self, secret32};
 use dope::{
     core::driver::{route, route::table::conn::Capacity},
@@ -8,13 +8,12 @@ use o3::{
     alloc,
     base::{cell::region, num::bounded},
     depot::{
-        array, capacity,
+        self, array, capacity,
         queue::{indexed::shared, links, round::values},
-        raw::Proof,
     },
 };
 use sha2::block_api::compress256;
-use std::{iter, mem, num};
+use std::{iter, mem, num, ptr, slice};
 use zeroize::Zeroizing;
 
 const ITERATIONS_PER_POLL: u32 = 256;
@@ -25,13 +24,12 @@ const KDF_LANES: usize = 4;
 const ENTRIES: usize = KDF_LANES + CACHE_ENTRIES;
 type Index = array::Index<ENTRIES>;
 
-#[inline]
 fn lane(index: Option<Index>) -> bounded::raw::U32<0, 6> {
     index.map_or(bounded::raw::U32::exact::<6>(), Index::into_u32)
 }
 
 #[derive(PartialEq, Eq)]
-pub(in crate::protocol) struct KdfKey {
+pub(crate) struct KdfKey {
     pub(super) first: secret32::Secret32,
     pub(super) iterations: bounded::raw::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>,
 }
@@ -63,7 +61,7 @@ impl Kdf {
         for _ in 0..rounds {
             for seed in &self.prf {
                 *state = **seed;
-                compress256(&mut state, std::slice::from_ref(&*block));
+                compress256(&mut state, slice::from_ref(&*block));
                 scram::write_state(&state, &mut block.as_chunks_mut::<32>().0[0]);
             }
             for (output, word) in iter::zip(
@@ -134,7 +132,7 @@ impl Coordinator {
             }
         }
         let mut empty = None;
-        let mut computing = 0;
+        let mut active = 0;
         for index in Index::iter() {
             if self.cached.contains(&Some(index)) {
                 continue;
@@ -147,10 +145,10 @@ impl Coordinator {
             if stored == key {
                 return Some(index);
             }
-            computing += usize::from(matches!(entry.phase, Phase::Computing));
+            active += usize::from(matches!(entry.phase, Phase::Computing));
         }
         let password = password?;
-        if computing == KDF_LANES {
+        if active == KDF_LANES {
             return None;
         }
         let index = match empty {
@@ -167,7 +165,7 @@ impl Coordinator {
         let previous = self.cached[usize::from(self.second)].replace(index);
         self.second = !self.second;
         if let Some(previous) = previous {
-            previous.get_mut(&mut self.entries).clear();
+            *previous.get_mut(&mut self.entries) = Entry::default();
         }
     }
 }
@@ -181,7 +179,7 @@ impl Entry {
     }
 
     fn begin(&mut self, key: &KdfKey, password: &[u8]) {
-        self.clear();
+        *self = Self::default();
         let owned = self.key.write(KdfKey {
             first: secret32::Secret32::new([0; 32]),
             iterations: key.iterations,
@@ -203,24 +201,9 @@ impl Entry {
         }
     }
 
-    fn clear(&mut self) {
-        let phase = mem::replace(&mut self.phase, Phase::Empty);
-        match phase {
-            Phase::Empty => {}
-            Phase::Computing => unsafe {
-                self.key.assume_init_drop();
-                mem::ManuallyDrop::drop(&mut self.value.assume_init_mut().computing);
-            },
-            Phase::Ready => unsafe {
-                self.key.assume_init_drop();
-                mem::ManuallyDrop::drop(&mut self.value.assume_init_mut().ready);
-            },
-        }
-    }
-
     // SAFETY: select returned this initialized entry, or its live job lane retains it.
     unsafe fn active(&self) -> Active {
-        unsafe { std::ptr::read(std::ptr::from_ref(&self.phase).cast::<Active>()) }
+        unsafe { ptr::read(ptr::from_ref(&self.phase).cast::<Active>()) }
     }
 
     // SAFETY: the caller just matched Computing under the same exclusive region loan.
@@ -241,7 +224,17 @@ impl Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.clear();
+        match self.phase {
+            Phase::Empty => {}
+            Phase::Computing => unsafe {
+                self.key.assume_init_drop();
+                mem::ManuallyDrop::drop(&mut self.value.assume_init_mut().computing);
+            },
+            Phase::Ready => unsafe {
+                self.key.assume_init_drop();
+                mem::ManuallyDrop::drop(&mut self.value.assume_init_mut().ready);
+            },
+        }
     }
 }
 
@@ -283,8 +276,8 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
             .map(|(_, member)| member.owner)
     }
 
-    pub(in crate::protocol) fn poll<'r, P: ready::Policy>(
-        source: Proof<(&'r Self, links::Index), capacity::Physical>,
+    pub(crate) fn poll<'r, P: ready::Policy>(
+        source: depot::raw::Proof<(&'r Self, links::Index), capacity::Physical>,
         key: &KdfKey,
         password: &[u8],
         token: &'r mut region::Token<region::Identity<'d>>,
@@ -292,34 +285,37 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
     ) -> Option<&'r scram::Keys> {
         let (runtime, slot) = source.into_inner();
         // SAFETY: the same runtime admitted this physical waiter index.
-        let waiter = values::Values::slot(unsafe { Proof::new((&runtime.waiters, slot)) });
+        let waiter =
+            values::Values::slot(unsafe { depot::raw::Proof::new((&runtime.waiters, slot)) });
         let mut member = waiter.get()?;
-        let coordinator = token.borrow_mut(&runtime.state);
+        let state = token.borrow_mut(&runtime.state);
         let index = match member.job {
             Some(index) => index,
             None => {
                 let front = runtime.front(None);
-                let admission = front
+                let allowed = front
                     .is_none_or(|front| front == member.owner)
                     .then_some(password);
-                let Some(index) = coordinator.select(key, admission) else {
+                let Some(index) = state.select(key, allowed) else {
                     // SAFETY: get retained this live member and no callback or mutation intervened.
-                    unsafe { values::Snapshot::insert(Proof::new(&waiter.lane(lane(None)))) };
+                    unsafe {
+                        values::Snapshot::insert(depot::raw::Proof::new(&waiter.lane(lane(None))))
+                    };
                     return None;
                 };
                 index
             }
         };
-        let entry = std::ptr::from_mut(index.get_mut(&mut coordinator.entries));
+        let entry = ptr::from_mut(index.get_mut(&mut state.entries));
         // SAFETY: a live job retains its entry; select initializes before returning.
-        let completed = match unsafe { (&*entry).active() } {
+        let done = match unsafe { (&*entry).active() } {
             Active::Computing => {
                 if member.job.is_none() {
                     let front = runtime.front(None) == Some(member.owner);
                     member.job = Some(index);
                     waiter.lane(lane(Some(index))).push(member);
                     if front && let Some(next) = runtime.front(None) {
-                        shared.wake_connection(next);
+                        shared.wake(next);
                     }
                 }
                 if runtime.front(Some(index)) != Some(member.owner) {
@@ -327,7 +323,7 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
                 }
                 let kdf = unsafe { &mut *(*entry).value.assume_init_mut().computing };
                 let Some(salted) = kdf.advance() else {
-                    shared.wake_connection(member.owner);
+                    shared.wake(member.owner);
                     return None;
                 };
                 let mut inner = Zeroizing::new(scram::IV);
@@ -338,33 +334,28 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
             }
             Active::Ready => false,
         };
-        let (next, remaining) = runtime.release(&waiter, member, coordinator);
+        let (next, more) = runtime.release(&waiter, member, state);
         if let Some(next) = next {
-            shared.wake_connection(next);
+            shared.wake(next);
         }
-        if completed
-            && remaining
+        if done
+            && more
             && let Some(next) = runtime.front(None)
         {
-            shared.wake_connection(next);
+            shared.wake(next);
         }
         // SAFETY: release retains this Ready entry (as live or cached); only a distinct
         // previous cache entry can be cleared. The region loan prevents later reuse.
-        Some(unsafe {
-            &*index
-                .get(&coordinator.entries)
-                .value
-                .assume_init_ref()
-                .ready
-        })
+        Some(unsafe { &*index.get(&state.entries).value.assume_init_ref().ready })
     }
 
     pub(in crate::protocol) fn cancel(
-        source: Proof<(&Self, links::Index), capacity::Physical>,
+        source: depot::raw::Proof<(&Self, links::Index), capacity::Physical>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
         let (runtime, slot) = source.into_inner();
-        let waiter = values::Values::slot(unsafe { Proof::new((&runtime.waiters, slot)) });
+        let waiter =
+            values::Values::slot(unsafe { depot::raw::Proof::new((&runtime.waiters, slot)) });
         let member = waiter.get()?;
         runtime
             .release(&waiter, member, token.borrow_mut(&runtime.state))
@@ -375,17 +366,17 @@ impl<'d, const ID: u8> Runtime<'d, ID> {
         &self,
         waiter: &values::Slot<'_, Member<'d, ID>, 1, { ENTRIES + 1 }>,
         member: Member<'d, ID>,
-        coordinator: &mut Coordinator,
+        state: &mut Coordinator,
     ) -> (Option<conn::Id<'d, route::KeyTag<ID>>>, bool) {
         let front = self.front(member.job) == Some(member.owner);
         waiter.take();
         if let Some(index) = member.job {
             let next = self.front(Some(index));
             if next.is_none() {
-                if matches!(index.get(&coordinator.entries).phase, Phase::Ready) {
-                    coordinator.cache(index);
+                if matches!(index.get(&state.entries).phase, Phase::Ready) {
+                    state.cache(index);
                 } else {
-                    index.get_mut(&mut coordinator.entries).clear();
+                    *index.get_mut(&mut state.entries) = Entry::default();
                 }
                 return (self.front(None), false);
             }

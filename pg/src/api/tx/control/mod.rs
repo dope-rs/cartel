@@ -3,11 +3,13 @@ use crate::port;
 use crate::port::Instance;
 use crate::{api, reply};
 use api::task::lease::{Lease, Target};
-use api::{Route as _, request::Quoted};
+use api::request::Quoted;
+use crate::port::Route as _;
 use dope::core::driver::{route::KeyTag, schedule::ready};
 use dope::core::executor::task as fiber;
+use dope::core::executor::task::context;
 use dope::manifold::client::conn;
-use port::pool::backend;
+use port::keys;
 use std::task;
 
 pub mod error;
@@ -19,8 +21,8 @@ use error::Failure;
 /// The token cannot escape the guard that supplied its connection epoch:
 ///
 pub struct CancelToken<'tx, 'd: 'tx, const ID: u8 = 0> {
-    pub(super) lifecycle: &'tx port::Lifecycle<'d, ID>,
-    pub(super) backend: backend::Bound<'tx, 'd, ID>,
+    pub(super) lifecycle: &'tx port::Cancel<'d, ID>,
+    pub(super) backend: keys::Bound<'tx, 'd, ID>,
     pub(super) pid: i32,
     pub(super) wake: ready::Target<'d>,
 }
@@ -48,8 +50,8 @@ impl<'tx, 'd: 'tx, const ID: u8> CancelToken<'tx, 'd, ID> {
 
 #[must_use = "a cancellation request does nothing unless it is driven"]
 pub struct Cancel<'tx, 'd: 'tx, const ID: u8 = 0> {
-    lifecycle: &'tx port::Lifecycle<'d, ID>,
-    backend: backend::Bound<'tx, 'd, ID>,
+    lifecycle: &'tx port::Cancel<'d, ID>,
+    backend: keys::Bound<'tx, 'd, ID>,
     wake: ready::Target<'d>,
     pending: bool,
 }
@@ -59,7 +61,7 @@ impl<const ID: u8> Unpin for Cancel<'_, '_, ID> {}
 impl<'tx, 'd: 'tx, const ID: u8> fiber::Fiber<'d> for Cancel<'tx, 'd, ID> {
     type Output = Result<(), Error<'tx, 'd, ID>>;
 
-    fn poll(call: fiber::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.get_mut();
         let waiter = cx.completion();
@@ -115,7 +117,7 @@ impl<const ID: u8> Drop for Cancel<'_, '_, ID> {
 impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, T, const ID: u8>
     Guard<Lease<'app, 'port, 'd, I, T, ID>, crate::Identifier>
 where
-    T: Target<'d, ID> + crate::api::Route<'d, ID>,
+    T: Target<'d, ID> + crate::port::Route<'d, ID>,
 {
     pub(in crate::api) fn named(
         lease: Lease<'app, 'port, 'd, I, T, ID>,
@@ -208,7 +210,7 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8>
 impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, T, const ID: u8>
     Guard<Lease<'app, 'port, 'd, I, T, ID>, crate::Identifier>
 where
-    T: Target<'d, ID> + crate::api::Route<'d, ID>,
+    T: Target<'d, ID> + crate::port::Route<'d, ID>,
 {
     pub fn channel(&self) -> &str {
         &self.name

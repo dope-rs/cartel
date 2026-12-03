@@ -19,8 +19,9 @@ pub const BROKEN_COMMANDS: &[&str] = &[
     "INSERT INTO children (id, parent) VALUES (1, 7)",
 ];
 
-#[cartel_sqlite::database]
-mod relations {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Relations;
     const INSERT_PARENT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "INSERT INTO parents (id) VALUES (?1)",
         parameters: 1,
@@ -37,7 +38,6 @@ mod relations {
         columns: 1,
     };
 }
-pub use relations::Schema as Relations;
 
 pub const LIMITS: Limits = Limits {
     parameters: Parameters {
@@ -51,12 +51,15 @@ pub const LIMITS: Limits = Limits {
     ..common::LIMITS
 };
 
-pub const MEMORY: Memory = Memory {
-    results: Results {
-        rows: 2,
-        bytes: 128,
-    },
-    statement_bytes: 64 << 10,
-    lookaside: Lookaside::try_new(128, 32).expect("SQLite lookaside"),
-    ..common::MEMORY
+pub const MEMORY: Option<Memory> = match Lookaside::try_new(128, 32) {
+    Some(aside) => Some(Memory {
+        results: Results {
+            rows: 2,
+            bytes: 128,
+        },
+        statement_bytes: 64 << 10,
+        lookaside: aside,
+        ..common::MEMORY
+    }),
+    None => None,
 };

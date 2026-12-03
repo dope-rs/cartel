@@ -1,4 +1,4 @@
-use crate::port::{Instance, Port, pool::access};
+use crate::port::{Instance, Port, access};
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use std::mem::ManuallyDrop;
 
@@ -24,7 +24,7 @@ impl<'d, const ID: u8> Target<'d, ID> for access::Transaction<'d, ID> {
 
     fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
         port.shared
-            .abort_transaction::<false>(self.conn, self.generation, &cause);
+            .abort::<false>(self.conn, self.generation, &cause);
     }
 }
 
@@ -35,7 +35,7 @@ impl<'d, const ID: u8> Target<'d, ID> for access::Finalizing<'d, ID> {
 
     fn abort<I: Instance>(self, port: &Port<'d, I, ID>, cause: crate::Error) {
         port.shared
-            .abort_transaction::<true>(self.0.conn, self.0.generation, &cause);
+            .abort::<true>(self.0.conn, self.0.generation, &cause);
     }
 }
 

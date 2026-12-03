@@ -30,7 +30,7 @@ pub const fn result_formats<R: crate::schema::Row, const N: usize>() -> &'static
         format_codes::<false>(
             &const {
                 let mut codes = [1; N];
-                crate::schema::Description::<R>::FORMATS.write(&mut codes, 0);
+                R::Description::FORMATS.write(&mut codes, 0);
                 codes
             },
         )
@@ -233,7 +233,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub(in crate::protocol) fn sasl_final(
+    pub(crate) fn sasl_final(
         &mut self,
         derive: &scram::Deriving,
         keys: &scram::Keys,

@@ -7,7 +7,7 @@ use cartel_core::{
     frame::Sensitivity,
 };
 use dope::core::driver::schedule::clock::timer;
-use dope::core::executor::task::{self, PollCall, wait};
+use dope::core::executor::task::{self, context::PollCall, wait};
 use o3::{
     buffer::pool,
     mem::{Lease, Return, lease},

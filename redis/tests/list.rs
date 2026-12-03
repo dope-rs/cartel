@@ -2,6 +2,7 @@ use cartel_redis::protocol::parser::{
     frame::raw::{Groups, Maybe},
     storage,
 };
+use std::convert::Infallible;
 use std::{mem::MaybeUninit, time::Duration};
 
 use cartel_redis::{
@@ -45,9 +46,12 @@ fn array() {
             }
         },
         |server| {
-            let reports = topology::run(
+            let reports = topology::Prepared::try_from((
                 try_config(1).expect("list configuration"),
                 server.addr(),
+            ))
+            .expect("Redis topology")
+            .run(
                 |runtime| {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
@@ -76,9 +80,9 @@ fn array() {
                         );
                         let mut iter = values.iter();
                         for (index, value) in expected.into_iter().enumerate() {
-                            let remaining = expected.len() - index;
-                            assert_eq!(iter.len(), remaining);
-                            assert_eq!(iter.size_hint(), (remaining, Some(remaining)));
+                            let left = expected.len() - index;
+                            assert_eq!(iter.len(), left);
+                            assert_eq!(iter.size_hint(), (left, Some(left)));
                             assert_eq!(iter.next(), Some(value));
                         }
                         assert_eq!(iter.len(), 0);
@@ -151,10 +155,9 @@ fn array() {
                         let row = row.advance().continue_value().expect("second row");
                         assert_eq!(row.values(), [b"four".as_slice(), b"five", b"six"]);
                         let index = row.index();
-                        let error =
-                            row.fail::<_, std::convert::Infallible>(bulks::Select::at::<1>(index));
+                        let error = row.fail::<_, Infallible>(bulks::Select::at::<1>(index));
                         assert!(matches!(error, pair::VisitError::Value { value, error: 1 }
-                                if value.as_ref() == b"five"));
+                                    if value.as_ref() == b"five"));
                     }
 
                     {
@@ -194,7 +197,7 @@ fn array() {
                             .expect("late status was accepted as a bulk string");
                         assert!(
                             matches!(&error,
-                                value::reply::Failure::Decode(value::reply::Decode::Expected {
+                                reply::Failure::Decode(value::reply::Decode::Expected {
                                     expected: value::reply::Expectation::Bulk,
                                     actual: value::reply::Actual::Status(bytes),
                                 }) if bytes.as_ref() == b"last"
@@ -209,7 +212,7 @@ fn array() {
                     assert!(
                         matches!(
                             result,
-                            Err(value::reply::Failure::Decode(
+                            Err(reply::Failure::Decode(
                                 value::reply::Decode::ArrayMultiple {
                                     width: 2,
                                     actual: 3,
@@ -218,6 +221,12 @@ fn array() {
                         ),
                         "an odd array was accepted as key/value pairs"
                     );
+                },
+                |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("Redis build")
+                        .expect("Redis session")
                 },
             );
             reports.events().expect("valid reclaim observations");

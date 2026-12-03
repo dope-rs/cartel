@@ -1,7 +1,7 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error, OpenOptions, database, open};
-use common::{catalog, engine::foreign::*};
+use cartel_sqlite::{Action, Error, OpenOptions, open};
+use common::engine::foreign::*;
 use dope_test::{fibers, harness::support::file::Directory};
 use libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY;
 use std::env;
@@ -10,15 +10,16 @@ pub mod common;
 
 #[test]
 fn foreign_key_contracts() -> Result<(), plan::Error> {
+    let memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     // SAFETY: this binary installs SQLite once and retains every native owner locally.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let memory = OpenOptions::new()
-        .open_memory(runtime)
-        .map_err(plan::Error::Client)?
-        .commands(RELATIONS_COMMANDS)
-        .map_err(plan::Error::Client)?;
-    assert_relations(memory)?;
+    assert_relations(plan::Plan::<Relations>::try_memory(
+        runtime,
+        RELATIONS_COMMANDS,
+        LIMITS,
+        memory,
+    )?)?;
 
     let dir = Directory::try_with(
         &env::temp_dir(),
@@ -27,15 +28,22 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
     )
     .expect("temporary path");
     let path = dir.path().join("relations.db");
-    assert_relations(
-        catalog::open(runtime, &path)?
+    assert_relations(plan::Plan::try_new(
+        OpenOptions::new()
+            .open(runtime, &path)
+            .map_err(plan::Error::Client)?
             .commands(RELATIONS_COMMANDS)
             .map_err(plan::Error::Client)?,
-    )?;
-    plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
-        .try_run(|driver, mut connection| {
-            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
-                let (mut native, _) = connection.split();
+        LIMITS,
+        memory,
+    )?)?;
+    plan::Plan::<Relations>::try_file(runtime, &path, LIMITS, memory)?
+        .try_run(
+            |driver, mut conn| {
+                fibers::TEST.try_run(
+            driver,
+            dope_fiber::fiber!('_ => async move {
+                let (mut native, _) = conn.split();
                 assert!(matches!(
                     Relations::INSERT_CHILD.execute(&mut native, (3_i64, (8_i64, ()))).await,
                     Err(Error::Sqlite { action: Action::Step, code })
@@ -43,8 +51,11 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
                 ));
                 assert_eq!(Relations::COUNT_CHILDREN.value::<i64, _>(&mut native, ()).await?, 1);
                 Ok::<(), Error>(())
-            }))
-        })
+            }),
+        )
+            },
+            |native| native.expect("native runtime"),
+        )
         .expect("reopened foreign key scope")?;
 
     let dir = Directory::try_with(
@@ -54,29 +65,36 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
     )
     .expect("temporary path");
     let path = dir.path().join("relations.db");
-    let target = catalog::open(runtime, &path)?
+    let target = OpenOptions::new()
+        .open(runtime, &path)
+        .map_err(plan::Error::Client)?
         .commands(BROKEN_COMMANDS)
         .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Relations>::try_new(target, LIMITS, MEMORY)?.try_install(),
-        Err(plan::Failure::Install(open::Error::Step(
+        plan::Plan::<Relations>::try_new(target, LIMITS, memory)?.try_install(
+            |native| native.expect("native runtime"),
+        ),
+        Err(plan::Cause::Start(plan::Failure::Install(open::Error::Step(
             Error::Sqlite { action: Action::Step, code }
-        ))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
+        )))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
     ));
     assert_eq!(
-        plan::Plan::<Relations>::try_new(catalog::open(runtime, &path)?, LIMITS, MEMORY)?
-            .try_count(Relations::COUNT_CHILDREN)
+        plan::Plan::<Relations>::try_file(runtime, &path, LIMITS, memory)?
+            .try_count(Relations::COUNT_CHILDREN, |native| native
+                .expect("native runtime"))
             .expect("SQLite count scope")?,
         0
     );
     Ok(())
 }
 
-fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
-    plan::Plan::<Relations>::try_new(db, LIMITS, MEMORY)?
-        .try_run(|driver, mut connection| {
-            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
-                let (mut native, _) = connection.split();
+fn assert_relations(plan: plan::Plan<'_, Relations>) -> Result<(), plan::Error> {
+    plan.try_run(
+        |driver, mut conn| {
+            fibers::TEST.try_run(
+            driver,
+            dope_fiber::fiber!('_ => async move {
+                let (mut native, _) = conn.split();
                 Relations::INSERT_PARENT.execute(&mut native, (7_i64, ())).await?;
                 Relations::INSERT_CHILD.execute(&mut native, (1_i64, (7_i64, ()))).await?;
                 assert!(matches!(
@@ -86,7 +104,10 @@ fn assert_relations(db: database::Target<'_>) -> Result<(), plan::Error> {
                 ));
                 assert_eq!(Relations::COUNT_CHILDREN.value::<i64, _>(&mut native, ()).await?, 1);
                 Ok::<(), Error>(())
-            }))
-        })
-        .expect("foreign key scope")
+            }),
+        )
+        },
+        |native| native.expect("native runtime"),
+    )
+    .expect("foreign key scope")
 }

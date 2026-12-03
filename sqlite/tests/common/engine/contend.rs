@@ -1,12 +1,12 @@
 use crate::common;
-pub use crate::common::MEMORY;
 use cartel_sqlite::{Budget, Busy, Limits, Work};
 use std::{num::NonZero, time::Duration};
 
 pub const COMMANDS: &[&str] = &["CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY)"];
 
-#[cartel_sqlite::database]
-mod contention_database {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Db;
     const INSERT_ITEM: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "INSERT INTO items (id) VALUES (?1)",
         parameters: 1,
@@ -23,7 +23,6 @@ mod contention_database {
         columns: 1,
     };
 }
-pub use contention_database::Schema as ContentionDatabase;
 
 pub const LIMITS: Limits = Limits {
     work: Work::uniform(Budget {

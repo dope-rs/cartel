@@ -1,7 +1,7 @@
 use crate::common::{
-    database::{IntegrationDatabase as Db, UserQuery},
+    database::{Db, UserQuery},
     engine::capacity::Aligned,
-    plan, schema,
+    plan,
 };
 use cartel_sqlite::row;
 use cartel_sqlite::runtime::{self, Runtime};
@@ -15,9 +15,9 @@ fn query_dispatch() -> Result<(), plan::Error> {
     // SAFETY: this test installs SQLite before native calls and retains every worker owner.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    schema::plan(runtime)?.try_run(|driver, mut connection| {
+    plan::Plan::try_schema(runtime)?.try_run(|driver, mut conn| {
         fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
-            let (mut native, mut arena) = connection.split();
+            let (mut native, mut arena) = conn.split();
             Db::SET_FIELDS.execute(&mut native, (2_i64, (Static("bobby"), (26_i32, (7.5_f64, ()))))).await?;
             let user = UserQuery::by_id(&mut native, &mut arena, 2_i64).await?;
             let numbers = Db::NUMERIC_CLASSES.value::<(i64, f64, bool), _>(&mut native, ()).await?;
@@ -67,7 +67,7 @@ fn query_dispatch() -> Result<(), plan::Error> {
             let error = Db::NULL_COMPOSITES
                 .first::<(Option<(i64, Option<i64>, i64)>, Option<(Option<i64>, String)>, i64), _>(
                     &mut native, arena.reborrow(), (),
-                ).await.expect_err("partial NULL row decoded");
+                ).await.err().expect("partial NULL row decoded");
             assert!(matches!(error, Error::ColumnType {
                 column: 0, expected: row::Class::Integer, actual: row::Kind::Null,
             }));
@@ -79,15 +79,17 @@ fn query_dispatch() -> Result<(), plan::Error> {
 
             let error = Db::MULTIPLE_TEXT_ROWS
                 .first::<Vec<u8>, _>(&mut native, arena.reborrow(), ())
-                .await.expect_err("text decoded as blob");
+                .await.err().expect("text decoded as blob");
             assert!(matches!(error, Error::ColumnType {
                 column: 0, expected: row::Class::Blob, actual: row::Kind::Text,
             }));
             let error = Db::INVALID_TEXT.first::<String, _>(&mut native, arena.reborrow(), ())
-                .await.expect_err("invalid UTF-8 decoded");
+                .await.err().expect("invalid UTF-8 decoded");
             assert!(matches!(error, Error::ColumnUtf8 { column: 0, error }
                 if error.valid_up_to() == 0 && error.error_len() == Some(1)));
             Ok::<(), Error>(())
         }))
-    }).expect("SQLite row scope")
+    },
+        |native| native.expect("native runtime"),
+    ).expect("SQLite row scope")
 }

@@ -1,4 +1,4 @@
-use common::{port::Queries, topology, wire::auth};
+use common::{port::Queries, wire::auth};
 use dope_test::harness::peer::TcpScript;
 
 pub mod common;
@@ -9,8 +9,18 @@ fn rejects_wire() {
         TcpScript::with(
             |socket| auth::reject(socket, code, bytes),
             |server| {
-                let error = topology::startup_driver_error(server.addr(), Queries::cancel_capacity());
-                assert_eq!(format!("{:?}", error.expect("SCRAM driver failure")), expected);
+                let error = Queries::startup(server.addr(), Queries::capacity(), |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("PostgreSQL installation")
+                        .expect("PostgreSQL session")
+                        .expect("PostgreSQL driver")
+                })
+                .expect("PostgreSQL topology");
+                assert_eq!(
+                    format!("{:?}", error.expect("SCRAM driver failure")),
+                    expected
+                );
                 server
                     .finish()
                     .expect("SCRAM peer execution")

@@ -1,19 +1,17 @@
 use crate::common::{
     AssertReclaimed,
-    database::IntegrationDatabase as Db,
+    database::Db,
     plan::{self, late},
-    schema,
 };
 use cartel_sqlite::{
     open,
     runtime::{self, Runtime},
 };
-use dope_core::driver::{
-    life::{creation, domain},
-    settings,
+use dope_core::driver::{Driver, life::domain};
+use dope_core::executor::{
+    session::{Completed, Session},
+    task::Task,
 };
-use dope_core::executor::task::Task;
-use dope_manifold::timing::Throughput;
 use dope_test::fibers;
 use std::{cell, mem, pin};
 
@@ -33,7 +31,7 @@ fn transactions() -> Result<(), plan::Error> {
 }
 
 fn transaction_queries(runtime: Runtime) -> Result<(), plan::Error> {
-    schema::plan(runtime)?.try_run(|driver, mut conn| {
+    plan::Plan::try_schema(runtime)?.try_run(|driver, mut conn| {
         fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
             let (mut native, mut arena) = conn.split();
             let mut tx = native.transaction().await?;
@@ -48,11 +46,13 @@ fn transaction_queries(runtime: Runtime) -> Result<(), plan::Error> {
             assert_eq!(Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "committed");
             Ok::<(), cartel_sqlite::Error>(())
         }))
-    }).expect("SQLite integration scope")
+    },
+        |native| native.expect("native runtime"),
+    ).expect("SQLite integration scope")
 }
 
 fn unpolled_restore(runtime: Runtime) -> Result<(), plan::Error> {
-    schema::plan(runtime)?.try_run(|driver, mut conn| {
+    plan::Plan::try_schema(runtime)?.try_run(|driver, mut conn| {
         fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
             let (mut native, mut arena) = conn.split();
             for commit in [false, true] {
@@ -63,30 +63,36 @@ fn unpolled_restore(runtime: Runtime) -> Result<(), plan::Error> {
             }
             Ok::<(), cartel_sqlite::Error>(())
         }))
-    }).expect("SQLite integration scope")
+    },
+        |native| native.expect("native runtime"),
+    ).expect("SQLite integration scope")
 }
 
 fn shutdown_drains_scope(runtime: Runtime) -> Result<(), plan::Error> {
-    schema::plan(runtime)?
-        .try_run(|driver, mut conn| {
-            fibers::TEST.try_run(
-                driver,
-                dope_fiber::fiber!('_ => async move {
-                    let (mut native, _) = conn.split();
-                    let mut tx = native.transaction().await?;
-                    Db::RENAME_USER.execute(&mut tx, (1_i64, ("uncommitted", ()))).await?;
-                    drop(tx);
-                    Ok::<(), cartel_sqlite::Error>(())
-                }),
-            )
-        })
+    plan::Plan::try_schema(runtime)?
+        .try_run(
+            |driver, mut conn| {
+                fibers::TEST.try_run(
+                    driver,
+                    dope_fiber::fiber!('_ => async move {
+                        let (mut native, _) = conn.split();
+                        let mut tx = native.transaction().await?;
+                        Db::RENAME_USER.execute(&mut tx, (1_i64, ("uncommitted", ()))).await?;
+                        drop(tx);
+                        Ok::<(), cartel_sqlite::Error>(())
+                    }),
+                )
+            },
+            |native| native.expect("native runtime"),
+        )
         .expect("SQLite integration scope")
 }
 
 fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
-    schema::plan(runtime)?
-        .try_run(|driver, mut conn| {
-            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+    plan::Plan::try_schema(runtime)?
+        .try_run(
+            |driver, mut conn| {
+                fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
             let (mut native, mut arena) = conn.split();
             let mut tx = native.transaction().await?;
             fibers::Yield::new().await;
@@ -105,12 +111,14 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
             ));
             Ok::<(), cartel_sqlite::Error>(())
         }))
-        })
+            },
+            |native| native.expect("native runtime"),
+        )
         .expect("SQLite terminal cleanup installation")
 }
 
 fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
-    let result = schema::plan(runtime)?.try_app(
+    let result = plan::Plan::try_schema(runtime)?.try_app(
         |driver| {
             let mut conn = driver.root_client().map_err(plan::Error::Client)?;
             fibers::TEST
@@ -134,6 +142,7 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
                 .map_err(plan::Error::Call)
         },
         &mut AssertReclaimed,
+        |native| native.expect("native runtime"),
     );
     assert!(
         matches!(
@@ -150,14 +159,9 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
-    let layout = schema::open(runtime)?
-        .plan::<Db>(schema::LIMITS, schema::MEMORY)
-        .map_err(plan::Error::Plan)?;
+    let (layout, config) = plan::Plan::try_schema(runtime)?.into_parts();
     let entered = cell::Cell::new(false);
-    let config = settings::claim::Needs::from_tree(&layout)
-        .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
-        .map_err(plan::Error::Claim)?;
-    let driver = match creation::try_driver(config) {
+    let driver = match Driver::try_new(config) {
         Ok(driver) => driver,
         Err(error) => panic!("tail driver creation: {:?}", error.kind()),
     };
@@ -167,16 +171,16 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
         &entered,
         |entered, storage, core| {
             let mut cleanup = open::Completion::new();
-            let installed = core.drive(storage.pinned().install(&mut cleanup))
+            let live = core.drive(storage.pinned().install(&mut cleanup))
                 .map_err(plan::Failure::Boot)
                 .and_then(|result| result.map_err(plan::Failure::Install))
                 .expect("tail database installation");
-            let (output, ()) = core.with_provider(installed, |core, head| {
+            let (output, ()) = Session::lend(core, live, |core, head| {
                 let mut conn = match head.root_client() {
                     Ok(conn) => conn,
-                    Err(error) => return (core.reject(head, error), ()),
+                    Err(error) => return (Completed::reject(core, head, error), ()),
                 };
-                let completed = match core.admit(head, None) {
+                let done = match Session::admit(core, head, None) {
                     Ok(scope) => {
                         let waiting = dope_fiber::fiber!('_ => async move {
                             let (mut native, _) = conn.split();
@@ -204,9 +208,9 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
                             result
                         })
                     }
-                    Err(completed) => completed,
+                    Err(done) => done,
                 };
-                (completed, ())
+                (done, ())
             });
             output.expect("tail application scope").expect("tail reaches its active transaction");
             assert!(entered.get());

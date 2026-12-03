@@ -49,7 +49,7 @@ fn retains_fields_and_pid() {
             let login = Queries::try_config().expect("valid PostgreSQL credentials");
             {
                 let plan = port::Port::<Queries>::plan(login, limits);
-                topology::run(
+                topology::try_run(
                     plan,
                     server.addr(),
                     (1, 1_024),
@@ -119,7 +119,14 @@ fn retains_fields_and_pid() {
                             notice::BUDGET[0]
                         );
                     },
-                );
+                    |native| {
+                        native
+                            .expect("native runtime")
+                            .expect("PostgreSQL installation")
+                            .expect("PostgreSQL session")
+                    },
+                )
+                .expect("PostgreSQL topology");
             }
             server.finish().expect("notification server");
         },

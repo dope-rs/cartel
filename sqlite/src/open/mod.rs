@@ -1,10 +1,6 @@
 mod error;
 pub mod journal;
 
-use crate::{api, catalogs, conn, runtime};
-use dope_core::executor::boot;
-use std::pin::Pin;
-
 pub use error::Error;
 
 /// Owns cleanup errors delivered after an installation releases its native resources.
@@ -31,16 +27,5 @@ impl Completion {
             return Err(Error::Unobserved);
         }
         Ok(self)
-    }
-}
-
-impl<'d, I: catalogs::Catalog> runtime::local::State<'d, I> {
-    /// Delivers retained cleanup errors to `report` after this installation is dropped.
-    pub fn install<'local>(
-        self: Pin<&'local Self>,
-        report: &'local mut Completion,
-    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, Error>> + use<'local, 'd, I>
-    {
-        api::Open::new(self, report)
     }
 }

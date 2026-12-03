@@ -1,29 +1,27 @@
 use crate::{
-    api::{stmt, work::Work},
-    catalogs, config, conn, database, retry,
-    runtime::{self, slot},
+    api::{self, stmt, work::Work},
+    catalogs, config, conn, database, open, retry,
+    runtime::{self, heap, slot},
 };
-use dope_core::driver::storage;
+use dope_core::{driver::storage, executor::boot};
 use std::{cell, marker, pin};
 
 /// Pinned SQLite resources owned by one generative driver domain.
 pub struct State<'d, I: catalogs::Catalog> {
-    pub(crate) config: config::Config,
+    pub(crate) settings: Settings,
     pub(crate) retry: cell::UnsafeCell<retry::Slot<'d>>,
     pub(crate) work: Work,
     pub(crate) local: cell::UnsafeCell<slot::Local<I>>,
     pub(crate) rows: cell::UnsafeCell<runtime::raw::Span>,
     pub(crate) borrow: cell::Cell<conn::Borrow>,
     proof: marker::PhantomData<(cell::Cell<&'d I>, marker::PhantomPinned)>,
-    pub(crate) value_bytes: i32,
-    pub(crate) statement_sql_bytes: i32,
     pub(crate) database: cell::Cell<Option<database::Target<'d>>>,
 }
 
-pub(super) struct Settings {
-    pub(super) config: config::Config,
-    pub(super) value_bytes: i32,
-    pub(super) statement_sql_bytes: i32,
+pub(crate) struct Settings {
+    pub(crate) config: config::Config,
+    pub(crate) value_bytes: i32,
+    pub(crate) statement_sql_bytes: i32,
 }
 
 impl<'d, I: catalogs::Catalog> State<'d, I> {
@@ -33,12 +31,7 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
     ) -> Result<Self, runtime::Error> {
         let (memory, sqlite, rows, stmts, storage) = runtime::raw::Memory::new(&layout)?;
         let (settings, database, aside) = layout.into_parts();
-        let Settings {
-            config,
-            value_bytes,
-            statement_sql_bytes,
-        } = settings;
-        let retry = match config.work.alarm() {
+        let retry = match settings.config.work.alarm() {
             config::Alarm::Omit => retry::Slot::yielding(),
             config::Alarm::Reserve => retry::Slot::timed(
                 context
@@ -47,25 +40,35 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
                     .map_err(runtime::Error::TimerCapacity)?,
             ),
         };
-        let work = Work::new(runtime::heap::raw::Retained::new(sqlite, memory));
+        let work = Work::new(heap::raw::Retained::new(sqlite, memory));
         // SAFETY: this Layout<I> admitted the exact header and every statement slot.
-        let statements = unsafe { stmt::Storage::new(stmts) };
+        let stmts = unsafe { stmt::Storage::new(stmts) };
         Ok(Self {
-            config,
+            settings,
             retry: cell::UnsafeCell::new(retry),
             work,
-            local: cell::UnsafeCell::new(slot::Local::new(statements, storage, aside)),
+            local: cell::UnsafeCell::new(slot::Local::new(stmts, storage, aside)),
             rows: cell::UnsafeCell::new(rows),
             borrow: cell::Cell::new(conn::Borrow::Vacant),
             proof: marker::PhantomData,
-            value_bytes,
-            statement_sql_bytes,
             database: cell::Cell::new(Some(database)),
         })
     }
 
+    /// Delivers retained cleanup errors to `report` after this installation is dropped.
+    pub fn install<'local>(
+        self: pin::Pin<&'local Self>,
+        report: &'local mut open::Completion,
+    ) -> impl boot::Root<'d, Output = Result<conn::Installed<'local, 'd, I>, open::Error>>
+    + use<'local, 'd, I> {
+        api::Open::Input {
+            local: self,
+            report,
+        }
+    }
+
     pub fn config(self: pin::Pin<&Self>) -> &config::Config {
-        &self.get_ref().config
+        &self.get_ref().settings.config
     }
 }
 

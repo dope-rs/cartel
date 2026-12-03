@@ -1,3 +1,4 @@
+use cartel_pg::api::tx::Builder;
 use crate::common::postgres::accept::queued_cancel_reuse;
 use cartel_pg::{api, api::tx::control::error::Kind, port};
 use common::{port::*, topology};
@@ -17,7 +18,7 @@ fn cancel_reuses_slot() {
                 Queries::try_config().expect("database config"),
                 config,
             );
-            topology::run(
+            topology::try_run(
                 plan,
                 server.addr(),
                 (1, 1_024),
@@ -30,7 +31,7 @@ fn cancel_reuses_slot() {
                         "PostgreSQL connection ready"
                     );
                     let tx = runtime
-                        .drive(client.transaction().begin())
+                        .drive(Builder::new(client).begin())
                         .expect("runtime")
                         .ok()
                         .expect("tx");
@@ -59,7 +60,14 @@ fn cancel_reuses_slot() {
                         "rollback"
                     );
                 },
-            );
+                |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("PostgreSQL installation")
+                        .expect("PostgreSQL session")
+                },
+            )
+            .expect("PostgreSQL topology");
         }
         server
             .finish()

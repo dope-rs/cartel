@@ -5,8 +5,9 @@ use super::postgres::{
     startup::{self, Stream as _},
 };
 
-#[cartel_pg::database]
-mod declarations {
+cartel_pg::pg_database! {
+    #[catalog]
+    pub struct Database;
     pub enum Item {}
 
     impl Item {
@@ -19,7 +20,6 @@ mod declarations {
         }
     }
 }
-pub use declarations::{Item, ItemRename, Schema as Database};
 
 #[derive(Clone, Copy)]
 pub enum Case {

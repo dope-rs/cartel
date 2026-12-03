@@ -66,7 +66,7 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
         let Self { database, config } = self;
         let layouts = config.layouts();
         let cap = config.side().primary();
-        let shared = protocol::runtime::Shared::try_new(
+        let shared = port::Shared::try_new(
             database,
             &config,
             driver.driver_ref(),
@@ -104,13 +104,15 @@ impl<I: port::Instance, const ID: u8> Plan<I, ID> {
             .map_err(port::Build::QueueDomain)?;
         let port = port::Port {
             shared,
-            lifecycle: port::Lifecycle { cancel, buffer },
+            lifecycle: port::Cancel { cancel, buffer },
             deadline,
             inflight_limit: layouts.inflight,
             retention_headroom: layouts.retention_headroom,
-            request_queue: queue,
-            requests,
-            controls,
+            requests: port::requests::Storage {
+                queue,
+                frames: requests,
+                controls,
+            },
             responses,
             diagnostics,
         };

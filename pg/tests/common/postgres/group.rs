@@ -5,7 +5,7 @@ use dope_test::harness::peer;
 
 use crate::common::{
     postgres::{Error, Frame, read_empty, startup::Stream as _},
-    wire::checked::{Database, TextRow},
+    wire::checked::Database,
 };
 
 pub const COMMAND_ERROR: &[u8] = b"SERROR\0VERROR\0C23505\0Mduplicate\0\0";
@@ -27,7 +27,7 @@ pub const SCOPES: [(&[u8], bool, Position); 3] = [
 
 fn complete(socket: &peer::Stream<'_>, id: i64, name: &[u8]) -> Result<(), peer::Error> {
     socket.write_all(&Frame::new(b'2', &[]).encode())?;
-    socket.write_all(&Frame::new(b'D', &TextRow::wire(id, name)).encode())?;
+    socket.write_all(&Frame::new(b'D', &Database::text(id, name)).encode())?;
     socket.write_all(&Frame::new(b'C', b"SELECT 1\0").encode())
 }
 
@@ -78,10 +78,10 @@ pub fn late_error(socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
     read_empty(socket, b'S')?;
     for (id, name) in [(3, b"first".as_slice()), (7, b"second".as_slice())] {
         socket.write_all(&Frame::new(b'2', &[]).encode())?;
-        socket.write_all(&Frame::new(b'D', &TextRow::wire(id, name)).encode())?;
+        socket.write_all(&Frame::new(b'D', &Database::text(id, name)).encode())?;
         for tail in 0..16 {
             socket
-                .write_all(&Frame::new(b'D', &TextRow::wire(id * 100 + tail, b"tail")).encode())?;
+                .write_all(&Frame::new(b'D', &Database::text(id * 100 + tail, b"tail")).encode())?;
         }
         socket.write_all(&Frame::new(b'C', b"SELECT 17\0").encode())?;
     }

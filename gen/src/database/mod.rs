@@ -1,11 +1,13 @@
-use crate::backend::Mode;
-use crate::{backend, dialect};
+use crate::{
+    backend::{self, Mode},
+    dialect::{pg, row, sqlite},
+};
 use proc_macro2::TokenStream;
 use quote::quote;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem};
 
-pub(crate) mod expression;
-use expression::{Compiler, Model};
+mod compiler;
+use compiler::{Compiler, Model};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Dialect {
@@ -22,75 +24,74 @@ impl Dialect {
     }
 }
 
-pub(crate) fn expand(
-    dialect: Dialect,
-    attrs: TokenStream,
-    mut module: syn::ItemMod,
-) -> syn::Result<TokenStream> {
-    if !attrs.is_empty() {
-        return Err(syn::Error::new_spanned(
-            attrs,
-            "database takes an inline Rust module",
-        ));
-    }
-    let Some((_, mut items)) = module.content.take() else {
-        return Err(syn::Error::new_spanned(
-            module,
-            "database declarations are inline Rust items",
-        ));
-    };
-    let mut explicit = None;
-    if matches!(dialect, Dialect::Postgres) {
-        for item in items.extract_if(
-            ..,
-            |item| matches!(item, syn::Item::Type(item) if item.ident == "Groups"),
-        ) {
-            if let syn::Item::Type(item) = item {
-                if explicit.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        item,
-                        "duplicate Groups declaration",
-                    ));
-                }
-                explicit = Some(item);
-            }
+pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result<TokenStream> {
+    let mut catalog = None;
+    for item in &mut items {
+        let syn::Item::Struct(item) = item else {
+            continue;
+        };
+        let Some(index) = item
+            .attrs
+            .iter()
+            .position(|attr| attr.path().is_ident("catalog"))
+        else {
+            continue;
+        };
+        let attr = item.attrs.remove(index);
+        if catalog.is_some()
+            || item
+                .attrs
+                .iter()
+                .any(|attr| attr.path().is_ident("catalog"))
+        {
+            return Err(syn::Error::new_spanned(attr, "duplicate database catalog"));
         }
+        if !matches!(item.fields, syn::Fields::Unit)
+            || !item.generics.params.is_empty()
+            || item.generics.where_clause.is_some()
+        {
+            return Err(syn::Error::new_spanned(
+                item,
+                "a catalog is a concrete unit struct",
+            ));
+        }
+        let groups = match &attr.meta {
+            syn::Meta::Path(_) => None,
+            syn::Meta::List(_) if matches!(dialect, Dialect::Postgres) => {
+                Some(attr.parse_args::<syn::Type>()?)
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "unexpected catalog arguments",
+                ));
+            }
+        };
+        catalog = Some((item.ident.clone(), groups));
     }
-    let (body, groups, queries, visibilities) = contents(dialect, items, 0, &mut 0)?;
-    let catalogue = match dialect {
-        Dialect::Postgres if !groups.is_empty() || explicit.is_some() => {
-            let (visibility, declaration) = if let Some(mut group) = explicit {
-                let visibility = std::mem::replace(&mut group.vis, syn::Visibility::Inherited);
-                (visibility, quote!(#group))
-            } else {
-                let visibility = groups
-                    .iter()
-                    .try_fold(syn::parse_quote!(pub), |scope: syn::Visibility, group| {
-                        let syn::Type::Path(path) = group else {
-                            return None;
-                        };
-                        let declaration = visibilities.get(&path.path.get_ident()?.to_string())?;
-                        if matches!(declaration, syn::Visibility::Public(_))
-                            || scope == *declaration
-                        {
-                            Some(scope)
-                        } else if matches!(scope, syn::Visibility::Public(_)) {
-                            Some(declaration.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| syn::parse_quote!(pub));
-                let list = groups
+    if matches!(dialect, Dialect::Sqlite) && catalog.is_none() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "SQLite requires one named catalog",
+        ));
+    }
+    let name = catalog
+        .as_ref()
+        .map(|(name, _)| quote!(#name))
+        .unwrap_or_default();
+    let (body, groups, queries) = contents(dialect, items, &name)?;
+    let decl = match (dialect, catalog) {
+        (Dialect::Postgres, Some((name, explicit))) => {
+            let groups = match explicit {
+                Some(groups) => quote!(#groups),
+                None => groups
                     .iter()
                     .rev()
-                    .fold(quote!(()), |tail, group| quote!((#group, #tail)));
-                (visibility, quote!(type Groups = #list;))
+                    .fold(quote!(()), |tail, group| quote!((#group, #tail))),
             };
             quote! {
-                #visibility struct Schema;
-                impl ::cartel_pg::schema::QuerySet for Schema {
-                    #declaration
+                impl ::cartel_pg::schema::QuerySet for #name {
+                    type Groups = #groups;
                     const PREPARE: ::cartel_pg::schema::Prepare<Self> =
                         ::cartel_pg::schema::Prepare::<Self>::fixed::<
                             { ::cartel_pg::schema::Prepare::<Self>::size() },
@@ -99,41 +100,27 @@ pub(crate) fn expand(
                 }
             }
         }
-        Dialect::Sqlite => dialect::sqlite::catalogue(&queries),
-        _ => TokenStream::new(),
+        (Dialect::Sqlite, Some((name, _))) => sqlite::catalogue(&name, &queries),
+        (_, None) => TokenStream::new(),
     };
-    let attrs = &module.attrs;
-    let vis = &module.vis;
-    let name = &module.ident;
-    Ok(quote! {
-        #(#attrs)*
-        #vis mod #name {
-            #body
-            #catalogue
-        }
-    })
+    Ok(quote!(#body #decl))
 }
 
 fn contents(
     dialect: Dialect,
     mut items: Vec<syn::Item>,
-    depth: usize,
-    slot: &mut usize,
-) -> syn::Result<(
-    TokenStream,
-    Vec<syn::Type>,
-    Vec<dialect::sqlite::Entry>,
-    BTreeMap<String, syn::Visibility>,
-)> {
+    schema: &TokenStream,
+) -> syn::Result<(TokenStream, Vec<syn::Type>, Vec<sqlite::Entry>)> {
     let root = dialect.root();
+    let mut slot = 0;
     let mut models = Vec::new();
     let mut rows = Vec::new();
-    let mut visibilities = BTreeMap::new();
+    let mut access = BTreeMap::new();
     for item in &mut items {
         if let syn::Item::Struct(model) = item {
-            visibilities.insert(model.ident.to_string(), model.vis.clone());
+            access.insert(model.ident.to_string(), model.vis.clone());
             if let Some(data) = Model::parse(model)? {
-                rows.push(dialect::row::emit(model, dialect)?);
+                rows.push(row::emit(model, dialect)?);
                 models.push(data);
                 if matches!(dialect, Dialect::Sqlite) {
                     model.fields = syn::Fields::Unit;
@@ -141,43 +128,20 @@ fn contents(
                 }
             }
         } else if let syn::Item::Enum(owner) = item {
-            visibilities.insert(owner.ident.to_string(), owner.vis.clone());
+            access.insert(owner.ident.to_string(), owner.vis.clone());
         }
     }
-    let schema: syn::Path = syn::parse2({
-        let parents = (0..depth).map(|_| quote!(super::));
-        quote!(#(#parents)*Schema)
-    })?;
     let mut queries = Vec::new();
     let mut groups = Vec::new();
-    let mut generated = TokenStream::new();
+    let mut impls = TokenStream::new();
     let mut output = Vec::new();
-    let mut used_models = BTreeMap::new();
+    let mut used = BTreeMap::new();
     for item in items {
-        if let syn::Item::Mod(mut nested) = item {
-            if let Some((_, inner)) = nested.content.take() {
-                let (body, nested_groups, nested_queries, _) =
-                    contents(dialect, inner, depth + 1, slot)?;
-                let name = &nested.ident;
-                groups.extend(
-                    nested_groups
-                        .iter()
-                        .map(|group| syn::parse_quote!(#name::#group)),
-                );
-                queries.extend(nested_queries.into_iter().map(|entry| {
-                    let dialect::sqlite::Entry { path, statement } = entry;
-                    dialect::sqlite::Entry {
-                        path: quote!(#name::#path),
-                        statement,
-                    }
-                }));
-                let attrs = &nested.attrs;
-                let vis = &nested.vis;
-                output.push(quote!(#(#attrs)* #vis mod #name { #body }));
-            } else {
-                output.push(quote!(#nested));
-            }
-            continue;
+        if let syn::Item::Mod(module) = &item {
+            return Err(syn::Error::new_spanned(
+                module,
+                "database items share one module",
+            ));
         }
         if let syn::Item::Const(constant) = &item
             && matches!(dialect, Dialect::Sqlite)
@@ -185,12 +149,12 @@ fn contents(
                 if path.path.segments.last().is_some_and(|part| part.ident == "Entry"))
         {
             let name = &constant.ident;
-            queries.push(dialect::sqlite::Entry {
-                path: quote!(#name),
-                statement: Some((name.clone(), *slot)),
+            let value = &constant.expr;
+            queries.push(sqlite::Entry {
+                path: quote!(#value),
+                statement: Some((name.clone(), slot)),
             });
-            *slot += 1;
-            output.push(quote!(#item));
+            slot += 1;
             continue;
         }
         let syn::Item::Impl(mut block) = item else {
@@ -218,13 +182,13 @@ fn contents(
             output.push(quote!(#block));
             continue;
         };
-        let Some(owner_name) = path.path.get_ident() else {
+        let Some(id) = path.path.get_ident() else {
             output.push(quote!(#block));
             continue;
         };
         let mut emitted = Vec::new();
         let mut keep = Vec::new();
-        for item in std::mem::take(&mut block.items) {
+        for item in mem::take(&mut block.items) {
             let syn::ImplItem::Fn(mut fun) = item else {
                 keep.push(item);
                 continue;
@@ -233,7 +197,7 @@ fn contents(
                 .attrs
                 .iter()
                 .position(|attr| attr.path().is_ident("query"));
-            if literal.is_none() && !typed_body(&fun.block, &models, owner_name) {
+            if literal.is_none() && !is_typed(&fun.block, &models, id) {
                 keep.push(syn::ImplItem::Fn(fun));
                 continue;
             }
@@ -252,39 +216,35 @@ fn contents(
                 )?
             };
             for model in &code.models {
-                used_models.insert(model.to_string(), ());
+                used.insert(model.to_string(), ());
             }
-            let marker = query_name(owner_name, &method);
-            let query_vis = if matches!(&fun.vis, syn::Visibility::Public(_)) {
-                visibilities
-                    .get(&owner_name.to_string())
-                    .unwrap_or(&fun.vis)
-                    .clone()
+            let marker = query_name(id, &method);
+            let vis = if matches!(&fun.vis, syn::Visibility::Public(_)) {
+                access.get(&id.to_string()).unwrap_or(&fun.vis).clone()
             } else {
                 fun.vis.clone()
             };
-            generated.extend(match dialect {
-                Dialect::Postgres => dialect::pg::emit_query(
-                    dialect::pg::GroupQuery {
+            impls.extend(match dialect {
+                Dialect::Postgres => pg::emit_query(
+                    pg::GroupQuery {
                         compiled: code,
                         group_ty: owner.clone(),
-                        group_ident: owner_name.clone(),
+                        group_ident: id.clone(),
                         marker: marker.clone(),
                         method,
                         vis: fun.vis,
-                        query_vis,
+                        query_vis: vis,
                     },
                     &fun.attrs,
                     emitted.len(),
                 )?,
-                Dialect::Sqlite => dialect::sqlite::emit_query(
-                    code, &owner, &marker, &method, &fun.vis, &query_vis, &fun.attrs, &schema,
-                    *slot,
+                Dialect::Sqlite => sqlite::emit_query(
+                    code, &owner, &marker, &method, &fun.vis, &vis, &fun.attrs, schema, slot,
                 )?,
             });
-            *slot += 1;
+            slot += 1;
             if matches!(dialect, Dialect::Sqlite) {
-                queries.push(dialect::sqlite::Entry {
+                queries.push(sqlite::Entry {
                     path: quote!(#marker::ENTRY),
                     statement: None,
                 });
@@ -298,7 +258,7 @@ fn contents(
                 .iter()
                 .rev()
                 .fold(quote!(()), |tail, query| quote!((#query, #tail)));
-            generated.extend(quote! {
+            impls.extend(quote! {
                 impl ::cartel_pg::schema::QueryGroup for #owner {
                     type Items = #list;
                 }
@@ -307,19 +267,14 @@ fn contents(
         }
     }
     for model in &models {
-        if used_models.contains_key(&model.name.to_string()) {
-            generated.extend(fields(model, &root, dialect));
+        if used.contains_key(&model.name.to_string()) {
+            impls.extend(fields(model, &root, dialect));
         }
     }
-    Ok((
-        quote!(#(#output)* #(#rows)* #generated),
-        groups,
-        queries,
-        visibilities,
-    ))
+    Ok((quote!(#(#output)* #(#rows)* #impls), groups, queries))
 }
 
-fn typed_body(block: &syn::Block, models: &[Model], owner: &syn::Ident) -> bool {
+fn is_typed(block: &syn::Block, models: &[Model], owner: &syn::Ident) -> bool {
     let [syn::Stmt::Expr(expr, None)] = block.stmts.as_slice() else {
         return false;
     };
@@ -363,7 +318,7 @@ fn fields(model: &Model, root: &syn::Path, dialect: Dialect) -> TokenStream {
         Dialect::Postgres => quote!(#root::schema::Row),
         Dialect::Sqlite => quote!(#root::row::raw::Decode),
     };
-    let declarations = model.fields.iter().map(|(id, ty, _, vis)| {
+    let decls = model.fields.iter().map(|(id, ty, _, vis)| {
         quote! {
             #vis #id: #root::sql::Column<#ty, <#ty as #row>::Description>
         }
@@ -375,7 +330,7 @@ fn fields(model: &Model, root: &syn::Path, dialect: Dialect) -> TokenStream {
     });
     quote! {
         #[derive(Clone, Copy)]
-        #vis struct #fields { #(#declarations,)* }
+        #vis struct #fields { #(#decls,)* }
         impl #root::sql::Projection for #fields {
             type Shape = <#name as #row>::Description;
         }

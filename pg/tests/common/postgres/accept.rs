@@ -2,7 +2,7 @@ use crate::common::postgres::{
     Error, Frame, SELECT_ONE_IDLE, SettleError, read_empty, startup::Stream as _,
 };
 use crate::common::wire::{
-    checked::{Database, TextRow},
+    checked::Database,
     queries::{DIAGNOSTIC, DUPLICATE},
 };
 use cartel_pg::protocol::{Number, Reason};
@@ -195,7 +195,7 @@ pub fn fatal(
     read_empty(&socket, b'S').map_err(SettleError::Command)?;
     if buffered {
         socket
-            .write_all(&Frame::new(b'D', &TextRow::wire(1, b"retained")).encode())
+            .write_all(&Frame::new(b'D', &Database::text(1, b"retained")).encode())
             .map_err(Error::Io)
             .map_err(SettleError::Command)?;
     }
@@ -212,7 +212,7 @@ pub fn fatal(
         next.prepare()
             .map_err(Error::Io)
             .map_err(SettleError::Restart)?;
-        Database::serve_rows(&next, [TextRow::wire(2, b"replacement").as_slice()])
+        Database::serve_rows(&next, [Database::text(2, b"replacement").as_slice()])
             .map_err(SettleError::Command)?;
         next.read_closed().map_err(SettleError::Stop)?;
     }
@@ -225,8 +225,8 @@ pub fn completed_all_reconnect(listener: &mut peer::TcpAcceptor<'_>) -> Result<(
     Database::serve_batch(
         &first,
         [
-            TextRow::wire(3, b"retained-first"),
-            TextRow::wire(7, b"retained-second"),
+            Database::text(3, b"retained-first"),
+            Database::text(7, b"retained-second"),
         ]
         .iter()
         .map(Vec::as_slice),
@@ -246,7 +246,7 @@ pub fn completed_all_reconnect(listener: &mut peer::TcpAcceptor<'_>) -> Result<(
         (11, b"replacement-first".as_slice()),
         (13, b"replacement-second".as_slice()),
     ] {
-        next.write_all(&Frame::new(b'D', &TextRow::wire(id, name)).encode())?;
+        next.write_all(&Frame::new(b'D', &Database::text(id, name)).encode())?;
     }
     next.write_all(&Frame::new(b'C', b"SELECT 2\0").encode())?;
     next.write_all(&Frame::new(b'Z', b"I").encode())?;
@@ -293,7 +293,7 @@ pub fn late_collect(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
 
     let next = listener.accept_within(Duration::from_secs(1))?;
     next.prepare()?;
-    Database::serve_rows(&next, [TextRow::wire(2, b"replacement").as_slice()])?;
+    Database::serve_rows(&next, [Database::text(2, b"replacement").as_slice()])?;
     next.read_closed()
 }
 

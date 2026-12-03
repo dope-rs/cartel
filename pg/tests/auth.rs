@@ -9,21 +9,21 @@ pub mod common;
 #[test]
 fn authenticates_peers() {
     for (index, (password, prepared, salt, rounds, valid)) in auth::passwords().enumerate() {
-        let connections = if index == 0 { auth::CONNECTIONS } else { 1 };
+        let count = if index == 0 { auth::CONNECTIONS } else { 1 };
         peer::AcceptScript::with(
-            move |listener| auth::serve(listener, &prepared, salt, rounds, connections, valid),
+            move |listener| auth::serve(listener, &prepared, salt, rounds, count, valid),
             |server| {
                 let limits = config::Config::new(config::Capacities {
-                    connections,
-                    inflight: connections,
-                    admission_waiters: connections,
+                    count,
+                    inflight: count,
+                    admission_waiters: count,
                     requests: config::Request {
-                        frames: connections,
+                        frames: count,
                         frame_bytes: 512,
                     },
                     responses: config::Response {
-                        items: connections,
-                        bytes: connections * 512,
+                        items: count,
+                        bytes: count * 512,
                         frame_bytes: 512,
                     },
                     notifications: config::Notification {
@@ -36,7 +36,7 @@ fn authenticates_peers() {
                     .expect("valid PostgreSQL credentials");
                 {
                     let plan = port::Port::<Queries>::plan(login, limits);
-                    topology::run(
+                    topology::try_run(
                         plan,
                         server.addr(),
                         (1, 1_024),
@@ -50,9 +50,16 @@ fn authenticates_peers() {
                                 (true, Ok(()))
                                     | (false, Err(Driver(ServerFinal(SignatureMismatch))))
                             ));
-                            assert!(valid || !client.is_ready());
+                            assert!(valid || client.live_count() == 0);
                         },
-                    );
+                        |native| {
+                            native
+                                .expect("native runtime")
+                                .expect("PostgreSQL installation")
+                                .expect("PostgreSQL session")
+                        },
+                    )
+                    .expect("PostgreSQL topology");
                 }
                 server.finish().expect("SCRAM peer server");
             },

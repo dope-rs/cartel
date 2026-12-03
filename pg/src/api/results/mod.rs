@@ -1,8 +1,10 @@
+use crate::api::traits::sealed;
+use crate::schema::result;
 use crate::{
     port::Instance,
     reply::{Error, server},
 };
-use dope::core::executor::task::{self as fiber, wait};
+use dope::core::executor::task::{self as fiber, context, wait};
 use std::{marker::PhantomData, task::Poll};
 pub mod group;
 use crate::{
@@ -183,17 +185,28 @@ impl<'a, 'd> Iterator for Rows<'a, 'd> {
 pub(in crate::api) type GroupResult<'port, 'd, T, const N: usize, const ID: u8> =
     Result<[Row<'port, 'd, T>; N], GroupFailure<'port, 'd, T, N, ID>>;
 
-pub(super) trait First<'port, 'd>: Sized {
+pub trait First<'port, 'd>: sealed::Sealed + Sized {
+    type Row: schema::Row;
+    type Shape: result::Shape;
     fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error>;
 }
 
-impl<'port, 'd, T, const SCALAR: bool> First<'port, 'd> for Option<Row<'port, 'd, T, SCALAR>> {
+impl<T, const SCALAR: bool> sealed::Sealed for Row<'_, '_, T, SCALAR> {}
+impl<T, const SCALAR: bool> sealed::Sealed for Option<Row<'_, '_, T, SCALAR>> {}
+
+impl<'port, 'd, T: schema::Row, const SCALAR: bool> First<'port, 'd>
+    for Option<Row<'port, 'd, T, SCALAR>>
+{
+    type Row = T;
+    type Shape = result::Rows<SCALAR>;
     fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error> {
         Ok(payload.map(Row::from))
     }
 }
 
-impl<'port, 'd, T> First<'port, 'd> for Row<'port, 'd, T> {
+impl<'port, 'd, T: schema::Row> First<'port, 'd> for Row<'port, 'd, T> {
+    type Row = T;
+    type Shape = result::Rows;
     fn from_first(payload: Option<replies::Payload<'port, 'd>>) -> Result<Self, crate::Error> {
         payload.map(Self::from).ok_or(crate::Error::NotFound)
     }
@@ -214,7 +227,7 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> 
 {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
 
-    fn poll(call: fiber::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
         let waiter = this.waiter.as_ref();

@@ -1,0 +1,221 @@
+use std::{mem, pin::Pin, task::Poll};
+
+use cartel_core::{frame, queue, reply};
+use dope::{
+    core::{
+        driver::route::KeyTag,
+        executor::task::{context::Context, wait},
+    },
+    manifold::{
+        client::{app::request, close, conn},
+        network::connection::egress::{NonEmpty, Queue},
+    },
+    net::link::egress,
+};
+use o3::{
+    base::cell::region,
+    buffer::{Residency, pool},
+    depot,
+    mem::slot,
+};
+
+use crate::{
+    api, error,
+    port::{
+        self, {Lifecycle, Slot}, {Shared, ready},
+    },
+    protocol::encode,
+};
+
+mod raw;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Boundary {
+    Close,
+    Required,
+    Begin,
+    Commit,
+    Group,
+    Open,
+    External,
+}
+
+const _: () = {
+    assert!(mem::size_of::<Boundary>() == mem::size_of::<bool>());
+    assert!(mem::align_of::<Boundary>() == mem::align_of::<bool>());
+};
+
+pub(crate) fn try_acquire(pool: &pool::Pool) -> Result<pool::Span, error::Error> {
+    pool.acquire().ok_or(error::Error::RequestCapacity)
+}
+
+pub(crate) fn try_insert<'d>(
+    sink: &Queue<'_, 'd, Frame<'d>>,
+    token: &mut region::Token<region::Identity<'d>>,
+    frame: NonEmpty<Frame<'d>>,
+) -> Result<(), error::Error> {
+    sink.try_insert(token, frame).map_err(|rejected| {
+        error::Error::RequestEgress(egress::Rejection::Capacity {
+            charge: rejected.load.charge(),
+            cause: rejected.cause,
+        })
+    })
+}
+
+pub(crate) struct Storage<'d> {
+    pub(super) queue: queue::Arena<'d, Frame<'d>>,
+    pub(crate) frames: pool::Pool,
+    pub(super) controls: pool::Pool,
+}
+
+impl<'d> Storage<'d> {
+    pub(crate) fn poll_frame<'a, const ID: u8, P: ready::Policy>(
+        &'a self,
+        shared: &'a Shared<'d, ID, P>,
+        cx: &Context<'_, 'd>,
+        waiter: Pin<&wait::Waiter<'a, 'd>>,
+    ) -> Poll<Result<pool::Span, crate::reply::Error<'d, ID>>> {
+        shared.failure().map_or(Ok(()), Err)?;
+        if let Some(frame) = self.frames.acquire() {
+            waiter.unregister();
+            return Poll::Ready(Ok(frame));
+        }
+        shared
+            .frame_waiters
+            .try_register(waiter, cx)
+            .map_err(crate::reply::Error::Wait)?;
+        Poll::Pending
+    }
+
+    pub(crate) fn control(&self, kind: frame::Sensitivity) -> Result<frame::Buffer, error::Error> {
+        Ok(frame::Buffer::new(try_acquire(&self.controls)?, kind))
+    }
+
+    pub(crate) fn lane(&self, index: reply::LaneIndex) -> queue::Lane<'_, 'd, Frame<'d>> {
+        // SAFETY: callers retain a lane admitted with this request and response storage pair.
+        queue::Arena::from_source(unsafe { depot::raw::Proof::new((&self.queue, index)) })
+    }
+
+    pub(crate) fn try_enqueue<B: api::Wire<'d>, const ID: u8, P: ready::Policy>(
+        &self,
+        shared: &Shared<'d, ID, P>,
+        token: conn::Id<'d, KeyTag<ID>>,
+        bytes: slot::Occupied<'_, NonEmpty<B>>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<(), error::Error> {
+        let ready = port::Ready::try_new(shared, token)?;
+        self.reserve(reply::LaneIndex::from_conn(token.lane()), region)?
+            .push_from::<B, 1>(region, bytes);
+        ready.wake();
+        Ok(())
+    }
+
+    fn reserve(
+        &self,
+        index: reply::LaneIndex,
+        token: &region::Token<region::Identity<'d>>,
+    ) -> Result<queue::Reservation<'_, 'd, Frame<'d>, usize>, error::Error> {
+        let lane = self.lane(index);
+        lane.reserve().map_err(|cause| error::Error::RequestQueue {
+            queued: lane.weight(token),
+            cause,
+        })
+    }
+
+    pub(crate) fn drain<const ID: u8, P: ready::Policy>(
+        &self,
+        shared: &Shared<'d, ID, P>,
+        requests: &mut request::Requests<'_, '_, 'd, Frame<'d>, KeyTag<ID>>,
+    ) {
+        let token = requests.connection();
+        let Some(slot) = shared.connection(token) else {
+            return;
+        };
+        if let Some(Lifecycle::Closing { disposition: fate }) = slot.phase.get() {
+            // SAFETY: the same connection slot remains Closing during this drain turn.
+            let failure = Slot::failure(unsafe { depot::raw::Proof::new(slot) });
+            let reason = failure.close_reason();
+            requests.close(match fate {
+                port::Disposition::Reconnect => close::Directive::cut_retry(reason),
+                port::Disposition::Permanent => close::Directive::cut_final(reason),
+            });
+            return;
+        }
+        let (released, result) = self
+            .lane(reply::LaneIndex::from_conn(token.lane()))
+            .drain(requests);
+        if released {
+            shared.signals.egress.notify();
+        }
+        let Err(cause) = result else {
+            return;
+        };
+        shared.reconnect(token, error::Error::RequestReserve(cause));
+        requests.close(close::Directive::cut_retry(error::resource_failure()));
+    }
+
+    pub(crate) fn try_sync<const ID: u8, P: ready::Policy>(
+        &self,
+        shared: &Shared<'d, ID, P>,
+        token: conn::Id<'d, KeyTag<ID>>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<(), error::Error> {
+        let mut storage = mem::MaybeUninit::uninit();
+        let bytes = NonEmpty::try_new(encode::COPY_DONE_SYNC.as_slice())
+            .map_err(|rejected| error::Error::RequestLoad(rejected.discard()))?;
+        let bytes = slot::raw::Vacant::new(&mut storage).insert(bytes);
+        let sync = port::Ready::try_new(shared, token)?.try_finish()?;
+        self.reserve(reply::LaneIndex::from_conn(token.lane()), region)?
+            .push_from::<_, 1>(region, bytes);
+        sync.commit(shared).wake();
+        Ok(())
+    }
+}
+
+pub(crate) enum Body<'d> {
+    Owned(frame::Buffer),
+    Borrowed(&'d [u8]),
+}
+
+#[repr(transparent)]
+#[doc(hidden)]
+pub struct Frame<'d>(Body<'d>);
+
+impl<'d> Body<'d> {
+    pub(crate) fn try_complete(self) -> Result<NonEmpty<Frame<'d>>, error::Error> {
+        NonEmpty::try_new(Frame(self))
+            .map_err(|rejected| error::Error::RequestLoad(rejected.discard()))
+    }
+}
+
+impl AsRef<[u8]> for Frame<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match &self.0 {
+            Body::Owned(frame) => frame.as_ref(),
+            Body::Borrowed(bytes) => bytes,
+        }
+    }
+}
+
+impl Residency for Frame<'_> {
+    fn resident(&self) -> usize {
+        match &self.0 {
+            Body::Owned(frame) => frame.resident(),
+            Body::Borrowed(_) => 0,
+        }
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<Frame<'static>>() == mem::size_of::<frame::Buffer>());
+    assert!(mem::align_of::<Frame<'static>>() == mem::align_of::<frame::Buffer>());
+    assert!(
+        mem::size_of::<NonEmpty<Frame<'static>>>()
+            == mem::size_of::<Frame<'static>>() + mem::size_of::<egress::Geometry>()
+    );
+    assert!(
+        mem::size_of::<Option<NonEmpty<Frame<'static>>>>()
+            == mem::size_of::<NonEmpty<Frame<'static>>>()
+    );
+};

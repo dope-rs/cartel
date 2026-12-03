@@ -1,10 +1,10 @@
+use proc_macro2::{Span, TokenStream};
 use syn::spanned::Spanned as _;
 use syn::visit::Visit as _;
+use syn::{parse, punctuated, visit_mut};
 
 mod names;
 pub(super) use names::Names;
-
-pub(super) type Param = (syn::Ident, syn::Type);
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
@@ -19,8 +19,26 @@ pub(super) enum Mode {
     Required,
 }
 
-impl syn::parse::Parse for Mode {
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+impl Mode {
+    pub(crate) fn tokens(self, root: &syn::Path) -> TokenStream {
+        let name = match self {
+            Self::One => "One",
+            Self::First => "First",
+            Self::All => "Many",
+            Self::Stream => "Stream",
+            Self::Scalar => "Scalar",
+            Self::Value => "Value",
+            Self::OptionalValue => "OptionalValue",
+            Self::Command => "Command",
+            Self::Required => "Required",
+        };
+        let name = syn::Ident::new(name, Span::call_site());
+        quote::quote!(#root::sql::#name)
+    }
+}
+
+impl parse::Parse for Mode {
+    fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
         let mode: syn::Ident = input.parse()?;
         match mode.to_string().as_str() {
             "one" => Ok(Self::One),
@@ -38,7 +56,7 @@ impl syn::parse::Parse for Mode {
 }
 
 pub(super) struct Query {
-    pub(super) params: Vec<Param>,
+    pub(super) params: Vec<(syn::Ident, syn::Type)>,
     pub(super) captures: Vec<syn::Expr>,
     pub(super) sql: syn::LitStr,
     pub(super) row: syn::Type,
@@ -46,6 +64,18 @@ pub(super) struct Query {
     pub(super) names: Names,
     pub(super) binding: Option<proc_macro2::TokenStream>,
     pub(super) models: Vec<syn::Ident>,
+}
+
+struct Resolve<'a>(&'a syn::Type);
+
+impl visit_mut::VisitMut for Resolve<'_> {
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        if matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
+            *ty = self.0.clone();
+        } else {
+            visit_mut::visit_type_mut(self, ty);
+        }
+    }
 }
 
 impl Query {
@@ -125,18 +155,8 @@ impl Query {
         root: &syn::Path,
         owner: &syn::Type,
     ) -> syn::Type {
-        struct Resolve<'a>(&'a syn::Type);
-        impl syn::visit_mut::VisitMut for Resolve<'_> {
-            fn visit_type_mut(&mut self, ty: &mut syn::Type) {
-                if matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
-                    *ty = self.0.clone();
-                } else {
-                    syn::visit_mut::visit_type_mut(self, ty);
-                }
-            }
-        }
-        syn::visit_mut::VisitMut::visit_type_mut(&mut Resolve(owner), &mut output);
-        let mode = crate::database::expression::mode_type(root, mode);
+        visit_mut::VisitMut::visit_type_mut(&mut Resolve(owner), &mut output);
+        let mode = mode.tokens(root);
         syn::parse_quote!(<#output as #root::sql::Output<#mode>>::Row)
     }
 
@@ -145,7 +165,7 @@ impl Query {
         args: &syn::Ident,
     ) -> syn::Result<(Vec<syn::Type>, proc_macro2::TokenStream)> {
         let single = self.params.len() == 1;
-        let reference = |index: usize, ty: &syn::Type| {
+        let borrow = |index: usize, ty: &syn::Type| {
             let index = syn::Index::from(index);
             match (single, ty) {
                 (true, syn::Type::Reference(_)) => quote::quote!(&**#args),
@@ -182,14 +202,14 @@ impl Query {
                 return Err(syn::Error::new_spanned(id, "unknown query parameter"));
             };
             types.push(match ty {
-                syn::Type::Reference(reference) => *reference.elem.clone(),
+                syn::Type::Reference(borrow) => *borrow.elem.clone(),
                 ty => ty.clone(),
             });
-            values.push(reference(index, ty));
+            values.push(borrow(index, ty));
         }
         let body = if let Some(binding) = &self.binding {
             let locals = self.params.iter().enumerate().map(|(index, (id, ty))| {
-                let value = reference(index, ty);
+                let value = borrow(index, ty);
                 quote::quote!(let #id = #value;)
             });
             quote::quote!(#(#locals)* #binding)
@@ -241,7 +261,7 @@ impl Query {
         Ok(())
     }
 
-    pub(crate) fn fn_arg(arg: syn::FnArg) -> syn::Result<Param> {
+    pub(crate) fn fn_arg(arg: syn::FnArg) -> syn::Result<(syn::Ident, syn::Type)> {
         let syn::FnArg::Typed(param) = arg else {
             return Err(syn::Error::new(
                 arg.span(),
@@ -276,7 +296,7 @@ impl Query {
 
 pub(super) fn fields(
     input: &syn::ItemStruct,
-) -> syn::Result<&syn::punctuated::Punctuated<syn::Field, syn::Token![,]>> {
+) -> syn::Result<&punctuated::Punctuated<syn::Field, syn::Token![,]>> {
     if let syn::Fields::Named(fields) = &input.fields {
         Ok(&fields.named)
     } else {

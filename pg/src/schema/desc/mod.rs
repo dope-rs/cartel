@@ -260,7 +260,7 @@ impl Types<'_> {
             return Err(crate::Error::DescriptionUnexpectedRows);
         }
         let mut types = Types::new(payload, Q::N_RESULT_COLS, registry)?;
-        schema::Description::<Q::Row>::validate(&mut types)?;
+        <Q::Row as schema::Row>::Description::validate(&mut types)?;
         types.finish()
     }
 }

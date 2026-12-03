@@ -1,5 +1,5 @@
 use cartel_sqlite::{
-    Action, Error, OpenOptions, Progress,
+    Action, Error, Progress,
     runtime::{self, Runtime},
 };
 use common::{
@@ -12,23 +12,19 @@ use std::num::NonZero;
 pub mod common;
 
 #[test]
-fn control_budget_preserves_transaction() -> Result<(), plan::Error> {
+fn control_budget_keeps_tx() -> Result<(), plan::Error> {
     // SAFETY: this binary exclusively owns SQLite and its installed allocator.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let database = OpenOptions::new()
-        .open_memory(runtime)
-        .map_err(plan::Error::Client)?
-        .commands(STABLE_COMMANDS)
-        .map_err(plan::Error::Client)?;
     let mut limits = common::LIMITS;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
-    plan::Plan::<Stable>::try_new(database, limits, common::MEMORY)?
-        .try_run(|driver, mut connection| {
-            fibers::TEST.try_run(
+    plan::Plan::<Stable>::try_memory(runtime, STABLE_COMMANDS, limits, common::MEMORY)?
+        .try_run(
+            |driver, mut conn| {
+                fibers::TEST.try_run(
                 driver,
                 dope_fiber::fiber!('_ => async move {
-                    let (mut native, _) = connection.split();
+                    let (mut native, _) = conn.split();
                     for _ in 0..1_000 {
                         let result = match native.transaction().await {
                             Ok(tx) => tx.rollback().await,
@@ -44,6 +40,8 @@ fn control_budget_preserves_transaction() -> Result<(), plan::Error> {
                     Ok::<(), Error>(())
                 }),
             )
-        })
+            },
+            |native| native.expect("native runtime"),
+        )
         .expect("transaction control installation")
 }

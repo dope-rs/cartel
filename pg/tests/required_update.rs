@@ -25,7 +25,7 @@ fn required_update() {
                 Queries::try_config().expect("credentials"),
                 Queries::try_cancel().expect("capacity"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").unwrap_or_else(|error| panic!("{:?}", error.kind()));
                 if matches!(case, Case::Settle) {
@@ -64,7 +64,7 @@ fn required_update() {
                         Case::Settle => unreachable!("case"),
                     }
                 }
-            });
+            },|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL topology");
             server.finish().expect("peer lifecycle").expect("peer protocol");
         }).expect("peer");
     }

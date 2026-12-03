@@ -21,8 +21,8 @@ use o3::{
 use reply::{layout, usage};
 
 use crate::{
+    port::ready::{self},
     port::replies::groups,
-    protocol::runtime::ready::{self, plan},
 };
 
 pub(crate) const FRAME_HEADER_BYTES: usize = 5;
@@ -51,7 +51,7 @@ pub(super) struct Layouts<P: ready::Policy> {
     pub(super) request_queue: fair::Plan,
     pub(super) response_arena: layout::Layout,
     pub(super) retention_headroom: usize,
-    pub(super) ready: plan::Plan<P>,
+    pub(super) ready: ready::Plan<P>,
     pub(super) notifications: NonZero<u32>,
     pub(super) groups: Option<groups::Layout>,
 }
@@ -179,11 +179,12 @@ impl<P: ready::Policy> Configuration<P> {
         if bytes == 0 {
             return Err(Error::ResponseBytesZero);
         }
-        let bound = bounded::raw::NonZeroU32::from_usize(wire).ok_or(Error::ResponseFrameBytes {
-            actual: wire,
-            minimum: FRAME_HEADER_BYTES,
-            maximum: transfer::MAX_BYTES,
-        })?;
+        let bound =
+            bounded::raw::NonZeroU32::from_usize(wire).ok_or(Error::ResponseFrameBytes {
+                actual: wire,
+                minimum: FRAME_HEADER_BYTES,
+                maximum: transfer::MAX_BYTES,
+            })?;
         let payload = wire - FRAME_HEADER_BYTES;
         if payload > bytes {
             return Err(Error::ResponseFrameExceedsCapacity {
@@ -208,7 +209,7 @@ impl<P: ready::Policy> Configuration<P> {
             usage::Values::new(items),
         );
         let arena = layout::Layout::bounded(capacity).map_err(Error::Arena)?;
-        let ready = plan::Plan::<P>::new(sides.primary(), arena).map_err(Error::Ready)?;
+        let ready = ready::Plan::<P>::new(sides.primary(), arena).map_err(Error::Ready)?;
         let limit = arena.limit().bytes().get();
         if payload > limit {
             return Err(Error::ResponseFrameExceedsLaneCapacity {

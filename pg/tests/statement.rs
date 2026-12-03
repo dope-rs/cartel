@@ -10,7 +10,7 @@ use common::{
     port::Queries,
     postgres::{self, Frame, startup},
     topology,
-    wire::{checked, prepare::*},
+    wire::{checked::Database, prepare::*},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
@@ -30,7 +30,7 @@ fn probe_is_counted() {
 }
 
 #[test]
-fn probe_does_not_finish_preparation() {
+fn probe_keeps_preparation() {
     TcpScript::with(
         |socket| {
             socket.prepare()?;
@@ -39,7 +39,7 @@ fn probe_does_not_finish_preparation() {
             postgres::read_empty(socket, b'S')?;
             socket.write_all(&Frame::new(b'1', &[]).encode())?;
             socket.write_all(&Frame::new(b't', &[0, 0]).encode())?;
-            socket.write_all(&Frame::new(b'T', &checked::description(&[42])).encode())?;
+            socket.write_all(&Frame::new(b'T', &Database::description(&[42])).encode())?;
             socket.write_all(startup::IDLE)?;
             socket.read_closed()
         },
@@ -48,15 +48,28 @@ fn probe_does_not_finish_preparation() {
                 Queries::try_config().expect("database configuration"),
                 Queries::try_reply().expect("port configuration"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
-                let client = app.root_client();
-                assert!(matches!(
-                    app.drive(client.wait_ready()).expect("driver"),
-                    Err(reply::Error::Driver(cartel_pg::Error::Protocol(
-                        Reason::ReadyBeforeDescription
-                    )))
-                ));
-            });
+            topology::try_run(
+                plan,
+                server.addr(),
+                (1, 1_000),
+                Throughput,
+                |app| {
+                    let client = app.root_client();
+                    assert!(matches!(
+                        app.drive(client.wait_ready()).expect("driver"),
+                        Err(reply::Error::Driver(cartel_pg::Error::Protocol(
+                            Reason::ReadyBeforeDescription
+                        )))
+                    ));
+                },
+                |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("PostgreSQL installation")
+                        .expect("PostgreSQL session")
+                },
+            )
+            .expect("PostgreSQL topology");
             server
                 .finish()
                 .expect("peer execution")
@@ -68,7 +81,7 @@ fn probe_does_not_finish_preparation() {
 
 #[test]
 fn ltree_absent() {
-    let payload = checked::description(&[42]);
+    let payload = Database::description(&[42]);
     assert!(matches!(
         desc::Types::query::<LtreeQuery>(&payload, desc::Registry::default()),
         Err(cartel_pg::Error::Protocol(Reason::LtreeMissing))

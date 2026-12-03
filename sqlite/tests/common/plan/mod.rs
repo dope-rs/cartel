@@ -1,17 +1,28 @@
-use crate::common::AssertReclaimed;
-use cartel_sqlite::{Catalog, Connection, Installed, Limits, Memory, Statement};
+use crate::common::catalog::{STABLE_COMMANDS, Stable};
+use crate::common::database::{COMMANDS, Db};
+use crate::common::{AssertReclaimed, schema};
+use cartel_sqlite::{Catalog, Connection, Installed, Limits, Memory, OpenOptions, Statement};
 use cartel_sqlite::{database, open, runtime};
-use dope_core::driver::settings::{self, claim, demands::slots, errors};
-use dope_core::executor::{boot, drive, session};
+use dope_core::{
+    driver::{
+        life::creation,
+        settings::{self, claim, demands::slots, errors},
+    },
+    executor::{
+        Build as _, boot, drive,
+        session::{self, Session},
+    },
+    io,
+};
 use dope_manifold::timing::Throughput;
 use dope_test::fibers;
-use std::fmt;
+use std::{path, ptr};
 
 pub mod late;
 
 #[derive(Debug)]
 pub enum Error {
-    Progress,
+    Lookaside,
     Runtime(runtime::Error),
     Plan(database::Error),
     Claim(errors::Claim),
@@ -28,6 +39,7 @@ pub enum Failure {
 
 #[derive(Debug)]
 pub enum Cause<R> {
+    Start(Failure),
     Session(session::Error<R>),
     Cleanup {
         output: Result<Result<R, session::Error<R>>, Failure>,
@@ -36,7 +48,7 @@ pub enum Cause<R> {
     },
 }
 
-type Output<R> = Result<Result<R, Failure>, Cause<R>>;
+type Output<R> = Result<R, Cause<R>>;
 
 pub struct Plan<'sql, I: Catalog> {
     storage: runtime::Layout<'sql, I>,
@@ -67,7 +79,44 @@ impl<'d, R: boot::Root<'d>> boot::Root<'d> for Polls<'_, R> {
     }
 }
 
+impl<'sql> Plan<'sql, Db> {
+    pub fn try_schema(runtime: runtime::Runtime) -> Result<Self, Error> {
+        let memory = schema::MEMORY.ok_or(Error::Lookaside)?;
+        Self::try_memory(runtime, COMMANDS, schema::LIMITS, memory)
+    }
+}
+
 impl<'sql, I: Catalog> Plan<'sql, I> {
+    pub fn try_file(
+        runtime: runtime::Runtime,
+        path: &path::Path,
+        limits: Limits,
+        memory: Memory,
+    ) -> Result<Self, Error> {
+        let db = OpenOptions::new()
+            .open(runtime, path)
+            .map_err(Error::Client)?;
+        Self::try_new(db, limits, memory)
+    }
+
+    pub fn try_memory(
+        runtime: runtime::Runtime,
+        commands: &'sql [&'sql str],
+        limits: Limits,
+        memory: Memory,
+    ) -> Result<Self, Error> {
+        let db = OpenOptions::new()
+            .open_memory(runtime)
+            .map_err(Error::Client)?
+            .commands(commands)
+            .map_err(Error::Client)?;
+        Self::try_new(db, limits, memory)
+    }
+
+    pub fn into_parts(self) -> (runtime::Layout<'sql, I>, settings::Config) {
+        (self.storage, self.layout)
+    }
+
     pub fn try_new(
         db: database::Target<'sql>,
         limits: Limits,
@@ -96,7 +145,13 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self.layout
     }
 
-    pub fn try_run<F, R: fmt::Debug>(self, op: F) -> Result<Result<R, Error>, Failure>
+    pub fn try_run<F, R>(
+        self,
+        op: F,
+        finish: impl for<'error> FnOnce(
+            Result<Output<Result<R, Error>>, creation::Cause<'error, &'error runtime::Error>>,
+        ) -> Output<Result<R, Error>>,
+    ) -> Output<Result<R, Error>>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
             &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, AssertReclaimed>,
@@ -112,21 +167,24 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                 op(app, conn).map_err(Error::Run)?.map_err(Error::Call)
             },
             &mut AssertReclaimed,
+            finish,
         )
-        .expect("SQLite scope")
     }
 
-    pub fn try_app<F, R, Report: dope_core::io::Report>(
+    pub fn try_app<F, R, Report: io::Report>(
         self,
         op: F,
         report: &mut Report,
+        finish: impl for<'error> FnOnce(
+            Result<Output<R>, creation::Cause<'error, &'error runtime::Error>>,
+        ) -> Output<R>,
     ) -> Output<R>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
             &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, Report>,
         ) -> R,
     {
-        dope_test::run_with(
+        ().run(
             self.layout,
             self.storage,
             op,
@@ -134,7 +192,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             |op, storage, core| {
                 let mut cleanup = open::Completion::new();
                 let output = match core.drive(storage.pinned().install(&mut cleanup)) {
-                    Ok(Ok(live)) => Ok(core.with_app(live, op)),
+                    Ok(Ok(live)) => Ok(Session::run(core, live, op)),
                     Ok(Err(error)) => Err(Failure::Install(error)),
                     Err(error) => Err(Failure::Boot(error)),
                 };
@@ -144,27 +202,38 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                         first,
                         second,
                     }),
-                    (Ok(Ok(output)), Ok(())) => Ok(Ok(output)),
+                    (Ok(Ok(output)), Ok(())) => Ok(output),
                     (Ok(Err(error)), Ok(())) => Err(Cause::Session(error)),
-                    (Err(error), Ok(())) => Ok(Err(error)),
+                    (Err(error), Ok(())) => Err(Cause::Start(error)),
                 }
             },
+            finish,
         )
     }
 
-    pub fn try_install(self) -> Result<(), Failure> {
-        self.try_app(|_| (), &mut AssertReclaimed)
-            .expect("SQLite scope")
+    pub fn try_install(
+        self,
+        finish: impl for<'error> FnOnce(
+            Result<Output<()>, creation::Cause<'error, &'error runtime::Error>>,
+        ) -> Output<()>,
+    ) -> Output<()> {
+        self.try_app(|_| (), &mut AssertReclaimed, finish)
     }
 
     pub fn try_count<const SLOT: usize>(
         self,
         stmt: Statement<I, SLOT>,
-    ) -> Result<Result<i64, Error>, Failure> {
-        self.try_run(move |driver, mut conn| {
-            let (mut native, _) = conn.split();
-            fibers::TEST.try_run(driver, stmt.value::<i64, _>(&mut native, ()))
-        })
+        finish: impl for<'error> FnOnce(
+            Result<Output<Result<i64, Error>>, creation::Cause<'error, &'error runtime::Error>>,
+        ) -> Output<Result<i64, Error>>,
+    ) -> Output<Result<i64, Error>> {
+        self.try_run(
+            move |driver, mut conn| {
+                let (mut native, _) = conn.split();
+                fibers::TEST.try_run(driver, stmt.value::<i64, _>(&mut native, ()))
+            },
+            finish,
+        )
     }
 
     fn prepare(
@@ -178,5 +247,46 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             .and_then(|needs| needs.apply_to(layout))
             .map_err(Error::Claim)?;
         Ok(Self { storage, layout })
+    }
+}
+
+impl Plan<'_, Stable> {
+    /// # Safety
+    /// SQLite must have no installed Cartel runtime and no concurrent callers.
+    pub unsafe fn initialize(
+        path: &path::Path,
+        before: &[&str],
+        after: &[&str],
+    ) -> Result<(), std::ffi::NulError> {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        let mut db = ptr::null_mut();
+        assert_eq!(
+            unsafe { libsqlite3_sys::sqlite3_open(path.as_ptr(), &mut db) },
+            libsqlite3_sys::SQLITE_OK
+        );
+        for sql in before.iter().chain(STABLE_COMMANDS).chain(after) {
+            let sql = std::ffi::CString::new(*sql)?;
+            assert_eq!(
+                unsafe {
+                    libsqlite3_sys::sqlite3_exec(
+                        db,
+                        sql.as_ptr(),
+                        None,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                },
+                libsqlite3_sys::SQLITE_OK
+            );
+        }
+        assert_eq!(
+            unsafe { libsqlite3_sys::sqlite3_close(db) },
+            libsqlite3_sys::SQLITE_OK
+        );
+        assert_eq!(
+            unsafe { libsqlite3_sys::sqlite3_shutdown() },
+            libsqlite3_sys::SQLITE_OK
+        );
+        Ok(())
     }
 }

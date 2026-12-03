@@ -1,7 +1,8 @@
-use crate::common::plan;
+use crate::common::{catalog::Commands, plan};
 use cartel_sqlite::runtime::{self, Runtime};
-use common::wal::*;
-use dope_runtime::process::lifecycle;
+use common::{MEMORY, engine::contend::LIMITS, wal::*};
+use dope_core::platform::thread;
+use dope_runtime::process;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
 use std::{env, num::NonZero, path::Path};
@@ -15,11 +16,11 @@ fn wal_contracts() -> Result<(), plan::Error> {
     // allocations remain exclusively owned by their originating worker until release.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    checkpoint_pages_fit_native_range(runtime)?;
+    checkpoint_range(runtime)?;
     reader_sees_wal_commit(runtime)
 }
 
-fn checkpoint_pages_fit_native_range(runtime: Runtime) -> Result<(), plan::Error> {
+fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
     let dir = Directory::try_with(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         "cartel-sqlite-checkpoint-pages",
@@ -37,18 +38,18 @@ fn checkpoint_pages_fit_native_range(runtime: Runtime) -> Result<(), plan::Error
             .journal(cartel_sqlite::Journal::Wal(wal))
             .open(runtime, &path)
             .map_err(plan::Error::Client)?;
-        let result =
-            plan::Plan::<common::catalog::Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
+        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
+            .try_install(|native| native.expect("native runtime"));
         if value == maximum {
             result.expect("maximum native checkpoint threshold");
         } else {
             assert!(matches!(
                 result,
-                Err(plan::Failure::Install(
+                Err(plan::Cause::Start(plan::Failure::Install(
                     cartel_sqlite::open::Error::Step(cartel_sqlite::Error::CheckpointPages {
                         value: actual,
                     })
-                )) if actual == value
+                ))) if actual == value
             ));
         }
     }
@@ -56,83 +57,94 @@ fn checkpoint_pages_fit_native_range(runtime: Runtime) -> Result<(), plan::Error
 }
 
 fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
-    use lifecycle::Task as _;
-
     let dir = Directory::try_with(&env::temp_dir(), "cartel-sqlite-wal", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
     let path = dir.path().join("database.db");
-    let read_db = database(runtime, &path)?
+    let mut wal = cartel_sqlite::Wal::new();
+    wal.checkpoint(cartel_sqlite::Checkpoint::Manual)
+        .retain(Some(1 << 20));
+    let mut options = cartel_sqlite::OpenOptions::new();
+    options
+        .journal(cartel_sqlite::Journal::Wal(wal))
+        .synchronous(cartel_sqlite::Synchronous::Normal)
+        .mapped_bytes(1 << 20);
+    let read_db = options
+        .open(runtime, &path)
+        .map_err(plan::Error::Client)?
         .commands(COMMANDS)
         .map_err(plan::Error::Client)?;
-    let peer_read = database(runtime, &path)?;
-    let peer_write = database(runtime, &path)?;
-    plan::Plan::<WalDatabase>::try_new(read_db, LIMITS, MEMORY)?
-        .try_run(|driver, mut reader| {
-            let (mut native, _) = reader.split();
-            let mut transaction = fibers::TEST
-                .try_run(driver, native.transaction())
-                .expect("reader driver")
-                .expect("read transaction");
-            fibers::TEST
-                .try_run(
-                    driver,
-                    WalDatabase::INSERT_ITEM.execute(&mut transaction, (1_i64, ())),
+    let readpeer = options.open(runtime, &path).map_err(plan::Error::Client)?;
+    let write_db = options.open(runtime, &path).map_err(plan::Error::Client)?;
+    plan::Plan::<Db>::try_new(read_db, LIMITS, MEMORY)?
+        .try_run(
+            |driver, mut reader| {
+                let (mut native, _) = reader.split();
+                let mut tx = fibers::TEST
+                    .try_run(driver, native.transaction())
+                    .expect("reader driver")
+                    .expect("read transaction");
+                fibers::TEST
+                    .try_run(driver, Db::INSERT_ITEM.execute(&mut tx, (1_i64, ())))
+                    .expect("reader driver")
+                    .expect("uncommitted row");
+                let pending = thread::raw::scope(
+                    move || {
+                        plan::Plan::<Db>::try_new(readpeer, LIMITS, MEMORY)
+                            .expect("peer read plan")
+                            .try_count(Db::COUNT_ITEMS, |native| native.expect("native runtime"))
+                            .expect("peer read scope")
+                            .expect("peer count")
+                    },
+                    process::STACK,
+                    |join| join.finish(),
                 )
-                .expect("reader driver")
-                .expect("uncommitted row");
-            let ((), uncommitted) = lifecycle::Entry(move || {
-                plan::Plan::<WalDatabase>::try_new(peer_read, LIMITS, MEMORY)
-                    .expect("peer read plan")
-                    .try_count(WalDatabase::COUNT_ITEMS)
-                    .expect("peer read scope")
-                    .expect("peer count")
-            })
-            .with(|| ())
-            .expect("peer reader start and join");
-            assert_eq!(uncommitted, 1);
-            fibers::TEST
-                .try_run(driver, transaction.rollback())
-                .expect("reader driver")
-                .expect("rollback");
-            assert_eq!(
+                .expect("peer reader start and join");
+                assert_eq!(pending, 1);
                 fibers::TEST
-                    .try_run(
-                        driver,
-                        WalDatabase::COUNT_ITEMS.value::<i64, _>(&mut native, ())
-                    )
+                    .try_run(driver, tx.rollback())
                     .expect("reader driver")
-                    .expect("rolled back rows"),
-                1
-            );
+                    .expect("rollback");
+                assert_eq!(
+                    fibers::TEST
+                        .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                        .expect("reader driver")
+                        .expect("rolled back rows"),
+                    1
+                );
 
-            lifecycle::Entry(move || {
-                plan::Plan::<WalDatabase>::try_new(peer_write, LIMITS, MEMORY)
-                    .expect("peer write plan")
-                    .try_run(|driver, mut writer| {
-                        let (mut native, _) = writer.split();
-                        fibers::TEST.try_run(
-                            driver,
-                            WalDatabase::INSERT_ITEM.execute(&mut native, (1_i64, ())),
-                        )
-                    })
-                    .expect("peer write scope")
-                    .expect("peer write");
-            })
-            .with(|| ())
-            .expect("peer writer start and join");
-            assert_eq!(
-                fibers::TEST
-                    .try_run(
-                        driver,
-                        WalDatabase::COUNT_ITEMS.value::<i64, _>(&mut native, ())
-                    )
-                    .expect("reader driver")
-                    .expect("committed rows"),
-                2
-            );
-            Ok(Ok(()))
-        })
+                thread::raw::scope(
+                    move || {
+                        plan::Plan::<Db>::try_new(write_db, LIMITS, MEMORY)
+                            .expect("peer write plan")
+                            .try_run(
+                                |driver, mut writer| {
+                                    let (mut native, _) = writer.split();
+                                    fibers::TEST.try_run(
+                                        driver,
+                                        Db::INSERT_ITEM.execute(&mut native, (1_i64, ())),
+                                    )
+                                },
+                                |native| native.expect("native runtime"),
+                            )
+                            .expect("peer write scope")
+                            .expect("peer write");
+                    },
+                    process::STACK,
+                    |join| join.finish(),
+                )
+                .expect("peer writer start and join");
+                assert_eq!(
+                    fibers::TEST
+                        .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                        .expect("reader driver")
+                        .expect("committed rows"),
+                    2
+                );
+                Ok(Ok(()))
+            },
+            |native| native.expect("native runtime"),
+        )
         .expect("WAL reader scope")
 }

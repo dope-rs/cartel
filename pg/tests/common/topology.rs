@@ -1,25 +1,33 @@
-use crate::common::{
-    port::{Queries, Reply},
-    wire::checked::Database,
-};
-use cartel_pg::{
-    api::results::Row,
-    port::{self, config},
-    schema::{self, result},
-};
+use crate::common::postgres;
+use cartel_pg::port::{self, config};
 use dope::{
-    core::driver::{route::Id, settings::errors::Claim},
-    core::executor::session,
+    core::{
+        driver::{life::creation, route::Id, settings, settings::claim, settings::errors::Claim},
+        executor::{
+            Build as _,
+            session::{self, Session},
+        },
+    },
     manifold::network::wire::Identity,
     manifold::{
+        self,
         app::env::{self, Bundle},
         service::{self, health},
         timing::{self, Throughput},
     },
     net::{Transport, tcp::Tcp},
 };
-use dope_test::{harness::GUARD, harness::peer::TcpScript, reclaim::Reports};
-use std::{marker::PhantomData, net::SocketAddr, pin::Pin, time::Duration};
+use dope_test::{
+    harness::{GUARD, peer},
+    reclaim::Reports,
+};
+use std::{
+    convert::Infallible,
+    marker::PhantomData,
+    net::SocketAddr,
+    pin::{Pin, pin},
+    time::Duration,
+};
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
@@ -36,14 +44,13 @@ pub struct App<'d, C, L> {
 }
 
 impl<'d, C, L> App<'d, C, L> {
-    pub fn new(connector: C, listener: L) -> Self {
+    pub fn new(connect: C, listener: L) -> Self {
         Self {
-            connector,
+            connector: connect,
             listener,
             scope: PhantomData,
         }
     }
-
     pub fn connector(self: Pin<&Self>) -> Pin<&C> {
         self.project_ref().connector
     }
@@ -53,14 +60,20 @@ impl<'d, C, L> App<'d, C, L> {
 pub enum Error {
     Health(health::Error),
     Claim(Claim),
+    Credentials(cartel_pg::ConfigError),
+    Config(config::Error),
+    Peer(peer::Spawn),
+    Reclaim(Reports<1>),
+    Finish(peer::Finish),
+    Script(postgres::Error),
 }
 
-pub fn try_new<I: port::Instance, E>(
+pub(crate) fn try_new<I: port::Instance, E>(
     plan: port::Plan<I>,
     address: <E::Transport as Transport>::Addr,
     base: Duration,
     maximum: Duration,
-) -> Result<(dope::core::driver::settings::Config, port::Node<I, 0, E>), Error>
+) -> Result<(settings::Config, port::Node<I, 0, E>), Error>
 where
     E: env::Spec<Wire = Identity>,
     E::Transport: Transport<Addr: Clone>,
@@ -72,140 +85,73 @@ where
     let node = plan
         .assemble::<E>(snapshot, base, maximum)
         .map_err(Error::Health)?;
-    let layout = dope::core::driver::settings::claim::Needs::from_tree(&node)
+    let layout = claim::Needs::from_tree(&node)
         .and_then(|needs| needs.resolve::<Throughput>())
         .map_err(Error::Claim)?;
     Ok((layout, node))
 }
 
-pub(super) type Host<'port, 'w, 'd, I, Timing = Throughput> =
-    port::Host<'port, 'w, 'd, I, 0, Bundle<Tcp, Identity, Throughput, Timing>>;
-
-pub fn run<I: port::Instance + 'static, Timing: timing::Policy + 'static, R>(
+pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R, T>(
     plan: port::Plan<I>,
     address: SocketAddr,
     (base_ms, max_ms): (u64, u64),
     _: Timing,
     scenario: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
-        &mut session::App<'app, 'life, 'd, Host<'port, 'w, 'd, I, Timing>, Reports<1>>,
+        &mut session::App<
+            'app,
+            'life,
+            'd,
+            port::Host<'port, 'w, 'd, I, 0, Bundle<Tcp, Identity, Throughput, Timing>>,
+            Reports<1>,
+        >,
     ) -> R,
-) -> R {
+    finish: impl for<'error> FnOnce(
+        Result<
+            Result<session::Result<R>, manifold::BuildError<port::Build>>,
+            creation::Cause<'error, &'error Infallible>,
+        >,
+    ) -> T,
+) -> Result<T, Error> {
     let prepared = try_new::<_, Bundle<Tcp, Identity, Throughput, Timing>>(
         plan,
         address,
         Duration::from_millis(base_ms),
         Duration::from_millis(max_ms),
-    )
-    .expect("PostgreSQL topology");
+    )?;
     let mut reports = Reports::new(prepared.0, [Id::fixed::<0>()]);
-    let result = dope_test::run_with(
+    let result = ().run(
         prepared.0,
         (),
         (),
         &mut reports,
         |(), _, stage| {
-            let node = prepared.1;
-            {
-                let cartel_pg::port::Node {
-                    settings,
-                    set,
+            let port::Node {
+                settings,
+                set,
+                plan,
+            } = prepared.1;
+            let (port, logic, ingress) = settings
+                .prepare(stage.driver())
+                .map_err(manifold::BuildError::Factory)?;
+            let port = pin!(port);
+            let port = port.as_ref().get_ref();
+            let host = port
+                .try_bind::<Bundle<Tcp, Identity, Throughput, Timing>>(
+                    logic,
+                    ingress,
                     plan,
-                } = node;
-                let (port, logic, ingress) = settings
-                    .prepare(stage.driver())
-                    .map_err(dope::manifold::BuildError::Factory)?;
-                let port = std::pin::pin!(port);
-                let port = port.as_ref().get_ref();
-                let host = port
-                    .try_bind::<Bundle<Tcp, Identity, Throughput, Timing>>(
-                        logic,
-                        ingress,
-                        plan,
-                        set,
-                        stage.driver(),
-                    )
-                    .map_err(dope::manifold::BuildError::Create)?;
-                Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
-                    stage.with_quiesce(host, GUARD, scenario)
-                })
-            }
+                    set,
+                    stage.driver(),
+                )
+                .map_err(manifold::BuildError::Create)?;
+            Ok::<_, manifold::BuildError<port::Build>>(Session::run_for(
+                stage, host, GUARD, scenario,
+            ))
         },
-    )
-    .expect("PostgreSQL installation");
-    assert!(
-        result.is_ok(),
-        "PostgreSQL session: {:?}",
-        result.as_ref().err().map(session::Error::cause)
+        finish,
     );
-    let result = result.ok().expect("PostgreSQL session");
-    let events = reports.events().expect("native PostgreSQL reclamation");
-    assert!(
-        events.is_empty(),
-        "unexpected PostgreSQL reclamation: {reports:?}"
-    );
-    result
-}
-
-pub fn startup_driver_error(
-    address: SocketAddr,
-    capacity: config::Capacities,
-) -> Option<cartel_pg::Error> {
-    let plan = port::Port::<Queries>::plan(
-        Queries::try_config().expect("database config"),
-        config::Config::new(capacity).expect("port config"),
-    );
-    run(plan, address, (1, 1_000), Throughput, |runtime| {
-        let client = runtime.root_client();
-        let ready = client.wait_ready();
-        match dope_test::fibers::TEST
-            .try_run(runtime, ready)
-            .expect("driver")
-        {
-            Err(cartel_pg::reply::Error::Driver(reason)) => Some(reason),
-            _ => None,
-        }
-    })
-}
-
-pub fn with_row<Q, GroupPath, ItemPath>(
-    bytes: &[u8],
-    check: impl for<'port, 'd> FnOnce(Row<'port, 'd, Q::Row>),
-) -> [usize; 4]
-where
-    Q: schema::TypedQuery<Result = result::Rows>,
-    <<Database as cartel_pg::port::Instance>::Queries as schema::QuerySet>::Groups:
-        schema::groups::List<(Q, GroupPath, ItemPath)>,
-    for<'p> Q::Params<'p>: Default,
-{
-    TcpScript::with(
-        |socket| Database::serve_rows(socket, [bytes]),
-        |server| {
-            let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
-                .expect("database credentials");
-            let config = Database::config().expect("bounded PostgreSQL config");
-            let plan = port::Port::<Database>::plan(login, config);
-            let counts = run(plan, server.addr(), (1, 1_000), Throughput, |app| {
-                let client = app.root_client();
-                app.drive(client.wait_ready())
-                    .expect("driver ready")
-                    .ok()
-                    .expect("PostgreSQL ready");
-                dope_test::alloc::Tracker::measure(|| {
-                    let row = app
-                        .drive(client.run_one::<Q, GroupPath, ItemPath>(Default::default()))
-                        .expect("driver query")
-                        .map_err(|error| format!("{:?}", Reply::from(&error)))
-                        .expect("query row");
-                    check(row)
-                })
-                .1
-            });
-            server
-                .finish()
-                .expect("script execution")
-                .expect("PostgreSQL script");
-            counts
-        },
-    )
-    .expect("script listener")
+    match reports.events() {
+        Ok([]) => Ok(result),
+        _ => Err(Error::Reclaim(reports)),
+    }
 }

@@ -1,6 +1,8 @@
 //! Outcomes of an explicitly synchronized group of PostgreSQL commands.
 
-use crate::reply::server;
+use crate::{port::replies, reply::server};
+use o3::mem::rc;
+use std::convert::Infallible;
 
 /// What was established for one command before the group stopped.
 ///
@@ -43,4 +45,23 @@ pub enum Position {
 pub struct Diagnostic<'a> {
     pub position: Position,
     pub fields: server::Fields<'a>,
+}
+
+impl<'d> From<replies::ReplyFailure<'d>> for Outcome<Infallible, replies::ReplyFailure<'d>> {
+    fn from(cause: replies::ReplyFailure<'d>) -> Self {
+        match cause {
+            error @ replies::ReplyFailure::Server(_) => Self::Failed(error),
+            replies::ReplyFailure::GroupServer => Self::Server,
+            replies::ReplyFailure::Failed(crate::Error::Skipped) => Self::Skipped,
+            error @ replies::ReplyFailure::Failed(_) => Self::Interrupted(error),
+        }
+    }
+}
+
+impl From<rc::Error> for Outcome<Infallible, replies::ReplyFailure<'_>> {
+    fn from(cause: rc::Error) -> Self {
+        Self::Failed(replies::ReplyFailure::Failed(crate::Error::ResponseRetain(
+            cause,
+        )))
+    }
 }

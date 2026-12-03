@@ -1,16 +1,18 @@
 use syn::visit_mut;
 use syn::visit_mut::VisitMut as _;
 
-pub(super) struct Param<'a>(&'a syn::Lifetime);
+pub(super) struct Param<'a>(&'a syn::Lifetime, Option<&'a syn::Lifetime>);
 
 impl<'a> Param<'a> {
     pub(super) fn apply<'t>(
         types: impl IntoIterator<Item = &'t mut syn::Type>,
         lifetime: &'a syn::Lifetime,
-    ) {
+    ) -> Option<&'a syn::Lifetime> {
+        let mut param = Self(lifetime, None);
         for ty in types {
-            Self(lifetime).visit_type_mut(ty);
+            param.visit_type_mut(ty);
         }
+        param.1
     }
 }
 
@@ -34,6 +36,7 @@ impl visit_mut::VisitMut for Param<'_> {
             .is_none_or(|lifetime| lifetime.ident == "_")
         {
             ty.lifetime = Some(self.0.clone());
+            self.1 = Some(self.0);
         }
         visit_mut::visit_type_reference_mut(self, ty);
     }

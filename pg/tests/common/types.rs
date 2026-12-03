@@ -1,7 +1,5 @@
-#[cartel_pg::database]
-mod rows {
+cartel_pg::pg_database! {
     pub struct UserId {
         pub id: i64,
     }
 }
-pub use rows::{UserId, UserIdView};

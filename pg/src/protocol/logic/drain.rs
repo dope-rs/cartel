@@ -1,15 +1,16 @@
+use crate::port::{Entry, poll};
 use cartel_core::reply::order::Front;
 use dope::{
     core::{driver, driver::route::KeyTag},
     manifold::client::{conn, session::response::work},
 };
+use o3::depot;
 
 use crate::{
     port::{Instance, Port, replies, replies::Kind},
     protocol::{
         self,
         logic::{State, state},
-        runtime::tx::poll,
     },
 };
 
@@ -27,9 +28,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
         .entry()
         .ok_or(crate::Error::Protocol(protocol::Reason::ReadyUnknown))?;
     // SAFETY: the connection retains the Ready index admitted by this same Port.
-    let entry = protocol::runtime::ready::Entry::from_source(unsafe {
-        o3::depot::raw::Proof::new((&port.shared, entry))
-    });
+    let entry = Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, entry)) });
     let progress = state.progress;
     let batch = state.batch;
     let regions = driver.regions_mut();
@@ -40,8 +39,6 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             if !ADMITTED && !work.admit() {
                 return Ok(false);
             }
-            // Command completion leaves this order at the front, or its paired
-            // Sync after the last group command. Detachment preserves the order.
             let selected = lane.ordered();
             if matches!(progress, Complete) || matches!(selected.front(), Front::Detached) {
                 Some(replies::Tag::complete(selected, orders))
@@ -60,9 +57,9 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             let Some(mut tag) = replies::Tag::current(selected.tag(), batch)? else {
                 break 'orders None;
             };
-            let mut diagnostic = if matches!(progress, Unknown) {
+            let mut fault = if matches!(progress, Unknown) {
                 Some(
-                    tag.diagnostic()
+                    tag.fault()
                         .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                 )
             } else {
@@ -73,7 +70,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             }
             loop {
                 let sync = matches!(tag.kind(), Kind::Sync(_));
-                let server = diagnostic
+                let server = fault
                     .is_some_and(|(group, position)| regions.1.borrow_mut(group).resolve(position));
                 if sync {
                     break Some(replies::Tag::complete(selected, orders));
@@ -91,9 +88,9 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                     break None;
                 };
                 tag = next;
-                diagnostic = if matches!(progress, Unknown) {
+                fault = if matches!(progress, Unknown) {
                     Some(
-                        tag.diagnostic()
+                        tag.fault()
                             .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                     )
                 } else {

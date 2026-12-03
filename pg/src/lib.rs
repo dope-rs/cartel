@@ -13,7 +13,8 @@ use std::{mem, ops};
 
 pub use cartel_core::deadline::RequestPhase;
 pub use cartel_core::{sql, sql::Rows};
-pub use cartel_gen::pg_database as database;
+pub use cartel_gen::pg_database;
+pub use o3;
 pub use dope::core::executor::task::Fiber;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -1,8 +1,12 @@
+use cartel_pg::api::results::Row;
 use cartel_pg::api::traits::{Sink as _, Stream as _};
+use cartel_pg::api::tx::Builder;
 use cartel_pg::{api, port, port::config, protocol::encode, reply};
-use common::wire::checked::{Database, TextQuery, TextRow};
+use common::wire::checked::{Database, TextQuery};
 use common::{port::*, topology};
-use dope::core::executor::task::{PollResult, Task, poll_fn};
+use dope::core::executor::task::{PollFn, Task, context::PollResult};
+use dope::core::executor::{Build as _, session::Session};
+use dope::manifold;
 use dope::{
     core::driver::route::Id, core::driver::schedule::clock::timer::Exhausted,
     manifold::app::env::Bundle, manifold::network::wire::Identity, manifold::timing::Throughput,
@@ -49,29 +53,30 @@ fn timer_capacity_is_exact() {
         )
         .expect("topology fixture completed");
         let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-        let scoped = match dope::core::driver::life::creation::try_run(
+        let scoped = ().run(
             prepared.0,
             (),
             (),
+            &mut reports,
             |(), _, stage| {
                 let node = prepared.1;
                 {
-                    let cartel_pg::port::Node {
+                    let port::Node {
                         settings,
                         set,
                         plan,
                     } = node;
                     let (port, logic, ingress) = settings
                         .prepare(stage.driver())
-                        .map_err(dope::manifold::BuildError::Factory)?;
-                    let port = std::pin::pin!(port);
+                        .map_err(manifold::BuildError::Factory)?;
+                    let port = pin!(port);
                     let port = port.as_ref().get_ref();
                     let host = port
                         .try_bind::<Env>(logic, ingress, plan, set, stage.driver())
-                        .map_err(dope::manifold::BuildError::Create)?;
-                    Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
+                        .map_err(manifold::BuildError::Create)?;
+                    Ok::<_, manifold::BuildError<port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
-                        stage.with_quiesce(host, GUARD, |runtime| {
+                        Session::run_for(stage, host, GUARD, |runtime| {
                             let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                             let mut alarms = Vec::new();
@@ -82,12 +87,12 @@ fn timer_capacity_is_exact() {
                                 }
                             };
                             assert!(matches!(failure, Exhausted::Slots));
-                            let invalid_sql = "COPY\0";
+                            let bad_sql = "COPY\0";
                             let invalid = runtime
-                                .drive(client.command(invalid_sql))
+                                .drive(client.command(bad_sql))
                                 .expect("invalid query driver");
                             let pending = client.command("SELECT 1");
-                            let begin = client.transaction().begin();
+                            let begin = Builder::new(client).begin();
                             assert!(matches!(
                                 runtime.drive(client.command("SELECT 1")),
                                 Ok(Err(reply::Error::Driver(cartel_pg::Error::Deadline(
@@ -97,11 +102,11 @@ fn timer_capacity_is_exact() {
                             let begin = runtime.drive(begin).expect("begin driver");
                             drop(pending);
                             drop(alarms.pop().expect("last timer"));
-                            let mut input = client.copy_stream(invalid_sql);
-                            let mut output = client.copy_out(invalid_sql);
+                            let mut input = client.copy_stream(bad_sql);
+                            let mut output = client.copy_out(bad_sql);
                             let write = input.write(b"x");
                             let read = output.next();
-                            let finish = client.copy_stream(invalid_sql).finish();
+                            let finish = client.copy_stream(bad_sql).finish();
                             alarms
                                 .push(timer.try_alarm().expect("rejected COPY leaves timer free"));
                             drop((write, read));
@@ -133,7 +138,7 @@ fn timer_capacity_is_exact() {
                             ));
                             drop(alarms.pop().expect("available timer"));
                             let live = client.copy_stream("COPY items FROM STDIN");
-                            let blocked = client.transaction().begin();
+                            let blocked = Builder::new(client).begin();
                             let free = timer.try_alarm().expect("rejected BEGIN leaves timer free");
                             assert!(matches!(
                                 runtime.drive(blocked),
@@ -165,11 +170,8 @@ fn timer_capacity_is_exact() {
                     })
                 }
             },
-            &mut reports,
-        ) {
-            Ok(output) => output,
-            Err(ref error) => Err(common::entry_error(error)).expect("application entry"),
-        };
+            |native| native.expect("application entry"),
+        );
 
         let result = scoped.expect("application installation completed");
         (result.expect("application session completed"), reports)
@@ -182,9 +184,9 @@ fn timer_capacity_is_exact() {
 
 #[test]
 fn typed_queries_free_timer() {
-    let bytes = TextRow::wire(7, b"retained");
+    let bytes = Database::text(7, b"retained");
     TcpScript::with(
-        |socket| Database::serve_timer_queries(socket, &bytes),
+        |socket| Database::serve_timers(socket, &bytes),
         |server| {
             let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
                 .expect("database credentials");
@@ -196,29 +198,30 @@ fn typed_queries_free_timer() {
             )
             .expect("prepared PostgreSQL topology");
             let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-            match dope::core::driver::life::creation::try_run(
+            ().run(
                 prepared.0,
                 (),
                 (),
+                &mut reports,
                 |(), _, stage| {
                     let node = prepared.1;
                     {
-                        let cartel_pg::port::Node {
+                        let port::Node {
                             settings,
                             set,
                             plan,
                         } = node;
                         let (port, logic, ingress) = settings
                             .prepare(stage.driver())
-                            .map_err(dope::manifold::BuildError::Factory)?;
-                        let port = std::pin::pin!(port);
+                            .map_err(manifold::BuildError::Factory)?;
+                        let port = pin!(port);
                         let port = port.as_ref().get_ref();
                         let host = port
                             .try_bind::<Env>(logic, ingress, plan, set, stage.driver())
-                            .map_err(dope::manifold::BuildError::Create)?;
-                        Ok::<_, dope::manifold::BuildError<cartel_pg::port::Build>>({
+                            .map_err(manifold::BuildError::Create)?;
+                        Ok::<_, manifold::BuildError<port::Build>>({
                             let timer = stage.driver().driver_ref().timer();
-                            stage.with_quiesce(host, GUARD, |runtime| {
+                            Session::run_for(stage, host, GUARD, |runtime| {
                                 let client = runtime.root_client();
                                 runtime
                                     .drive(client.wait_ready())
@@ -265,7 +268,7 @@ fn typed_queries_free_timer() {
                                     .expect("frame drive")
                                     .ok()
                                     .expect("request frame");
-                                let one = acquired.run_one::<TextQuery, _, _>(());
+                                let one = acquired.run_first::<TextQuery, _, _, Row<'_, '_, _>>(());
                                 assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
                                 let row = runtime.drive(one).expect("driver query");
                                 assert!(
@@ -280,12 +283,13 @@ fn typed_queries_free_timer() {
                                 drop(row);
                                 drop(alarm);
 
-                                let mut first =
-                                    pin!(Task::new(client.run_first::<TextQuery, _, _, _>(())));
+                                let mut first = pin!(Task::new(
+                                    client.run_first::<TextQuery, _, _, Option<Row<'_, '_, _>>>(())
+                                ));
                                 let mut all = pin!(None);
                                 assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
                                 runtime
-                                    .drive(poll_fn(|context| {
+                                    .drive(PollFn::new(|context| {
                                         let Poll::Ready(row) = context.poll(first.as_mut()) else {
                                             return Poll::Pending;
                                         };
@@ -342,7 +346,12 @@ fn typed_queries_free_timer() {
                                 drop(rows);
                                 drop(alarm);
                                 let failure = runtime
-                                    .drive(client.run_first::<TextQuery, _, _, _>(()))
+                                    .drive(
+                                        client
+                                            .run_first::<TextQuery, _, _, Option<Row<'_, '_, _>>>(
+                                                (),
+                                            ),
+                                    )
                                     .expect("late failure driver")
                                     .err()
                                     .expect("late Sync failure");
@@ -355,11 +364,8 @@ fn typed_queries_free_timer() {
                         })
                     }
                 },
-                &mut reports,
-            ) {
-                Ok(output) => output,
-                Err(ref error) => Err(common::entry_error(error)).expect("application entry"),
-            }
+                |native| native.expect("application entry"),
+            )
             .expect("scoped PostgreSQL")
             .expect("application scope");
             assert!(

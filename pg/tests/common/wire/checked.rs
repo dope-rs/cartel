@@ -1,10 +1,44 @@
-use crate::common::postgres::{Error, Frame, startup};
-use cartel_pg::{port::config, protocol::value::encode::Arguments, schema, schema::result};
+use crate::common::postgres::{self, Error, Frame, group, startup};
+use crate::common::topology;
+use cartel_pg::{
+    api::results::Row,
+    port, reply,
+    schema::{QuerySet, groups},
+};
+use cartel_pg::{
+    port::config,
+    protocol::value::encode::{Arguments, Parameters},
+    schema,
+    schema::result,
+};
+use dope::{
+    core::{
+        driver::life::creation,
+        executor::{drive, session},
+    },
+    manifold::{self, timing::Throughput},
+};
+use dope_test::alloc::Tracker;
 use dope_test::harness::peer;
+use o3::buffer::pool;
+use std::convert::Infallible;
 use std::{cell::Cell, iter};
 
-#[cartel_pg::database]
-mod declarations {
+pub struct Database;
+
+impl schema::QuerySet for Database {
+    type Groups = (TextQuery, (MixedRow, (Empty, (ArrayQuery, ()))));
+    const PREPARE: schema::Prepare<Self> = schema::Prepare::fixed::<
+        { schema::Prepare::<Self>::size() },
+        { schema::Prepare::<Self>::QUERIES },
+    >();
+}
+
+pub struct TextQuery;
+pub struct ArrayQuery<const SCALAR: bool = false>;
+pub struct Empty;
+
+cartel_pg::pg_database! {
     pub struct TextRow {
         pub lease: i64,
         pub name: String,
@@ -18,7 +52,6 @@ mod declarations {
         pub high: i64,
     }
 
-    pub struct TextQuery;
 
     impl MixedRow {
         #[query(all)]
@@ -30,49 +63,36 @@ mod declarations {
         }
     }
 
-    pub struct ArrayQuery<const SCALAR: bool = false>;
 
-    pub struct Empty;
-
-    pub type Groups = (TextQuery, (MixedRow, (Empty, (ArrayQuery, ()))));
 }
-pub use declarations::{
-    ArrayQuery, Empty, MixedRow, MixedRowAllRows, MixedRowView, Schema as Database, TextQuery,
-    TextRow, TextRowView,
-};
 
 impl schema::TypedQuery for TextQuery {
-    type Wire = &'static [u8];
+    type Wire<'d> = &'d [u8];
     type Params<'p> = ();
     type Row = TextRow;
     type Result = result::Rows;
     const STATEMENT_NAME: &str = "text";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
+    const BIND: schema::Bind<'static, Self> =
+        schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 2;
-    fn bind(_: &Self::Params<'_>) -> impl Arguments {
-        ()
-    }
 }
 
 impl<const SCALAR: bool> schema::TypedQuery for ArrayQuery<SCALAR> {
-    type Wire = &'static [u8];
+    type Wire<'d> = &'d [u8];
     type Params<'p> = ();
     type Row = Vec<String>;
     type Result = result::Rows<SCALAR>;
     const STATEMENT_NAME: &str = if SCALAR { "scalararray" } else { "namearray" };
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const BIND: schema::Bind<Self> = if SCALAR {
+    const BIND: schema::Bind<'static, Self> = if SCALAR {
         schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<true>>::size() }>()
     } else {
         schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<false>>::size() }>()
     };
     const N_RESULT_COLS: u16 = 1;
-    fn bind(_: &Self::Params<'_>) -> impl Arguments {
-        ()
-    }
 }
 
 impl schema::QueryGroup for TextQuery {
@@ -85,36 +105,6 @@ impl schema::QueryGroup for Empty {
 
 impl schema::QueryGroup for ArrayQuery {
     type Items = (ArrayQuery, (ArrayQuery<true>, ()));
-}
-
-impl TextRow {
-    pub fn wire(lease: i64, name: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&2i16.to_be_bytes());
-        bytes.extend_from_slice(&8i32.to_be_bytes());
-        bytes.extend_from_slice(&lease.to_be_bytes());
-        bytes.extend_from_slice(&(name.len() as i32).to_be_bytes());
-        bytes.extend_from_slice(name);
-        bytes
-    }
-}
-
-impl MixedRow {
-    pub fn wire(low: i64, middle: i32, active: u8, tags: &[u8], high: i64) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&5i16.to_be_bytes());
-        for value in [
-            low.to_be_bytes().as_slice(),
-            middle.to_be_bytes().as_slice(),
-            &[active],
-            tags,
-            high.to_be_bytes().as_slice(),
-        ] {
-            bytes.extend_from_slice(&(value.len() as i32).to_be_bytes());
-            bytes.extend_from_slice(value);
-        }
-        bytes
-    }
 }
 
 impl ArrayQuery {
@@ -140,21 +130,6 @@ impl ArrayQuery {
     }
 }
 
-pub fn description(oids: &[u32]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(oids.len() as u16).to_be_bytes());
-    for oid in oids {
-        bytes.push(0);
-        bytes.extend_from_slice(&0u32.to_be_bytes());
-        bytes.extend_from_slice(&0u16.to_be_bytes());
-        bytes.extend_from_slice(&oid.to_be_bytes());
-        bytes.extend_from_slice(&(-1i16).to_be_bytes());
-        bytes.extend_from_slice(&(-1i32).to_be_bytes());
-        bytes.extend_from_slice(&0u16.to_be_bytes());
-    }
-    bytes
-}
-
 fn try_frame(socket: &peer::Stream<'_>) -> Result<(u8, Vec<u8>), Error> {
     let mut tag = [0];
     socket.read_exact(&mut tag)?;
@@ -162,6 +137,46 @@ fn try_frame(socket: &peer::Stream<'_>) -> Result<(u8, Vec<u8>), Error> {
 }
 
 impl Database {
+    pub fn text(lease: i64, name: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2i16.to_be_bytes());
+        bytes.extend_from_slice(&8i32.to_be_bytes());
+        bytes.extend_from_slice(&lease.to_be_bytes());
+        bytes.extend_from_slice(&(name.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(name);
+        bytes
+    }
+
+    pub fn mixed(low: i64, middle: i32, active: u8, tags: &[u8], high: i64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&5i16.to_be_bytes());
+        for value in [
+            low.to_be_bytes().as_slice(),
+            middle.to_be_bytes().as_slice(),
+            &[active],
+            tags,
+            high.to_be_bytes().as_slice(),
+        ] {
+            bytes.extend_from_slice(&(value.len() as i32).to_be_bytes());
+            bytes.extend_from_slice(value);
+        }
+        bytes
+    }
+
+    pub fn description(oids: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(oids.len() as u16).to_be_bytes());
+        for oid in oids {
+            bytes.push(0);
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(&0u16.to_be_bytes());
+            bytes.extend_from_slice(&oid.to_be_bytes());
+            bytes.extend_from_slice(&(-1i16).to_be_bytes());
+            bytes.extend_from_slice(&(-1i32).to_be_bytes());
+            bytes.extend_from_slice(&0u16.to_be_bytes());
+        }
+        bytes
+    }
     pub fn serve_rows<'a>(
         socket: &peer::Stream<'_>,
         rows: impl IntoIterator<Item = &'a [u8]>,
@@ -176,27 +191,19 @@ impl Database {
         Self::serve(socket, [rows])
     }
 
-    pub fn serve_timer_queries(socket: &peer::Stream<'_>, row: &[u8]) -> Result<(), Error> {
-        Self::serve(
-            socket,
-            (0..4).map(|index| {
-                iter::repeat_n(row, if matches!(index, 1 | 2) { 9 } else { 1 }).inspect(move |_| {
-                    if index == 3 {
-                        socket
-                            .write_all(&Frame::new(b'A', b"\0\0\0\x01next\0ready\0").encode())
-                            .expect("fourth query notification");
-                    }
-                })
-            }),
-        )?;
-        crate::common::postgres::read_empty(socket, b'S')?;
+    pub fn serve_timers(socket: &peer::Stream<'_>, row: &[u8]) -> Result<(), Error> {
+        Self::serve(socket, [1, 9, 9].map(|count| iter::repeat_n(row, count)))?;
+        Self::accept(socket)?;
+        socket.write_all(&Frame::new(b'A', b"\0\0\0\x01next\0ready\0").encode())?;
+        Self::rows(socket, [row])?;
+        socket.write_all(&Frame::new(b'Z', b"I").encode())?;
+        postgres::read_empty(socket, b'S')?;
         socket.write_all(&Frame::new(b'2', &[]).encode())?;
         for _ in 0..9 {
             socket.write_all(&Frame::new(b'D', row).encode())?;
         }
         socket.write_all(&Frame::new(b'C', b"SELECT 9\0").encode())?;
-        socket
-            .write_all(&Frame::new(b'E', crate::common::postgres::group::COMMAND_ERROR).encode())?;
+        socket.write_all(&Frame::new(b'E', group::COMMAND_ERROR).encode())?;
         socket.write_all(&Frame::new(b'Z', b"I").encode())?;
         Ok(())
     }
@@ -227,7 +234,7 @@ impl Database {
                         &[20, 23, 16, 3802, 20]
                     };
                     socket.write_all(&Frame::new(b't', &0u16.to_be_bytes()).encode())?;
-                    socket.write_all(&Frame::new(b'T', &description(oids)).encode())?;
+                    socket.write_all(&Frame::new(b'T', &Self::description(oids)).encode())?;
                 }
                 b'S' => break,
                 _ => return Err(Error::UnexpectedRequest),
@@ -243,23 +250,36 @@ impl Database {
     ) -> Result<(), Error> {
         Self::start(socket)?;
         for rows in queries {
-            loop {
-                let (tag, _) = try_frame(socket)?;
-                match tag {
-                    b'B' | b'E' => {}
-                    b'S' => break,
-                    _ => return Err(Error::UnexpectedRequest),
-                }
-            }
-            socket.write_all(&Frame::new(b'2', &[]).encode())?;
-            let mut count = 0;
-            for bytes in rows {
-                socket.write_all(&Frame::new(b'D', bytes).encode())?;
-                count += 1;
-            }
-            socket.write_all(&Frame::new(b'C', format!("SELECT {count}\0").as_bytes()).encode())?;
+            Self::accept(socket)?;
+            Self::rows(socket, rows)?;
             socket.write_all(&Frame::new(b'Z', b"I").encode())?;
         }
+        Ok(())
+    }
+
+    fn accept(socket: &peer::Stream<'_>) -> Result<(), Error> {
+        loop {
+            let (tag, _) = try_frame(socket)?;
+            match tag {
+                b'B' | b'E' => {}
+                b'S' => break,
+                _ => return Err(Error::UnexpectedRequest),
+            }
+        }
+        socket.write_all(&Frame::new(b'2', &[]).encode())?;
+        Ok(())
+    }
+
+    fn rows<'a>(
+        socket: &peer::Stream<'_>,
+        rows: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<(), Error> {
+        let mut count = 0;
+        for bytes in rows {
+            socket.write_all(&Frame::new(b'D', bytes).encode())?;
+            count += 1;
+        }
+        socket.write_all(&Frame::new(b'C', format!("SELECT {count}\0").as_bytes()).encode())?;
         Ok(())
     }
 
@@ -287,43 +307,53 @@ impl Database {
 
 pub const OVERSIZED: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-#[cartel_pg::database]
-mod binding {
-    pub type Groups = (super::Bind, ());
+pub struct Bind;
+
+impl schema::QuerySet for Bind {
+    type Groups = (Bind, ());
+    const PREPARE: schema::Prepare<Self> = schema::Prepare::fixed::<
+        { schema::Prepare::<Self>::size() },
+        { schema::Prepare::<Self>::QUERIES },
+    >();
 }
-pub use binding::Schema as Bind;
 
 pub struct CountedBind;
 
 impl schema::TypedQuery for CountedBind {
-    type Wire = &'static [u8];
+    type Wire<'d> = &'d [u8];
     type Params<'p> = (&'p Cell<usize>, &'p Cell<usize>);
     type Row = MixedRow;
     type Result = result::Rows;
     const STATEMENT_NAME: &str = "count_projection";
     const SQL: &str = "SELECT 1";
     const PARAM_OIDS: &[u32] = &[];
-    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
+    const BIND: schema::Bind<'static, Self> =
+        schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 5;
+}
 
-    fn bind((calls, ordinal): &Self::Params<'_>) -> impl Arguments {
+impl<'p> Parameters<CountedBind> for (&'p Cell<usize>, &'p Cell<usize>) {
+    fn bind((calls, ordinal): &Self) -> impl Arguments {
         calls.set(calls.get() + 1);
         ordinal.set(calls.get());
     }
 }
 
 impl schema::TypedQuery for Bind {
-    type Wire = schema::Span;
+    type Wire<'d> = pool::Span;
     type Params<'p> = (i32, &'p str, &'p [&'p str]);
     type Row = ();
     type Result = result::Command;
     const STATEMENT_NAME: &str = "bind";
     const SQL: &str = "INSERT INTO bindings VALUES ($1, $2, $3)";
     const PARAM_OIDS: &[u32] = &[23, 25, 1009];
-    const BIND: schema::Bind<Self> = schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
+    const BIND: schema::Bind<'static, Self> =
+        schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
     const N_RESULT_COLS: u16 = 0;
+}
 
-    fn bind(params: &Self::Params<'_>) -> impl Arguments {
+impl<'p> Parameters<Bind> for (i32, &'p str, &'p [&'p str]) {
+    fn bind(params: &Self) -> impl Arguments {
         (&params.0, (params.1, (params.2, ())))
     }
 }
@@ -372,5 +402,67 @@ impl Bind {
                 .concat(),
             )?;
         }
+    }
+}
+
+impl Database {
+    pub fn with_row<Q, GroupPath, ItemPath>(
+        bytes: &[u8],
+        check: impl for<'port, 'd> FnOnce(Result<Row<'port, 'd, Q::Row>, reply::Error<'d>>),
+        finish: impl for<'error> FnOnce(
+            Result<
+                Result<
+                    session::Result<Result<[usize; 4], drive::Error>>,
+                    manifold::BuildError<port::Build>,
+                >,
+                creation::Cause<'error, &'error Infallible>,
+            >,
+        ) -> [usize; 4],
+    ) -> Result<[usize; 4], topology::Error>
+    where
+        Q: schema::TypedQuery<Result = result::Rows>,
+        <<Database as port::Instance>::Queries as QuerySet>::Groups:
+            groups::List<(Q, GroupPath, ItemPath)>,
+        for<'p> Q::Params<'p>: Default,
+    {
+        peer::TcpScript::with(
+            |socket| Database::serve_rows(socket, [bytes]),
+            |server| {
+                let login =
+                    cartel_pg::Config::new("user".into(), "password".into(), "database".into())
+                        .map_err(topology::Error::Credentials)?;
+                let config = Database::config().map_err(topology::Error::Config)?;
+                let plan = port::Port::<Database>::plan(login, config);
+                let counts = topology::try_run(
+                    plan,
+                    server.addr(),
+                    (1, 1_000),
+                    Throughput,
+                    |app| {
+                        let client = app.root_client();
+                        let ready = app.drive(client.wait_ready())?;
+                        let (result, counts) = Tracker::measure(|| {
+                            let row = match ready {
+                                Ok(()) => app.drive(
+                                    client.run_first::<Q, GroupPath, ItemPath, Row<'_, '_, _>>(Default::default()),
+                                )?,
+                                Err(error) => Err(error),
+                            };
+                            check(row);
+                            Ok::<(), drive::Error>(())
+                        });
+                        result?;
+                        Ok(counts)
+                    },
+                    finish,
+                )?;
+                server
+                    .finish()
+                    .map_err(topology::Error::Finish)?
+                    .map_err(topology::Error::Script)?;
+                Ok(counts)
+            },
+        )
+        .map_err(topology::Error::Peer)?
     }
 }

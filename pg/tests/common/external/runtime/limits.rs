@@ -1,4 +1,20 @@
+use crate::common::topology;
+use cartel_pg::{
+    api,
+    port::{self, ready::RoundRobin},
+    reply, schema,
+};
+use dope::{
+    core::{
+        driver::life::creation,
+        executor::{drive, session, task::Ready},
+    },
+    manifold::{self, app::env::Bundle, network::wire::Identity, timing::Throughput},
+    net::tcp::Tcp,
+};
+use dope_test::reclaim::Reports;
 use std::num::NonZero;
+use std::{convert::Infallible, net::SocketAddr};
 
 use cartel_pg::port::config;
 use o3::base::time::Positive;
@@ -59,6 +75,67 @@ impl Limits {
         match self.groups {
             Some(groups) => settings.with_groups(groups).map_err(Error::Config),
             None => Ok(settings),
+        }
+    }
+}
+
+impl Limits {
+    pub fn try_run<I: schema::QuerySet>(
+        self,
+        address: SocketAddr,
+        config: cartel_pg::Config,
+        schema: String,
+        cleanup: bool,
+        f: impl for<'app, 'life, 'port, 'w, 'd> FnOnce(
+            &mut session::App<
+                'app,
+                'life,
+                'd,
+                port::Host<'port, 'w, 'd, (I, RoundRobin), 0, Bundle<Tcp, Identity, Throughput>>,
+                Reports<1>,
+            >,
+            api::Client<'app, 'port, 'd, (I, RoundRobin)>,
+        ) -> Result<(), drive::Error>,
+        check: impl for<'d> Fn(Result<(), reply::Error<'d>>),
+        finish: impl for<'error> FnOnce(
+            Result<
+                Result<
+                    session::Result<(Result<(), drive::Error>, Result<(), drive::Error>)>,
+                    manifold::BuildError<port::Build>,
+                >,
+                creation::Cause<'error, &'error Infallible>,
+            >,
+        ) -> (Result<(), drive::Error>, Result<(), drive::Error>),
+    ) -> Result<(), Error> {
+        let settings = self.try_config()?;
+        let name =
+            cartel_pg::Identifier::try_from(&mut schema.clone()).map_err(Error::Identifier)?;
+        let (body, cleanup) = topology::try_run(
+            port::Port::<I>::plan(config.search_path(name), settings),
+            address,
+            (500, 512_000),
+            Throughput,
+            move |runtime| {
+                let client = runtime.root_client();
+                let body = runtime
+                    .drive(Ready::new(()))
+                    .and_then(|()| f(runtime, client));
+                let cleanup = if cleanup && !client.is_failed() {
+                    let sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
+                    runtime.drive(dope_fiber::fiber!('_ => async move {
+                        check(client.command(&sql).await);
+                    }))
+                } else {
+                    Ok(())
+                };
+                (body, cleanup)
+            },
+            finish,
+        )
+        .map_err(Error::Topology)?;
+        match (body, cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (body, cleanup) => Err(Error::Drive { body, cleanup }),
         }
     }
 }

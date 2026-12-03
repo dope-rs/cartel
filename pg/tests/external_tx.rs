@@ -1,10 +1,12 @@
-use crate::common::external::runtime::fixtures;
-use crate::common::external::runtime::limits::Limits;
+use cartel_pg::api::tx::Builder;
+use crate::common::external::Db;
+use crate::common::external::runtime::Limits;
 use crate::common::external::{
     own,
     own::Convert as _,
     user::{Lookup, LookupById, User, Write, WriteAddOne},
 };
+use crate::common::port::Reply;
 use cartel_pg::{
     Identifier,
     api::{
@@ -26,7 +28,7 @@ pub mod common;
 fn groups_survive_finish() {
     use std::num::NonZero;
 
-    fixtures::run(
+    Db::try_run(
         env::NAMES.map(var_os),
         Limits {
             groups: Some(config::Groups {
@@ -42,7 +44,7 @@ fn groups_survive_finish() {
                 .ok()
                 .expect("group rows");
             let tx = rt
-                .drive(client.transaction().begin())?
+                .drive(Builder::new(client).begin())?
                 .ok()
                 .expect("transaction");
             let outcome = rt.drive(
@@ -84,245 +86,342 @@ fn groups_survive_finish() {
             );
             Ok(())
         },
-    );
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn commit_reports_rollback() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            let tx = client.transaction().begin().await.map_err(own::Error::Query)?;
-            let pid = tx.cancel_token().expect("backend key").pid();
-            Write::add(tx.query(), 101, "rolled-back".into(), 30, 1.0, true)
-                .await
-                .try_own()?;
-            let error = Write::add(tx.query(), 1, "duplicate".into(), 30, 1.0, true).await;
-            ::core::assert_eq!(
-                error.as_ref().err().and_then(|error| error.as_server())
-                    .map(|error| error.fields().code().as_str()),
-                Some("23505")
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                let tx = Builder::new(client).begin().await.map_err(own::Error::Query)?;
+                let pid = tx.cancel_token().expect("backend key").pid();
+                Write::add(tx.query(), 101, "rolled-back".into(), 30, 1.0, true)
+                    .await
+                    .try_own()?;
+                let error = Write::add(tx.query(), 1, "duplicate".into(), 30, 1.0, true).await;
+                ::core::assert_eq!(
+                    error.as_ref().err().and_then(|error| error.as_server())
+                        .map(|error| error.fields().code().as_str()),
+                    Some("23505")
+                );
+                ::core::assert!(matches!(
+                    tx.commit().await,
+                    Err(reply::Error::Driver(cartel_pg::Error::CommitRolledBack))
+                ));
+                ::core::assert!(
+                    Lookup::maybe_by_id(client, 101).await.try_own()?.is_none()
+                );
+                let next = Builder::new(client).begin().await.map_err(own::Error::Query)?;
+                ::core::assert_eq!(next.cancel_token().expect("backend key").pid(), pid);
+                next.rollback().await.try_own()?;
+                Ok::<(), own::Error<'_>>(())
+            }))?;
+            assert!(
+                result.is_ok(),
+                "rolled-back commit must preserve connection reuse"
             );
-            ::core::assert!(matches!(
-                tx.commit().await,
-                Err(reply::Error::Driver(cartel_pg::Error::CommitRolledBack))
-            ));
-            ::core::assert!(
-                Lookup::maybe_by_id(client, 101).await.try_own()?.is_none()
-            );
-            let next = client.transaction().begin().await.map_err(own::Error::Query)?;
-            ::core::assert_eq!(next.cancel_token().expect("backend key").pid(), pid);
-            next.rollback().await.try_own()?;
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(
-            result.is_ok(),
-            "rolled-back commit must preserve connection reuse"
-        );
-        Ok(())
-    });
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn explicit_end() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            let tx = client
-                .transaction()
-                .begin()
-                .await
-                .map_err(own::Error::Query)?;
-            Write::rename(tx.query(), 1, "explicit-saved".into())
-                .await
-                .try_own()?;
-            let saved = Lookup::by_id(tx.query(), 1)
-                .await
-                .try_own()?;
-            let name = tx.finish(Ok::<_, Infallible>(saved.name.as_str()),
-            )
-            .await
-            .ok()
-            .expect("successful transaction finish preserves its value");
-            ::core::assert_eq!(name, "explicit-saved");
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                let tx = Builder::new(client)
+                    .begin()
                     .await
-                    .try_own()?
-                    .name,
-                "explicit-saved"
-            );
+                    .map_err(own::Error::Query)?;
+                Write::rename(tx.query(), 1, "explicit-saved".into())
+                    .await
+                    .try_own()?;
+                let saved = Lookup::by_id(tx.query(), 1)
+                    .await
+                    .try_own()?;
+                let name = tx.finish(Ok::<_, Infallible>(saved.name.as_str()),
+                )
+                .await
+                .ok()
+                .expect("successful transaction finish preserves its value");
+                ::core::assert_eq!(name, "explicit-saved");
+                ::core::assert_eq!(
+                    Lookup::by_id(client, 1)
+                        .await
+                        .try_own()?
+                        .name,
+                    "explicit-saved"
+                );
 
-            let tx = client
-                .transaction()
-                .begin()
-                .await
-                .map_err(own::Error::Query)?;
-            Write::rename(tx.query(), 1, "explicit-rolled-back".into())
-                .await
-                .try_own()?;
-            let operation = String::from("operation failed");
-            ::core::assert!(matches!(
-                tx.finish::<(), _>(Err(operation.as_str())).await,
-                Err(FinishError::Operation(error)) if error == operation
-            ));
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
+                let tx = Builder::new(client)
+                    .begin()
                     .await
-                    .try_own()?
-                    .name,
-                "explicit-saved"
-            );
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "explicit tx ends must preserve values");
-        Ok(())
-    });
+                    .map_err(own::Error::Query)?;
+                Write::rename(tx.query(), 1, "explicit-rolled-back".into())
+                    .await
+                    .try_own()?;
+                let operation = String::from("operation failed");
+                ::core::assert!(matches!(
+                    tx.finish::<(), _>(Err(operation.as_str())).await,
+                    Err(FinishError::Operation(error)) if error == operation
+                ));
+                ::core::assert_eq!(
+                    Lookup::by_id(client, 1)
+                        .await
+                        .try_own()?
+                        .name,
+                    "explicit-saved"
+                );
+                Ok::<(), own::Error<'_>>(())
+            }))?;
+            assert!(result.is_ok(), "explicit tx ends must preserve values");
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn ends() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            {
-                let tx = client
-                    .transaction()
-                    .begin()
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(tx.query(), 1, "tx-renamed".into())
-                    .await
-                    .try_own()?;
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                {
+                    let tx = Builder::new(client)
+                        .begin()
+                        .await
+                        .map_err(own::Error::Query)?;
+                    Write::rename(tx.query(), 1, "tx-renamed".into())
+                        .await
+                        .try_own()?;
+                    ::core::assert_eq!(
+                        Lookup::by_id(tx.query(), 1)
+                            .await
+                            .try_own()?
+                            .name,
+                        "tx-renamed"
+                    );
+                    tx.rollback().await.map_err(own::Error::Query)?;
+                }
                 ::core::assert_eq!(
-                    Lookup::by_id(tx.query(), 1)
+                    Lookup::by_id(client, 1)
                         .await
                         .try_own()?
                         .name,
-                    "tx-renamed"
+                    "alice"
                 );
-                tx.rollback().await.map_err(own::Error::Query)?;
-            }
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
-                    .await
-                    .try_own()?
-                    .name,
-                "alice"
-            );
 
-            {
-                let tx = client
-                    .transaction()
-                    .begin()
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(tx.query(), 1, "tx-saved".into())
-                    .await
-                    .try_own()?;
-                tx.commit().await.map_err(own::Error::Query)?;
-            }
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
-                    .await
-                    .try_own()?
-                    .name,
-                "tx-saved"
-            );
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "tx ends must preserve values");
-        Ok(())
-    });
+                {
+                    let tx = Builder::new(client)
+                        .begin()
+                        .await
+                        .map_err(own::Error::Query)?;
+                    Write::rename(tx.query(), 1, "tx-saved".into())
+                        .await
+                        .try_own()?;
+                    tx.commit().await.map_err(own::Error::Query)?;
+                }
+                ::core::assert_eq!(
+                    Lookup::by_id(client, 1)
+                        .await
+                        .try_own()?
+                        .name,
+                    "tx-saved"
+                );
+                Ok::<(), own::Error<'_>>(())
+            }))?;
+            assert!(result.is_ok(), "tx ends must preserve values");
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn routes_pin() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            let tx = client
-                .transaction()
-                .begin()
-                .await
-                .map_err(own::Error::Query)?;
-            Write::rename(tx.query(), 1, "tx-only".into())
-                .await
-                .try_own()?;
-            let outside = Write::rename(client, 1, "outside".into()).await;
-            ::core::assert!(outside.as_ref().is_err_and(|error| ::core::matches!(
-                error,
-                reply::Error::Driver(cartel_pg::Error::Backpressure { .. })
-            )));
-            tx.rollback()
-                .await
-                .try_own()?;
-            Write::rename(client, 1, "outside".into())
-                .await
-                .try_own()?;
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                let tx = Builder::new(client)
+                    .begin()
                     .await
-                    .try_own()?
-                    .name,
-                "outside"
-            );
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "tx routing must preserve pinning");
-        Ok(())
-    });
+                    .map_err(own::Error::Query)?;
+                Write::rename(tx.query(), 1, "tx-only".into())
+                    .await
+                    .try_own()?;
+                let outside = Write::rename(client, 1, "outside".into()).await;
+                ::core::assert!(outside.as_ref().is_err_and(|error| ::core::matches!(
+                    error,
+                    reply::Error::Driver(cartel_pg::Error::Backpressure { .. })
+                )));
+                tx.rollback()
+                    .await
+                    .try_own()?;
+                Write::rename(client, 1, "outside".into())
+                    .await
+                    .try_own()?;
+                ::core::assert_eq!(
+                    Lookup::by_id(client, 1)
+                        .await
+                        .try_own()?
+                        .name,
+                    "outside"
+                );
+                Ok::<(), own::Error<'_>>(())
+            }))?;
+            assert!(result.is_ok(), "tx routing must preserve pinning");
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_tx() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            ::core::assert!(
-                fibers::TEST
-                    .poll_once(client.transaction().begin())
-                    .await
-                    .is_none()
-            );
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
-                    .await
-                    .try_own()?
-                    .name,
-                "alice"
-            );
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                ::core::assert!(
+                    fibers::TEST
+                        .poll_once(Builder::new(client).begin())
+                        .await
+                        .is_none()
+                );
+                ::core::assert_eq!(
+                    Lookup::by_id(client, 1)
+                        .await
+                        .try_own()?
+                        .name,
+                    "alice"
+                );
 
-            let tx = client
-                .transaction()
-                .begin()
-                .await
-                .map_err(own::Error::Query)?;
-            Write::rename(tx.query(), 1, "cancelled-finalizer".into())
-                .await
-                .try_own()?;
-            drop(tx.finish::<(), Infallible>(Ok(())));
-            ::core::assert_eq!(
-                Lookup::by_id(client, 1)
+                let tx = Builder::new(client)
+                    .begin()
                     .await
-                    .try_own()?
-                    .name,
-                "alice"
-            );
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "cancelled transactions must roll back");
-        Ok(())
-    });
+                    .map_err(own::Error::Query)?;
+                Write::rename(tx.query(), 1, "cancelled-finalizer".into())
+                    .await
+                    .try_own()?;
+                drop(tx.finish::<(), Infallible>(Ok(())));
+                ::core::assert_eq!(
+                    Lookup::by_id(client, 1)
+                        .await
+                        .try_own()?
+                        .name,
+                    "alice"
+                );
+                Ok::<(), own::Error<'_>>(())
+            }))?;
+            assert!(result.is_ok(), "cancelled transactions must roll back");
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_open() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-                let mut tx = client
-                    .transaction()
+    Db::try_run(env::NAMES.map(var_os),Default::default(),|rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                let mut tx = Builder::new(client)
                     .begin()
                     .await
                     .map_err(own::Error::Query)?;
@@ -342,10 +441,10 @@ fn cancels_open() {
                 drop(tx);
                 Ok::<(), own::Error<'_>>(())
             }))?;
-        assert!(
-            result.is_ok(),
-            "cancelled save opens must release the route"
-        );
-        Ok(())
-    });
+            assert!(
+                result.is_ok(),
+                "cancelled save opens must release the route"
+            );
+            Ok(())
+        },|reply| assert!(reply.is_ok(), "PostgreSQL reply: {:?}", reply.as_ref().err().map(Reply::from)),|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL fixture");
 }

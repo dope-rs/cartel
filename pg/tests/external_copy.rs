@@ -1,12 +1,15 @@
-use crate::common::external::runtime::limits::Limits;
+use crate::common::external::Db;
+use crate::common::external::runtime::Limits;
+use crate::common::port::Reply;
+use crate::common::postgres::accept;
 use cartel_pg::api::traits::{Sink as _, Stream as _};
 use common::env;
-use dope::core::executor::task::poll_fn;
+use dope::core::executor::task::PollFn;
 use dope_test::harness::peer;
+use std::array;
 use std::env::var_os;
 use std::{num::NonZero, task::Poll, thread, time::Duration};
 
-use crate::common::external::runtime::{self, fixtures};
 use crate::common::{port::Queries, postgres::accept::Listener as _};
 use cartel_pg::reply;
 use o3::base::time::Positive;
@@ -19,30 +22,43 @@ pub mod common;
 fn copy_out_done_ends_data() {
     for extra in [None, Some(b'c'), Some(b'd')] {
         peer::AcceptScript::with(
-            move |listener| common::postgres::accept::copy_out_done(listener, extra),
+            move |listener| accept::copy_out_done(listener, extra),
             |server| {
-                runtime::run::<Queries>(
-                    server.addr(),
-                    Queries::try_config().expect("database config"),
-                    Limits::new(NonZero::<usize>::MIN),
-                    "public".to_owned(),
-                    false,
-                    |rt, client| {
-                        let mut copy = client.copy_out("COPY items TO STDOUT");
-                        let next = rt.drive(copy.next())?;
-                        match extra {
-                            None => assert!(matches!(next, Ok(None))),
-                            Some(tag) => assert!(matches!(
-                                next,
-                                Err(reply::Error::Driver(
-                                    cartel_pg::Error::UnexpectedReadyMessage(actual)
-                                )) if actual == tag
-                            )),
-                        }
-                        Ok(())
-                    },
-                )
-                .expect("PostgreSQL runtime");
+                Limits::new(NonZero::<usize>::MIN)
+                    .try_run::<Queries>(
+                        server.addr(),
+                        Queries::try_config().expect("database config"),
+                        "public".to_owned(),
+                        false,
+                        |rt, client| {
+                            let mut copy = client.copy_out("COPY items TO STDOUT");
+                            let next = rt.drive(copy.next())?;
+                            match extra {
+                                None => assert!(matches!(next, Ok(None))),
+                                Some(tag) => assert!(matches!(
+                                    next,
+                                    Err(reply::Error::Driver(
+                                        cartel_pg::Error::UnexpectedReadyMessage(actual)
+                                    )) if actual == tag
+                                )),
+                            }
+                            Ok(())
+                        },
+                        |reply| {
+                            assert!(
+                                reply.is_ok(),
+                                "PostgreSQL reply: {:?}",
+                                reply.as_ref().err().map(Reply::from)
+                            )
+                        },
+                        |native| {
+                            native
+                                .expect("native runtime")
+                                .expect("PostgreSQL installation")
+                                .expect("PostgreSQL session")
+                        },
+                    )
+                    .expect("PostgreSQL runtime");
                 server.finish().expect("COPY peer").expect("COPY protocol");
             },
         )
@@ -51,113 +67,138 @@ fn copy_out_done_ends_data() {
 }
 
 #[test]
-fn finish_with_full_request_pool() {
-    peer::AcceptScript::with(common::postgres::accept::copy_finish, |server| {
-        runtime::run::<Queries>(
-            server.addr(),
-            Queries::try_config().expect("database config"),
-            Limits::new(NonZero::<usize>::MIN),
-            "public".to_owned(),
-            false,
-            |rt, client| {
-                assert!(rt.drive(client.wait_ready())?.is_ok());
-                let timer = rt.drive(poll_fn(|context| {
-                    Poll::Ready(context.driver().driver_ref().timer())
-                }))?;
-                let mut alarms = Vec::new();
-                while let Ok(alarm) = timer.try_alarm() {
-                    alarms.push(alarm);
-                }
-                drop(alarms.pop().expect("last available timer"));
-                let acquired = rt.drive(client.acquire())?.ok().expect("request frame");
-                let mut copy = acquired.copy_stream("COPY items FROM STDIN");
-                {
-                    assert!(rt.drive(copy.write(&[]))?.is_ok());
-                    let _alarm = timer.try_alarm().expect("completed COPY write timer");
-                }
-                drop(alarms);
-                let notice = rt
-                    .drive(client.next())?
-                    .ok()
-                    .expect("COPY admission marker");
-                assert_eq!((notice.channel(), notice.payload()), ("copy", "ready"));
-                drop(notice);
-                // The configured pool admits sixteen request frames per connection.
-                let held = std::array::from_fn::<_, 16, _>(|_| client.command("SELECT 1"));
-                assert!(matches!(
-                    rt.drive(client.command("SELECT 1"))?,
-                    Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity))
-                ));
-                {
-                    let finish = copy.finish();
+fn finish_at_capacity() {
+    peer::AcceptScript::with(accept::copy_finish, |server| {
+        Limits::new(NonZero::<usize>::MIN)
+            .try_run::<Queries>(
+                server.addr(),
+                Queries::try_config().expect("database config"),
+                "public".to_owned(),
+                false,
+                |rt, client| {
+                    assert!(rt.drive(client.wait_ready())?.is_ok());
+                    let timer = rt.drive(PollFn::new(|context| {
+                        Poll::Ready(context.driver().driver_ref().timer())
+                    }))?;
                     let mut alarms = Vec::new();
                     while let Ok(alarm) = timer.try_alarm() {
                         alarms.push(alarm);
                     }
-                    assert!(rt.drive(finish)?.is_ok());
-                    let _alarm = timer.try_alarm().expect("completed COPY finish timer");
-                }
-                let [reuse, held @ ..] = held;
-                assert!(rt.drive(reuse)?.is_ok());
-                drop(held);
-                Ok(())
-            },
-        )
-        .expect("PostgreSQL runtime");
+                    drop(alarms.pop().expect("last available timer"));
+                    let acquired = rt.drive(client.acquire())?.ok().expect("request frame");
+                    let mut copy = acquired.copy_stream("COPY items FROM STDIN");
+                    {
+                        assert!(rt.drive(copy.write(&[]))?.is_ok());
+                        let _alarm = timer.try_alarm().expect("completed COPY write timer");
+                    }
+                    drop(alarms);
+                    let notice = rt
+                        .drive(client.next())?
+                        .ok()
+                        .expect("COPY admission marker");
+                    assert_eq!((notice.channel(), notice.payload()), ("copy", "ready"));
+                    drop(notice);
+                    let held = array::from_fn::<_, 16, _>(|_| client.command("SELECT 1"));
+                    assert!(matches!(
+                        rt.drive(client.command("SELECT 1"))?,
+                        Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity))
+                    ));
+                    {
+                        let finish = copy.finish();
+                        let mut alarms = Vec::new();
+                        while let Ok(alarm) = timer.try_alarm() {
+                            alarms.push(alarm);
+                        }
+                        assert!(rt.drive(finish)?.is_ok());
+                        let _alarm = timer.try_alarm().expect("completed COPY finish timer");
+                    }
+                    let [reuse, held @ ..] = held;
+                    assert!(rt.drive(reuse)?.is_ok());
+                    drop(held);
+                    Ok(())
+                },
+                |reply| {
+                    assert!(
+                        reply.is_ok(),
+                        "PostgreSQL reply: {:?}",
+                        reply.as_ref().err().map(Reply::from)
+                    )
+                },
+                |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("PostgreSQL installation")
+                        .expect("PostgreSQL session")
+                },
+            )
+            .expect("PostgreSQL runtime");
         server.finish().expect("COPY peer").expect("COPY protocol");
     })
     .expect("COPY listener");
 }
 
 #[test]
-fn copy_rejection_and_cancel_reconnect() {
+fn copy_cancel_reconnect() {
     peer::AcceptScript::with(
         |listener| listener.copy_recover(),
         |server| {
-            runtime::run::<Queries>(
-                server.addr(),
-                Queries::try_config().expect("database config"),
-                Limits::new(NonZero::<usize>::MIN),
-                "public".to_owned(),
-                false,
-                |rt, client| {
-                    assert!(rt.drive(client.wait_ready())?.is_ok());
-                    for finish in [Some(false), Some(true), None] {
-                        let mut copy = client.copy_stream("COPY missing FROM STDIN");
-                        assert!(rt.drive(copy.write(&[]))?.is_ok(), "initial COPY admission");
-                        let marker = rt
-                            .drive(client.next())?
-                            .ok()
-                            .expect("server rejection marker");
-                        assert_eq!(marker.channel(), "copy");
-                        if let Some(finish) = finish {
-                            let rejected = if finish {
-                                rt.drive(copy.finish())?
+            Limits::new(NonZero::<usize>::MIN)
+                .try_run::<Queries>(
+                    server.addr(),
+                    Queries::try_config().expect("database config"),
+                    "public".to_owned(),
+                    false,
+                    |rt, client| {
+                        assert!(rt.drive(client.wait_ready())?.is_ok());
+                        for finish in [Some(false), Some(true), None] {
+                            let mut copy = client.copy_stream("COPY missing FROM STDIN");
+                            assert!(rt.drive(copy.write(&[]))?.is_ok(), "initial COPY admission");
+                            let marker = rt
+                                .drive(client.next())?
+                                .ok()
+                                .expect("server rejection marker");
+                            assert_eq!(marker.channel(), "copy");
+                            if let Some(finish) = finish {
+                                let rejected = if finish {
+                                    rt.drive(copy.finish())?
+                                } else {
+                                    rt.drive(copy.write(&[]))?
+                                };
+                                let error = rejected.err().expect("COPY rejection");
+                                assert_eq!(
+                                    error
+                                        .as_server()
+                                        .expect("server error")
+                                        .fields()
+                                        .code()
+                                        .as_str(),
+                                    "42P01",
+                                );
                             } else {
-                                rt.drive(copy.write(&[]))?
-                            };
-                            let error = rejected.expect_err("COPY rejection");
-                            assert_eq!(
-                                error
-                                    .as_server()
-                                    .expect("server error")
-                                    .fields()
-                                    .code()
-                                    .as_str(),
-                                "42P01",
+                                copy.cancel();
+                            }
+                            assert!(
+                                rt.drive(client.command("SELECT 1"))?.is_ok(),
+                                "the replacement connection accepts a new command",
                             );
-                        } else {
-                            copy.cancel();
                         }
+                        Ok(())
+                    },
+                    |reply| {
                         assert!(
-                            rt.drive(client.command("SELECT 1"))?.is_ok(),
-                            "the replacement connection accepts a new command",
-                        );
-                    }
-                    Ok(())
-                },
-            )
-            .expect("PostgreSQL runtime");
+                            reply.is_ok(),
+                            "PostgreSQL reply: {:?}",
+                            reply.as_ref().err().map(Reply::from)
+                        )
+                    },
+                    |native| {
+                        native
+                            .expect("native runtime")
+                            .expect("PostgreSQL installation")
+                            .expect("PostgreSQL session")
+                    },
+                )
+                .expect("PostgreSQL runtime");
             server
                 .finish()
                 .expect("COPY peer")
@@ -170,46 +211,64 @@ fn copy_rejection_and_cancel_reconnect() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn copy_in_binary() {
-    fixtures::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            client
-                .command("DELETE FROM cartel_pg_copy")
-                .await
-                .try_own()?;
+    Db::try_run(
+        env::NAMES.map(var_os),
+        Default::default(),
+        |rt, client| {
+            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                client
+                    .command("DELETE FROM cartel_pg_copy")
+                    .await
+                    .try_own()?;
 
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
-            buf.extend_from_slice(&0i32.to_be_bytes());
-            buf.extend_from_slice(&0i32.to_be_bytes());
-            for (id, label) in [(1i64, "alpha"), (2, "beta"), (3, "gamma")] {
-                buf.extend_from_slice(&2i16.to_be_bytes());
-                buf.extend_from_slice(&8i32.to_be_bytes());
-                buf.extend_from_slice(&id.to_be_bytes());
-                buf.extend_from_slice(&(label.len() as i32).to_be_bytes());
-                buf.extend_from_slice(label.as_bytes());
-            }
-            buf.extend_from_slice(&(-1i16).to_be_bytes());
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+                buf.extend_from_slice(&0i32.to_be_bytes());
+                buf.extend_from_slice(&0i32.to_be_bytes());
+                for (id, label) in [(1i64, "alpha"), (2, "beta"), (3, "gamma")] {
+                    buf.extend_from_slice(&2i16.to_be_bytes());
+                    buf.extend_from_slice(&8i32.to_be_bytes());
+                    buf.extend_from_slice(&id.to_be_bytes());
+                    buf.extend_from_slice(&(label.len() as i32).to_be_bytes());
+                    buf.extend_from_slice(label.as_bytes());
+                }
+                buf.extend_from_slice(&(-1i16).to_be_bytes());
 
-            client
-                .copy_in("COPY cartel_pg_copy (id, label) FROM STDIN BINARY", &buf)
-                .await
-                .map_err(own::Error::Query)?;
+                client
+                    .copy_in("COPY cartel_pg_copy (id, label) FROM STDIN BINARY", &buf)
+                    .await
+                    .map_err(own::Error::Query)?;
 
-            let n = Copy::count_all(client)
-                .await
-                .try_own()?;
-            ::core::assert_eq!(n, 3);
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "binary COPY IN must preserve rows");
-        Ok(())
-    });
+                let n = Copy::count_all(client)
+                    .await
+                    .try_own()?;
+                ::core::assert_eq!(n, 3);
+                Ok::<(), own::Error<'_>>(())
+            }))?;
+            assert!(result.is_ok(), "binary COPY IN must preserve rows");
+            Ok(())
+        },
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn copy_out_deadline() {
-    fixtures::run(
+    Db::try_run(
         env::NAMES.map(var_os),
         Limits {
             window: Some(Positive::from_millis::<100>()),
@@ -231,13 +290,27 @@ fn copy_out_deadline() {
             );
             Ok(())
         },
-    );
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn copy_in_deadline() {
-    fixtures::run(
+    Db::try_run(
         env::NAMES.map(var_os),
         Limits {
             window: Some(Positive::from_millis::<100>()),
@@ -259,13 +332,27 @@ fn copy_in_deadline() {
             )));
             Ok(())
         },
-    );
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn stream_chunks_at_limit() {
-    fixtures::run(
+    Db::try_run(
         env::NAMES.map(var_os),
         Limits {
             inflight: Some(NonZero::<usize>::MIN),
@@ -302,13 +389,27 @@ fn stream_chunks_at_limit() {
             assert!(result.is_ok(), "streamed COPY IN must complete");
             Ok(())
         },
-    );
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancel_reconnects() {
-    fixtures::run(
+    Db::try_run(
         env::NAMES.map(var_os),
         Limits {
             inflight: Some(NonZero::<usize>::MIN),
@@ -348,5 +449,19 @@ fn cancel_reconnects() {
             assert!(result.is_ok(), "cancelled COPY must release the connection");
             Ok(())
         },
-    );
+        |reply| {
+            assert!(
+                reply.is_ok(),
+                "PostgreSQL reply: {:?}",
+                reply.as_ref().err().map(Reply::from)
+            )
+        },
+        |native| {
+            native
+                .expect("native runtime")
+                .expect("PostgreSQL installation")
+                .expect("PostgreSQL session")
+        },
+    )
+    .expect("PostgreSQL fixture");
 }

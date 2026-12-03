@@ -1,3 +1,4 @@
+use crate::common::postgres;
 use cartel_pg::{api, port, port::config};
 use common::{
     port::*,
@@ -8,8 +9,11 @@ use common::{
     },
     topology,
 };
+use dope::core::Backend;
+use dope::core::Errno;
+use dope::core::dope_sys::io::poll::Entry;
 use dope::core::dope_sys::io::poll::Poll as _;
-use dope::core::executor::task::{self as abi, PollResult, batch};
+use dope::core::executor::task::{self, PollFn, batch, context::PollResult};
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::AcceptScript;
 use std::os::fd::AsFd as _;
@@ -19,7 +23,7 @@ use std::{pin::pin, task::Poll};
 pub mod common;
 
 #[test]
-fn round_robin_and_shared_admission_progress() {
+fn rotates_shared_admission() {
     AcceptScript::with(
         |listener| {
             let sockets = [(); 3].map(|()| {
@@ -32,11 +36,11 @@ fn round_robin_and_shared_admission_progress() {
 
             let mut entries = sockets
                 .each_ref()
-                .map(|socket| dope::core::dope_sys::io::poll::Entry::readable(socket.as_fd()));
+                .map(|socket| Entry::readable(socket.as_fd()));
             let mut choices = [0; 4];
             for step in 0..6 {
-                let events = dope::core::Backend::wait::<_, dope::core::Errno>(&mut entries, 1_000)
-                    .expect("round-robin readiness");
+                let events =
+                    Backend::wait::<_, Errno>(&mut entries, 1_000).expect("round-robin readiness");
                 let index = events
                     .entries()
                     .iter()
@@ -48,7 +52,7 @@ fn round_robin_and_shared_admission_progress() {
                 assert_eq!(tag, [b'P']);
                 let parse = startup::read(socket).expect("Parse body");
                 let command = usize::from(parse[8] - b'0');
-                common::postgres::read_empty(socket, b'S').expect("round-robin request");
+                postgres::read_empty(socket, b'S').expect("round-robin request");
                 match step {
                     0..4 => {
                         choices[command] = index;
@@ -64,7 +68,6 @@ fn round_robin_and_shared_admission_progress() {
                     }
                     4 => {
                         assert_eq!((command, index), (4, choices[2]));
-                        // Y has already attempted admission. X returns the shared entry.
                         sockets[choices[0]]
                             .write_all(&SELECT_ONE_IDLE)
                             .expect("release shared entry");
@@ -106,7 +109,7 @@ fn round_robin_and_shared_admission_progress() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::run(
+                topology::try_run(
                     plan,
                     server.addr(),
                     (1, 1_024),
@@ -128,7 +131,7 @@ fn round_robin_and_shared_admission_progress() {
                                 let sql = ["SELECT 0", "SELECT 1", "SELECT 2", "SELECT 3"][index];
                                 assert!(client.command(sql).await.is_ok());
                                 if index == 2 {
-                                    let (waiting, marker) = abi::Join::new(
+                                    let (waiting, marker) = task::Join::new(
                                         client.command("SELECT 4"),
                                         client.command("SELECT 5"),
                                     ).await;
@@ -136,9 +139,9 @@ fn round_robin_and_shared_admission_progress() {
                                 }
                             })
                         });
-                        let mut queries = pin!(abi::Task::new(queries));
+                        let mut queries = pin!(task::Task::new(queries));
                         runtime
-                            .drive(abi::poll_fn(|mut context| {
+                            .drive(PollFn::new(|mut context| {
                                 let result = context.as_mut().try_poll(queries.as_mut());
                                 let work = context.as_ref().work();
                                 while work.remaining() > 1 {
@@ -155,7 +158,14 @@ fn round_robin_and_shared_admission_progress() {
                             .expect("saturated driver")
                             .expect("independent query wakes");
                     },
-                );
+                    |native| {
+                        native
+                            .expect("native runtime")
+                            .expect("PostgreSQL installation")
+                            .expect("PostgreSQL session")
+                    },
+                )
+                .expect("PostgreSQL topology");
             }
             server.finish().expect("server");
         },

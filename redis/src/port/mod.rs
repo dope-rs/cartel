@@ -3,7 +3,7 @@ use std::{cell, mem, pin};
 use cartel_core::reply::LaneIndex;
 use cartel_core::{deadline, reply};
 use client::{plan, settings};
-use dope::core::executor::task::{Context, wait};
+use dope::core::executor::task::{context::Context, wait};
 use dope::{
     core::client as runtime,
     core::driver::{self, route, schedule::app},

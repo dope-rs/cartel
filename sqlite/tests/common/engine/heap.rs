@@ -1,14 +1,14 @@
-use crate::common::{self, plan};
+use crate::common;
 use cartel_sqlite::{
-    Budget, Busy, Cache, Limits, Lookaside, Memory, OpenOptions, Progress, Results, Scan, Work,
-    runtime::Runtime,
+    Budget, Busy, Cache, Limits, Lookaside, Memory, Progress, Results, Scan, Work,
 };
 use std::{num::NonZero, time::Duration};
 
 pub const COMMANDS: &[&str] = &["CREATE TABLE payloads (data BLOB NOT NULL)"];
 
-#[cartel_sqlite::database]
-mod heap_database {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Db;
     const INSERT_SMALL: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "INSERT INTO payloads(data) VALUES(X'00')",
         parameters: 0,
@@ -37,7 +37,6 @@ mod heap_database {
         columns: 1,
     };
 }
-pub use heap_database::Schema as HeapDatabase;
 
 pub const SQLITE_BYTES: usize = 512 << 10;
 
@@ -47,7 +46,7 @@ pub const LIMITS: Limits = Limits {
         row_bytes: 128 << 10,
     },
     work: Work::uniform(Budget {
-        progress: Progress::new(NonZero::new(1_000).expect("SQLite progress")),
+        progress: Progress::new(NonZero::<u64>::MIN.saturating_add(999)),
         busy: Busy {
             window: Duration::from_millis(10),
             retries: NonZero::<u32>::MIN.saturating_add(7),
@@ -57,24 +56,19 @@ pub const LIMITS: Limits = Limits {
     ..common::LIMITS
 };
 
-pub const MEMORY: Memory = Memory {
-    sqlite_bytes: SQLITE_BYTES,
-    results: Results {
-        rows: 1,
-        bytes: 128 << 10,
-    },
-    statement_bytes: 64 << 10,
-    cache: Cache {
-        main_bytes: 1 << 10,
-        temporary_bytes: 1 << 10,
-    },
-    lookaside: Lookaside::try_new(128, 32).expect("SQLite lookaside"),
+pub const MEMORY: Option<Memory> = match Lookaside::try_new(128, 32) {
+    Some(aside) => Some(Memory {
+        sqlite_bytes: SQLITE_BYTES,
+        results: Results {
+            rows: 1,
+            bytes: 128 << 10,
+        },
+        statement_bytes: 64 << 10,
+        cache: Cache {
+            main_bytes: 1 << 10,
+            temporary_bytes: 1 << 10,
+        },
+        lookaside: aside,
+    }),
+    None => None,
 };
-
-pub fn open<'sql>(runtime: Runtime) -> Result<cartel_sqlite::database::Target<'sql>, plan::Error> {
-    OpenOptions::new()
-        .open_memory(runtime)
-        .map_err(plan::Error::Client)?
-        .commands(COMMANDS)
-        .map_err(plan::Error::Client)
-}

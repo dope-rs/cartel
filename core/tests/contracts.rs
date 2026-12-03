@@ -1,4 +1,7 @@
+use dope::core::driver::route::indices::SlotIndex;
+use dope_test::reclaim;
 mod common;
+use dope::core::executor::Build as _;
 
 use std::mem;
 
@@ -218,63 +221,89 @@ fn lane_weights() {
 
 #[test]
 fn clear_budget() {
-    dope_test::run(settings::Config::default(), |(), _, core| {
-        let (_, lifecycle, control) = core.split();
-        let context = lifecycle.context();
-        let available = wait::Notifier::new(context.driver_ref(), wait::Capacity::new(1));
-        for (extra, expected) in [(0, egress::Cleared::Done), (1, egress::Cleared::Retry)] {
-            let turn = control.begin();
-            let work = turn.turn().app();
-            let budget = work.remaining();
-            let token = context.region_token();
-            let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
-            let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
-            let lane = arena.lane(0).expect("queue lane");
-            for value in 0..budget + extra {
-                let value =
-                    data::Inline::<{ mem::size_of::<usize>() }>::from(value.to_ne_bytes());
-                let value = egress::NonEmpty::try_new(value).expect("nonempty inline value");
-                lane.reserve().expect("queue entry").push(token, value);
+    let mut reports = reclaim::Events(Vec::new());
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let (_, life, control) = core.split();
+            let context = life.context();
+            let ready = wait::Notifier::new(context.driver_ref(), wait::Capacity::new(1));
+            for (extra, expected) in [(0, egress::Cleared::Done), (1, egress::Cleared::Retry)] {
+                let turn = control.begin();
+                let work = turn.turn().app();
+                let budget = work.remaining();
+                let token = context.region_token();
+                let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
+                let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
+                let lane = arena.lane(0).expect("queue lane");
+                for value in 0..budget + extra {
+                    let value =
+                        data::Inline::<{ mem::size_of::<usize>() }>::from(value.to_ne_bytes());
+                    let value = egress::NonEmpty::try_new(value).expect("nonempty inline value");
+                    lane.reserve().expect("queue entry").push(token, value);
+                }
+                assert!(lane.clear(work, token, &ready) == expected);
+                assert_eq!(
+                    lane.pop_front(token).map(egress::NonEmpty::into_inner),
+                    (extra == 1).then(|| data::Inline::from(budget.to_ne_bytes()))
+                );
+                assert!(lane.is_empty(token));
             }
-            assert!(lane.clear(work, token, &available) == expected);
-            assert_eq!(
-                lane.pop_front(token).map(egress::NonEmpty::into_inner),
-                (extra == 1).then(|| data::Inline::from(budget.to_ne_bytes()))
-            );
-            assert!(lane.is_empty(token));
-        }
-    });
+        },
+        |native| native.expect("native runtime"),
+    );
+    let reports = reports.0;
+    assert!(
+        reports.is_empty(),
+        "unexpected reclaimed operations: {reports:?}"
+    );
 }
 
 #[test]
-fn deadline_expires_at_clock_limit() {
+fn deadline_hits_limit() {
     use cartel_core::deadline::{self, Source, Start as _};
     use dope::core::driver::{route, schedule::clock};
-    use dope::core::executor::task::Context;
+    use dope::core::executor::task::context::Context;
     use o3::base::time::Positive;
     use std::{task::Poll, time::Duration};
 
-    dope_test::run(settings::Config::default(), |(), _, core| {
-        let (_, lifecycle, control) = core.split();
-        let driver = lifecycle.context();
-        let site = driver.driver_ref();
-        let target = site
-            .targets::<route::KeyTag<0>>()
-            .bind(route::indices::SlotIndex::ZERO, route::Epoch::INITIAL);
-        let ready = site
-            .ready()
-            .make_slot(target.dispatch())
-            .expect("ready slot");
-        let source = Source::new(site.timer(), Positive::from_nanos::<1>());
-        let alarm = source.reserve().expect("deadline slot");
-        let last = site.clock().now().clamp_add(Duration::MAX).into_raw();
-        let turn = control.begin_at(clock::Sample::new(last));
-        {
-            let mut context = Context::new(ready.target(), turn.turn().app(), driver);
-            assert_eq!(
-                deadline::poll(&alarm, Some(&source.window), &mut context),
-                Poll::Ready(())
-            );
-        }
-    });
+    let mut reports = reclaim::Events(Vec::new());
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let (_, life, control) = core.split();
+            let driver = life.context();
+            let site = driver.driver_ref();
+            let target = site
+                .targets::<route::KeyTag<0>>()
+                .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
+            let ready = site
+                .ready()
+                .make_slot(target.dispatch())
+                .expect("ready slot");
+            let source = Source::new(site.timer(), Positive::from_nanos::<1>());
+            let alarm = source.reserve().expect("deadline slot");
+            let last = site.clock().now().clamp_add(Duration::MAX).into_raw();
+            let turn = control.begin_at(clock::Sample::new(last));
+            {
+                let mut context = Context::new(ready.target(), turn.turn().app(), driver);
+                assert_eq!(
+                    deadline::poll(&alarm, Some(&source.window), &mut context),
+                    Poll::Ready(())
+                );
+            }
+        },
+        |native| native.expect("native runtime"),
+    );
+    let reports = reports.0;
+    assert!(
+        reports.is_empty(),
+        "unexpected reclaimed operations: {reports:?}"
+    );
 }

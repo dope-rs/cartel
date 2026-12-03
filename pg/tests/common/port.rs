@@ -1,6 +1,17 @@
-use cartel_pg::{port::config, reply};
+use crate::common::topology::{self, Error};
+use cartel_pg::port;
+use cartel_pg::{port::config, reply, schema};
 use dope::core::executor::task::wait;
+use dope::{
+    core::{
+        driver::life::creation,
+        executor::{drive, session},
+    },
+    manifold::{self, timing::Throughput},
+};
+use dope_test::fibers;
 use std::num::NonZero;
+use std::{convert::Infallible, net::SocketAddr};
 
 #[derive(Debug)]
 pub struct Reply<'a, 'd> {
@@ -26,11 +37,15 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
     }
 }
 
-#[cartel_pg::database]
-mod query_schema {
-    pub type Groups = ();
+pub struct Queries;
+
+impl schema::QuerySet for Queries {
+    type Groups = ();
+    const PREPARE: schema::Prepare<Self> = schema::Prepare::fixed::<
+        { schema::Prepare::<Self>::size() },
+        { schema::Prepare::<Self>::QUERIES },
+    >();
 }
-pub use query_schema::Schema as Queries;
 
 impl Queries {
     pub fn try_config() -> Result<cartel_pg::Config, cartel_pg::ConfigError> {
@@ -42,10 +57,10 @@ impl Queries {
     }
 
     pub fn try_cancel() -> Result<config::Config, config::Error> {
-        config::Config::new(Self::cancel_capacity())
+        config::Config::new(Self::capacity())
     }
 
-    pub fn cancel_capacity() -> config::Capacities {
+    pub fn capacity() -> config::Capacities {
         config::Capacities {
             connections: 1,
             inflight: 2,
@@ -114,5 +129,40 @@ impl Queries {
                 bytes: 128,
             },
         })
+    }
+}
+
+impl Queries {
+    pub fn startup<T>(
+        address: SocketAddr,
+        capacity: config::Capacities,
+        finish: impl for<'error> FnOnce(
+            Result<
+                Result<
+                    session::Result<Result<Option<cartel_pg::Error>, drive::Error>>,
+                    manifold::BuildError<port::Build>,
+                >,
+                creation::Cause<'error, &'error Infallible>,
+            >,
+        ) -> T,
+    ) -> Result<T, Error> {
+        let plan = port::Port::<Queries>::plan(
+            Queries::try_config().map_err(Error::Credentials)?,
+            config::Config::new(capacity).map_err(Error::Config)?,
+        );
+        topology::try_run(
+            plan,
+            address,
+            (1, 1_000),
+            Throughput,
+            |runtime| {
+                let client = runtime.root_client();
+                match fibers::TEST.try_run(runtime, client.wait_ready())? {
+                    Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
+                    _ => Ok(None),
+                }
+            },
+            finish,
+        )
     }
 }

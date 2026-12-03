@@ -1,4 +1,12 @@
+use crate::common::transaction;
 use cartel_pg::api::traits::Stream as _;
+use cartel_pg::api::tx::Builder;
+use dope::core::Backend;
+use dope::core::Errno;
+use dope::core::executor::task::PollFn;
+use dope::core::executor::{Build as _, session::Session};
+use dope::manifold::network::listener::topology::Layout;
+use dope::runtime::random::HashState;
 use dope_test::harness::peer;
 use std::{pin::pin, task::Poll, time::Duration};
 
@@ -32,14 +40,14 @@ type Env = Bundle<Tcp, Identity, Throughput>;
 pub mod common;
 
 #[test]
-fn transaction_does_not_join_open_stream() {
+fn isolates_open_stream() {
     fn run<P: Policy>() {
-        peer::AcceptScript::with(common::transaction::streamed, |server| {
+        peer::AcceptScript::with(transaction::streamed, |server| {
             let plan = port::Port::<Database>::plan(
                 Queries::try_config().expect("database config"),
-                config::Configuration::<P>::new(Queries::cancel_capacity()).expect("two in-flight replies"),
+                config::Configuration::<P>::new(Queries::capacity()).expect("two in-flight replies"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(
                     runtime.drive(client.wait_ready()),
@@ -51,14 +59,14 @@ fn transaction_does_not_join_open_stream() {
                         ::core::assert!(
                             fibers::TEST.poll_once(stream.next()).await.is_none()
                         );
-                        let tx = client.transaction().begin().await.ok().expect("independent transaction");
+                        let tx = Builder::new(client).begin().await.ok().expect("independent transaction");
                         let error = stream.next().await.err().expect("stream error");
                         ::core::assert!(tx.rollback().await.is_ok());
                         let fields = error.as_server().expect("retained stream error").fields();
                         ::core::assert_eq!((fields.code().as_str(), fields.message()), ("23505", "duplicate"));
                     }))
                     .expect("stream and transaction driver");
-            });
+            },|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL topology");
             assert!(matches!(server.finish(), Ok(Ok(()))), "stream transaction peer");
         })
         .expect("spawn transaction peer");
@@ -68,8 +76,8 @@ fn transaction_does_not_join_open_stream() {
 }
 
 #[test]
-fn throttled_query_cannot_enter_later_transaction() {
-    peer::AcceptScript::with(common::transaction::throttled, |server| {
+fn isolates_throttled_query() {
+    peer::AcceptScript::with(transaction::throttled, |server| {
         let mut capacity = Queries::try_cancel().expect("PG capacity").capacities();
         capacity.inflight = 1;
         capacity.requests.frames = 3;
@@ -78,35 +86,48 @@ fn throttled_query_cannot_enter_later_transaction() {
             Queries::try_config().expect("database config"),
             config::Config::new(capacity).expect("single reply"),
         );
-        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-            let client = runtime.root_client();
-            assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
-            let mut first = pin!(Task::new(client.command("SELECT 1")));
-            let mut waiting = pin!(Task::new(client.command("SELECT 2")));
-            runtime
-                .drive(dope_fiber::fiber!('_ => async move {
-                    ::core::assert!(fibers::TEST.poll_once(first.as_mut()).await.is_none());
-                    ::core::assert!(fibers::TEST.poll_once(waiting.as_mut()).await.is_none());
-                    ::core::assert!(matches!(first.as_mut().await, Ok(())));
-                    let tx = client.transaction().begin().await
-                        .ok().expect("exclusive transaction");
-                    ::core::assert!(matches!(
-                        waiting.as_mut().await,
-                        Err(reply::Error::Driver(cartel_pg::Error::Backpressure { cap, .. }))
-                            if cap.get() == capacity.inflight
-                    ));
-                    ::core::assert!(matches!(tx.commit().await, Ok(())));
-                    ::core::assert!(matches!(client.command("SELECT 1").await, Ok(())));
-                }))
-                .expect("throttled transaction driver");
-        });
+        topology::try_run(
+            plan,
+            server.addr(),
+            (1, 1_000),
+            Throughput,
+            |runtime| {
+                let client = runtime.root_client();
+                assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+                let mut first = pin!(Task::new(client.command("SELECT 1")));
+                let mut waiting = pin!(Task::new(client.command("SELECT 2")));
+                runtime
+                    .drive(dope_fiber::fiber!('_ => async move {
+                        ::core::assert!(fibers::TEST.poll_once(first.as_mut()).await.is_none());
+                        ::core::assert!(fibers::TEST.poll_once(waiting.as_mut()).await.is_none());
+                        ::core::assert!(matches!(first.as_mut().await, Ok(())));
+                        let tx = Builder::new(client).begin().await
+                            .ok().expect("exclusive transaction");
+                        ::core::assert!(matches!(
+                            waiting.as_mut().await,
+                            Err(reply::Error::Driver(cartel_pg::Error::Backpressure { cap, .. }))
+                                if cap.get() == capacity.inflight
+                        ));
+                        ::core::assert!(matches!(tx.commit().await, Ok(())));
+                        ::core::assert!(matches!(client.command("SELECT 1").await, Ok(())));
+                    }))
+                    .expect("throttled transaction driver");
+            },
+            |native| {
+                native
+                    .expect("native runtime")
+                    .expect("PostgreSQL installation")
+                    .expect("PostgreSQL session")
+            },
+        )
+        .expect("PostgreSQL topology");
         assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
     })
     .expect("spawn transaction peer");
 }
 
 #[test]
-fn pinned_queries_wait_for_request_capacity() {
+fn pinned_queries_wait() {
     use common::postgres::{Frame, read_empty};
     use dope::core::dope_sys::io::poll::{Entry, Poll as _};
     use dope::core::executor::task::Join;
@@ -122,8 +143,8 @@ fn pinned_queries_wait_for_request_capacity() {
             let mut entries = sockets
                 .each_ref()
                 .map(|socket| Entry::readable(socket.as_fd()));
-            let events = dope::core::Backend::wait::<_, dope::core::Errno>(&mut entries, 1_000)
-                .expect("transaction readiness");
+            let events =
+                Backend::wait::<_, Errno>(&mut entries, 1_000).expect("transaction readiness");
             let lane = events
                 .entries()
                 .iter()
@@ -173,21 +194,34 @@ fn pinned_queries_wait_for_request_capacity() {
                 Queries::try_config().expect("database config"),
                 config::Config::new(capacity).expect("one request slot per lane"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                let client = runtime.root_client();
-                assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
-                runtime
-                    .drive(dope_fiber::fiber!('_ => async move {
-                    let tx = client.transaction().begin().await.ok().expect("transaction");
-                    let (first, second) = Join::new(
-                    tx.query().command("SELECT 1"),
-                    tx.query().command("SELECT 1"),
-                    ).await;
-                    assert!(first.is_ok() && second.is_ok());
-                    assert!(tx.commit().await.is_ok());
-                    }))
-                    .expect("pipelined transaction driver");
-            });
+            topology::try_run(
+                plan,
+                server.addr(),
+                (1, 1_000),
+                Throughput,
+                |runtime| {
+                    let client = runtime.root_client();
+                    assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+                    runtime
+                        .drive(dope_fiber::fiber!('_ => async move {
+                        let tx = Builder::new(client).begin().await.ok().expect("transaction");
+                        let (first, second) = Join::new(
+                        tx.query().command("SELECT 1"),
+                        tx.query().command("SELECT 1"),
+                        ).await;
+                        assert!(first.is_ok() && second.is_ok());
+                        assert!(tx.commit().await.is_ok());
+                        }))
+                        .expect("pipelined transaction driver");
+                },
+                |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("PostgreSQL installation")
+                        .expect("PostgreSQL session")
+                },
+            )
+            .expect("PostgreSQL topology");
             server.finish().expect("transaction peer");
         },
     )
@@ -195,61 +229,74 @@ fn pinned_queries_wait_for_request_capacity() {
 }
 
 #[test]
-fn transaction_status_rejects_stale_guard() {
-    for (invalid_begin, unmanaged_begin) in [(false, false), (true, false), (false, true)] {
+fn rejects_stale_guard() {
+    for (invalid, external) in [(false, false), (true, false), (false, true)] {
         peer::AcceptScript::with(
-            move |listener| common::transaction::ended(listener, invalid_begin, unmanaged_begin),
+            move |listener| transaction::ended(listener, invalid, external),
             |server| {
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
                     Queries::try_cancel().expect("two in-flight replies"),
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = runtime.root_client();
-                    assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
-                    assert!(matches!(
-                        runtime.drive(fibers::TEST.poll_once(client.command(if unmanaged_begin {
-                            "BEGIN"
+                topology::try_run(
+                    plan,
+                    server.addr(),
+                    (1, 1_000),
+                    Throughput,
+                    |runtime| {
+                        let client = runtime.root_client();
+                        assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+                        assert!(matches!(
+                            runtime.drive(fibers::TEST.poll_once(client.command(if external {
+                                "BEGIN"
+                            } else {
+                                "SELECT 1"
+                            }))),
+                            Ok(None)
+                        ));
+                        let started = runtime
+                            .drive(Builder::new(client).begin())
+                            .expect("begin driver");
+                        let stale = if invalid || external {
+                            assert!(matches!(
+                                started,
+                                Err(reply::Error::Driver(cartel_pg::Error::Protocol(
+                                    cartel_pg::protocol::Reason::TransactionLease
+                                )))
+                            ));
+                            None
                         } else {
-                            "SELECT 1"
-                        }))),
-                        Ok(None)
-                    ));
-                    let started = runtime
-                        .drive(client.transaction().begin())
-                        .expect("begin driver");
-                    let stale = if invalid_begin || unmanaged_begin {
+                            let tx = started.ok().expect("pipelined transaction");
+                            assert!(matches!(
+                                runtime.drive(tx.query().command("ROLLBACK")),
+                                Ok(Err(reply::Error::Driver(cartel_pg::Error::Protocol(
+                                    cartel_pg::protocol::Reason::TransactionLease
+                                ))))
+                            ));
+                            assert!(matches!(
+                                runtime.drive(tx.query().command("SELECT 1")),
+                                Ok(Err(reply::Error::Pinned(_)))
+                            ));
+                            Some(tx)
+                        };
                         assert!(matches!(
-                            started,
-                            Err(reply::Error::Driver(cartel_pg::Error::Protocol(
-                                cartel_pg::protocol::Reason::TransactionLease
-                            )))
+                            runtime.drive(client.command("SELECT 1")),
+                            Ok(Ok(()))
                         ));
-                        None
-                    } else {
-                        let tx = started.ok().expect("pipelined transaction");
+                        drop(stale);
                         assert!(matches!(
-                            runtime.drive(tx.query().command("ROLLBACK")),
-                            Ok(Err(reply::Error::Driver(cartel_pg::Error::Protocol(
-                                cartel_pg::protocol::Reason::TransactionLease
-                            ))))
+                            runtime.drive(client.command("SELECT 1")),
+                            Ok(Ok(()))
                         ));
-                        assert!(matches!(
-                            runtime.drive(tx.query().command("SELECT 1")),
-                            Ok(Err(reply::Error::Pinned(_)))
-                        ));
-                        Some(tx)
-                    };
-                    assert!(matches!(
-                        runtime.drive(client.command("SELECT 1")),
-                        Ok(Ok(()))
-                    ));
-                    drop(stale);
-                    assert!(matches!(
-                        runtime.drive(client.command("SELECT 1")),
-                        Ok(Ok(()))
-                    ));
-                });
+                    },
+                    |native| {
+                        native
+                            .expect("native runtime")
+                            .expect("PostgreSQL installation")
+                            .expect("PostgreSQL session")
+                    },
+                )
+                .expect("PostgreSQL topology");
                 assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
             },
         )
@@ -258,45 +305,59 @@ fn transaction_status_rejects_stale_guard() {
 }
 
 #[test]
-fn finalizer_preserves_status_error() {
+fn keeps_finalizer_error() {
     for rejected in [false, true] {
         peer::AcceptScript::with(
-            move |listener| common::transaction::unfinished(listener, rejected),
+            move |listener| transaction::unfinished(listener, rejected),
             |server| {
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
                     Queries::try_cancel().expect("transaction capacity"),
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = runtime.root_client();
-                    let tx = runtime
-                        .drive(client.transaction().begin())
-                        .expect("begin driver")
-                        .ok()
-                        .expect("transaction");
-                    let error = runtime
-                        .drive(tx.commit())
-                        .expect("commit driver")
-                        .expect_err("transaction remained open");
-                    if rejected {
-                        let fields = error.as_server().expect("original server error").fields();
-                        assert_eq!(
-                            (fields.code().as_str(), fields.message()),
-                            ("23505", "duplicate")
-                        );
-                    } else {
+                topology::try_run(
+                    plan,
+                    server.addr(),
+                    (1, 1_000),
+                    Throughput,
+                    |runtime| {
+                        let client = runtime.root_client();
+                        let tx = runtime
+                            .drive(Builder::new(client).begin())
+                            .expect("begin driver")
+                            .ok()
+                            .expect("transaction");
+                        let error = runtime
+                            .drive(tx.commit())
+                            .expect("commit driver")
+                            .err()
+                            .expect("transaction remained open");
+                        if rejected {
+                            let fields = error.as_server().expect("original server error").fields();
+                            assert_eq!(
+                                (fields.code().as_str(), fields.message()),
+                                ("23505", "duplicate")
+                            );
+                        } else {
+                            assert!(matches!(
+                                error,
+                                reply::Error::Driver(cartel_pg::Error::Protocol(
+                                    cartel_pg::protocol::Reason::TransactionOpen
+                                ))
+                            ));
+                        }
                         assert!(matches!(
-                            error,
-                            reply::Error::Driver(cartel_pg::Error::Protocol(
-                                cartel_pg::protocol::Reason::TransactionOpen
-                            ))
+                            runtime.drive(client.command("SELECT 1")),
+                            Ok(Ok(()))
                         ));
-                    }
-                    assert!(matches!(
-                        runtime.drive(client.command("SELECT 1")),
-                        Ok(Ok(()))
-                    ));
-                });
+                    },
+                    |native| {
+                        native
+                            .expect("native runtime")
+                            .expect("PostgreSQL installation")
+                            .expect("PostgreSQL session")
+                    },
+                )
+                .expect("PostgreSQL topology");
                 assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
             },
         )
@@ -320,77 +381,91 @@ fn finalizer_keeps_error() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = runtime.root_client();
-                    runtime
-                        .drive(client.wait_ready())
-                        .expect("ready driver")
-                        .ok()
-                        .expect("PostgreSQL ready");
-                    let tx = runtime
-                        .drive(client.transaction().begin())
-                        .expect("begin driver")
-                        .ok()
-                        .expect("transaction");
-                    let cause = String::from("operation rejected");
-                    let outcome = if reject { Err(cause.as_str()) } else { Ok(()) };
-                    let mut finish = pin!(Task::new(tx.finish(outcome)));
-                    assert!(
+                topology::try_run(
+                    plan,
+                    server.addr(),
+                    (1, 1_000),
+                    Throughput,
+                    |runtime| {
+                        let client = runtime.root_client();
                         runtime
-                            .drive(fibers::TEST.poll_once(finish.as_mut()))
-                            .expect("finalizer admission driver")
-                            .is_none()
-                    );
-                    let marker = runtime
-                        .drive(client.next())
-                        .expect("notification driver")
-                        .ok()
-                        .expect("finalizer error marker");
-                    assert_eq!(marker.channel(), "finalizer");
-                    assert!(
-                        runtime
-                            .drive(fibers::TEST.poll_once(finish.as_mut()))
-                            .expect("settlement driver")
-                            .is_none(),
-                        "the received finalizer error still awaits ReadyForQuery"
-                    );
-                    let failure = runtime
-                        .drive(finish.as_mut())
-                        .expect("finalizer driver")
-                        .expect_err("finalizer failure");
-                    let error = match (reject, failure) {
-                        (false, FinishError::Commit(error)) => Some(error),
-                        (
-                            true,
-                            FinishError::Rollback {
-                                operation: prior,
-                                rollback,
-                            },
-                        ) => {
-                            assert_eq!(prior, cause);
-                            Some(rollback)
+                            .drive(client.wait_ready())
+                            .expect("ready driver")
+                            .ok()
+                            .expect("PostgreSQL ready");
+                        let tx = runtime
+                            .drive(Builder::new(client).begin())
+                            .expect("begin driver")
+                            .ok()
+                            .expect("transaction");
+                        let cause = String::from("operation rejected");
+                        let outcome = if reject { Err(cause.as_str()) } else { Ok(()) };
+                        let mut finish = pin!(Task::new(tx.finish(outcome)));
+                        assert!(
+                            runtime
+                                .drive(fibers::TEST.poll_once(finish.as_mut()))
+                                .expect("finalizer admission driver")
+                                .is_none()
+                        );
+                        let marker = runtime
+                            .drive(client.next())
+                            .expect("notification driver")
+                            .ok()
+                            .expect("finalizer error marker");
+                        assert_eq!(marker.channel(), "finalizer");
+                        assert!(
+                            runtime
+                                .drive(fibers::TEST.poll_once(finish.as_mut()))
+                                .expect("settlement driver")
+                                .is_none(),
+                            "the received finalizer error still awaits ReadyForQuery"
+                        );
+                        let failure = runtime
+                            .drive(finish.as_mut())
+                            .expect("finalizer driver")
+                            .err()
+                            .expect("finalizer failure");
+                        let error = match (reject, failure) {
+                            (false, FinishError::Commit(error)) => Some(error),
+                            (
+                                true,
+                                FinishError::Rollback {
+                                    operation: prior,
+                                    rollback,
+                                },
+                            ) => {
+                                assert_eq!(prior, cause);
+                                Some(rollback)
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
-                    .expect("matching finalizer failure");
-                    let fields = error.as_server().expect("retained server error").fields();
-                    assert_eq!(
-                        (fields.code().as_str(), fields.message()),
-                        ("23505", "finish rejected")
-                    );
-                    assert!(matches!(
-                        runtime.drive(client.command("SELECT 1")),
-                        Ok(Ok(()))
-                    ));
-                    let fields = error
-                        .as_server()
-                        .expect("error survives reconnect")
-                        .fields();
-                    assert_eq!(
-                        (fields.code().as_str(), fields.message()),
-                        ("23505", "finish rejected")
-                    );
-                });
+                        .expect("matching finalizer failure");
+                        let fields = error.as_server().expect("retained server error").fields();
+                        assert_eq!(
+                            (fields.code().as_str(), fields.message()),
+                            ("23505", "finish rejected")
+                        );
+                        assert!(matches!(
+                            runtime.drive(client.command("SELECT 1")),
+                            Ok(Ok(()))
+                        ));
+                        let fields = error
+                            .as_server()
+                            .expect("error survives reconnect")
+                            .fields();
+                        assert_eq!(
+                            (fields.code().as_str(), fields.message()),
+                            ("23505", "finish rejected")
+                        );
+                    },
+                    |native| {
+                        native
+                            .expect("native runtime")
+                            .expect("PostgreSQL installation")
+                            .expect("PostgreSQL session")
+                    },
+                )
+                .expect("PostgreSQL topology");
                 server
                     .finish()
                     .expect("finalizer peer")
@@ -402,8 +477,8 @@ fn finalizer_keeps_error() {
 }
 
 #[test]
-fn completed_query_deadline_keeps_next_transaction() {
-    peer::AcceptScript::with(common::transaction::throttled, |server| {
+fn keeps_next_transaction() {
+    peer::AcceptScript::with(transaction::throttled, |server| {
         let config = config::Config::with_window(
             Queries::try_cancel().expect("PG capacity").capacities(),
             Positive::from_millis::<100>(),
@@ -411,38 +486,51 @@ fn completed_query_deadline_keeps_next_transaction() {
         .expect("response deadline");
         let plan =
             port::Port::<Queries>::plan(Queries::try_config().expect("database config"), config);
-        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-            let client = runtime.root_client();
-            assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
-            let mut old = pin!(Task::new(client.command("SELECT 1")));
-            assert!(
-                runtime
-                    .drive(fibers::TEST.poll_once(old.as_mut()))
-                    .expect("query admission driver")
-                    .is_none()
-            );
-            let next = runtime
-                .drive(client.transaction().begin())
-                .expect("begin driver")
-                .ok()
-                .expect("transaction after old ReadyForQuery");
-            fibers::TEST
-                .try_pause(runtime, Duration::from_millis(150))
-                .expect("old response deadline");
-            assert!(matches!(
-                runtime.drive(old.as_mut()),
-                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
-                    if timeout.phase() == cartel_pg::RequestPhase::Response
-            ));
-            assert!(
-                matches!(runtime.drive(next.commit()), Ok(Ok(()))),
-                "the completed old query must not close the next transaction"
-            );
-            assert!(matches!(
-                runtime.drive(client.command("SELECT 1")),
-                Ok(Ok(()))
-            ));
-        });
+        topology::try_run(
+            plan,
+            server.addr(),
+            (1, 1_000),
+            Throughput,
+            |runtime| {
+                let client = runtime.root_client();
+                assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+                let mut old = pin!(Task::new(client.command("SELECT 1")));
+                assert!(
+                    runtime
+                        .drive(fibers::TEST.poll_once(old.as_mut()))
+                        .expect("query admission driver")
+                        .is_none()
+                );
+                let next = runtime
+                    .drive(Builder::new(client).begin())
+                    .expect("begin driver")
+                    .ok()
+                    .expect("transaction after old ReadyForQuery");
+                fibers::TEST
+                    .try_pause(runtime, Duration::from_millis(150))
+                    .expect("old response deadline");
+                assert!(matches!(
+                    runtime.drive(old.as_mut()),
+                    Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
+                        if timeout.phase() == cartel_pg::RequestPhase::Response
+                ));
+                assert!(
+                    matches!(runtime.drive(next.commit()), Ok(Ok(()))),
+                    "the completed old query must not close the next transaction"
+                );
+                assert!(matches!(
+                    runtime.drive(client.command("SELECT 1")),
+                    Ok(Ok(()))
+                ));
+            },
+            |native| {
+                native
+                    .expect("native runtime")
+                    .expect("PostgreSQL installation")
+                    .expect("PostgreSQL session")
+            },
+        )
+        .expect("PostgreSQL topology");
         assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
     })
     .expect("spawn transaction peer");
@@ -461,43 +549,56 @@ fn retains_next_owner() {
                 Queries::try_config().expect("database config"),
                 Queries::try_cancel().expect("two in-flight replies on one connection"),
             );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                let client = runtime.root_client();
-                assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
-                let next = {
-                    let tx = runtime
-                        .drive(client.transaction().begin())
-                        .expect("begin driver")
-                        .ok()
-                        .expect("first transaction");
-                    let mut old = pin!(Task::new(tx.commit()));
-                    assert!(
+            topology::try_run(
+                plan,
+                server.addr(),
+                (1, 1_000),
+                Throughput,
+                |runtime| {
+                    let client = runtime.root_client();
+                    assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+                    let next = {
+                        let tx = runtime
+                            .drive(Builder::new(client).begin())
+                            .expect("begin driver")
+                            .ok()
+                            .expect("first transaction");
+                        let mut old = pin!(Task::new(tx.commit()));
+                        assert!(
+                            runtime
+                                .drive(fibers::TEST.poll_once(old.as_mut()))
+                                .expect("finalizer admission driver")
+                                .is_none()
+                        );
                         runtime
-                            .drive(fibers::TEST.poll_once(old.as_mut()))
-                            .expect("finalizer admission driver")
-                            .is_none()
+                            .drive(Builder::new(client).begin())
+                            .expect("next begin driver")
+                            .ok()
+                            .expect("next transaction after ReadyForQuery")
+                    };
+                    let result = runtime
+                        .drive(next.query().command("SELECT 1"))
+                        .expect("query driver");
+                    assert!(
+                        result.is_ok(),
+                        "late finalizer closed the new transaction: {:?}",
+                        result.as_ref().err().map(Reply::from)
                     );
-                    runtime
-                        .drive(client.transaction().begin())
-                        .expect("next begin driver")
-                        .ok()
-                        .expect("next transaction after ReadyForQuery")
-                };
-                let result = runtime
-                    .drive(next.query().command("SELECT 1"))
-                    .expect("query driver");
-                assert!(
-                    result.is_ok(),
-                    "late finalizer closed the new transaction: {:?}",
-                    result.as_ref().err().map(Reply::from)
-                );
-                let result = runtime.drive(next.commit()).expect("commit driver");
-                assert!(
-                    result.is_ok(),
-                    "new transaction commit: {:?}",
-                    result.as_ref().err().map(Reply::from)
-                );
-            });
+                    let result = runtime.drive(next.commit()).expect("commit driver");
+                    assert!(
+                        result.is_ok(),
+                        "new transaction commit: {:?}",
+                        result.as_ref().err().map(Reply::from)
+                    );
+                },
+                |native| {
+                    native
+                        .expect("native runtime")
+                        .expect("PostgreSQL installation")
+                        .expect("PostgreSQL session")
+                },
+            )
+            .expect("PostgreSQL topology");
             server
                 .finish()
                 .expect("finalizer peer")
@@ -559,24 +660,23 @@ fn transaction_frees_slot() {
                 )
                 .expect("PostgreSQL plan");
         let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<2>(), Identity);
-        let layout =
-            listener::topology::Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<2>());
+        let layout = Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<2>());
         let layout = claim::Needs::from_tree(&(&node, &layout))
             .and_then(|needs| needs.resolve::<Throughput>())
             .expect("topology");
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        dope_test::run_with(layout, (), (), &mut reports, |(), _, session| {
+        ().run( layout, (), (), &mut reports, |(), _, session| {
             let port::Node { settings, set, plan } = node;
             let (root, protocol, ingress) = settings.prepare(session.driver())
                 .expect("PostgreSQL port");
-            let root = std::pin::pin!(root);
+            let root = pin!(root);
             let root = root.as_ref().get_ref();
             let host = root
                 .try_bind::<Env>(
                     protocol, ingress, plan, set, session.driver(),
                 )
                 .expect("PostgreSQL connector");
-            let hash = dope::runtime::random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+            let hash = HashState::new(session.driver(), listener::Domain::DEFAULT);
             let port = peer.try_build(session.driver().storage()).expect("peer storage");
             let watch = listener::Watch::new();
             let listener = server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
@@ -590,7 +690,7 @@ fn transaction_frees_slot() {
                 |cause| cause.eliminate(), hash, &watch, session.driver(),
             ).expect("install peer");
             let peer = listener.handle();
-            session.with_quiesce(
+            Session::run_for(session,
                 topology::App::new(host, listener), GUARD, |runtime| {
                     let client = runtime.client(topology::App::connector);
                     let mut io = fibers::TEST
@@ -603,8 +703,8 @@ fn transaction_frees_slot() {
                             io
                         }))
                         .expect("startup driver");
-                    fibers::TEST.try_run(runtime, dope::core::executor::task::poll_fn(|context| {
-                        if client.is_ready() {
+                    fibers::TEST.try_run(runtime, PollFn::new(|context| {
+                        if client.live_count() != 0 {
                             Poll::Ready(())
                         } else {
                             context.wake();
@@ -622,7 +722,7 @@ fn transaction_frees_slot() {
                     );
                     assert!(
                         matches!(
-                            runtime.drive(client.transaction().begin()),
+                            runtime.drive(Builder::new(client).begin()),
                             Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
                                 if timeout.phase() == cartel_pg::RequestPhase::Admission
                         ),
@@ -679,7 +779,7 @@ fn transaction_frees_slot() {
                         assert!(peer.write_all(b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T").await.is_ok());
                     });
                     let (result, ()) = fibers::TEST.try_run(runtime,
-                        Join::new(client.transaction().begin(), exchange))
+                        Join::new(Builder::new(client).begin(), exchange))
                         .expect("least-inflight transaction driver");
                     let tx = result.ok().expect("skip the retained completed response");
                     let peer = &mut io;
@@ -707,7 +807,9 @@ fn transaction_frees_slot() {
                     );
                 },
             ).expect("application session");
-        });
+        },
+            |native| native.expect("native runtime"),
+        );
         assert!(reports.events().expect("native reclamation").is_empty());
     }
 }

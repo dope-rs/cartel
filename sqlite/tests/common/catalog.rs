@@ -1,8 +1,5 @@
-use crate::common::{self, plan};
-use cartel_sqlite::{
-    Access, Catalog, Entry, Limits, Memory, OpenOptions, Results, Scan, database, runtime::Runtime,
-};
-use std::path;
+use crate::common;
+use cartel_sqlite::{Catalog, Entry, Limits, Memory, Results, Scan};
 
 pub struct Malformed;
 
@@ -39,24 +36,6 @@ pub const MEMORY: Memory = Memory {
     },
     ..common::MEMORY
 };
-
-pub fn open<'sql>(
-    runtime: Runtime,
-    path: &path::Path,
-) -> Result<database::Target<'sql>, plan::Error> {
-    OpenOptions::new()
-        .open(runtime, path)
-        .map_err(plan::Error::Client)
-}
-
-pub fn readonly<'sql>(
-    runtime: Runtime,
-    path: &path::Path,
-) -> Result<database::Target<'sql>, plan::Error> {
-    let mut options = OpenOptions::new();
-    options.access(Access::Read);
-    options.open(runtime, path).map_err(plan::Error::Client)
-}
 
 pub const SEED_COMMANDS: &[&str] = &[
     "CREATE TABLE seed (id INTEGER PRIMARY KEY)",
@@ -120,22 +99,24 @@ pub const PARAMETER_COMMANDS: &[&str] = &["CREATE TABLE parameter AS SELECT ?1"]
 pub const ROW_COMMANDS: &[&str] = &["SELECT 1"];
 pub const FORBIDDEN_COMMANDS: &[&[&str]] = &[&["BEGIN"], &["PRAGMA foreign_keys = OFF"]];
 
-#[cartel_sqlite::database]
-mod commands {}
-pub use commands::Schema as Commands;
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Commands;
+}
 
-#[cartel_sqlite::database]
-mod seed {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Seed;
     const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "SELECT count(*) FROM seed",
         parameters: 0,
         columns: 1,
     };
 }
-pub use seed::Schema as Seed;
 
-#[cartel_sqlite::database]
-mod staged {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Staged;
     const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "SELECT count(*) FROM staged; \t\r\n",
         parameters: 0,
@@ -147,10 +128,10 @@ mod staged {
         columns: 1,
     };
 }
-pub use staged::Schema as Staged;
 
-#[cartel_sqlite::database]
-mod stable {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Stable;
     const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "SELECT count(*) FROM items",
         parameters: 0,
@@ -167,34 +148,33 @@ mod stable {
         columns: 1,
     };
 }
-pub use stable::Schema as Stable;
 
-#[cartel_sqlite::database]
-mod bounded {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Bounded;
     const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "SELECT count(*) FROM bounded",
         parameters: 0,
         columns: 1,
     };
 }
-pub use bounded::Schema as Bounded;
 
-#[cartel_sqlite::database]
-mod aggregate {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Aggregate;
     const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "SELECT count(*) FROM aggregate_work",
         parameters: 0,
         columns: 1,
     };
 }
-pub use aggregate::Schema as Aggregate;
 
-#[cartel_sqlite::database]
-mod compact {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Compact;
     const COUNT: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: "SELECT count(*) FROM local_install",
         parameters: 0,
         columns: 1,
     };
 }
-pub use compact::Schema as Compact;

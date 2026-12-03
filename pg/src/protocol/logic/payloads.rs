@@ -1,12 +1,9 @@
+use crate::port::{notify, poll};
 use o3::base::cell::region;
 use o3::buffer::resident;
 
 use crate::{
-    protocol::{
-        Length, Offset, Reason, Text, TextError, Wire, messages,
-        runtime::{notify, tx::poll},
-        scram,
-    },
+    protocol::{Length, Offset, Reason, Text, TextError, Wire, messages, scram},
     reply,
 };
 
@@ -218,7 +215,6 @@ impl<'a> AuthRequest<'a> {
     }
 }
 
-#[inline(never)]
 pub(super) fn notification<'d>(
     bytes: Wire<'_>,
     budget: &resident::Budget<'d>,

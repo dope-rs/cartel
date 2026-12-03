@@ -12,13 +12,10 @@ use o3::{
 use crate::{
     api::results::group::Position,
     port::{
-        self,
+        self, Entry, poll, ready,
         requests::{self, Boundary},
     },
-    protocol::{
-        self, Reason,
-        runtime::{ready, tx::poll},
-    },
+    protocol::{self, Reason},
     reply::{Error, server},
 };
 
@@ -88,8 +85,8 @@ impl<'d> Tag<'d> {
 
 mod raw {
     use super::{
-        Kind, Lane, NonZero, Orders, Position, Row, Shared, Tag, bounded, buffer, groups, hold, order,
-        protocol, ready, reply, resident, usage,
+        Kind, Lane, NonZero, Orders, Position, Row, Shared, Tag, bounded, buffer, groups, hold,
+        order, protocol, ready, reply, resident, usage,
     };
 
     impl<'d> Tag<'d> {
@@ -119,7 +116,7 @@ mod raw {
             if let Kind::Sync(edge) = tag.kind {
                 // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
                 let owner = unsafe { o3::depot::arena::pool::raw::Shared::from_raw(edge) };
-                Self::release(owner, lane);
+                groups::Release::release(owner, lane);
             }
         }
     }
@@ -383,7 +380,7 @@ impl From<&GroupServer> for ReplyFailure<'_> {
 }
 
 pub(crate) struct Lane<'life, 'd: 'life, const ID: u8, P: ready::Policy> {
-    entry: ready::Entry<'life, 'd, ID, P>,
+    entry: Entry<'life, 'd, ID, P>,
     pub(crate) lane: Orders<'life, 'd>,
     region: &'life mut region::Token<region::Identity<'d>>,
 }
@@ -392,7 +389,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn new<I: port::Instance<Policy = P>>(
         port: &'life port::Port<'d, I, ID>,
         conn: conn::Id<'d, KeyTag<ID>>,
-        entry: ready::Entry<'life, 'd, ID, P>,
+        entry: Entry<'life, 'd, ID, P>,
         region: &'life mut region::Token<region::Identity<'d>>,
     ) -> Self {
         Self {
@@ -403,7 +400,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     }
 
     pub(crate) fn set_receiving(&mut self, receiving: bool) {
-        self.entry.set_receiving(receiving, self.lane, self.region);
+        self.entry.set_receive(receiving, self.lane, self.region);
     }
 
     pub(crate) fn depth(&mut self) -> order::Depth {
@@ -413,14 +410,14 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn try_flush<I: port::Instance<Policy = P>>(
         self,
         port: &port::Port<'d, I, ID>,
-        sink: &requests::Sink<'_, 'd>,
+        sink: &dope::manifold::network::connection::egress::Queue<'_, 'd, requests::Frame<'d>>,
     ) -> Result<(), crate::Error> {
-        if let Some(sync) = self.entry.slot().automatic_sync()
-            && port.queue_lane(self.lane.index()).is_empty(self.region)
+        if let Some(sync) = self.entry.slot().auto_sync()
+            && port.requests.lane(self.lane.index()).is_empty(self.region)
         {
             let frame = requests::Body::Borrowed(protocol::encode::SYNC).try_complete()?;
             requests::try_insert(sink, self.region, frame)?;
-            port.shared.commit_sync(sync);
+            sync.commit(&port.shared);
         }
         Ok(())
     }

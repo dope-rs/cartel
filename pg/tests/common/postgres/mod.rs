@@ -8,7 +8,10 @@ pub mod retire;
 pub mod startup;
 
 use dope::core::executor::root;
-use dope::core::executor::task::{Context, Fiber, PollResult, Task};
+use dope::core::executor::task::{
+    Fiber, Task,
+    context::{Context, PollResult},
+};
 use std::{pin::Pin, task::Poll};
 
 pub static SELECT_ONE_IDLE: [u8; 20] = *b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";

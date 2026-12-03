@@ -1,6 +1,3 @@
-use crate::common::external::Db;
-use cartel_pg::{port::ready::RoundRobin, reply};
-use dope::core::executor::task as abi;
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE cartel_pg_users (
         id BIGINT PRIMARY KEY,
@@ -49,19 +46,3 @@ pub(super) const ROWS: &[&str] = &[
         (4, 'dave',  22, 6.1, TRUE, NULL,  E'\\\\xdeadbeef'),
         (5, '한국어 √',29,5.0,TRUE,'한',   NULL)",
 ];
-
-pub fn seed_types<'app, 'port: 'app, 'd: 'port>(
-    client: cartel_pg::api::Client<'app, 'port, 'd, (Db, RoundRobin)>,
-) -> impl abi::Fiber<'d, Output = Result<(), reply::Error<'d>>> {
-    client.command(
-        "INSERT INTO cartel_pg_types
-            (id, v_i16, v_i32, v_i64, v_f32, v_f64, v_bool, v_string, v_bytes,
-             v_uuid, v_ts, v_date, v_ltree,
-             arr_i32, arr_i64, arr_str)
-         VALUES
-            (42, 0, 0, 0, 0.0, 0.0, TRUE, 'init', E'\\\\x00',
-             '11111111-1111-1111-1111-111111111111'::uuid,
-             NOW(), CURRENT_DATE, 'root'::ltree,
-             ARRAY[]::int4[], ARRAY[]::int8[], ARRAY[]::text[])",
-    )
-}

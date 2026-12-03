@@ -1,76 +1,6 @@
-use std::{iter, path, ptr};
-
-/// Creates a native UTF-16 fixture before this binary installs Cartel's allocator.
-///
-/// # Safety
-/// SQLite must have no installed Cartel runtime and no concurrent callers.
-pub unsafe fn utf16(path: &path::Path) -> Result<(), std::ffi::NulError> {
-    use crate::common::catalog::STABLE_COMMANDS;
-
-    // SAFETY: the caller excludes installed allocators and concurrent SQLite callers.
-    unsafe {
-        initialize(
-            path,
-            iter::once("PRAGMA encoding='UTF-16le'").chain(STABLE_COMMANDS.iter().copied()),
-        )
-    }
-}
-
-/// Creates a statistics scan that exceeds one native progress interval.
-///
-/// # Safety
-/// SQLite must have no installed Cartel runtime and no concurrent callers.
-pub unsafe fn statistics(path: &path::Path) -> Result<(), std::ffi::NulError> {
-    use crate::common::catalog::STABLE_COMMANDS;
-
-    let stats = [
-        "ANALYZE",
-        "WITH RECURSIVE copies(n) AS (
-            VALUES(1) UNION ALL SELECT n + 1 FROM copies WHERE n < 1024
-        ) INSERT INTO sqlite_stat1 SELECT 'items', NULL, '1' FROM copies",
-    ];
-    // SAFETY: the caller excludes installed allocators and concurrent SQLite callers.
-    unsafe { initialize(path, STABLE_COMMANDS.iter().copied().chain(stats)) }
-}
-
-unsafe fn initialize<'sql>(
-    path: &path::Path,
-    commands: impl Iterator<Item = &'sql str>,
-) -> Result<(), std::ffi::NulError> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    let mut db = ptr::null_mut();
-    assert_eq!(
-        unsafe { libsqlite3_sys::sqlite3_open(path.as_ptr(), &mut db) },
-        libsqlite3_sys::SQLITE_OK
-    );
-    for sql in commands {
-        let sql = std::ffi::CString::new(sql)?;
-        assert_eq!(
-            unsafe {
-                libsqlite3_sys::sqlite3_exec(
-                    db,
-                    sql.as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            },
-            libsqlite3_sys::SQLITE_OK
-        );
-    }
-    assert_eq!(
-        unsafe { libsqlite3_sys::sqlite3_close(db) },
-        libsqlite3_sys::SQLITE_OK
-    );
-    assert_eq!(
-        unsafe { libsqlite3_sys::sqlite3_shutdown() },
-        libsqlite3_sys::SQLITE_OK
-    );
-    Ok(())
-}
-
-#[cartel_sqlite::database]
-mod integration_database {
+cartel_sqlite::sqlite_database! {
+    #[catalog]
+    pub struct Db;
     #[table("users")]
     pub struct UserQuery {
         pub id: i64,
@@ -83,7 +13,7 @@ mod integration_database {
     }
 
     impl UserQuery {
-        pub fn by_id(id: i64) -> Self {
+        pub(crate) fn by_id(id: i64) -> Self {
             Self::filter(|user| user.id.eq(id)).one()
         }
     }
@@ -140,7 +70,6 @@ mod integration_database {
         columns: 1,
     };
 }
-pub use integration_database::{Schema as IntegrationDatabase, UserQuery};
 
 pub const COMMANDS: &[&str] = &[
     "CREATE TABLE users (
