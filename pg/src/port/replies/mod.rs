@@ -1,37 +1,39 @@
-use o3::buffer::storage::Shared;
-use std::{cmp::Ordering, mem::MaybeUninit, num::NonZero, ptr::NonNull};
-
-use cartel_core::{
-    memory,
-    reply::{self, order, retain, usage},
-};
-use dope::{
-    core::driver::route::KeyTag,
-    manifold::{client::conn, network::conn::egress},
-};
-use o3::{
-    base::cell::region,
-    buffer,
-    buffer::{bytes::bounded, hold, resident},
-    depot::arena::pool::{self, shared},
-};
-
 use crate::{
     api::results::group::Position,
     port::{
-        self, Entry, ready,
+        self,
+        ready::{self, entries::Entry},
         requests::{self, Boundary},
+        sessions::peers::{Readiness, Status},
     },
     protocol::{self, Reason, encode},
     reply::{Error, server},
 };
+use cartel_core::{
+    memory,
+    reply::{self, order, usage},
+};
+use dope::{
+    core::driver::route::KeyTag,
+    manifold::{
+        client::conn,
+        network::conn::egress::metadata,
+    },
+};
+use o3::{
+    base::cell::region,
+    buffer::{self, bytes::bounded, hold, resident, storage::Shared},
+    depot::arena::pool::{self, shared},
+};
+use std::{cmp::Ordering, mem::MaybeUninit, num::NonZero, ptr::NonNull};
 
 mod batch;
 pub(crate) mod groups;
 
 pub(crate) use batch::Batch;
 
-type Orders<'port, 'd> = reply::Lane<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
+type Orders<'port, 'd> =
+    reply::raw::Lane<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
 
 pub struct Tag<'d> {
     pub(crate) batch: Batch,
@@ -129,84 +131,41 @@ impl<'d> Tag<'d> {
     }
 }
 impl<'d> Tag<'d> {
-    pub(crate) fn finish<'s>(
-        order: reply::raw::Order<'_, 's, 'd, Self>,
-        signal: &mut reply::raw::Signal<'d>,
+    pub(crate) fn settle<'s>(
+        mut removed: order::raw::Removed<'_, 's, 'd, Self>,
         lane: Orders<'s, 'd>,
     ) -> order::Depth {
-        order.cancel_entry();
-        let (depth, tag) = order.take();
-        if let Some(tag) = tag {
+        if let Some(tag) = removed.take_tag() {
             tag.release(lane);
         }
-        signal.notify();
-        depth
-    }
-
-    fn closed<'s>(
-        order: reply::raw::Order<'_, 's, 'd, Self>,
-        end: &reply::raw::End<ReplyFailure<'d>>,
-        lane: Orders<'s, 'd>,
-    ) -> order::Depth {
-        if matches!(end, reply::raw::End::Drained) {
-            // SAFETY: this exact selected end is Drained.
-            let (depth, tag, retired) = unsafe { order.retire() };
-            if let Some(tag) = tag {
-                tag.release(lane);
-            }
-            if let Some(retired) = retired {
-                unsafe { lane.defer_retire(retired) };
-            }
-            depth
-        } else {
-            let (depth, tag) = order.take();
-            if let Some(tag) = tag {
-                tag.release(lane);
-            }
-            depth
-        }
+        removed.into()
     }
 
     pub(crate) fn complete<'s>(
-        selected: reply::Push<'_, 's, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Self>,
+        selected: reply::raw::Push<'_, 's, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Self>,
         lane: Orders<'s, 'd>,
     ) -> order::Depth {
-        let Some((order, end, signal)) = (unsafe { selected.parts() }) else {
-            return order::Depth::ZERO;
-        };
-        match end {
-            reply::raw::End::Open => {
-                *end = reply::raw::End::Complete;
-                Self::finish(order, signal, lane)
-            }
-            end => Self::closed(order, end, lane),
-        }
+        selected
+            .complete_tag()
+            .map_or(order::Depth::ZERO, |popped| Self::settle(popped, lane))
     }
 
     pub(crate) fn fail<'s, C>(
-        selected: reply::Push<'_, 's, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Self>,
+        selected: reply::raw::Push<'_, 's, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Self>,
         lane: Orders<'s, 'd>,
         cause: &C,
     ) -> Option<order::Depth>
     where
         ReplyFailure<'d>: for<'a> From<&'a C>,
     {
-        let (order, end, signal) = unsafe { selected.parts() }?;
-        Some(match end {
-            reply::raw::End::Open => {
-                // SAFETY: the selected Open end consumes this zero-resource typed error.
-                unsafe { end.fail_zero(cause) };
-                Self::finish(order, signal, lane)
-            }
-            end => Self::closed(order, end, lane),
-        })
+        Some(Self::settle(selected.fail_tag(cause)?, lane))
     }
 }
 
 impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn complete(mut self) {
         let lane = self.lane;
-        let depth = Tag::complete(lane.select(self.region), lane);
+        let depth = Tag::complete(reply::raw::Push::new(lane, self.region), lane);
         self.reindex(depth);
     }
 }
@@ -270,10 +229,12 @@ pub enum ReplyFailure<'d> {
 pub(crate) struct GroupServer;
 
 #[doc(hidden)]
-pub struct Payload<'port, 'd>(retain::Node<'port, 'd, Row<'d>, usage::Counted>);
+pub struct Payload<'port, 'd>(crate::Node<'port, 'd>);
 
 impl<'port, 'd> Payload<'port, 'd> {
-    pub(crate) const fn from_node(node: retain::Node<'port, 'd, Row<'d>, usage::Counted>) -> Self {
+    pub(crate) const fn from_node(
+        node: crate::Node<'port, 'd>,
+    ) -> Self {
         Self(node)
     }
 }
@@ -374,7 +335,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn try_flush<I: port::Instance<Policy = P>>(
         self,
         port: &port::Port<'d, I, ID>,
-        sink: &egress::Queue<'_, 'd, requests::Frame<'d>>,
+        sink: &metadata::Queue<'_, 'd, requests::Frame<'d>>,
     ) -> Result<(), crate::Error> {
         if let Some(sync) = self.entry.slot().auto_sync()
             && port.requests.lane(self.lane.index()).is_empty(self.region)
@@ -390,11 +351,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
         self.entry.reindex(depth);
     }
 
-    pub(crate) fn settle(
-        mut self,
-        status: port::Status,
-        depth: order::Depth,
-    ) -> Option<port::Readiness> {
+    pub(crate) fn settle(mut self, status: Status, depth: order::Depth) -> Option<Readiness> {
         self.entry.try_settle(status, depth)
     }
 
@@ -409,7 +366,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
 
     pub(crate) fn ordered(
         &mut self,
-    ) -> reply::Push<'_, 'life, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>> {
-        self.lane.select(self.region)
+    ) -> reply::raw::Push<'_, 'life, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>> {
+        reply::raw::Push::new(self.lane, self.region)
     }
 }

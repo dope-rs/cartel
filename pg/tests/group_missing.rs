@@ -1,7 +1,8 @@
+use std::mem::MaybeUninit;
 use std::num::NonZero;
 
 use cartel_pg::{
-    api::results::group::{Outcome, Sync},
+    api::results::group::Outcome,
     port, reply,
 };
 use dope::manifold::timing::Throughput;
@@ -35,48 +36,32 @@ fn missing_keeps_rows() {
                     .expect("ready driver")
                     .ok()
                     .expect("ready PostgreSQL");
-                let pending = client.run_group::<TextQuery, _, _, 1>([()]);
-                let refused = runtime.drive(client.run_group::<TextQuery, _, _, 1>([()]));
+                let mut held = MaybeUninit::uninit();
+                let pending = client.run_group::<TextQuery, _, _, 1>([()], &mut held);
+                let mut denied = MaybeUninit::uninit();
+                let refused = runtime.drive(client.run_group::<TextQuery, _, _, 1>([()], &mut denied));
                 assert!(matches!(refused, Ok(Err(group)) if matches!(
                     group.cause(), Some(reply::Error::Driver(cartel_pg::Error::GroupOwnerCapacity))
-                )));
+                ) && group.sync().is_none() && group.outcomes().all(|step| matches!(step, Outcome::Unobserved)) && group.outcome(1).is_none()));
                 drop(pending);
+                let mut out = MaybeUninit::uninit();
                 let failure = runtime
-                    .drive(client.run_group::<TextQuery, _, _, 3>([(); 3]))
+                    .drive(client.run_group::<TextQuery, _, _, 3>([(); 3], &mut out))
                     .expect("group driver")
                     .err()
-                    .expect("missing row");
-                let [next] = runtime
-                    .drive(client.run_group::<TextQuery, _, _, 1>([()]))
+                    .expect("missing row")
+                    .into_inner();
+                let mut later = MaybeUninit::uninit();
+                let next = runtime
+                    .drive(client.run_group::<TextQuery, _, _, 1>([()], &mut later))
                     .expect("next group driver")
-                    .map_err(|failure| {
-                        let [outcome] = failure.outcomes();
-                        let outcome = match outcome {
-                            Outcome::Completed(_) => Outcome::Completed(()),
-                            Outcome::Failed(error) => Outcome::Failed(error.kind()),
-                            Outcome::Interrupted(error) => Outcome::Interrupted(error.kind()),
-                            Outcome::Server => Outcome::Server,
-                            Outcome::Skipped => Outcome::Skipped,
-                            Outcome::Unobserved => Outcome::Unobserved,
-                        };
-                        format!(
-                            "{:?}",
-                            (
-                                outcome,
-                                failure.sync(),
-                                failure.cause().map(common::port::Reply::from),
-                                failure.sync_error().map(common::port::Reply::from),
-                                failure.diagnostics().iter().collect::<Vec<_>>(),
-                            )
-                        )
-                    })
+                    .ok()
                     .expect("next group");
-                assert_eq!(next.decode().expect("next row").lease, 11);
-                assert_eq!(failure.sync(), Sync::Complete);
+                assert_eq!(next[0].decode().expect("next row").lease, 11);
+                assert!(matches!(failure.sync(), Some(Ok(()))));
                 assert!(failure.diagnostics().is_empty());
                 assert!(failure.cause().is_none());
-                assert!(failure.sync_error().is_none());
-                assert!(matches!(failure.outcomes(), [
+                assert!(matches!([0, 1, 2].map(|i| failure.outcome(i).expect("command")), [
                 Outcome::Completed(first),
                 Outcome::Failed(error),
                 Outcome::Completed(last),

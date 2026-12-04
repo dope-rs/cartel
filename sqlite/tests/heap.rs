@@ -1,4 +1,4 @@
-use crate::common::{AssertReclaimed, plan};
+use crate::common::{Shutdown, plan};
 use cartel_sqlite::OpenOptions;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, Memory, Progress, open};
@@ -46,7 +46,7 @@ fn nested_heaps(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
         .commands(STABLE_COMMANDS)
         .map_err(plan::Error::Client)?;
     let large = cartel_sqlite::Memory {
-        sqlite_bytes: common::MEMORY.sqlite_bytes,
+        sqlite_bytes: common::MEMORY.ok_or(plan::Error::Lookaside)?.sqlite_bytes,
         ..memory
     };
     let ledger = plan::Plan::<Stable>::try_new(ledger, LIMITS, memory)?;
@@ -167,7 +167,7 @@ fn failed_query_keeps_reset(runtime: Runtime, memory: Memory) -> Result<(), plan
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)
         },
-        &mut AssertReclaimed,
+        &mut Shutdown,
         |native| native.expect("native runtime"),
     );
     assert!(
@@ -256,7 +256,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
             assert!(limited, "cleanup progress limit was not reached");
             Ok(())
         },
-        &mut AssertReclaimed,
+        &mut Shutdown,
         |native| native.expect("native runtime"),
     );
     result.expect("reset and cleanup scope")
@@ -271,7 +271,7 @@ fn heaps_are_isolated(runtime: Runtime, memory: Memory) -> Result<(), plan::Erro
             |driver, mut conn| {
                 let (mut native, _) = conn.split();
                 let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
-                let ((observed, stopped), ()) = thread::raw::scope(
+                let ((observed, stopped), ()) = thread::Join::scope(
                     move || {
                         let outcome = worker.run(|source| {
                             let storage = OpenOptions::new()
@@ -281,7 +281,7 @@ fn heaps_are_isolated(runtime: Runtime, memory: Memory) -> Result<(), plan::Erro
                                 .map_err(plan::Error::Client)?
                                 .plan::<Db>(limits, memory)
                                 .map_err(plan::Error::Plan)?;
-                            let mut report = AssertReclaimed;
+                            let mut report = Shutdown;
                             let result = source.try_build(layout).map(|session| {
                                 session.try_run(
                                     storage,

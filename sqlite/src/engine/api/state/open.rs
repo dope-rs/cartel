@@ -212,10 +212,6 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
         drop(scope);
         boot::Poll::Pending(Self::Active(owner, db, phase))
     }
-
-    fn cancel(self) {
-        drop(self);
-    }
 }
 
 fn defer<'d>(

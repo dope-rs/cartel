@@ -58,8 +58,7 @@ pub const MEMORY: Option<Memory> = match Lookaside::try_new(128, 32) {
             bytes: 128,
         },
         statement_bytes: 64 << 10,
-        lookaside: aside,
-        ..common::MEMORY
+        ..common::memory(aside)
     }),
     None => None,
 };

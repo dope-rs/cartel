@@ -395,9 +395,9 @@ impl Builder {
             layout::Lanes::new(conns),
             layout::Entries::new(flight),
             usage::Bytes::new(bytes),
-            usage::Values::new(vals),
+            vals,
             usage::Bytes::new(limit),
-            usage::Values::new(count),
+            count,
         )
         .map_err(Error::ResponseLayout)?;
         let fixed = direct.bytes();

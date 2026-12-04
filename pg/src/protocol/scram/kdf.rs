@@ -1,7 +1,9 @@
-use crate::port::{Shared, ready};
-use crate::protocol::scram::{self, secret32};
+use crate::{
+    port::{ready, sessions::Shared},
+    protocol::scram::{self, secret32},
+};
 use dope::{
-    core::driver::{route, route::table::conn::Capacity},
+    core::driver::route::{self, table::conn::Capacity},
     manifold::client::conn,
 };
 use o3::{

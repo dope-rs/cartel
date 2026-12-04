@@ -1,5 +1,6 @@
 //! One TCP attempt whose connection remains owned by the returned client.
 
+use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::core::executor::task::Fiber;
 use dope::{
     core::client::{Bound, Context, Provider},
@@ -8,18 +9,14 @@ use dope::{
         route::KeyTag,
         settings::{self, claim, errors},
     },
-    manifold::network::{
-        conn::egress,
-        wire::{self, Identity},
-    },
+    manifold::network::wire::{self, Identity},
     manifold::{
         app::{creation, env},
         client::{
             app::{self, failure},
             attempt::{self, ConnectFault, queue, queue::mailbox},
             close,
-            conn::{self, engine},
-            open::Exhaustion,
+            conn::{self, engine, open::Exhaustion},
             session::{codec::staging, ingress},
             side,
         },
@@ -211,7 +208,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connected<'app, 's, 'd, B, ID>
 
 impl<
     'w,
-    'r,
+    'r: 'w,
     's,
     'd: 'w,
     I: Invocation + Unpin + 'r,
@@ -249,7 +246,7 @@ where
         entry: conn::Activation<'_, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>,
         state: &mut Self::ConnState,
         close: &conn::Closing,
-        queue: egress::Queue<'_, 'd, Self::Send>,
+        queue: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
         let (key, _, lifetime, _) = entry.into_parts();
@@ -269,7 +266,7 @@ where
 
 impl<
     'w,
-    'r,
+    'r: 'w,
     's,
     'd: 'w,
     I: Invocation + Unpin + 'r,
@@ -303,7 +300,7 @@ where
 
 impl<
     'w,
-    'r,
+    'r: 'w,
     's,
     'd: 'w,
     I: Invocation + Unpin + 'r,

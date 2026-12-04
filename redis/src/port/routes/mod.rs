@@ -202,9 +202,9 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         let live: depot::raw::Proof<_, Initialized<()>> =
             unsafe { depot::raw::Proof::new((&self.conns, index)) };
         let conn = Slot(live.into());
-        // SAFETY: native retirement holds this exact initialized slot; no phase loan escapes.
-        let previous = unsafe { mem::replace(&mut *conn.phase.get(), State::Vacant) };
-        drop(previous);
+        // SAFETY: native retirement owns this slot; no phase loan escapes.
+        // Its concrete buffer owners only refund, recycle or deallocate; none reenters the Port.
+        unsafe { *conn.phase.get() = State::Vacant };
     }
 
     pub(crate) fn bound(
@@ -239,7 +239,7 @@ impl<'d, const ID: u8> Routes<'d, ID> {
             return;
         };
         // SAFETY: the received cutoff and accepted id belong to this exact Port.
-        *last = if unsafe { port.lane(id).contains_cutoff(cutoff, region) } {
+        *last = if unsafe { port.lane(id).contains(cutoff, region) } {
             cutoff
         } else {
             Cutoff::EMPTY

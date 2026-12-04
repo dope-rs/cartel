@@ -279,9 +279,6 @@ impl usage::Footprint for Diagnostic<'_> {
     type Amount = usage::Usage;
 
     fn footprint(&self) -> usage::Usage {
-        usage::Usage::new(
-            usage::Bytes::new(self.payload.resident()),
-            usage::Values::new(1),
-        )
+        usage::Usage::new(usage::Bytes::new(self.payload.resident()), 1)
     }
 }

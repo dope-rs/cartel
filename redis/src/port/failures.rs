@@ -1,7 +1,10 @@
 use std::{mem, num::NonZero, ptr::NonNull};
 
-use cartel_core::reply::LaneIndex;
-use o3::{alloc::{self, array}, depot::{capacity::Physical, raw::Proof}};
+use cartel_core::reply;
+use o3::{
+    alloc::{self, array},
+    depot::{capacity::Physical, raw::Proof},
+};
 
 use crate::client;
 
@@ -38,7 +41,7 @@ impl<'d, const ID: u8> Failures<'d, ID> {
     }
 
     pub(super) fn clear(
-        physical: Proof<(&mut Self, LaneIndex), Physical>,
+        physical: Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
     ) -> Option<client::Failure<'d>> {
         let (owner, index) = physical.into_inner();
         let base = owner.allocation();
@@ -64,7 +67,7 @@ impl<'d, const ID: u8> Failures<'d, ID> {
     }
 
     pub(super) fn record(
-        physical: Proof<(&mut Self, LaneIndex), Physical>,
+        physical: Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
         failure: client::Failure<'d>,
     ) -> Option<client::Failure<'d>> {
         let (owner, index) = physical.into_inner();

@@ -2,9 +2,9 @@ use crate::common::session::held;
 use std::{num::NonZero, time::Duration};
 
 use cartel_redis::{
-    protocol::parser::frame::Groups,
+    protocol::parser::frame::{Groups, Reply},
     value::{
-        Bytes, Reply,
+        Bytes,
         list::{Scan, coords::Coordinates},
         reply,
     },
@@ -52,7 +52,7 @@ fn preserves_wire_and_geo() {
         ))
             .expect("Redis topology")
             .run(
-                |mut runtime| {
+                |runtime| {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     let values = [b"a".as_slice(), b"b".as_slice()];
@@ -155,9 +155,7 @@ fn preserves_wire_and_geo() {
                         Ok(Ok(Some(value))) if value.as_ref() == b"\0\xff"));
                     let user = runtime.drive(redis.command::<Reply<'_, '_, '_>, _>(&[b"ACL", b"GETUSER", b"user"]))
                         .expect("ACL operation").ok().expect("ACL reply");
-                    let mut reader = user.reader();
-                    assert!(matches!(reader.next_event(), Some(cartel_redis::value::Event::Nil)));
-                    assert!(reader.finish().is_ok());
+                    assert!(matches!(user.value(), cartel_redis::value::Event::Nil));
                     let empty = user.decode::<Groups<1>>()
                         .map_err(|failure| failure.kind())
                         .expect("nil bulk array");

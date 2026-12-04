@@ -1,6 +1,6 @@
-use o3::base::num::Epoch;
 use dope::core::driver::route::indices::SlotIndex;
 use dope_test::reclaim;
+use o3::base::num::Epoch;
 mod common;
 use dope::core::executor::Build as _;
 
@@ -13,12 +13,14 @@ use cartel_core::{
 };
 use common::frame;
 use dope::core::executor::task::wait;
-use dope::{
-    core::driver::settings, manifold::network::conn::egress, net::link::egress::data,
-};
+use dope::{core::driver::settings, manifold::network::conn::egress};
 use o3::{
     base::cell::region,
-    buffer::{pool, write::Sink as _},
+    buffer::{
+        pool,
+        storage::inline,
+        write::{Commit, Sink as _},
+    },
     depot::queue::pool::fair,
 };
 
@@ -49,7 +51,7 @@ fn completed_frames() {
             let mut frame = Buffer::new(span, kind);
             let mut out = frame.spare();
             out.write_slice(bytes).expect("the frame fits");
-            out.commit();
+            Commit::commit(out);
             let frame = match egress::NonEmpty::try_new(frame) {
                 Ok(frame) => frame,
                 Err(rejected) => panic!("nonempty initialized frame: {:?}", rejected.error()),
@@ -71,16 +73,12 @@ fn restores_input_credit() {
     let requests = fair::Plan::new(1, 1).expect("required fixture outcome");
     let replies = layout::Layout::single(
         layout::Entries::new(1),
-        layout::Limit::new(
-            layout::Data::new(1),
-            usage::Bytes::new(1),
-            usage::Values::new(1),
-        ),
+        layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
     )
     .expect("topology fixture completed");
     region::Token::scope(|mut token| {
         let requests = queue::Arena::try_new(requests, &token).expect("request storage");
-        let replies = reply::Storage::<(), usage::Usage>::try_new(replies, token.proof())
+        let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
             .expect("reply storage")
             .try_arena::<(), ()>()
             .expect("reply arena");
@@ -89,12 +87,11 @@ fn restores_input_credit() {
             .expect("matching lane extent");
         let requests = arena.lane(0).expect("request lane");
         let replies = replies
-            .try_lane(reply::LaneIndex::ZERO)
+            .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
         let token = &mut token;
         let slot = requests.reserve().expect("request slot");
-        let first = replies
-            .register(token, [recv::Accepted::Unit], ())
+        let first = reply::raw::Receiver::try_new(replies, token, [recv::Accepted::Unit], ())
             .expect("reply slot");
         slot.push(token, frame(&[11; 7]));
         assert_eq!(replies.depth(token).get(), 1);
@@ -106,7 +103,7 @@ fn restores_input_credit() {
         assert_eq!(requests.weight(token), 0);
 
         let slot = requests.reserve().expect("request slot");
-        let full = replies.register(token, [recv::Accepted::Unit], ());
+        let full = reply::raw::Receiver::try_new(replies, token, [recv::Accepted::Unit], ());
         drop(slot);
         assert!(matches!(
             full,
@@ -148,17 +145,13 @@ fn queue_domain() {
             layout::Entries::new(2),
             layout::Data::new(2),
             usage::Bytes::new(2),
-            usage::Values::new(2),
+            2,
         ),
-        layout::Limit::new(
-            layout::Data::new(1),
-            usage::Bytes::new(1),
-            usage::Values::new(1),
-        ),
+        layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
     )
     .expect("reply layout");
     region::Token::scope(|mut token| {
-        let replies = reply::Storage::<(), usage::Usage>::try_new(replies, token.proof())
+        let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
             .expect("reply storage")
             .try_arena::<(), ()>()
             .expect("reply arena");
@@ -177,14 +170,13 @@ fn queue_domain() {
             .expect("matching lane extent");
         let first = requests.lane(0).expect("first request lane");
         let reply = replies
-            .try_lane(reply::LaneIndex::new::<1>())
+            .try_lane(reply::raw::LaneIndex::new::<1>())
             .expect("second reply lane");
         let second = requests
             .lane(reply.index().get())
             .expect("second request lane");
         let slot = second.reserve().expect("request slot");
-        let response = reply
-            .register(&mut token, [recv::Accepted::Unit], ())
+        let response = reply::raw::Receiver::try_new(reply, &mut token, [recv::Accepted::Unit], ())
             .expect("reply slot");
         slot.push(&mut token, frame(&[7]));
         assert!(first.is_empty(&token));
@@ -241,15 +233,18 @@ fn clear_budget() {
                 let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
                 let lane = arena.lane(0).expect("queue lane");
                 for value in 0..budget + extra {
-                    let value =
-                        data::Inline::<{ mem::size_of::<usize>() }>::from(value.to_ne_bytes());
+                    let value = inline::Bytes::<{ mem::size_of::<usize>() }, u16>::from(
+                        value.to_ne_bytes(),
+                    );
                     let value = egress::NonEmpty::try_new(value).expect("nonempty inline value");
                     lane.reserve().expect("queue entry").push(token, value);
                 }
                 assert!(lane.clear(work, token, &ready) == expected);
                 assert_eq!(
                     lane.pop_front(token).map(egress::NonEmpty::into_inner),
-                    (extra == 1).then(|| data::Inline::from(budget.to_ne_bytes()))
+                    (extra == 1).then(|| inline::Bytes::<{ mem::size_of::<usize>() }, u16>::from(
+                        budget.to_ne_bytes()
+                    ))
                 );
                 assert!(lane.is_empty(token));
             }

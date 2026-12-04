@@ -7,11 +7,7 @@ use std::{
 
 use cartel_core::{
     deadline,
-    reply::{
-        order,
-        recv::{self, attach},
-        usage::Counted,
-    },
+    reply::{self, order, recv::attach, usage::Counted},
 };
 use dope::core::executor::task::{self, context::PollCall, wait};
 use dope::{
@@ -33,15 +29,16 @@ use crate::{
     value,
 };
 
-type Admitted<'app, 's, 'd> = recv::Registration<
-    'app,
-    'd,
-    value::Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
-    Counted,
-    client::Failure<'d>,
-    (),
-    true,
-    0,
+type Admitted<'app, 's, 'd> = reply::raw::Receiver<
+    &'app reply::raw::Arena<
+        'd,
+        value::Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
+        Counted,
+        client::Failure<'d>,
+        (),
+        true,
+        0,
+    >,
 >;
 
 enum Reject<'d, const ID: u8> {
@@ -88,7 +85,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                 continue;
             };
             let reps = port.lane(token);
-            let vacant = match reps.registration(region) {
+            let vacant = match reps.admission(region) {
                 Ok(vacant) => vacant,
                 Err(slab::Vacancy::Full) => continue,
                 Err(slab::Vacancy::IdentityExhausted) => {
@@ -146,8 +143,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
             Ok(slot) => slot,
             Err(cause) => return Err(Reject::Blocked(crate::Block::Queue(cause))),
         };
-        let reply = reps
-            .register(region, [], ())
+        let reply = reply::raw::Receiver::try_new(reps, region, [], ())
             .map_err(|cause| Reject::Failed(crate::Error::Reply(cause)))?;
         slot.push(region, values.take_input().into());
         conn.wake();
@@ -377,7 +373,7 @@ where
         let reply = unsafe { &mut this.values.response.1 };
         let wake = cx.completion();
         let Poll::Ready(result) =
-            reply.poll_retained::<crate::Error<'d, ID>>(cx.region_token(), Some(wake), ())
+            reply.poll_held::<crate::Error<'d, ID>>(cx.region_token(), Some(wake), ())
         else {
             return Poll::Pending;
         };

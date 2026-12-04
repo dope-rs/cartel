@@ -34,7 +34,7 @@ fn waits_expire() {
 
                 assert!(matches!(
                     runtime.drive(redis.command::<(), _>(&[b"PING"])),
-                    Ok(Err(cartel_redis::reply::Failure::Control(
+                    Ok(Err(reply::Failure::Control(
                         cartel_redis::Error::RequestTimeout(timeout)
                     )))
                         if timeout.phase() == cartel_redis::RequestPhase::Admission
@@ -50,7 +50,7 @@ fn waits_expire() {
                 let mut command = pin!(Task::new(acquired.command::<(), _>(&[b"PING"])));
                 assert!(matches!(
                     runtime.drive(fibers::TEST.poll_once(command.as_mut())),
-                    Ok(Some(Err(cartel_redis::reply::Failure::Control(
+                    Ok(Some(Err(reply::Failure::Control(
                         cartel_redis::Error::RequestTimeout(timeout)
                     )))) if timeout.phase() == cartel_redis::RequestPhase::Admission
                 ));
@@ -146,7 +146,7 @@ fn pool_timeout_reconnects() {
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     assert!(matches!(
                         runtime.drive(redis.command::<(), _>(&[b"PING"])),
-                        Ok(Err(cartel_redis::reply::Failure::Control(
+                        Ok(Err(reply::Failure::Control(
                             cartel_redis::Error::RequestTimeout(timeout)
                         )))
                             if timeout.phase() == cartel_redis::RequestPhase::Response
@@ -229,7 +229,7 @@ fn timeout_keeps_new_lease() {
                             .expect("expire completed command");
                         assert!(matches!(
                             fibers::TEST.try_run(runtime, old.as_mut()),
-                            Ok(Err(cartel_redis::reply::Failure::Control(
+                            Ok(Err(reply::Failure::Control(
                                 cartel_redis::Error::RequestTimeout(timeout)
                             ))) if timeout.phase() == cartel_redis::RequestPhase::Response
                         ));
@@ -275,7 +275,7 @@ fn lease_timeout_reconnects() {
                     let mut conn = conn.ok().expect("lease active connection");
                     assert!(matches!(
                         runtime.drive(conn.command::<(), _>(&[b"PING"])),
-                        Ok(Err(cartel_redis::reply::Failure::Control(
+                        Ok(Err(reply::Failure::Control(
                             cartel_redis::Error::RequestTimeout(timeout)
                         )))
                             if timeout.phase() == cartel_redis::RequestPhase::Response
@@ -293,7 +293,7 @@ fn lease_timeout_reconnects() {
                     let mut next = next.ok().expect("lease replacement generation");
                     assert!(matches!(
                         runtime.drive(conn.command::<(), _>(&[b"PING"])),
-                        Ok(Err(cartel_redis::reply::Failure::Control(
+                        Ok(Err(reply::Failure::Control(
                             cartel_redis::Error::Unavailable
                         )))
                     ));

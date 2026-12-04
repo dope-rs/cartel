@@ -16,7 +16,7 @@ use cartel_redis::{
         settings,
         settings::{Builder, Bulk},
     },
-    value::{self, reply},
+    value::reply,
 };
 use common::{
     session::{config, held::*},

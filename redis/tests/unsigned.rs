@@ -25,7 +25,7 @@ fn unsigned_domain() {
         ))
             .expect("Redis topology")
             .run(
-                |mut runtime| {
+                |runtime| {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     assert!(matches!(

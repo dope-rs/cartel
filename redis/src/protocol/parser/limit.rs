@@ -36,9 +36,6 @@ pub(crate) struct Line<'a> {
     start: End,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Count(Option<num::NonZero<u32>>);
-
 pub(crate) enum Invalid {
     Zero,
     Above { actual: usize, maximum: usize },
@@ -81,9 +78,9 @@ impl<K> Bound<K> {
 
     /// Admits a count together with the caller's nonzero framing overhead.
     fn count(self, len: u64, added: num::NonZero<u64>) -> Result<u32, Exceeded<K>> {
-        let preceding = added.get() - 1;
-        if len >= (self.value.get() as u64).saturating_sub(preceding) {
-            let (low, overflow) = len.overflowing_add(preceding);
+        let prefix = added.get() - 1;
+        if len >= (self.value.get() as u64).saturating_sub(prefix) {
+            let (low, overflow) = len.overflowing_add(prefix);
             return Err(self.exceeded(low, overflow));
         }
         Ok(len as u32)
@@ -122,7 +119,6 @@ impl Bound<Frame> {
         Ok((end, body))
     }
 
-    #[inline]
     pub(super) fn body(self, start: End, length: u64) -> Result<Body, Exceeded<Frame>> {
         let added = num::NonZero::<u64>::from(start.count()).saturating_add(2);
         let length = self.count(length, added)?;
@@ -140,14 +136,13 @@ impl Bound<Value> {
         Ok(slot)
     }
 
-    #[inline]
     pub(super) fn array(
         self,
         slot: num::NonZero<u32>,
         declared: u64,
-    ) -> Result<Count, Exceeded<Value>> {
+    ) -> Result<Option<num::NonZero<u32>>, Exceeded<Value>> {
         let declared = self.count(declared, slot.into())?;
-        Ok(Count(num::NonZero::new(declared)))
+        Ok(num::NonZero::new(declared))
     }
 }
 
@@ -247,19 +242,6 @@ impl<'a> Line<'a> {
     }
 }
 
-impl Count {
-    pub(super) const fn get(self) -> u32 {
-        match self.0 {
-            Some(value) => value.get(),
-            None => 0,
-        }
-    }
-
-    pub(super) const fn nonzero(self) -> Option<num::NonZero<u32>> {
-        self.0
-    }
-}
-
 pub(super) const DEPTH: num::NonZero<u8> = {
     assert!(super::MAX_DEPTH != 0 && super::MAX_DEPTH < u8::MAX as usize);
     num::NonZero::<u8>::MIN.saturating_add(super::MAX_DEPTH as u8 - 1)
@@ -272,6 +254,6 @@ const _: [(); 4] = [(); mem::size_of::<Bound<Value>>()];
 const _: [(); 4] = [(); mem::size_of::<End>()];
 const _: [(); 8] = [(); mem::size_of::<Body>()];
 const _: [(); 24] = [(); mem::size_of::<Line<'_>>()];
-const _: [(); 4] = [(); mem::size_of::<Count>()];
+const _: [(); 4] = [(); mem::size_of::<Option<num::NonZero<u32>>>()];
 const _: [(); 16] = [(); mem::size_of::<Exceeded<Frame>>()];
 const _: [(); 16] = [(); mem::size_of::<Exceeded<Value>>()];

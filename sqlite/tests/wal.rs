@@ -89,7 +89,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                     .try_run(driver, Db::INSERT_ITEM.execute(&mut tx, (1_i64, ())))
                     .expect("reader driver")
                     .expect("uncommitted row");
-                let pending = thread::raw::scope(
+                let pending = thread::Join::scope(
                     move || {
                         plan::Plan::<Db>::try_new(readpeer, LIMITS, MEMORY)
                             .expect("peer read plan")
@@ -114,7 +114,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                     1
                 );
 
-                thread::raw::scope(
+                thread::Join::scope(
                     move || {
                         plan::Plan::<Db>::try_new(write_db, LIMITS, MEMORY)
                             .expect("peer write plan")

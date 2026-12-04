@@ -6,7 +6,6 @@ use cartel_pg::{
 };
 use dope::{
     core::{
-        client::provider,
         driver::life::creation,
         executor::{drive, session, task::Ready},
     },
@@ -92,10 +91,7 @@ impl Limits {
                 'app,
                 'life,
                 'd,
-                <port::Port<'d, (I, RoundRobin)> as provider::Bind<
-                    'd,
-                    port::Prepared<0, Bundle<Tcp, Identity, Throughput>>,
-                >>::Root<'port>,
+                crate::common::Connector<'port, 'd, (I, RoundRobin), 0, Bundle<Tcp, Identity, Throughput>>,
                 Reports<1>,
             >,
             api::Client<'app, 'port, 'd, (I, RoundRobin)>,

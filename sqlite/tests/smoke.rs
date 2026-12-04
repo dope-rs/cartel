@@ -1,4 +1,4 @@
-use crate::common::{AssertReclaimed, database::Db, plan};
+use crate::common::{Shutdown, database::Db, plan};
 use cartel_sqlite::{
     Error, open,
     runtime::{self, Runtime},
@@ -53,7 +53,7 @@ fn smoke_contracts() -> Result<(), plan::Error> {
                 assert_eq!(name, "bob");
                 Ok(())
             },
-            &mut AssertReclaimed,
+            &mut Shutdown,
             |native| native.expect("native runtime"),
         )
         .expect("SQLite connection scope")
@@ -65,7 +65,7 @@ fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
         config,
         layout,
         (),
-        &mut AssertReclaimed,
+        &mut Shutdown,
         |(), stage, core| {
             let mut cleanup = open::Completion::new();
             let state = stage.pinned();

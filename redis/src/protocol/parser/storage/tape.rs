@@ -57,7 +57,7 @@ impl<'a> Tape<'a> {
         [(); N].map(|()| {
             let node = self.read(*next);
             *next = node.next();
-            parser::Span::from_stored(node.payload)
+            parser::Span::from_stored(node.payload())
         })
     }
 
@@ -80,8 +80,8 @@ impl<'a> Tape<'a> {
         let score = self.read(member.next());
         *next = score.next();
         (
-            parser::Span::from_stored(member.payload),
-            f64::from_bits(score.payload),
+            parser::Span::from_stored(member.payload()),
+            f64::from_bits(score.payload()),
         )
     }
 

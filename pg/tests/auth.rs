@@ -14,7 +14,7 @@ fn authenticates_peers() {
             move |listener| auth::serve(listener, &prepared, salt, rounds, count, valid),
             |server| {
                 let limits = config::Config::new(config::Capacities {
-                    count,
+                    connections: count,
                     inflight: count,
                     admission_waiters: count,
                     requests: config::Request {
@@ -31,7 +31,7 @@ fn authenticates_peers() {
                         bytes: 128,
                     },
                 });
-                let limits = limits.expect("valid pg configuration");
+                let limits: config::Config = limits.expect("valid pg configuration");
                 let login = cartel_pg::Config::new("user".into(), password, "database".into())
                     .expect("valid PostgreSQL credentials");
                 {
@@ -41,7 +41,7 @@ fn authenticates_peers() {
                         server.addr(),
                         (1, 1_024),
                         Throughput,
-                        |mut runtime| {
+                        |runtime| {
                             let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                             let result = runtime.drive(client.wait_ready()).expect("SCRAM driver");

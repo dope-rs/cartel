@@ -88,7 +88,7 @@ mod raw {
 
     impl<'d, T: Unpin, W: Weight> Arena<'d, T, W> {
         pub fn from_source<'a>(
-            source: depot::raw::Proof<(&'a Self, reply::LaneIndex), capacity::Physical>,
+            source: depot::raw::Proof<(&'a Self, reply::raw::LaneIndex), capacity::Physical>,
         ) -> Lane<'a, 'd, T, W> {
             let (arena, index) = source.into_inner();
             // SAFETY: the proof names this original queue and one of its admitted lanes.
@@ -119,8 +119,9 @@ impl<'d, T, W: Weight> Reservation<'_, 'd, T, W> {
         egress::NonEmpty<B>: o3::mem::raw::Convert<egress::NonEmpty<T>, BRANCH>,
     {
         // The fair slot bounds the held sum. Only published frames carry wire weight.
-        let held = self.0.state_mut(token);
-        *held = held.add(W::of(item.geometry()));
+        if let Some(total) = self.0.state_mut(token).counter() {
+            *total = total.wrapping_add(item.geometry().wire().into_nonzero().get() as usize);
+        }
         self.0.insert::<false, BRANCH>(token, item.into_inner());
     }
 }
@@ -140,21 +141,12 @@ impl<'lane, 'd, T: Unpin, W: Weight> Lane<'lane, 'd, T, W> {
         self.binding.reserve().map(Reservation)
     }
 
-    fn release(
-        permit: fair::raw::Permit<'lane, 'd, egress::NonEmpty<T>, W>,
-        token: &mut region::Token<region::Identity<'d>>,
-        weight: W,
-    ) {
-        let held = permit.state_mut(token);
-        *held = held.wrapping_sub(weight);
-    }
-
     pub fn pop_front(
         self,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<egress::NonEmpty<T>> {
         let (item, permit) = self.binding.take_front(token)?;
-        Self::release(permit, token, W::of(item.geometry()));
+        permit.state_mut(token).refund(item.geometry().wire());
         Some(item)
     }
 

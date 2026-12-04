@@ -29,12 +29,15 @@ pub const LIMITS: Limits = Limits {
     ..common::LIMITS
 };
 
-pub const MEMORY: Memory = Memory {
-    results: Results {
-        rows: 4,
-        ..common::MEMORY.results
-    },
-    ..common::MEMORY
+pub const MEMORY: Option<Memory> = match common::MEMORY {
+    Some(base) => Some(Memory {
+        results: Results {
+            rows: 4,
+            ..base.results
+        },
+        ..base
+    }),
+    None => None,
 };
 
 pub const SEED_COMMANDS: &[&str] = &[

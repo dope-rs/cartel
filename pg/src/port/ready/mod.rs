@@ -1,4 +1,6 @@
-use crate::{api::traits::Sealed, port::Slot};
+pub mod entries;
+pub mod targets;
+use crate::{api::traits::Sealed, port::sessions::peers::Slot};
 use cartel_core::reply::layout::Layout;
 use dope::core::driver::route::table::conn::Capacity;
 use std::alloc;

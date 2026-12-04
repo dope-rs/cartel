@@ -1,4 +1,4 @@
-use crate::{options, runtime, sys};
+use crate::{catalogs, config, options, runtime, sys};
 use std::{mem, time};
 
 #[derive(Debug)]
@@ -101,6 +101,16 @@ impl<'sql> Target<'sql> {
     pub fn commands(mut self, sql: &'sql [&'sql str]) -> Result<Self, crate::Error> {
         self.commands = sys::Commands::try_new(sql)?;
         Ok(self)
+    }
+
+    pub fn plan<I: catalogs::Catalog>(
+        self,
+        limits: crate::Limits,
+        memory: crate::Memory,
+    ) -> Result<runtime::Layout<'sql, I>, Error> {
+        catalogs::validate::<I>().map_err(Error::Catalog)?;
+        let config = config::Config::from_parts(limits, memory)?;
+        runtime::Layout::try_new(self, config, memory)
     }
 
     pub(crate) const fn sql_bytes(&self) -> usize {

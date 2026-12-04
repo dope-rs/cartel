@@ -1,3 +1,4 @@
+use std::str::Utf8Error;
 use dope_test::harness::peer;
 pub mod accept;
 mod frame;
@@ -75,7 +76,7 @@ impl<'d, F: Fiber<'d>, C: FnOnce() + Unpin> root::Root<'d> for Quarantine<F, C> 
 pub enum Error {
     Io(peer::Error),
     InvalidLength(u32),
-    Utf8(std::str::Utf8Error),
+    Utf8(Utf8Error),
     NonemptyFrame,
     UnexpectedRequest,
 }

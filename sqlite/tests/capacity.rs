@@ -51,7 +51,7 @@ fn collect_text_storage(runtime: Runtime) -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.scan.rows = 3;
     limits.scan.row_bytes = 1_023;
-    let mut memory = MEMORY;
+    let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.rows = 3;
     memory.results.bytes = 1_023;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
@@ -184,7 +184,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.scan.rows = 1;
     limits.scan.row_bytes = exact;
-    let mut memory = MEMORY;
+    let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.rows = 1;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
         .try_run(
@@ -232,7 +232,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
     limits.scan.rows = 1;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
     limits.work.cleanup = limits.work.call.progress;
-    let mut memory = MEMORY;
+    let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.rows = 1;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
         .try_run(
@@ -293,7 +293,7 @@ fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
     limits.scan.row_bytes = 256;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN.saturating_add(9));
     limits.work.cleanup = limits.work.call.progress;
-    let mut memory = MEMORY;
+    let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.bytes = 512;
     memory.statement_bytes = 4 << 10;
     let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?

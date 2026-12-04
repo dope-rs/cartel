@@ -2,19 +2,17 @@ use crate::api::traits::Sealed;
 use crate::schema::result;
 use crate::{
     port::{Instance, Port},
-    reply::{Error, server},
+    reply::Error,
 };
 use dope::core::executor::task::{Fiber, context, wait};
 use std::{marker::PhantomData, task::Poll};
 pub mod group;
-use crate::reply::group::Ledger;
 use crate::{
     port::replies,
     protocol::{self, frame, value::decode},
     schema,
 };
 use cartel_core::reply::{self, usage};
-use group::{Outcome, Position, Sync};
 use o3::{alloc, buffer::bytes::bounded};
 
 type Storage<'port, 'd> = reply::Batch<
@@ -46,6 +44,12 @@ impl<'port, 'd, T, const SCALAR: bool> From<replies::Payload<'port, 'd>>
             payload,
             marker: PhantomData,
         }
+    }
+}
+
+impl<'p, 'd, T> From<crate::Node<'p, 'd>> for Row<'p, 'd, T> {
+    fn from(node: crate::Node<'p, 'd>) -> Self {
+        Self::from(replies::Payload::from_node(node))
     }
 }
 
@@ -103,14 +107,13 @@ impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
         self.batch.usage()
     }
 
-    pub fn len(&self) -> usage::Values {
+    pub fn len(&self) -> usize {
         self.usage().values()
     }
 
     pub fn into_owned(mut self) -> Result<Vec<T>, crate::Error> {
         use o3::alloc::VecExt as _;
-        let mut rows =
-            Vec::try_new(self.usage().values().get()).map_err(crate::Error::Allocation)?;
+        let mut rows = Vec::try_new(self.usage().values()).map_err(crate::Error::Allocation)?;
         while let Some(front) = self.batch.front() {
             let result = 'decode: {
                 for row in Frames(front.as_ref().as_slice()) {
@@ -212,14 +215,14 @@ impl<'port, 'd, T: schema::Row> First<'port, 'd> for Row<'port, 'd, T> {
 #[pin_project::pin_project]
 pub struct Next<'app, 'port: 'app, 'd: 'port, I, const ID: u8 = 0>
 where
-    I: Instance<Queries: 'd> + 'd,
+    I: Instance<Queries: 'd>,
 {
     pub(super) port: &'port Port<'d, I, ID>,
     #[pin]
     pub(super) waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> Fiber<'d>
+impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8> Fiber<'d>
     for Next<'app, 'port, 'd, I, ID>
 {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
@@ -244,53 +247,5 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd> + 'd, const ID: u8> 
                 Poll::Ready(Err(crate::reply::Error::Wait(error)))
             }
         }
-    }
-}
-
-/// Every observed outcome and diagnostic from one unsuccessful Sync group.
-///
-/// `cause` retains admission, capacity, timeout or transport failures alongside
-/// command and server failures, even when all commands completed before timeout.
-pub struct GroupFailure<'port, 'd, T, const N: usize, const ID: u8 = 0> {
-    pub(crate) outcomes: [Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>>; N],
-    pub(crate) diagnostics: Ledger<'port>,
-    pub(crate) sync: Option<Result<(), Error<'d, ID>>>,
-    pub(crate) cause: Option<Error<'d, ID>>,
-}
-
-impl<'port, 'd, T, const N: usize, const ID: u8> GroupFailure<'port, 'd, T, N, ID> {
-    pub fn outcomes(&self) -> &[Outcome<Row<'port, 'd, T>, replies::ReplyFailure<'d>>; N] {
-        &self.outcomes
-    }
-
-    pub fn diagnostics(&self) -> &Ledger<'port> {
-        &self.diagnostics
-    }
-
-    pub fn sync(&self) -> Sync {
-        match self.sync {
-            Some(Ok(())) => Sync::Complete,
-            _ => Sync::Unobserved,
-        }
-    }
-
-    /// A failure that ended admission or the caller's wait, including timeout.
-    /// Any failure already posted to the Sync response remains separately available.
-    pub fn cause(&self) -> Option<&Error<'d, ID>> {
-        self.cause.as_ref()
-    }
-
-    /// The exact failure posted to the terminal Sync response, if observed.
-    /// This is preserved even when the caller's deadline also expired.
-    pub fn sync_error(&self) -> Option<&Error<'d, ID>> {
-        self.sync.as_ref()?.as_ref().err()
-    }
-
-    /// Borrows the first exact server diagnostic associated with this command.
-    pub fn diagnostic(&self, index: usize) -> Option<server::Fields<'_>> {
-        self.diagnostics
-            .iter()
-            .find(|entry| entry.position == Position::Command(index))
-            .map(|entry| entry.fields)
     }
 }

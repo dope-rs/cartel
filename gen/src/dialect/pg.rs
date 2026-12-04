@@ -192,7 +192,7 @@ pub(crate) fn emit_query(
                 #caller: Into<::cartel_pg::api::Client<
                     #app, #port, #driver, #instance, #route_id, #route, #storage,
                 >>,
-                #route: ::cartel_pg::port::Route<#driver, #route_id>,
+                #route: ::cartel_pg::port::ready::targets::Route<#driver, #route_id>,
                 #storage: ::cartel_pg::api::Input<#driver>,
             {
                 #client.into().#run(#values)

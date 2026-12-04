@@ -1,5 +1,5 @@
 use crate::common::topology::{self, Error};
-use cartel_pg::port;
+use cartel_pg::port::{self, ready::RoundRobin};
 use cartel_pg::{port::config, reply, schema};
 use dope::core::executor::task::wait;
 use dope::{
@@ -9,7 +9,6 @@ use dope::{
     },
     manifold::{self, timing::Throughput},
 };
-use dope_test::fibers;
 use std::num::NonZero;
 use std::{convert::Infallible, net::SocketAddr};
 
@@ -151,7 +150,7 @@ impl Queries {
     ) -> Result<T, Error> {
         let plan = port::Port::<Queries>::plan(
             Queries::try_config().map_err(Error::Credentials)?,
-            config::Config::new(capacity).map_err(Error::Config)?,
+            config::Config::<RoundRobin>::new(capacity).map_err(Error::Config)?,
         );
         topology::try_run(
             plan,
@@ -160,7 +159,7 @@ impl Queries {
             Throughput,
             |runtime| {
                 let client = runtime.root_client();
-                match fibers::TEST.try_run(runtime, client.wait_ready())? {
+                match runtime.drive(client.wait_ready())? {
                     Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
                     _ => Ok(None),
                 }

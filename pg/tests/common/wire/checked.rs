@@ -1,4 +1,4 @@
-use crate::common::postgres::{self, Error, Frame, group, startup};
+use crate::common::postgres::{self, Error, Frame, group, startup, startup::Stream as _};
 use crate::common::topology;
 use cartel_pg::{
     api::results::Row,
@@ -19,7 +19,7 @@ use dope::{
     manifold::{self, timing::Throughput},
 };
 use dope_test::alloc::Tracker;
-use dope_test::harness::peer;
+use dope_test::harness::{GUARD, peer};
 use o3::buffer::pool;
 use std::convert::Infallible;
 use std::{cell::Cell, iter};
@@ -469,5 +469,145 @@ impl Database {
             },
         )
         .map_err(topology::Error::Peer)?
+    }
+}
+
+impl Database {
+    pub const DETACHED_RESPONSES: [&[u8]; 2] = [
+    &postgres::SELECT_ONE_IDLE,
+    b"D\0\0\0\x0b\0\x01\0\0\0\x011E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0Z\0\0\0\x05I",
+];
+
+    /// BEGIN must follow the stream's Sync without waiting for its response.
+    pub fn streamed(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
+        let socket = listener.accept()?;
+        socket.prepare()?;
+        Database::start(&socket)?;
+        socket.read_wait(Some(GUARD))?;
+        for expected in *b"BESPBES" {
+            let mut tag = [0];
+            socket.read_exact(&mut tag)?;
+            let body = startup::read(&socket)?;
+            if tag[0] != expected {
+                return Err(Error::UnexpectedRequest);
+            }
+            if expected == b'S' && !body.is_empty() {
+                return Err(Error::NonemptyFrame);
+            }
+        }
+        socket.write_all(
+            &[
+                Frame::new(b'E', group::COMMAND_ERROR).encode(),
+                Frame::new(b'Z', b"I").encode(),
+                Frame::new(b'C', b"BEGIN\0").encode(),
+                Frame::new(b'Z', b"T").encode(),
+            ]
+            .concat(),
+        )?;
+        postgres::read_empty(&socket, b'S')?;
+        socket.write_all(
+            &[
+                Frame::new(b'C', b"ROLLBACK\0").encode(),
+                Frame::new(b'Z', b"I").encode(),
+            ]
+            .concat(),
+        )?;
+        socket.read_closed()
+    }
+
+    pub fn throttled(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
+        let mut socket = listener.accept()?;
+        socket.try_start(None)?;
+        socket.read_wait(Some(GUARD))?;
+        for (command, status) in [
+            (b"SELECT 1\0".as_slice(), b"I"),
+            (b"BEGIN\0".as_slice(), b"T"),
+            (b"COMMIT\0".as_slice(), b"I"),
+            (b"SELECT 1\0".as_slice(), b"I"),
+        ] {
+            postgres::read_empty(&socket, b'S')?;
+            socket.write_all(
+                &[
+                    Frame::new(b'C', command).encode(),
+                    Frame::new(b'Z', status).encode(),
+                ]
+                .concat(),
+            )?;
+        }
+        socket.read_closed()
+    }
+
+    pub fn unfinished(listener: &mut peer::TcpAcceptor<'_>, rejected: bool) -> Result<(), Error> {
+        let mut socket = listener.accept()?;
+        socket.try_start(None)?;
+        socket.read_wait(Some(GUARD))?;
+        postgres::read_empty(&socket, b'S')?;
+        socket.write_all(
+            &[
+                Frame::new(b'C', b"BEGIN\0").encode(),
+                Frame::new(b'Z', b"T").encode(),
+            ]
+            .concat(),
+        )?;
+        postgres::read_empty(&socket, b'S')?;
+        let response = if rejected {
+            Frame::new(b'E', group::COMMAND_ERROR)
+        } else {
+            Frame::new(b'C', b"COMMIT\0")
+        };
+        socket.write_all(
+            &[
+                response.encode(),
+                Frame::new(b'Z', if rejected { b"E" } else { b"T" }).encode(),
+            ]
+            .concat(),
+        )?;
+        socket.read_closed()?;
+        let mut socket = listener.accept()?;
+        socket.try_start(None)?;
+        socket.read_wait(Some(GUARD))?;
+        postgres::read_empty(&socket, b'S')?;
+        socket.write_all(&postgres::SELECT_ONE_IDLE)?;
+        socket.read_closed()
+    }
+
+    pub fn ended(
+        listener: &mut peer::TcpAcceptor<'_>,
+        invalid: bool,
+        external: bool,
+    ) -> Result<(), Error> {
+        let mut socket = listener.accept()?;
+        socket.try_start(None)?;
+        socket.read_wait(Some(GUARD))?;
+        postgres::read_empty(&socket, b'S')?;
+        postgres::read_empty(&socket, b'S')?;
+        socket.write_all(
+            &[
+                Frame::new(b'C', if external { b"BEGIN\0" } else { b"SELECT 1\0" }).encode(),
+                Frame::new(b'Z', if external { b"T" } else { b"I" }).encode(),
+                Frame::new(b'C', b"BEGIN\0").encode(),
+                Frame::new(b'Z', if invalid { b"I" } else { b"T" }).encode(),
+            ]
+            .concat(),
+        )?;
+        if !invalid && !external {
+            postgres::read_empty(&socket, b'S')?;
+            socket.write_all(
+                &[
+                    Frame::new(b'C', b"ROLLBACK\0").encode(),
+                    Frame::new(b'Z', b"I").encode(),
+                ]
+                .concat(),
+            )?;
+        }
+        socket.read_closed()?;
+        let mut socket = listener.accept()?;
+        socket.try_start(None)?;
+        socket.read_wait(Some(GUARD))?;
+        for _ in 0..2 {
+            postgres::read_empty(&socket, b'S')?;
+            socket.write_all(&postgres::SELECT_ONE_IDLE)?;
+        }
+        socket.read_closed()
     }
 }

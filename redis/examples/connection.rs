@@ -15,14 +15,19 @@ use cartel_redis::{
     value::{Bytes, reply},
 };
 use dope::{
-    core::io::{Reclaimed, Report},
+    core::{
+        dope_sys::{io::reactor::event::Report, table::token::host},
+        driver::retained::flight::Arena,
+    },
     manifold::service,
 };
 
 struct Diagnostic(ExitCode);
 
 impl Report for Diagnostic {
-    fn report(&mut self, event: Reclaimed) {
+    type Event = <Arena as host::raw::Drain>::Reported;
+
+    fn report(&mut self, event: Self::Event) {
         if fail(format_args!("Redis completion: {event:?}")) == ExitCode::from(2) {
             self.0 = ExitCode::from(2);
         }

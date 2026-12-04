@@ -4,7 +4,7 @@ use crate::{
 };
 use dope_core::driver::settings::{claim, errors};
 use dope_core::driver::{
-    settings::{self, demands, demands::slots::Slots},
+    settings::{self, demands::slots::Slots},
     storage,
 };
 use heap::layout;
@@ -39,16 +39,12 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
     ) {
         (self.settings, self.database, self.lookaside)
     }
-}
 
-impl<'sql> database::Target<'sql> {
-    pub fn plan<I: catalogs::Catalog>(
-        self,
-        limits: crate::Limits,
+    pub(crate) fn try_new(
+        database: database::Target<'sql>,
+        config: config::Config,
         memory: crate::Memory,
-    ) -> Result<Layout<'sql, I>, database::Error> {
-        catalogs::validate::<I>().map_err(database::Error::Catalog)?;
-        let config = config::Config::from_parts(limits, memory)?;
+    ) -> Result<Self, database::Error> {
         let (plan, sqlite) = memory.admit::<I>().map_err(database::Error::Runtime)?;
         if plan.targets.retained > sqlite.capacity() {
             return Err(database::Error::Runtime(runtime::Error::SqliteCapacity));
@@ -59,26 +55,25 @@ impl<'sql> database::Target<'sql> {
                 actual: values,
             }));
         }
-        let actual = plan.statements.sql_bytes.max(self.sql_bytes());
+        let actual = plan.statements.sql_bytes.max(database.sql_bytes());
         if actual > i32::MAX as usize {
             return Err(database::Error::Runtime(
                 runtime::Error::StatementSqlBytes { actual },
             ));
         }
         let sql = actual as i32;
-        let layout = Layout {
+        Ok(Self {
             settings: local::Settings {
                 config,
                 value_bytes: values as i32,
                 statement_sql_bytes: sql,
             },
             sqlite,
-            database: self,
+            database,
             statement_bytes: plan.statements.slots_bytes,
             lookaside: memory.lookaside,
             marker: marker::PhantomData,
-        };
-        Ok(layout)
+        })
     }
 }
 
@@ -90,7 +85,7 @@ impl<I: catalogs::Catalog> settings::Resource for Layout<'_, I> {
         };
         needs.include(
             claim::Claim::new(settings::Routes::EMPTY)
-                .schedule(demands::Schedule::new(Slots::ZERO, timers)),
+                .schedule(settings::Schedule::new(Slots::ZERO, timers)),
         )
     }
 }

@@ -16,6 +16,7 @@ use dope_test::{
     harness::{GUARD, peer::TcpScript},
     reclaim::Reports,
 };
+use std::mem::MaybeUninit;
 use std::{net::SocketAddr, pin::pin, task::Poll, time::Duration};
 
 type Env = Bundle<Tcp, Identity, Throughput>;
@@ -42,8 +43,7 @@ fn timer_capacity_is_exact() {
             bytes: 128,
         },
     };
-    let config = config::Config::new(capacity);
-    let config = config.expect("valid pg configuration");
+    let config: config::Config = config::Config::new(capacity).expect("valid pg configuration");
     let ((), events) = {
         let prepared = topology::try_new::<_, Env>(
             port::Port::<Database>::plan(Queries::try_config().expect("database config"), config),
@@ -145,7 +145,8 @@ fn timer_capacity_is_exact() {
                                 Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
                             ));
                             drop((free, live));
-                            let group = client.run_group::<TextQuery, _, _, 1>([()]);
+                            let mut out = MaybeUninit::uninit();
+                            let group = client.run_group::<TextQuery, _, _, 1>([()], &mut out);
                             let failed = client.command("SELECT\0");
                             let _alarm = timer
                                 .try_alarm()

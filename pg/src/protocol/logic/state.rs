@@ -1,37 +1,36 @@
-use crate::port::Shared;
-use crate::port::{Entry, Key};
 use crate::{
     port::{
         self, Disposition, Instance,
+        ready::entries::Entry,
         replies::{self, Kind, Tag},
-        requests::{self, Body},
+        requests,
+        sessions::{
+            Shared,
+            peers::{self, Status},
+        },
     },
     protocol::{
-        Reason, Wire, encode, frame,
-        logic::{self, payloads, state},
-        messages::{self, Be},
+        Reason, Wire,
+        logic::{self, payloads, startup::Startup, state},
+        messages::Be,
         scram,
     },
-    reply::{self, server},
-    schema,
+    reply,
 };
-use cartel_core::{
-    frame::Sensitivity,
-    reply::order::{self, Front},
-};
+use cartel_core::reply::order::Front;
 use dope::{
-    core::{driver, driver::route::KeyTag},
+    core::driver::{self, route::KeyTag},
     manifold::{
         client::{
             conn,
-            session::{Input, response::flow},
+            session::{Input, response},
         },
-        network::conn::egress,
+        network::conn::egress::metadata,
     },
 };
 use o3::{
     base::cell::region,
-    buffer::{hold, resident, write::Commit},
+    buffer::{hold, resident},
     depot::{self, queue::links},
 };
 
@@ -64,66 +63,6 @@ pub(super) enum Progress {
     Unknown,
 }
 
-enum Expect {
-    Parse,
-    Parameters,
-    Description,
-}
-
-pub(super) struct Prepare<I> {
-    cursor: schema::Cursor<I>,
-    expect: Expect,
-}
-
-impl<I: schema::QuerySet> Prepare<I> {
-    pub(super) fn first() -> Option<Self> {
-        schema::Cursor::first().map(|cursor| Self {
-            cursor,
-            expect: Expect::Parse,
-        })
-    }
-
-    pub(super) fn receive(
-        rest: &mut Option<Self>,
-        typ: u8,
-        data: Wire<'_>,
-    ) -> Result<(), crate::Error> {
-        let prepare = match (typ, rest.as_mut()) {
-            (Be::PARAMETER_STATUS, _) => return payloads::parameter(data),
-            (Be::READY_FOR_QUERY, _) => {
-                return Err(crate::Error::Protocol(Reason::ReadyBeforeDescription));
-            }
-            (_, Some(prepare)) => prepare,
-            (_, None) => return Err(crate::Error::UnexpectedEagerPrepareMessage(typ)),
-        };
-        prepare.expect = match (&prepare.expect, typ) {
-            (Expect::Parse, Be::PARSE_COMPLETE) => {
-                payloads::empty(typ, data)?;
-                Expect::Parameters
-            }
-            (Expect::Parameters, Be::PARAMETER_DESCRIPTION) => {
-                prepare.cursor.parameters(data.as_slice())?;
-                Expect::Description
-            }
-            (Expect::Description, Be::ROW_DESCRIPTION | Be::NO_DATA) => {
-                if !prepare
-                    .cursor
-                    .advance(data.as_slice(), typ == Be::ROW_DESCRIPTION)?
-                {
-                    *rest = None;
-                    return Ok(());
-                }
-                Expect::Parse
-            }
-            (_, other) => return Err(crate::Error::UnexpectedEagerPrepareMessage(other)),
-        };
-        Ok(())
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<Progress>() == std::mem::size_of::<bool>());
-const _: () = assert!(std::mem::align_of::<Progress>() == std::mem::align_of::<bool>());
-
 impl<I: Instance> State<I> {
     pub(super) fn entry(&self) -> Option<links::Index> {
         match self.phase {
@@ -141,7 +80,7 @@ impl<I: Instance> State<I> {
 
     pub(super) fn cancel<'d, const ID: u8>(
         &self,
-        shared: &crate::port::Shared<'d, ID, I::Policy>,
+        shared: &Shared<'d, ID, I::Policy>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<conn::Id<'d, KeyTag<ID>>> {
         match &self.phase {
@@ -171,7 +110,7 @@ pub(super) enum Phase<I: Instance> {
     },
     AwaitingReady,
     Preparing {
-        remaining: Option<Prepare<I::Queries>>,
+        remaining: Option<Startup<I::Queries>>,
     },
     Ready(links::Index),
     CopyInActive(links::Index),
@@ -180,14 +119,14 @@ pub(super) enum Phase<I: Instance> {
     Failed,
 }
 
-const _: () = assert!(std::mem::size_of::<Prepare<()>>() <= 16);
+const _: () = assert!(std::mem::size_of::<Startup<()>>() <= 16);
 
 impl<I: Instance> State<I> {
     pub(super) fn try_flush<'d, const ID: u8>(
         &mut self,
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
-        sink: egress::Queue<'_, 'd, requests::Frame<'d>>,
+        sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
         driver: &mut driver::Local<'d>,
         input: Input,
     ) -> Result<(), crate::Error> {
@@ -221,197 +160,6 @@ impl<I: Instance> State<I> {
             | state::Phase::Retiring(_)
             | state::Phase::Failed => {}
         }
-        Ok(())
-    }
-
-    pub(super) fn control<'d, const ID: u8>(
-        &mut self,
-        port: &port::Port<'d, I, ID>,
-        id: conn::Id<'d, KeyTag<ID>>,
-        sink: egress::Queue<'_, 'd, requests::Frame<'d>>,
-        driver: &mut driver::Local<'d>,
-        typ: u8,
-        data: Wire<'_>,
-    ) {
-        let result = match typ {
-            messages::Be::NOTICE_RESPONSE => match server::Fields::try_classify(data) {
-                Ok(_) => Ok(()),
-                Err(error) => Err(crate::Error::Protocol(error)),
-            },
-            _ => match self.phase {
-                state::Phase::Startup | state::Phase::AwaitingReady | state::Phase::Sasl { .. } => {
-                    self.startup(port, id, sink, driver, typ, data)
-                }
-                state::Phase::Preparing { remaining: None }
-                    if typ == messages::Be::READY_FOR_QUERY =>
-                {
-                    self.prepared(port, id, driver.region_token(), data)
-                }
-                state::Phase::Preparing {
-                    remaining: ref mut rest,
-                } => state::Prepare::receive(rest, typ, data),
-                state::Phase::Ready(entry)
-                | state::Phase::CopyInActive(entry)
-                | state::Phase::CopyOutActive(entry) => self.ready(
-                    port,
-                    id,
-                    driver.region_token(),
-                    typ,
-                    data,
-                    Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, entry)) }),
-                ),
-                state::Phase::Retiring(_) | state::Phase::Failed => Ok(()),
-            },
-        };
-        if let Err(error) = result {
-            self.fail(&port.shared, id, driver.region_token(), error);
-        }
-    }
-
-    pub(super) fn server_error<'d, 'input, S: hold::raw::Retain<'d> + ?Sized, const ID: u8>(
-        &mut self,
-        port: &port::Port<'d, I, ID>,
-        id: conn::Id<'d, KeyTag<ID>>,
-        driver: &mut driver::Local<'d>,
-        data: frame::Payload<'input, S>,
-        pending: &mut flow::Pending<logic::Pending<'d>>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<(), crate::Error> {
-        let (plan, scope, fate) = reply::Plan::parse(data)?;
-        match self.phase {
-            state::Phase::Startup
-            | state::Phase::AwaitingReady
-            | state::Phase::Sasl { .. }
-            | state::Phase::Preparing { .. } => {
-                let report = plan.try_build(budget)?;
-                self.retire(
-                    &port.shared,
-                    id,
-                    driver.region_token(),
-                    &mut crate::Error::Closed,
-                    fate,
-                );
-                if fate == port::Disposition::Permanent {
-                    port.shared.signals.record_reply(report);
-                }
-                Ok(())
-            }
-            state::Phase::Ready(entry)
-            | state::Phase::CopyInActive(entry)
-            | state::Phase::CopyOutActive(entry) => self.reply_error(
-                port,
-                id,
-                driver,
-                plan,
-                pending,
-                budget,
-                scope,
-                Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, entry)) }),
-            ),
-            state::Phase::Retiring(_) | state::Phase::Failed => Ok(()),
-        }
-    }
-
-    fn startup<'d, const ID: u8>(
-        &mut self,
-        port: &port::Port<'d, I, ID>,
-        id: conn::Id<'d, KeyTag<ID>>,
-        sink: egress::Queue<'_, 'd, requests::Frame<'d>>,
-        driver: &mut driver::Local<'d>,
-        typ: u8,
-        data: Wire<'_>,
-    ) -> Result<(), crate::Error> {
-        use messages::Be;
-        use payloads::AuthRequest;
-        use state::Phase;
-
-        let region = driver.region_token();
-        let phase = &mut self.phase;
-        match (typ, &mut *phase) {
-            (Be::AUTH, Phase::Startup | Phase::Sasl { .. }) => {
-                match (AuthRequest::decode(data)?, &mut *phase) {
-                    (AuthRequest::Ok, phase) => {
-                        if let Phase::Sasl { scram } = phase {
-                            scram.finish()?;
-                        }
-                        *phase = Phase::AwaitingReady;
-                    }
-                    (AuthRequest::Sasl { mechanisms: set }, Phase::Startup) => {
-                        let mode = set.pick()?;
-                        let slot = port
-                            .shared
-                            .scram
-                            .try_entry(id)
-                            .map_err(crate::Error::ScramSlot)?;
-                        let nonce = scram::Scram::nonce()?;
-                        let mut frame = port.requests.control(Sensitivity::Plain)?;
-                        let mut out = encode::Writer(frame.spare());
-                        let result = out.sasl_first(mode.as_str(), &nonce);
-                        Commit::commit(out.0);
-                        result?;
-                        requests::try_insert(&sink, region, Body::Owned(frame).try_complete()?)?;
-                        let scram = scram::Scram::new(slot, nonce);
-                        *phase = Phase::Sasl { scram };
-                    }
-                    (AuthRequest::Other(method), Phase::Startup) => {
-                        return Err(crate::Error::UnsupportedAuthMethod(method));
-                    }
-                    (
-                        AuthRequest::SaslContinue { .. } | AuthRequest::SaslFinal { .. },
-                        Phase::Startup,
-                    ) => return Err(crate::Error::Auth(Reason::SaslContinue)),
-                    (AuthRequest::SaslContinue { data }, Phase::Sasl { scram }) => {
-                        scram.begin(port.shared.database.password().as_bytes(), data)?;
-                        port.drive_scram(&sink, region, scram)?;
-                    }
-                    (AuthRequest::SaslFinal { data }, Phase::Sasl { scram }) => {
-                        scram.verify_final(data)?
-                    }
-                    _ => return Err(crate::Error::Auth(Reason::SaslState)),
-                }
-            }
-            (_, Phase::Sasl { .. }) => return Err(crate::Error::UnexpectedSaslMessage(typ)),
-            (Be::PARAMETER_STATUS, Phase::AwaitingReady) => payloads::parameter(data)?,
-            (Be::BACKEND_KEY_DATA, Phase::AwaitingReady) => {
-                Key::try_install(&port.shared, id, data).map_err(crate::Error::Protocol)?
-            }
-            (Be::BACKEND_KEY_DATA, _) => {
-                return Err(crate::Error::Protocol(Reason::BackendKeyBeforeAuth));
-            }
-            (Be::READY_FOR_QUERY, Phase::AwaitingReady)
-                if matches!(payloads::ready_status(data)?, port::Status::Idle) =>
-            {
-                let frame = Body::Borrowed(<I::Queries as schema::QuerySet>::PREPARE.wire())
-                    .try_complete()?;
-                requests::try_insert(&sink, region, frame)?;
-                *phase = Phase::Preparing {
-                    remaining: state::Prepare::first(),
-                };
-            }
-            (Be::READY_FOR_QUERY, _) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
-            _ => return Err(crate::Error::UnexpectedStartupMessage(typ)),
-        }
-        Ok(())
-    }
-
-    fn prepared<'d, const ID: u8>(
-        &mut self,
-        port: &port::Port<'d, I, ID>,
-        id: conn::Id<'d, KeyTag<ID>>,
-        token: &mut region::Token<region::Identity<'d>>,
-        data: Wire<'_>,
-    ) -> Result<(), crate::Error> {
-        if !matches!(payloads::ready_status(data)?, port::Status::Idle) {
-            return Err(crate::Error::Protocol(Reason::ReadyUnknown));
-        }
-        let Some(depth) = port.depth(id, token) else {
-            return Err(crate::Error::Protocol(Reason::PrepareReplies));
-        };
-        if depth != order::Depth::ZERO {
-            return Err(crate::Error::Protocol(Reason::PrepareRetained));
-        }
-        let entry = port.shared.try_ready(id).map_err(crate::Error::Protocol)?;
-        self.phase = state::Phase::Ready(entry.index());
         Ok(())
     }
 
@@ -523,28 +271,28 @@ impl<I: Instance> State<I> {
         token: &mut region::Token<region::Identity<'d>>,
         data: Wire<'_>,
         entry: Entry<'_, 'd, ID, I::Policy>,
-    ) -> Result<port::Status, crate::Error> {
+    ) -> Result<Status, crate::Error> {
         let copy = matches!(
             self.phase,
             state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
         );
         let status = payloads::ready_status(data)?;
         match (status, entry.slot().access(id)) {
-            (port::Status::Transaction, Some(port::State::Reserved(_))) => {
+            (Status::Transaction, Some(peers::State::Reserved(_))) => {
                 let batch = self.batch;
                 let queue = replies::Lane::new(port, id, entry, token);
                 if !matches!(queue.current(batch)?.map(Tag::kind), Some(Kind::Begin)) {
                     return Err(crate::Error::Protocol(Reason::TransactionLease));
                 }
             }
-            (port::Status::Transaction, Some(port::State::Held(_))) => {}
-            (port::Status::Transaction, Some(port::State::Finalizing(_))) => {
+            (Status::Transaction, Some(peers::State::Held(_))) => {}
+            (Status::Transaction, Some(peers::State::Finalizing(_))) => {
                 return Err(crate::Error::Protocol(Reason::TransactionOpen));
             }
-            (port::Status::Transaction, _) | (port::Status::Idle, Some(port::State::Held(_))) => {
+            (Status::Transaction, _) | (Status::Idle, Some(peers::State::Held(_))) => {
                 return Err(crate::Error::Protocol(Reason::TransactionLease));
             }
-            (port::Status::Idle, _) => {}
+            (Status::Idle, _) => {}
         }
         if copy {
             self.phase = state::Phase::Ready(entry.index());
@@ -558,7 +306,7 @@ impl<I: Instance> State<I> {
         id: conn::Id<'d, KeyTag<ID>>,
         driver: &mut driver::Local<'d>,
         plan: reply::Plan<'input, S>,
-        pending: &mut flow::Pending<logic::Pending<'d>>,
+        pending: &mut response::raw::Pending<logic::Pending<'d>>,
         budget: &resident::Budget<'d>,
         scope: reply::Scope,
         entry: Entry<'_, 'd, ID, I::Policy>,

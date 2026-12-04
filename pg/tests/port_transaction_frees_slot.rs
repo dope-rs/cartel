@@ -1,4 +1,3 @@
-use crate::common::transaction;
 use cartel_pg::api::traits::Stream as _;
 use cartel_pg::api::tx::Builder;
 use dope::core::Backend;
@@ -42,7 +41,7 @@ pub mod common;
 #[test]
 fn isolates_open_stream() {
     fn run<P: Policy>() {
-        peer::AcceptScript::with(transaction::streamed, |server| {
+        peer::AcceptScript::with(Database::streamed, |server| {
             let plan = port::Port::<Database>::plan(
                 Queries::try_config().expect("database config"),
                 config::Config::<P>::new(Queries::capacity()).expect("two in-flight replies"),
@@ -77,14 +76,14 @@ fn isolates_open_stream() {
 
 #[test]
 fn isolates_throttled_query() {
-    peer::AcceptScript::with(transaction::throttled, |server| {
+    peer::AcceptScript::with(Database::throttled, |server| {
         let mut capacity = Queries::try_cancel().expect("PG capacity").capacities();
         capacity.inflight = 1;
         capacity.requests.frames = 3;
         capacity.admission_waiters = 1;
         let plan = port::Port::<Queries>::plan(
             Queries::try_config().expect("database config"),
-            config::Config::new(capacity).expect("single reply"),
+            config::Config::<RoundRobin>::new(capacity).expect("single reply"),
         );
         topology::try_run(
             plan,
@@ -192,7 +191,7 @@ fn pinned_queries_wait() {
             capacity.connections = 2;
             let plan = port::Port::<Queries>::plan(
                 Queries::try_config().expect("database config"),
-                config::Config::new(capacity).expect("one request slot per lane"),
+                config::Config::<RoundRobin>::new(capacity).expect("one request slot per lane"),
             );
             topology::try_run(
                 plan,
@@ -232,7 +231,7 @@ fn pinned_queries_wait() {
 fn rejects_stale_guard() {
     for (invalid, external) in [(false, false), (true, false), (false, true)] {
         peer::AcceptScript::with(
-            move |listener| transaction::ended(listener, invalid, external),
+            move |listener| Database::ended(listener, invalid, external),
             |server| {
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
@@ -308,7 +307,7 @@ fn rejects_stale_guard() {
 fn keeps_finalizer_error() {
     for rejected in [false, true] {
         peer::AcceptScript::with(
-            move |listener| transaction::unfinished(listener, rejected),
+            move |listener| Database::unfinished(listener, rejected),
             |server| {
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
@@ -375,7 +374,7 @@ fn finalizer_keeps_error() {
                     .expect("bounded PostgreSQL config")
                     .capacities();
                 capacity.inflight = 1;
-                let config = config::Config::with_window(capacity, Positive::from_millis::<100>())
+                let config: config::Config = config::Config::with_window(capacity, Positive::from_millis::<100>())
                     .expect("finalizer deadline");
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
@@ -478,8 +477,8 @@ fn finalizer_keeps_error() {
 
 #[test]
 fn keeps_next_transaction() {
-    peer::AcceptScript::with(transaction::throttled, |server| {
-        let config = config::Config::with_window(
+    peer::AcceptScript::with(Database::throttled, |server| {
+        let config: config::Config = config::Config::with_window(
             Queries::try_cancel().expect("PG capacity").capacities(),
             Positive::from_millis::<100>(),
         )
@@ -610,7 +609,7 @@ fn retains_next_owner() {
 
 #[test]
 fn transaction_frees_slot() {
-    use common::{postgres::startup, transaction};
+    use common::postgres::startup;
     use dope::core::driver::settings::claim;
     use dope::core::executor::task::Join;
     use dope::{
@@ -743,7 +742,7 @@ fn transaction_frees_slot() {
                         startup::request(&mut second, false).await;
                         assert!(second.write_all(startup::IDLE).await.is_ok());
                         startup::request(&mut second, false).await;
-                        assert!(second.write_all(transaction::DETACHED_RESPONSES[0]).await.is_ok());
+                        assert!(second.write_all(Database::DETACHED_RESPONSES[0]).await.is_ok());
                         second
                     });
                     let (result, mut second) = fibers::TEST
@@ -762,7 +761,7 @@ fn transaction_frees_slot() {
                         matches!(
                             fibers::TEST.try_run(
                                 runtime,
-                                io.write_all(transaction::DETACHED_RESPONSES[usize::from(failed)])
+                                io.write_all(Database::DETACHED_RESPONSES[usize::from(failed)])
                             ),
                             Ok(Ok(()))
                         ),
@@ -770,7 +769,7 @@ fn transaction_frees_slot() {
                     );
                     assert!(matches!(fibers::TEST.try_run(runtime, io.write_all(fence)), Ok(Ok(()))));
                     assert!(matches!(runtime.drive(client.next()), Ok(Ok(_))));
-                    assert!(matches!(fibers::TEST.try_run(runtime, second.write_all(transaction::DETACHED_RESPONSES[0])), Ok(Ok(()))));
+                    assert!(matches!(fibers::TEST.try_run(runtime, second.write_all(Database::DETACHED_RESPONSES[0])), Ok(Ok(()))));
                     assert!(matches!(fibers::TEST.try_run(runtime, second.write_all(fence)), Ok(Ok(()))));
                     assert!(matches!(runtime.drive(client.next()), Ok(Ok(_))));
                     let peer = &mut io;
@@ -793,7 +792,7 @@ fn transaction_frees_slot() {
                     let peer = &mut io;
                     let exchange = dope_fiber::fiber!('_ => async move {
                         startup::request(peer, false).await;
-                        assert!(peer.write_all(transaction::DETACHED_RESPONSES[0]).await.is_ok());
+                        assert!(peer.write_all(Database::DETACHED_RESPONSES[0]).await.is_ok());
                     });
                     let (result, ()) = fibers::TEST
                         .try_run(

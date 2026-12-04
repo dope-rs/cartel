@@ -1,6 +1,173 @@
-use crate::protocol::{self, parser};
-use o3::alloc::{self, BoxSliceExt as _};
-use std::{cell, marker, mem, num, ops};
+use crate::{
+    Port,
+    client::{self, ops::scripts::Invocation},
+    port::{
+        self,
+        app::{Root, reply::reject},
+    },
+    protocol::{
+        self,
+        parser::frame::{Pending, Plan, Step},
+    },
+};
+use cartel_core::reply::order::Cutoff;
+use dope::core::driver::{
+    self, route,
+    schedule::{app::Work, ready},
+};
+use dope::manifold::{
+    app::receive,
+    client::{
+        close, conn,
+        session::{
+            self,
+            response::{self, work},
+        },
+    },
+    network::{
+        conn::egress::{self, metadata::Queue},
+        wire,
+    },
+};
+use o3::{base::cell::region, buffer::resident};
+use std::{mem, num, ops};
+
+impl<'w, 'r: 'w, 's: 'r, 'd: 's, P, I, W, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    session::Parser<'w, 'd, W, route::KeyTag<ID>> for Plan<I, EXPECTED, COUNT, &'r P>
+where
+    I: Invocation + Unpin + 'r,
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>> + 'r,
+    W: wire::Spec + 'd,
+{
+    fn received(
+        &mut self,
+        (step, cutoff): (Option<Step>, Cutoff),
+        prefix: bool,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        state: &mut Self::ConnState,
+        _: &conn::Closing,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) {
+        state.received(step, prefix);
+        let port = self.root.port();
+        port.routes.received(id, cutoff, prefix, region, port);
+    }
+
+    fn clear_send(
+        &mut self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &Self::ConnState,
+        _: close::Reason,
+        work: Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
+        let port = self.root.port();
+        let Some((conn, _)) = port.routes.bound(id) else {
+            return egress::Cleared::Done;
+        };
+        port.request_lane(conn.connection()).clear(
+            work,
+            driver.region_token(),
+            &port.activity.dispatch,
+        )
+    }
+
+    fn quarantine(
+        &self,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &mut Self::ConnState,
+        reason: close::Reason,
+        regions: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        self.root
+            .port()
+            .withdraw(id, client::Failure::from_close(reason), &mut regions.0);
+    }
+
+    type Observation = Self;
+    type Codec = protocol::Codec<'s, 'd>;
+    type Pending = Pending<'s, 'd>;
+
+    fn codec(&self) -> &Self::Codec {
+        &self.root.port().codec
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        budget: &resident::Budget<'d>,
+        work: &mut A,
+        close: &conn::Closing,
+        _: ready::Target<'d>,
+        _: Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !conn.next(work, false)? {
+            return Ok(false);
+        }
+        let port = self.root.port();
+        let (source, parser, state, pending) = conn.parts();
+        match consume::read(
+            source, parser, state, pending, port, id, budget, close, driver, EXPECTED,
+        ) {
+            Ok(None) => conn.wait(None),
+            Ok(Some(again)) => {
+                let pending = conn.direct();
+                if !again {
+                    // SAFETY: read initialized the final idle slot on output backpressure.
+                    unsafe { pending.assume_block() };
+                }
+                Ok(again)
+            }
+            Err(shortage) => {
+                if matches!(shortage, storage::Error::Blocked)
+                    && let Some(target) = port.routes.target(id)
+                {
+                    match parser.builder.wait(id, target) {
+                        Ok(()) => {
+                            *conn.direct() = response::raw::Pending::InputBlocked;
+                            return Ok(false);
+                        }
+                        Err(cause) => port.activity.record_stop(port::Stop::ParserWait(cause)),
+                    }
+                }
+                Err(receive::Failure::ParseCapacity)
+            }
+        }
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
+        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if conn.admit(work).is_pending() {
+            return Ok(false);
+        }
+        let port = self.root.port();
+        let (source, parser, state, _) = conn.parts();
+        let failure = parser.eof(source.as_ref().len(), port.codec.frame);
+        if let Some(failure) = failure {
+            reject(port, failure, id, state, close, driver);
+        }
+        *conn.clear(&port.codec) = response::raw::Pending::default();
+        Ok(true)
+    }
+}
+
+use nodes::{Key, Node, Occupied, Pool, Vacant};
+mod consume;
+mod nodes;
 
 pub mod capacity;
 pub mod frame;
@@ -13,167 +180,6 @@ pub mod storage;
 pub const MAX_DEPTH: usize = 64;
 
 type Kind = crate::value::Event<Span, u32>;
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Key<S> {
-    raw: num::NonZero<u32>,
-    state: marker::PhantomData<S>,
-}
-
-#[derive(Clone, Copy)]
-enum Vacant {}
-
-#[derive(Clone, Copy)]
-enum Occupied {}
-
-impl<S> Key<S> {
-    fn new(offset: u32) -> Self {
-        let raw = num::NonZero::<u32>::MIN.saturating_add(offset);
-        Self {
-            raw,
-            state: marker::PhantomData,
-        }
-    }
-
-    const fn raw(self) -> num::NonZero<u32> {
-        self.raw
-    }
-
-    fn offset(self) -> usize {
-        self.raw.get() as usize - 1
-    }
-}
-
-impl Key<Vacant> {
-    const fn occupy(self) -> Key<Occupied> {
-        Key {
-            raw: self.raw,
-            state: marker::PhantomData,
-        }
-    }
-}
-
-impl Key<Occupied> {
-    const fn vacate(self) -> Key<Vacant> {
-        Key {
-            raw: self.raw,
-            state: marker::PhantomData,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Tag {
-    Nil,
-    Ok,
-    Status,
-    Error,
-    Integer,
-    Bulk,
-    Array,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Meta {
-    next: num::NonZero<u32>,
-    tag: Tag,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Node {
-    meta: Meta,
-    payload: u64,
-}
-
-impl Node {
-    const fn raw<S>(next: Key<S>, tag: Tag, data: u64) -> Self {
-        Self {
-            meta: Meta {
-                next: next.raw(),
-                tag,
-            },
-            payload: data,
-        }
-    }
-
-    const fn vacant(next: Key<Vacant>) -> Self {
-        Self::raw(next, Tag::Nil, 0)
-    }
-
-    fn new(next: Key<Occupied>, value: Kind, retained: &mut u32) -> Self {
-        match value {
-            Kind::Nil => Self::raw(next, Tag::Nil, 0),
-            Kind::Ok => Self::raw(next, Tag::Ok, 0),
-            Kind::Status(span) => {
-                *retained = (*retained).max(span.parts().1 as u32);
-                Self::raw(next, Tag::Status, span.stored())
-            }
-            Kind::Error(span) => {
-                *retained = (*retained).max(span.parts().1 as u32);
-                Self::raw(next, Tag::Error, span.stored())
-            }
-            Kind::Integer(value) => Self::raw(next, Tag::Integer, value as u64),
-            Kind::Bulk(span) => {
-                *retained = (*retained).max(span.parts().1 as u32);
-                Self::raw(next, Tag::Bulk, span.stored())
-            }
-            Kind::Array(len) => Self::raw(next, Tag::Array, len as u64),
-        }
-    }
-
-    const fn next(self) -> Key<Occupied> {
-        Key {
-            raw: self.meta.next,
-            state: marker::PhantomData,
-        }
-    }
-
-    const fn vacant_next(self) -> Key<Vacant> {
-        Key {
-            raw: self.meta.next,
-            state: marker::PhantomData,
-        }
-    }
-
-    const fn with_next(mut self, next: Key<Occupied>) -> Self {
-        self.meta.next = next.raw();
-        self
-    }
-
-    const fn with_free(mut self, next: Key<Vacant>) -> Self {
-        self.meta.next = next.raw();
-        self
-    }
-
-    fn with_float(mut self, value: f64) -> Self {
-        self.payload = value.to_bits();
-        self
-    }
-
-    fn kind(self) -> Kind {
-        match self.meta.tag {
-            Tag::Nil => Kind::Nil,
-            Tag::Ok => Kind::Ok,
-            Tag::Status => Kind::Status(Span::from_stored(self.payload)),
-            Tag::Error => Kind::Error(Span::from_stored(self.payload)),
-            Tag::Integer => Kind::Integer(self.payload as i64),
-            Tag::Bulk => Kind::Bulk(Span::from_stored(self.payload)),
-            Tag::Array => Kind::Array(self.payload as u32),
-        }
-    }
-
-    const fn maybe_span(self) -> Option<Span> {
-        match self.meta.tag {
-            Tag::Nil => None,
-            Tag::Bulk => Some(Span::from_stored(self.payload)),
-            _ => None,
-        }
-    }
-}
 
 pub struct Parser<'a, 'd> {
     pub(in crate::protocol::parser) state: state::State,
@@ -217,100 +223,6 @@ impl<'a, 'd> Parser<'a, 'd> {
 
 const _: [(); 8] = [(); mem::size_of::<Span>()];
 const _: [(); 8] = [(); mem::size_of::<Option<Span>>()];
-const _: [(); 4] = [(); mem::size_of::<Key<Vacant>>()];
-const _: [(); 4] = [(); mem::size_of::<Key<Occupied>>()];
-const _: [(); 4] = [(); mem::size_of::<Option<Key<Vacant>>>()];
-const _: [(); 4] = [(); mem::size_of::<Option<Key<Occupied>>>()];
-const _: [(); 8] = [(); mem::size_of::<Meta>()];
-const _: [(); 16] = [(); mem::size_of::<Kind>()];
-const _: [(); 16] = [(); mem::size_of::<Node>()];
-
-#[derive(Default)]
-pub(crate) struct Pool {
-    nodes: Box<[cell::Cell<parser::Node>]>,
-    free: cell::Cell<Option<parser::Key<parser::Vacant>>>,
-}
-
-impl Pool {
-    fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
-        let nodes = Box::<[cell::Cell<parser::Node>]>::try_from_fn(capacity, |index| {
-            let next = if index + 1 == capacity { 0 } else { index + 1 };
-            cell::Cell::new(parser::Node::vacant(parser::Key::new(next as u32)))
-        })?;
-        Ok(Self {
-            nodes,
-            free: cell::Cell::new(
-                capacity
-                    .checked_sub(1)
-                    .map(|offset| parser::Key::new(offset as u32)),
-            ),
-        })
-    }
-
-    /// Keys are minted from this allocation and remain inside its closed chain API.
-    fn node<S>(&self, key: parser::Key<S>) -> &cell::Cell<parser::Node> {
-        unsafe { self.nodes.get_unchecked(key.offset()) }
-    }
-
-    fn release(&self, tail: Option<parser::Key<parser::Occupied>>) {
-        let Some(tail) = tail else {
-            return;
-        };
-        let Some(free) = self.free.get() else {
-            self.free.set(Some(tail.vacate()));
-            return;
-        };
-        let head = self.node(tail).get().next();
-        let first = self.node(free).get().vacant_next();
-        let tail_ref = self.node(tail);
-        tail_ref.set(tail_ref.get().with_free(first));
-        let free_ref = self.node(free);
-        free_ref.set(free_ref.get().with_free(head.vacate()));
-        self.free.set(Some(tail.vacate()));
-    }
-
-    fn write(&self, key: parser::Key<parser::Occupied>, node: parser::Node) {
-        self.node(key).set(node);
-    }
-
-    fn first(
-        &self,
-        value: &parser::Kind,
-        retained: &mut u32,
-    ) -> Option<parser::Key<parser::Occupied>> {
-        let key = self.take()?.occupy();
-        self.write(key, parser::Node::new(key, *value, retained));
-        Some(key)
-    }
-
-    fn append(
-        &self,
-        tail: parser::Key<parser::Occupied>,
-        value: &parser::Kind,
-        retained: &mut u32,
-    ) -> Option<parser::Key<parser::Occupied>> {
-        let key = self.take()?.occupy();
-        let tail = self.node(tail);
-        let node = tail.get();
-        tail.set(node.with_next(key));
-        self.write(key, parser::Node::new(node.next(), *value, retained));
-        Some(key)
-    }
-
-    fn take(&self) -> Option<parser::Key<parser::Vacant>> {
-        let free = self.free.get()?;
-        let tail = self.node(free);
-        let key = tail.get().vacant_next();
-        if key.raw() == free.raw() {
-            self.free.set(None);
-        } else {
-            let next = self.node(key).get().vacant_next();
-            tail.set(tail.get().with_free(next));
-        }
-        Some(key)
-    }
-}
-
 /// A parser-validated byte range packed into one non-zero word.
 #[derive(Clone, Copy)]
 #[repr(transparent)]

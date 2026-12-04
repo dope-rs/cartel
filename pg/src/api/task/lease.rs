@@ -1,6 +1,11 @@
-use crate::port::{self, Instance, Port};
-use dope::core::client::Bound;
-use dope::{core::driver::route::KeyTag, manifold::client::conn};
+use crate::port::{
+    Instance, Port,
+    ready::targets::{Finalizing, Transaction},
+};
+use dope::{
+    core::{client::Bound, driver::route::KeyTag},
+    manifold::client::conn,
+};
 use std::mem::ManuallyDrop;
 
 pub trait Target<'d, const ID: u8>: Copy {
@@ -18,7 +23,7 @@ impl<'d, const ID: u8> Target<'d, ID> for conn::Id<'d, KeyTag<ID>> {
     }
 }
 
-impl<'d, const ID: u8> Target<'d, ID> for port::Transaction<'d, ID> {
+impl<'d, const ID: u8> Target<'d, ID> for Transaction<'d, ID> {
     fn connection(self) -> conn::Id<'d, KeyTag<ID>> {
         self.conn
     }
@@ -29,7 +34,7 @@ impl<'d, const ID: u8> Target<'d, ID> for port::Transaction<'d, ID> {
     }
 }
 
-impl<'d, const ID: u8> Target<'d, ID> for port::Finalizing<'d, ID> {
+impl<'d, const ID: u8> Target<'d, ID> for Finalizing<'d, ID> {
     fn connection(self) -> conn::Id<'d, KeyTag<ID>> {
         self.0.conn
     }
@@ -42,7 +47,7 @@ impl<'d, const ID: u8> Target<'d, ID> for port::Finalizing<'d, ID> {
 
 pub struct Lease<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8 = 0>
 where
-    I: Instance<Queries: 'd> + 'd,
+    I: Instance<Queries: 'd>,
     T: Target<'d, ID>,
 {
     pub(in crate::api) port: &'port Port<'d, I, ID>,
@@ -52,7 +57,7 @@ where
 
 impl<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8> Lease<'app, 'port, 'd, I, T, ID>
 where
-    I: Instance<Queries: 'd> + 'd,
+    I: Instance<Queries: 'd>,
     T: Target<'d, ID>,
 {
     pub(in crate::api) fn new(
@@ -83,7 +88,7 @@ where
 
 impl<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8> Drop for Lease<'app, 'port, 'd, I, T, ID>
 where
-    I: Instance<Queries: 'd> + 'd,
+    I: Instance<Queries: 'd>,
     T: Target<'d, ID>,
 {
     fn drop(&mut self) {

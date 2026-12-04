@@ -4,14 +4,18 @@ use crate::{
     runtime::{local, slot},
     sys,
 };
+use dope_core::dope_sys::{io::reactor::event::Report, table::token::host};
 use dope_core::driver::{
     life::{self, finish},
+    retained::flight::Arena,
     schedule, settings,
 };
 use dope_core::executor::task::Fiber;
-use dope_core::{client, executor, io, topology::lending};
+use dope_core::{client, executor, topology::lending};
 use std::{cell, convert::Infallible, marker, mem, ops::ControlFlow, pin, ptr};
 use stmt::control::Control;
+
+type Reported = <Arena as host::raw::Drain>::Reported;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -245,7 +249,7 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
     fn shutdown(
         app: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
         let source = app.as_ref().get_ref().source.as_ptr();
         // SAFETY: this independently shared Cell does not borrow active execution fields.
@@ -260,7 +264,7 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
     fn finish(
         app: pin::Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        finish: &mut finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = Reported>>,
     ) {
         if finish.is_forced() {
             let source = app.as_ref().get_ref().source.as_ptr();
@@ -302,7 +306,7 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
     unsafe fn park<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) where
         'd: 'driver + 'turn,
     {

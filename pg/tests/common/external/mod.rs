@@ -6,7 +6,6 @@ use cartel_pg::{
 };
 use dope::{
     core::{
-        client::provider,
         driver::life::creation,
         executor::{drive, session, task::Fiber},
     },
@@ -70,10 +69,7 @@ impl Db {
                 'app,
                 'life,
                 'd,
-                <port::Port<'d, (Db, RoundRobin)> as provider::Bind<
-                    'd,
-                    port::Prepared<0, Bundle<Tcp, Identity, Throughput>>,
-                >>::Root<'port>,
+                crate::common::Connector<'port, 'd, (Db, RoundRobin), 0, Bundle<Tcp, Identity, Throughput>>,
                 Reports<1>,
             >,
             api::Client<'app, 'port, 'd, (Db, RoundRobin)>,

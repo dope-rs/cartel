@@ -1,6 +1,8 @@
+pub mod setup;
 use std::num::NonZero;
 
 mod error;
+use crate::port::{ready, replies::groups, requests};
 use cartel_core::{
     memory::{self, Ingress, Layout},
     reply,
@@ -19,8 +21,6 @@ use o3::{
     depot::{capacity, queue::pool::fair},
 };
 use reply::{layout, usage};
-
-use crate::port::{ready, replies::groups, requests};
 
 pub(crate) const FRAME_HEADER_BYTES: usize = 5;
 pub const DEFAULT_OPERATION_WINDOW: Positive = Positive::from_secs::<30>();
@@ -199,7 +199,7 @@ impl<P: ready::Policy> Config<P> {
             inflight,
             layout::Data::new(items),
             usage::Bytes::new(bytes),
-            usage::Values::new(items),
+            items,
         );
         let arena = layout::Layout::bounded(capacity).map_err(Error::Arena)?;
         let ready = ready::Plan::<P>::new(sides.primary(), arena).map_err(Error::Ready)?;
@@ -320,10 +320,10 @@ impl<P: ready::Policy> Config<P> {
     pub fn with_groups(mut self, limits: Groups) -> Result<Self, Error> {
         let layout = groups::Plan::try_new(limits)?;
         let limit = self.layouts.response_arena.limit();
-        if limits.records.get() > limit.values().get() {
+        if limits.records.get() > limit.values() {
             return Err(Error::GroupRecordsCapacity {
                 requested: limits.records,
-                available: limit.values().get(),
+                available: limit.values(),
             });
         }
         if limits.bytes.get() > limit.bytes().get() {

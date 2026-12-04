@@ -10,7 +10,7 @@ use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::manifold;
 use dope::{
     core::driver::route::Id,
-    core::executor::session::Completion,
+    core::executor::session::Session,
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
@@ -37,7 +37,7 @@ fn finishes_each_wake() {
             Ok::<_, postgres::Error>(())
         },
         |server| {
-            let capacity = config::Config::new(config::Capacities {
+            let capacity: config::Config = config::Config::new(config::Capacities {
                 connections: 1, inflight: 2, admission_waiters: 3,
                 requests: config::Request { frames: 2, frame_bytes: 512 },
                 responses: config::Response { items: 2, bytes: 2_048, frame_bytes: 1_024 },
@@ -48,7 +48,6 @@ fn finishes_each_wake() {
                 server.addr(), Duration::from_millis(1), Duration::from_secs(1),
             ).expect("PG topology");
             let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-            let mut report = Completion::new();
             ().run(
                 prepared.0,
                 (),
@@ -68,7 +67,7 @@ fn finishes_each_wake() {
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
-                        stage.with_quiesce(&mut report, host, GUARD, |runtime| {
+                        Session::run_for(stage, host, GUARD, |runtime| {
                             let client = runtime.root_client();
                             assert!(matches!(fibers::TEST.try_run(runtime, client.wait_ready()), Ok(Ok(()))));
                             let polls = [Cell::new(0), Cell::new(0), Cell::new(0)];

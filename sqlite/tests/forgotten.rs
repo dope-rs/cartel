@@ -1,5 +1,5 @@
 use cartel_sqlite::{open, runtime};
-use common::{AssertReclaimed, engine::heap::*, forget, plan};
+use common::{Shutdown, engine::heap::*, forget, plan};
 use dope_core::executor::Build as _;
 
 pub mod common;
@@ -21,7 +21,7 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
             config,
             layout,
             expected,
-            &mut AssertReclaimed,
+            &mut Shutdown,
             |expected, stage, core| {
                 let mut cleanup = open::Completion::new();
                 let result = core.drive(forget::Forgotten {

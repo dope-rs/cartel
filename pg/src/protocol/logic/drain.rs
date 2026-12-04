@@ -1,18 +1,21 @@
-use crate::port::{Entry, Readiness, Status};
-use cartel_core::reply::order::Front;
-use dope::{
-    core::{driver, driver::route::KeyTag},
-    manifold::client::{conn, session::response::work},
-};
-use o3::depot;
-
 use crate::{
-    port::{Instance, Port, replies, replies::Kind},
+    port::{
+        Instance, Port,
+        ready::entries::Entry,
+        replies::{self, Kind},
+        sessions::peers::{Readiness, Status},
+    },
     protocol::{
         self,
         logic::{State, state},
     },
 };
+use cartel_core::reply::order::Front;
+use dope::{
+    core::driver::{self, route::KeyTag},
+    manifold::client::{conn, session::response::work},
+};
+use o3::depot;
 
 pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, const ID: u8>(
     port: &'life Port<'d, I, ID>,
@@ -36,7 +39,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
     let orders = lane.lane;
     let depth = match progress {
         Complete | Missing => {
-            if !ADMITTED && !work.admit() {
+            if !ADMITTED && work.admit().is_pending() {
                 return Ok(false);
             }
             let selected = lane.ordered();
@@ -65,7 +68,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             } else {
                 None
             };
-            if !ADMITTED && !work.admit() {
+            if !ADMITTED && work.admit().is_pending() {
                 return Ok(false);
             }
             loop {
@@ -102,7 +105,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                 } else {
                     None
                 };
-                if !work.admit() {
+                if work.admit().is_pending() {
                     return Ok(false);
                 }
             }

@@ -1,17 +1,22 @@
 use crate::{
-    port::{self, Entry, Instance, ready, replies},
+    port::{
+        Instance,
+        ready::{self, entries::Entry},
+        replies,
+        sessions::peers::Status,
+    },
     protocol::{
         Reason,
-        logic::{State, drain},
+        logic::{Session, State, drain},
     },
     reply::server::Diagnostic,
 };
-use cartel_core::reply::{Failure, Lane, order::Front, usage};
+use cartel_core::reply::{self, order::Front, usage};
 use dope::{
-    core::{driver, driver::route::KeyTag},
+    core::driver::{self, route::KeyTag},
     manifold::client::{
-        conn,
-        session::response::{flow, work},
+        close, conn,
+        session::response::{self, work},
     },
 };
 use o3::{
@@ -33,7 +38,7 @@ pub struct Pending<'d>(Kind<'d>);
 enum Kind<'d> {
     Row(MaybeUninit<replies::Row<'d>>),
     Diagnostic(MaybeUninit<Diagnostic<'d>>),
-    Ready(port::Status),
+    Ready(Status),
 }
 
 impl Drop for Pending<'_> {
@@ -53,8 +58,8 @@ impl Drop for Pending<'_> {
 }
 
 impl<'d> Pending<'d> {
-    pub(super) fn ready(pending: &mut flow::Pending<Self>, status: port::Status) {
-        *pending = flow::Pending::Ready(Self(Kind::Ready(status)));
+    pub(super) fn ready(pending: &mut response::raw::Pending<Self>, status: Status) {
+        *pending = response::raw::Pending::Ready(Self(Kind::Ready(status)));
     }
 
     pub(super) fn try_retain<S>(
@@ -80,21 +85,57 @@ impl<'d> Pending<'d> {
         replies::Row::try_retain::<_, false>(row, payload, budget, logical, headroom)
     }
 
-    pub(super) fn settle<A: work::Admission, I: Instance, const ID: u8>(
-        pending: &mut flow::Pending<Self>,
-        port: &port::Port<'d, I, ID>,
-        work: &mut A,
-        id: conn::Id<'d, KeyTag<ID>>,
-        native: &mut State<I>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let field = ptr::from_mut(pending);
-        let current = match pending {
-            flow::Pending::Ready(current) | flow::Pending::Blocked(current) => current,
-            flow::Pending::Idle(_) | flow::Pending::InputReady | flow::Pending::InputBlocked => {
-                return;
+    pub(super) fn try_publish<'port, P: ready::Policy, const ID: u8>(
+        pending: &mut response::raw::Pending<Self>,
+        mut entry: Entry<'_, 'd, ID, P>,
+        lane: reply::raw::Lane<
+            'port,
+            'd,
+            replies::Row<'d>,
+            usage::Counted,
+            replies::ReplyFailure<'d>,
+            replies::Tag<'d>,
+        >,
+        slot: reply::raw::Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
+        report: Diagnostic<'d>,
+    ) -> Result<(), crate::Error> {
+        let amount = usage::Footprint::footprint(&report);
+        // SAFETY: this Open entry retains the original lane. Server uses
+        // the exact same diagnostic footprint as this admission.
+        let (lease, order, end, signal) = match unsafe { slot.try_reserve(amount) } {
+            Ok(admitted) => admitted,
+            Err(usage::Acquire::Backpressure(_)) => {
+                *pending = response::raw::Pending::Blocked(Self(Kind::Diagnostic(
+                    MaybeUninit::new(report),
+                )));
+                return Ok(());
+            }
+            Err(usage::Acquire::Capacity(cause)) => {
+                return Err(crate::Error::ReplyCapacity(cause));
             }
         };
+        // SAFETY: the value has exactly the footprint held by this lease.
+        unsafe { end.fail(replies::ReplyFailure::Server(report), *lease.item()) };
+        let _ = lease.into_parts();
+        entry.reindex(replies::Tag::settle(order.completed(signal), lane));
+        Ok(())
+    }
+}
+
+impl<'port, 'd: 'port, I: Instance, const ID: u8>
+    response::Resume<'d, Session<'port, 'd, I, ID>, State<I>, KeyTag<ID>> for Pending<'d>
+{
+    fn resume<A: work::Admission>(
+        mut pending: response::raw::Ready<'_, Self>,
+        app: &mut Session<'port, 'd, I, ID>,
+        native: &mut State<I>,
+        id: conn::Id<'d, KeyTag<ID>>,
+        work: &mut A,
+        _: &impl close::Request,
+        driver: &mut driver::Local<'d>,
+    ) {
+        let port = app.port;
+        let current = pending.get_mut();
         match &mut current.0 {
             Kind::Ready(status) => {
                 match drain::try_settle::<false, _, ID>(port, id, native, driver, *status, work) {
@@ -102,10 +143,10 @@ impl<'d> Pending<'d> {
                     Ok(false) => return,
                     Err(error) => native.fail(&port.shared, id, driver.region_token(), error),
                 }
-                *pending = flow::Pending::default();
+                pending.clear();
             }
             Kind::Row(row) => {
-                if !work.admit() {
+                if work.admit().is_pending() {
                     return;
                 }
                 let Some(index) = native.entry() else {
@@ -115,7 +156,7 @@ impl<'d> Pending<'d> {
                         driver.region_token(),
                         crate::Error::Protocol(Reason::RowUnknown),
                     );
-                    *pending = flow::Pending::default();
+                    pending.clear();
                     return;
                 };
                 // SAFETY: this continuation retains the same native Port's Ready index.
@@ -126,7 +167,7 @@ impl<'d> Pending<'d> {
                 'insert: {
                     // SAFETY: this private Row variant owns this one initialized field.
                     let row = unsafe { slot::raw::Vacant::new(row).assume_init() };
-                    match selected.try_push_from(row) {
+                    match selected.try_insert(row) {
                         Ok(()) => {}
                         Err(usage::InsertError::Front {
                             front: Front::Detached,
@@ -156,13 +197,13 @@ impl<'d> Pending<'d> {
                         }
                     }
                     // SAFETY: the sole Row field was consumed; no reference into it remains.
-                    unsafe { field.write(flow::Pending::default()) };
+                    unsafe { pending.release() };
                     return;
                 }
                 pending.block();
             }
             Kind::Diagnostic(report) => {
-                if !work.admit() {
+                if work.admit().is_pending() {
                     return;
                 }
                 let Some(index) = native.entry() else {
@@ -172,7 +213,7 @@ impl<'d> Pending<'d> {
                         driver.region_token(),
                         crate::Error::Protocol(Reason::RowUnknown),
                     );
-                    *pending = flow::Pending::default();
+                    pending.clear();
                     return;
                 };
                 // SAFETY: this continuation retains the same native Port's Ready index.
@@ -197,9 +238,9 @@ impl<'d> Pending<'d> {
                                     )
                                 };
                                 let _ = lease.into_parts();
-                                entry.reindex(replies::Tag::finish(order, signal, lane));
+                                entry.reindex(replies::Tag::settle(order.completed(signal), lane));
                                 // SAFETY: the sole diagnostic field was moved to its final end.
-                                unsafe { field.write(flow::Pending::default()) };
+                                unsafe { pending.release() };
                                 return;
                             }
                             Err(usage::Acquire::Backpressure(_)) => {
@@ -211,7 +252,7 @@ impl<'d> Pending<'d> {
                         };
                         drop(report);
                         // SAFETY: the sole diagnostic field was consumed.
-                        unsafe { field.write(flow::Pending::default()) };
+                        unsafe { pending.release() };
                         native.fail(
                             &port.shared,
                             id,
@@ -221,7 +262,7 @@ impl<'d> Pending<'d> {
                     }
                     Err(Front::Detached) => {
                         queue.complete();
-                        *pending = flow::Pending::default();
+                        pending.clear();
                     }
                     Err(front) => {
                         native.fail(
@@ -230,44 +271,10 @@ impl<'d> Pending<'d> {
                             driver.region_token(),
                             crate::Error::ReplyFront(front),
                         );
-                        *pending = flow::Pending::default();
+                        pending.clear();
                     }
                 }
             }
         }
-    }
-
-    pub(super) fn try_publish<'port, P: ready::Policy, const ID: u8>(
-        pending: &mut flow::Pending<Self>,
-        mut entry: Entry<'_, 'd, ID, P>,
-        lane: Lane<
-            'port,
-            'd,
-            replies::Row<'d>,
-            usage::Counted,
-            replies::ReplyFailure<'d>,
-            replies::Tag<'d>,
-        >,
-        slot: Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
-        report: Diagnostic<'d>,
-    ) -> Result<(), crate::Error> {
-        let amount = usage::Footprint::footprint(&report);
-        // SAFETY: this Open entry retains the original lane. Server uses
-        // the exact same diagnostic footprint as this admission.
-        let (lease, order, end, signal) = match unsafe { slot.try_reserve(amount) } {
-            Ok(admitted) => admitted,
-            Err(usage::Acquire::Backpressure(_)) => {
-                *pending = flow::Pending::Blocked(Self(Kind::Diagnostic(MaybeUninit::new(report))));
-                return Ok(());
-            }
-            Err(usage::Acquire::Capacity(cause)) => {
-                return Err(crate::Error::ReplyCapacity(cause));
-            }
-        };
-        // SAFETY: the value has exactly the footprint held by this lease.
-        unsafe { end.fail(replies::ReplyFailure::Server(report), *lease.item()) };
-        let _ = lease.into_parts();
-        entry.reindex(replies::Tag::finish(order, signal, lane));
-        Ok(())
     }
 }

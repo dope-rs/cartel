@@ -1,8 +1,14 @@
-use crate::api::tx::control::error::{Error, Failure};
-use crate::port::{self, keys};
-use dope::core::driver::{route::KeyTag, schedule::ready};
-use dope::core::executor::task::{Fiber, context::PollCall};
-use dope::manifold::client::conn;
+use crate::{
+    api::tx::control::error::{Error, Failure},
+    port::{self, requests::cancel},
+};
+use dope::{
+    core::{
+        driver::{route::KeyTag, schedule::ready},
+        executor::task::{Fiber, context::PollCall},
+    },
+    manifold::client::conn,
+};
 use std::task::Poll;
 
 pub mod error;
@@ -13,7 +19,7 @@ pub mod error;
 ///
 pub struct CancelToken<'tx, 'd: 'tx, const ID: u8 = 0> {
     pub(super) lifecycle: &'tx port::Cancel<'d, ID>,
-    pub(super) backend: keys::Bound<'tx, 'd, ID>,
+    pub(super) backend: cancel::Bound<'tx, 'd, ID>,
     pub(super) pid: i32,
     pub(super) wake: ready::Target<'d>,
 }
@@ -42,7 +48,7 @@ impl<'tx, 'd: 'tx, const ID: u8> CancelToken<'tx, 'd, ID> {
 #[must_use = "a cancellation request does nothing unless it is driven"]
 pub struct Cancel<'tx, 'd: 'tx, const ID: u8 = 0> {
     lifecycle: &'tx port::Cancel<'d, ID>,
-    backend: keys::Bound<'tx, 'd, ID>,
+    backend: cancel::Bound<'tx, 'd, ID>,
     wake: ready::Target<'d>,
     pending: bool,
 }

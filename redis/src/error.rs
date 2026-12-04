@@ -1,5 +1,5 @@
-use o3::buffer::storage::Shared;
 use dope::core::{Errno, driver::route, executor::task::wait};
+use o3::buffer::storage::Shared;
 use o3::buffer::write::consume::scope;
 use o3::depot::queue::indexed::shared;
 use o3::{
@@ -12,7 +12,7 @@ use crate::{init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::{client::open as opening, network::conn::egress::reserve::exact};
+use dope::manifold::{client::conn::open as opening, network::conn::egress::reserve::exact};
 use dope::net::link::egress;
 use dope_fiber::reply::{order, usage};
 

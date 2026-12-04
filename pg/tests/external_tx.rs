@@ -1,4 +1,3 @@
-use cartel_pg::api::tx::Builder;
 use crate::common::external::Db;
 use crate::common::external::runtime::Limits;
 use crate::common::external::{
@@ -7,10 +6,11 @@ use crate::common::external::{
     user::{Lookup, LookupById, User, Write, WriteAddOne},
 };
 use crate::common::port::Reply;
+use cartel_pg::api::tx::Builder;
 use cartel_pg::{
     Identifier,
     api::{
-        results::group::{Outcome, Sync},
+        results::group::Outcome,
         tx::FinishError,
     },
     port::config,
@@ -20,6 +20,7 @@ use common::env;
 use dope_test::fibers;
 use std::convert::Infallible;
 use std::env::var_os;
+use std::mem::MaybeUninit;
 
 pub mod common;
 
@@ -39,17 +40,19 @@ fn groups_survive_finish() {
             ..Limits::default()
         },
         |rt, client| {
+            let mut read = MaybeUninit::uninit();
             let rows = rt
-                .drive(client.run_group::<LookupById, _, _, _>([1, 2]))?
+                .drive(client.run_group::<LookupById, _, _, _>([1, 2], &mut read))?
                 .ok()
                 .expect("group rows");
             let tx = rt
                 .drive(Builder::new(client).begin())?
                 .ok()
                 .expect("transaction");
+            let mut write = MaybeUninit::uninit();
             let outcome = rt.drive(
                 tx.query()
-                    .run_group::<WriteAddOne, _, _, _>(User::conflicting()),
+                    .run_group::<WriteAddOne, _, _, _>(User::conflicting(), &mut write),
             )?;
             let error = rt.drive(tx.finish(outcome))?.err().expect("group failure");
             let failure = match error {
@@ -62,9 +65,9 @@ fn groups_survive_finish() {
             let failure = failure
                 .map_err(|error| format!("{:?}", common::port::Reply::from(&error)))
                 .expect("rolled back group failure");
-            assert_eq!(failure.sync(), Sync::Complete);
+            assert!(matches!(failure.sync(), Some(Ok(()))));
             assert!(matches!(
-                failure.outcomes(),
+                [0, 1, 2].map(|i| failure.outcome(i).expect("command")),
                 [Outcome::Completed(row), Outcome::Server, Outcome::Skipped]
                     if row.decode().expect("completed insert").name == "group-first"
             ));

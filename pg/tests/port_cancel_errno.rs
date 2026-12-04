@@ -1,6 +1,6 @@
-use cartel_pg::api::tx::Builder;
 use crate::common::postgres::startup;
 use crate::common::postgres::{Frame, accept::Listener, read_empty, startup::Stream};
+use cartel_pg::api::tx::Builder;
 use cartel_pg::{api, api::tx::control::error::Kind, port};
 use common::{port::*, topology};
 use dope::core::platform::thread;
@@ -78,7 +78,7 @@ fn closes_before_send() {
 fn cancel_errno() {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
-    thread::raw::scope(
+    thread::Join::scope(
         move || {
             let listener =
                 peer::TcpAcceptor::try_adopt(listener.into()).expect("listener admission");

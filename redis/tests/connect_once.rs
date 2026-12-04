@@ -13,7 +13,7 @@ use dope::runtime::random::HashState;
 use dope::{
     core::{
         client::Pair,
-        executor::{Build as _, session::Completion},
+        executor::{Build as _, session::Session},
     },
     core::{
         driver::{
@@ -27,12 +27,12 @@ use dope::{
         client::{
             attempt::{ConnectFault, StreamTarget},
             close,
-            open::Exhaustion,
+            conn::open::Exhaustion,
         },
-        network::listener,
+        network::{conn::event::ConnectError, listener, wire::Identity},
         timing::Balanced,
     },
-    net::{link::event::ConnectError, tcp::Tcp, wire::Identity},
+    net::tcp::Tcp,
 };
 use dope_fiber::net::server;
 use dope_test::{alloc::Tracker, fibers, harness::GUARD, reclaim::Reports};
@@ -52,13 +52,12 @@ fn keeps_first_refusal() {
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("topology");
     let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut report = Completion::new();
     ().run(
         layout,
         (),
-        (plan, second, &mut report),
+        (plan, second),
         &mut reports,
-        |(plan, second, report), _, core| {
+        |(plan, second), _, core| {
             let connect::Plan {
                 config,
                 init,
@@ -82,7 +81,7 @@ fn keeps_first_refusal() {
                 .try_bind(&config, init, layout, &mut core.driver())
                 .expect("second connector");
             assert!(
-                core.with_quiesce(report, Pair::new(first, second), GUARD, |runtime| {
+                Session::run_for(core, Pair::new(first, second), GUARD, |runtime| {
                     let target =
                         StreamTarget::new(&([127, 0, 0, 1], 0).into(), socket::option::Set::EMPTY);
                     let (contact, _) = runtime.root_client();
@@ -143,13 +142,12 @@ fn initialization_lifetime() {
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("topology");
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        let mut report = Completion::new();
         ().run(
             layout,
             (),
-            (plan, peer, bound, addr, auth, &mut report),
+            (plan, peer, bound, addr, auth),
             &mut reports,
-            |(plan, peer, bound, addr, auth, report), _, core| {
+            |(plan, peer, bound, addr, auth), _, core| {
                 let connect::Plan {
                     config,
                     init,
@@ -188,8 +186,8 @@ fn initialization_lifetime() {
                 )
                 .expect("install peer");
                 let peer = listener.handle();
-                assert!(core.with_quiesce(
-                    report, App::new(host, listener), GUARD, |runtime| {
+                assert!(Session::run_for(
+                    core, App::new(host, listener), GUARD, |runtime| {
                         let contact = runtime.client(App::connector);
                 let client = dope_fiber::fiber!('_ => async move {
                     let target = StreamTarget::new(&addr, socket::option::Set::EMPTY);

@@ -1,0 +1,358 @@
+use crate::{
+    Port, client, init,
+    port::app::reply::{can_read, reject},
+    protocol::{
+        self, Failure, Phase,
+        parser::{
+            Kind, Parser, Span,
+            frame::{Pending, Step, start},
+            limit,
+            nodes::Tag,
+            number,
+            state::Mode,
+            storage,
+        },
+    },
+};
+use cartel_core::{memory, reply::usage};
+use dope::{
+    core::{
+        driver::{self, route},
+        io::transfer,
+    },
+    manifold::client::{close::Request as _, conn, session::response},
+};
+use o3::buffer::{self, hold, resident, storage::Shared};
+use std::mem::MaybeUninit;
+
+fn retain<'d, S: hold::raw::Retain<'d>>(
+    view: buffer::View<'_, S>,
+    budget: &resident::Budget<'d>,
+    out: &mut MaybeUninit<Shared<resident::State<'d>>>,
+) -> Result<(), hold::Error> {
+    if memory::RETENTION.can_share(view.len(), &view) {
+        S::try_retain(view, budget, out)
+    } else {
+        S::try_copy(view, budget, out)
+    }
+}
+
+pub(super) fn read<'s, 'd, const ID: u8>(
+    source: &mut (impl hold::raw::Retain<'d> + buffer::raw::Consume),
+    parser: &mut Parser<'s, 'd>,
+    state: &mut protocol::ConnState,
+    pending: &mut response::raw::Pending<Pending<'s, 'd>>,
+    port: &Port<'s, 'd, ID>,
+    id: conn::Id<'d, route::KeyTag<ID>>,
+    budget: &resident::Budget<'d>,
+    close: &conn::Closing,
+    driver: &mut driver::Local<'d>,
+    expected: i64,
+) -> Result<Option<bool>, storage::Error> {
+    let bytes: &[u8] = source.as_ref();
+    if parser.state.mode.cursor() > bytes.len() || parser.state.scan > bytes.len() {
+        parser.reset();
+    }
+    let (grammar, builder) = (&mut parser.state, &mut parser.builder);
+    let byte_max = port.codec.frame;
+    let node_max = port.codec.values;
+    let capacity = |cause| (Failure::FrameCapacity(cause), byte_max.consumed());
+    let (count, again) = 'consume: {
+        let (count, root, values) = 'complete: {
+            let (failure, count) = loop {
+                let (end, slot, value) = match grammar.mode {
+                    mode @ (Mode::Start | Mode::Marker(_)) => {
+                        let cursor = mode.cursor();
+                        let Some(&marker) = bytes.get(cursor) else {
+                            return Ok(None);
+                        };
+                        let end = match byte_max.next(cursor) {
+                            Ok(end) => end,
+                            Err(cause) => break capacity(cause),
+                        };
+                        let slot = match node_max.next(builder.len) {
+                            Ok(slot) => slot,
+                            Err(cause) => break (Failure::ValueCapacity(cause), end.consumed()),
+                        };
+                        let kind = match marker {
+                            b'+' => protocol::Line::Status,
+                            b'-' => protocol::Line::Server,
+                            b':' => protocol::Line::Integer,
+                            b'$' => protocol::Line::Bulk,
+                            b'*' => protocol::Line::Array,
+                            actual => {
+                                let cause = protocol::Error::Marker {
+                                    offset: end.count().get() - 1,
+                                    actual,
+                                };
+                                break (Failure::Invalid(cause), end.consumed());
+                            }
+                        };
+                        grammar.scan = end.get();
+                        grammar.mode.line(kind, end, slot);
+                        continue;
+                    }
+                    Mode::Line { kind, pending } => {
+                        let line = match limit::Line::find(bytes, pending.start, grammar.scan, kind)
+                        {
+                            Ok(Some(line)) => line,
+                            Ok(None) => {
+                                if let Err(cause) = byte_max.check(bytes.len()) {
+                                    break capacity(cause);
+                                }
+                                grammar.scan =
+                                    bytes.len().saturating_sub(1).max(pending.start.get());
+                                return Ok(None);
+                            }
+                            Err((offset, expected, actual)) => {
+                                let end = match byte_max.next(offset) {
+                                    Ok(end) => end,
+                                    Err(cause) => break capacity(cause),
+                                };
+                                let cause = protocol::Error::Terminator {
+                                    offset: end.count().get() - 1,
+                                    expected,
+                                    actual,
+                                };
+                                break (Failure::Invalid(cause), end.consumed());
+                            }
+                        };
+                        let (end, body) = match byte_max.line(line) {
+                            Ok(line) => line,
+                            Err(cause) => break capacity(cause),
+                        };
+                        let slot = pending.slot;
+                        let line = line.value();
+                        let value = match kind {
+                            protocol::Line::Status if line == b"OK" => Kind::Ok,
+                            protocol::Line::Status => Kind::Status(Span::terminated(body)),
+                            protocol::Line::Server => Kind::Error(Span::terminated(body)),
+                            protocol::Line::Integer => {
+                                match number::Number::new(line, body).signed() {
+                                    Ok(value) => Kind::Integer(value),
+                                    Err(cause) => {
+                                        let cause = protocol::Error::Number { line: kind, cause };
+                                        break (Failure::Invalid(cause), end.consumed());
+                                    }
+                                }
+                            }
+                            protocol::Line::Bulk | protocol::Line::Array => {
+                                match number::Number::new(line, body).length(kind) {
+                                    Err(cause) => break (Failure::Invalid(cause), end.consumed()),
+                                    Ok(number::Length::Nil) => Kind::Nil,
+                                    Ok(number::Length::Count(count))
+                                        if matches!(kind, protocol::Line::Bulk) =>
+                                    {
+                                        let finish = match byte_max.body(end, count) {
+                                            Ok(finish) => finish,
+                                            Err(cause) => {
+                                                break (
+                                                    Failure::FrameCapacity(cause),
+                                                    end.consumed(),
+                                                );
+                                            }
+                                        };
+                                        grammar.mode.bulk(finish, slot);
+                                        continue;
+                                    }
+                                    Ok(number::Length::Count(count)) => match node_max
+                                        .array(slot, count)
+                                    {
+                                        Err(cause) => {
+                                            break (Failure::ValueCapacity(cause), end.consumed());
+                                        }
+                                        Ok(None) => Kind::Array(0),
+                                        Ok(Some(declared)) => {
+                                            let Some(vacant) = grammar.left.vacancy() else {
+                                                let cause = protocol::Error::Depth {
+                                                    actual: limit::OVER_DEPTH,
+                                                    maximum: limit::DEPTH,
+                                                    declared,
+                                                };
+                                                break (Failure::Invalid(cause), end.consumed());
+                                            };
+                                            builder.try_push(
+                                                slot,
+                                                Kind::Array(declared.get()).into(),
+                                            )?;
+                                            vacant.insert(declared);
+                                            grammar.mode = Mode::Marker(end);
+                                            continue;
+                                        }
+                                    },
+                                }
+                            }
+                        };
+                        (end, slot, value.into())
+                    }
+                    Mode::Bulk { end, slot } => {
+                        let offset = end.stop();
+                        let Some(&[cr, lf]) = bytes.get(offset as usize..end.get()) else {
+                            return Ok(None);
+                        };
+                        if cr != b'\r' || lf != b'\n' {
+                            let (offset, expected, actual) = if cr != b'\r' {
+                                (offset, b'\r', cr)
+                            } else {
+                                (offset + 1, b'\n', lf)
+                            };
+                            let cause = protocol::Error::Terminator {
+                                offset,
+                                expected,
+                                actual,
+                            };
+                            break (Failure::Invalid(cause), end.consumed());
+                        }
+                        (end.end(), slot, Kind::Bulk(Span::terminated(end)).into())
+                    }
+                };
+                builder.try_push(slot, value)?;
+                if grammar.finish_value(end) {
+                    let root = if builder.declared == 0 {
+                        value
+                    } else {
+                        Kind::Array(builder.declared).into()
+                    };
+                    break 'complete (end.consumed(), root, slot);
+                }
+            };
+            parser.reset();
+            reject(port, failure, id, state, close, driver);
+            break 'consume (count, true);
+        };
+        let storage = builder.storage;
+        builder.phase = storage::Phase::Idle;
+        let mut tail = builder.tail.take();
+        let extent = builder.retained as usize;
+        builder.len = 0;
+        builder.declared = 0;
+        builder.retained = 0;
+        parser.state.reset();
+
+        let failure = 'dispatch: {
+            if !can_read(&close.status()) {
+                storage.tapes.release(tail);
+                break 'dispatch None;
+            }
+            match state.phase() {
+                Phase::Init(step) => {
+                    let kind = match root.parts() {
+                        (Tag::Integer, actual) if step == Step::Eval => {
+                            if actual == expected {
+                                state.advance_init(step);
+                            } else {
+                                start::fail(
+                                    port,
+                                    client::Failure::InitReply(init::Mismatch { expected, actual }),
+                                    id,
+                                    close,
+                                    driver,
+                                );
+                            }
+                            break 'dispatch None;
+                        }
+                        (Tag::Ok, _) if step != Step::Eval => {
+                            state.advance_init(step);
+                            break 'dispatch None;
+                        }
+                        (Tag::Error, _) => init::Kind::Rejected,
+                        _ => init::Kind::Unexpected,
+                    };
+                    // SAFETY: the grammar consumed this complete prefix of the same source.
+                    let view = unsafe {
+                        <_ as hold::raw::Retain<'d>>::project(
+                            buffer::View::new(bytes.get_unchecked(..count.get())),
+                            &*source,
+                        )
+                    };
+                    let mut frame = MaybeUninit::uninit();
+                    if let Err(error) = retain(view, budget, &mut frame) {
+                        break 'dispatch Some(error);
+                    }
+                    // SAFETY: retention initialized the frame on success.
+                    let frame = unsafe { frame.assume_init() };
+                    storage.tapes.release(tail);
+                    start::fail(
+                        port,
+                        client::Failure::Handshake(init::Failure {
+                            step,
+                            kind,
+                            frame: Ok(frame),
+                        }),
+                        id,
+                        close,
+                        driver,
+                    );
+                }
+                Phase::Ready => {
+                    let (start, end) = root.span().map_or((0, extent), Span::parts);
+                    let mut frame = MaybeUninit::uninit();
+                    let retained = end != 0;
+                    if retained {
+                        // SAFETY: the original grammar validated these normalized root or child bounds.
+                        let view = unsafe {
+                            <_ as hold::raw::Retain<'d>>::project(
+                                buffer::View::new(bytes.get_unchecked(start..end)),
+                                &*source,
+                            )
+                        };
+                        if let Err(error) = retain(view, budget, &mut frame) {
+                            break 'dispatch Some(error);
+                        }
+                    }
+                    let amount = usage::Counted::new(count.get() as u32, values);
+                    // SAFETY: these fields come from this completed frame and its original response arena.
+                    if unsafe {
+                        Pending::publish(
+                            port, root, &mut frame, &mut tail, retained, amount, storage, id,
+                            state, close, driver,
+                        )
+                    }
+                    .is_pending()
+                    {
+                        pending.clear().write(Pending {
+                            root,
+                            frame,
+                            tail,
+                            retained,
+                            amount,
+                            storage,
+                        });
+                        break 'consume (count, false);
+                    }
+                }
+                Phase::Offline | Phase::Advance(_) | Phase::Unsolicited => {
+                    port.fail_reply(
+                        client::Failure::UnexpectedResponse,
+                        id,
+                        state,
+                        close,
+                        driver,
+                    );
+                    storage.tapes.release(tail);
+                }
+            }
+            None
+        };
+        if failure.is_some() {
+            storage.tapes.release(tail);
+        }
+        if root.children().is_some() {
+            storage.release();
+        }
+        if let Some(cause) = failure {
+            port.fail_reply(
+                client::Failure::ResponseRetention(cause),
+                id,
+                state,
+                close,
+                driver,
+            );
+        }
+        (count, true)
+    };
+    // SAFETY: the complete or rejected prefix was admitted in this unchanged input.
+    unsafe { buffer::raw::Input::from(source).prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) }
+        .commit();
+    Ok(Some(again))
+}

@@ -113,10 +113,7 @@ impl Drop for Active {
 
 impl Collector {
     pub(crate) fn usage(&self) -> usage::Usage {
-        usage::Usage::new(
-            usage::Bytes::new(self.limits.1.get()),
-            usage::Values::new(self.limits.0.get()),
-        )
+        usage::Usage::new(usage::Bytes::new(self.limits.1.get()), self.limits.0.get())
     }
 
     pub(crate) fn record(
@@ -171,7 +168,7 @@ impl Collector {
         let records = unsafe { pool::raw::Unique::from_raw(active.records) };
         let bytes = unsafe { ptr::read(&active.bytes) };
         // SAFETY: taking active consumes this group's unchanged reservation on this original lane.
-        unsafe { lane.release_reserved(usage) };
+        unsafe { lane.release(usage) };
         if records.get().get_ref().len() == 0 {
             return group::Ledger::empty();
         }
@@ -194,7 +191,7 @@ impl Collector {
             let usage = state.usage();
             drop(active);
             // SAFETY: last-edge active owns this group's sole unchanged reservation.
-            unsafe { lane.release_reserved(usage) };
+            unsafe { lane.release(usage) };
         }
     }
 }

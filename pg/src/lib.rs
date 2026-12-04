@@ -8,6 +8,8 @@ pub mod reply;
 pub mod schema;
 pub mod scram;
 
+use cartel_core::reply::{retain, usage::Counted};
+use port::replies;
 use o3::{alloc, base::marker::ThreadBound};
 use std::{mem, ops};
 
@@ -22,6 +24,8 @@ pub struct Timestamp(pub i64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Date(pub i32);
+
+type Node<'p, 'd> = retain::raw::Node<'p, 'd, replies::Row<'d>, Counted>;
 
 type TextStorage = (String, ThreadBound);
 

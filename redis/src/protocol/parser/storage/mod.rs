@@ -101,13 +101,13 @@ impl Iterator for Iter<'_, '_> {
     fn next(&mut self) -> Option<Self::Item> {
         let cursor = self.cursor.pop()?;
         let member = self.source.tape.read(*cursor);
-        let (value, next) = if matches!(member.meta.tag, parser::Tag::Nil) {
+        let (value, next) = if member.is_nil() {
             (None, member.next())
         } else {
             let lon = self.source.tape.read(member.next());
             let lat = self.source.tape.read(lon.next());
             (
-                Some([f64::from_bits(lon.payload), f64::from_bits(lat.payload)]),
+                Some([f64::from_bits(lon.payload()), f64::from_bits(lat.payload())]),
                 lat.next(),
             )
         };
@@ -211,27 +211,27 @@ impl<'a, 'd> Builder<'a, 'd> {
     pub(in crate::protocol::parser) fn try_push(
         &mut self,
         slot: num::NonZero<u32>,
-        value: parser::Kind,
+        value: parser::Node<()>,
     ) -> Result<(), Error> {
         let storage = self.storage;
         match self.tail {
             Some(tail) => {
-                let Some(tail) = storage.tapes.append(tail, &value, &mut self.retained) else {
+                let Some(tail) = storage.tapes.append(tail, value, &mut self.retained) else {
                     return Err(Error::Full);
                 };
                 self.tail = Some(tail);
             }
-            None if self.len == 0 => match value {
-                parser::Kind::Array(len) if len != 0 => {
-                    if self.acquire().is_pending() {
-                        return Err(Error::Blocked);
-                    }
-                    self.declared = len;
+            None if self.len == 0 => {
+                let Some(len) = value.children() else {
+                    return Ok(());
+                };
+                if self.acquire().is_pending() {
+                    return Err(Error::Blocked);
                 }
-                _ => return Ok(()),
-            },
+                self.declared = len.get();
+            }
             None => {
-                let Some(tail) = storage.tapes.first(&value, &mut self.retained) else {
+                let Some(tail) = storage.tapes.first(value, &mut self.retained) else {
                     return Err(Error::Full);
                 };
                 self.tail = Some(tail);

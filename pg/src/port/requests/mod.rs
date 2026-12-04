@@ -1,9 +1,15 @@
-use std::{
-    mem::{MaybeUninit, align_of, size_of},
-    pin::Pin,
-    task::Poll,
+pub mod cancel;
+use crate::{
+    api, error,
+    port::{
+        self, ready,
+        sessions::{
+            Shared,
+            peers::{Lifecycle, Ready, Slot},
+        },
+    },
+    protocol::encode,
 };
-
 use cartel_core::{frame, queue, reply};
 use dope::{
     core::{
@@ -12,7 +18,7 @@ use dope::{
     },
     manifold::{
         client::{app::request, close, conn},
-        network::conn::egress::{NonEmpty, Queue},
+        network::conn::egress::{NonEmpty, metadata},
     },
     net::link::egress::{self, data},
 };
@@ -22,13 +28,10 @@ use o3::{
     depot::{self, queue::pool::fair},
     mem::{self, slot},
 };
-
-use crate::{
-    api, error,
-    port::{
-        self, {Lifecycle, Slot}, {Shared, ready},
-    },
-    protocol::encode,
+use std::{
+    mem::{MaybeUninit, align_of, size_of},
+    pin::Pin,
+    task::Poll,
 };
 
 #[derive(Clone, Copy)]
@@ -53,7 +56,7 @@ pub(crate) fn try_acquire(pool: &pool::Pool) -> Result<pool::Span, error::Error>
 }
 
 pub(crate) fn try_insert<'d>(
-    sink: &Queue<'_, 'd, Frame<'d>>,
+    sink: &metadata::Queue<'_, 'd, Frame<'d>>,
     token: &mut region::Token<region::Identity<'d>>,
     frame: NonEmpty<Frame<'d>>,
 ) -> Result<(), error::Error> {
@@ -102,7 +105,7 @@ impl<'d> Storage<'d> {
         Ok(frame::Buffer::new(try_acquire(&self.controls)?, kind))
     }
 
-    pub(crate) fn lane(&self, index: reply::LaneIndex) -> queue::Lane<'_, 'd, Frame<'d>> {
+    pub(crate) fn lane(&self, index: reply::raw::LaneIndex) -> queue::Lane<'_, 'd, Frame<'d>> {
         // SAFETY: callers retain a lane admitted with this request and response storage pair.
         queue::Arena::from_source(unsafe { depot::raw::Proof::new((&self.queue, index)) })
     }
@@ -114,8 +117,8 @@ impl<'d> Storage<'d> {
         bytes: slot::Occupied<'_, NonEmpty<B>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), error::Error> {
-        let ready = port::Ready::try_new(shared, token)?;
-        self.reserve(reply::LaneIndex::from_conn(token.lane()), region)?
+        let ready = Ready::try_new(shared, token)?;
+        self.reserve(reply::raw::LaneIndex::from_conn(token.lane()), region)?
             .push_from::<B, 1>(region, bytes);
         ready.wake();
         Ok(())
@@ -123,7 +126,7 @@ impl<'d> Storage<'d> {
 
     fn reserve(
         &self,
-        index: reply::LaneIndex,
+        index: reply::raw::LaneIndex,
         token: &region::Token<region::Identity<'d>>,
     ) -> Result<queue::Reservation<'_, 'd, Frame<'d>, usize>, error::Error> {
         let lane = self.lane(index);
@@ -153,7 +156,7 @@ impl<'d> Storage<'d> {
             return;
         }
         let (released, result) = self
-            .lane(reply::LaneIndex::from_conn(token.lane()))
+            .lane(reply::raw::LaneIndex::from_conn(token.lane()))
             .drain(requests);
         if released {
             shared.signals.egress.notify();
@@ -175,8 +178,8 @@ impl<'d> Storage<'d> {
         let bytes = NonEmpty::try_new(encode::COPY_DONE_SYNC.as_slice())
             .map_err(|rejected| error::Error::RequestLoad(rejected.discard()))?;
         let bytes = slot::raw::Vacant::new(&mut storage).insert(bytes);
-        let sync = port::Ready::try_new(shared, token)?.try_finish()?;
-        self.reserve(reply::LaneIndex::from_conn(token.lane()), region)?
+        let sync = Ready::try_new(shared, token)?.try_finish()?;
+        self.reserve(reply::raw::LaneIndex::from_conn(token.lane()), region)?
             .push_from::<_, 1>(region, bytes);
         sync.commit(shared).wake();
         Ok(())

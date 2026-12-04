@@ -64,7 +64,7 @@ fn native_profile() -> Result<(), plan::Error> {
     }
     let runtime = result.map_err(plan::Error::Runtime)?;
     assert_eq!(pages[0], u64::MAX);
-    let mut memory = catalog::MEMORY;
+    let mut memory = catalog::MEMORY.ok_or(plan::Error::Lookaside)?;
     for (bytes, expected) in [
         ((64 << 10) - 64, runtime::Error::SqliteBytes),
         ((64 << 10) + 1, runtime::Error::SqliteBytes),

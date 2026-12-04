@@ -1,9 +1,10 @@
 use crate::common::catalog::{STABLE_COMMANDS, Stable};
 use crate::common::database::{COMMANDS, Db};
-use crate::common::{AssertReclaimed, schema};
+use crate::common::{Shutdown, schema};
 use cartel_sqlite::{Catalog, Connection, Installed, Limits, Memory, OpenOptions, Statement};
 use cartel_sqlite::{database, open, runtime};
 use dope_core::{
+    dope_sys::io::reactor::event,
     driver::{
         life::creation,
         settings::{self, claim, demands::slots, errors},
@@ -12,7 +13,6 @@ use dope_core::{
         Build as _, boot, drive,
         session::{self, Session},
     },
-    io,
 };
 use dope_manifold::timing::Throughput;
 use dope_test::fibers;
@@ -73,10 +73,6 @@ impl<'d, R: boot::Root<'d>> boot::Root<'d> for Polls<'_, R> {
             boot::Poll::Ready(output) => boot::Poll::Ready(output),
         }
     }
-
-    fn cancel(self) {
-        self.root.cancel();
-    }
 }
 
 impl<'sql> Plan<'sql, Db> {
@@ -91,7 +87,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         runtime: runtime::Runtime,
         path: &path::Path,
         limits: Limits,
-        memory: Memory,
+        memory: impl Into<Option<Memory>>,
     ) -> Result<Self, Error> {
         let db = OpenOptions::new()
             .open(runtime, path)
@@ -103,7 +99,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         runtime: runtime::Runtime,
         commands: &'sql [&'sql str],
         limits: Limits,
-        memory: Memory,
+        memory: impl Into<Option<Memory>>,
     ) -> Result<Self, Error> {
         let db = OpenOptions::new()
             .open_memory(runtime)
@@ -120,7 +116,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     pub fn try_new(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: Memory,
+        memory: impl Into<Option<Memory>>,
     ) -> Result<Self, Error> {
         let layout = settings::Config::for_profile::<Throughput>();
         Self::prepare(db, limits, memory, layout)
@@ -129,10 +125,10 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     pub fn try_with(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: Memory,
+        memory: impl Into<Option<Memory>>,
         cap: slots::Slots,
     ) -> Result<Self, Error> {
-        use settings::demands::Schedule;
+        use settings::Schedule;
 
         let base = settings::Config::for_profile::<Throughput>();
         let clock = settings::Schedule::fixed::<0, 0>()
@@ -154,7 +150,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     ) -> Output<Result<R, Error>>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
-            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, AssertReclaimed>,
+            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, Shutdown>,
             Connection<'app, 'local, 'd, I>,
         ) -> Result<
             Result<R, cartel_sqlite::Error>,
@@ -166,12 +162,12 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                 let conn = app.root_client().map_err(Error::Client)?;
                 op(app, conn).map_err(Error::Run)?.map_err(Error::Call)
             },
-            &mut AssertReclaimed,
+            &mut Shutdown,
             finish,
         )
     }
 
-    pub fn try_app<F, R, Report: io::Report>(
+    pub fn try_app<F, R, Report: event::Report<Event = super::Reported>>(
         self,
         op: F,
         report: &mut Report,
@@ -217,7 +213,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             Result<Output<()>, creation::Cause<'error, &'error runtime::Error>>,
         ) -> Output<()>,
     ) -> Output<()> {
-        self.try_app(|_| (), &mut AssertReclaimed, finish)
+        self.try_app(|_| (), &mut Shutdown, finish)
     }
 
     pub fn try_count<const SLOT: usize>(
@@ -239,10 +235,12 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     fn prepare(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: Memory,
+        memory: impl Into<Option<Memory>>,
         layout: settings::Config,
     ) -> Result<Self, Error> {
-        let storage = db.plan::<I>(limits, memory).map_err(Error::Plan)?;
+        let storage = db
+            .plan::<I>(limits, memory.into().ok_or(Error::Lookaside)?)
+            .map_err(Error::Plan)?;
         let layout = claim::Needs::from_tree(&storage)
             .and_then(|needs| needs.apply_to(layout))
             .map_err(Error::Claim)?;

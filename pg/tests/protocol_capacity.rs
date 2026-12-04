@@ -1,5 +1,5 @@
 use cartel_pg::api::results::Row;
-use cartel_pg::port::config;
+use cartel_pg::port::{config, ready::RoundRobin};
 use cartel_pg::{
     port,
     protocol::{self, Codec, Wire, encode},
@@ -13,6 +13,7 @@ use common::{
 };
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
+use std::mem::MaybeUninit;
 use std::{cell::Cell, num::NonZero};
 
 pub mod common;
@@ -68,7 +69,7 @@ fn reports_prefix_capacity() {
         capacity.requests.frame_bytes = bytes;
         let plan = port::Port::<Bind>::plan(
             Queries::try_config().expect("database credentials"),
-            config::Config::new(capacity).expect("prefix capacity"),
+            config::Config::<RoundRobin>::new(capacity).expect("prefix capacity"),
         );
         topology::try_run(
             plan,
@@ -164,7 +165,8 @@ fn bind_failures_recover() {
                     .drive(client.acquire())
                     .expect("acquire driver")
                     .unwrap_or_else(|error| panic!("released writer: {:?}", error.kind()));
-                let query = acquired.run_first::<CountedBind, _, _, Option<Row<'_, '_, _>>>((&calls, &single));
+                let query = acquired
+                    .run_first::<CountedBind, _, _, Option<Row<'_, '_, _>>>((&calls, &single));
                 assert_eq!(single.get(), 1);
                 assert!(matches!(
                     runtime.drive(client.command("\0")),
@@ -178,8 +180,9 @@ fn bind_failures_recover() {
                 assert!(first.is_none());
                 let order = [const { Cell::new(0) }; 13];
                 let params = order.each_ref().map(|ordinal| (&calls, ordinal));
+                let mut out = MaybeUninit::uninit();
                 let failure = runtime
-                    .drive(client.run_group::<CountedBind, _, _, 13>(params))
+                    .drive(client.run_group::<CountedBind, _, _, 13>(params, &mut out))
                     .expect("group driver")
                     .err()
                     .expect("thirteen requests exceed the 512-byte frame");

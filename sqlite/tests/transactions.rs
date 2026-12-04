@@ -1,5 +1,5 @@
 use crate::common::{
-    AssertReclaimed,
+    Shutdown,
     database::Db,
     plan::{self, late},
 };
@@ -142,7 +142,7 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
                 .map_err(plan::Error::Run)?
                 .map_err(plan::Error::Call)
         },
-        &mut AssertReclaimed,
+        &mut Shutdown,
         |native| native.expect("native runtime"),
     );
     assert!(
@@ -166,7 +166,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
         Ok(driver) => driver,
         Err(error) => panic!("tail driver creation: {:?}", error.kind()),
     };
-    let mut report = AssertReclaimed;
+    let mut report = Shutdown;
     let result = domain::Generation::new(driver).try_run(
         layout,
         &entered,

@@ -218,8 +218,7 @@ where
         *this.phase = Phase::Empty;
         let wake = cx.completion();
         let now = cx.driver().driver_ref().clock().now();
-        let Some(alarm) = alarm.pending_after(redis.port.deadline.window.borrow(), now, wake)
-        else {
+        let Some(alarm) = alarm.pending_in(redis.port.deadline.window.borrow(), now, wake) else {
             waiter.unregister();
             return Poll::Ready(Err(deadline::Elapsed::new(
                 deadline::RequestPhase::Admission,

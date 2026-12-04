@@ -1,16 +1,14 @@
-use crate::port::{self, notify};
-use o3::base::cell::region;
-use o3::buffer::resident;
-
 use crate::{
+    port::{notify, sessions::peers::Status},
     protocol::{Length, Offset, Reason, Text, TextError, Wire, messages, scram},
     reply,
 };
+use o3::{base::cell::region, buffer::resident};
 
-pub(super) fn ready_status(bytes: Wire<'_>) -> Result<port::Status, crate::Error> {
+pub(super) fn ready_status(bytes: Wire<'_>) -> Result<Status, crate::Error> {
     match bytes.as_slice() {
-        [b'I'] => Ok(port::Status::Idle),
-        [b'T'] | [b'E'] => Ok(port::Status::Transaction),
+        [b'I'] => Ok(Status::Idle),
+        [b'T'] | [b'E'] => Ok(Status::Transaction),
         _ => Err(crate::Error::Protocol(Reason::ReadyUnknown)),
     }
 }

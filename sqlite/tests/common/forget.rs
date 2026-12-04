@@ -47,8 +47,4 @@ where
             }
         }
     }
-
-    fn cancel(self) {
-        self.root.cancel();
-    }
 }

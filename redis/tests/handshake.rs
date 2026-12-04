@@ -7,7 +7,7 @@ use cartel_redis::protocol::parser::storage;
 use cartel_redis::value::reply;
 use cartel_redis::{
     client::settings::{self, Builder},
-    init, value,
+    init,
 };
 use common::{
     session::{config, hello::*},

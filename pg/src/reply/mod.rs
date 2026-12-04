@@ -1,9 +1,9 @@
 use crate::api;
-use cartel_core::reply::{LaneIndex, layout, recv::attach};
+use cartel_core::reply::{self, layout, recv::attach};
 use dope::core::executor::task::wait;
 use dope::{
     core::driver::route::KeyTag,
-    manifold::client::{attempt, conn, open},
+    manifold::client::{attempt, conn, conn::open},
 };
 use o3::{
     depot::capacity,
@@ -31,7 +31,7 @@ pub enum Pressure {
         capacity: layout::Entries,
     },
     Capacity {
-        lane: LaneIndex,
+        lane: reply::raw::LaneIndex,
         axis: fair::Axis<2>,
         required: usize,
         available: usize,

@@ -107,7 +107,7 @@ fn collects_multiple_rows() {
                     .map_err(|error| format!("{:?}", Reply::from(&error)))
                     .expect("query rows");
                 let usage = rows.usage();
-                let count = usage.values().get();
+                let count = usage.values();
                 assert_eq!(count, 2);
                 assert_eq!(usage.bytes().get(), total);
                 let (views, allocs) = Tracker::count(|| {

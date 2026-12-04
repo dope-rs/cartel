@@ -1,4 +1,4 @@
-use crate::common::{AssertReclaimed, plan};
+use crate::common::{Shutdown, plan};
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Access, Action, Error, OpenOptions, Progress, RequestPhase, open};
 use common::catalog::*;
@@ -165,6 +165,7 @@ fn use_connection_limits(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
+    let memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let dir = Directory::try_with(base, "cartel-sqlite-startup-contention", |removed| {
         removed.expect("temporary directory cleanup")
@@ -202,7 +203,7 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                 let (mut native, _) = conn.split();
                 let mut tx = native.transaction().await?;
                 Stable::INSERT.execute(&mut tx, (2_i64, ())).await?;
-            thread::raw::scope(
+            thread::Join::scope(
                 move || {
                     for (retries, expected) in [
                         (NonZero::<u32>::MIN, 2..=2),
@@ -216,14 +217,14 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                             .expect("yielding database")
                             .commands(CONTENDED_COMMANDS)
                             .expect("yielding startup commands")
-                            .plan::<Commands>(limits, MEMORY)
+                            .plan::<Commands>(limits, memory)
                             .expect("yielding contention plan");
                         let config = claim::Needs::from_tree(&layout)
                             .and_then(|needs| {
                                 needs.apply_to(settings::Config::for_profile::<Throughput>())
                             })
                             .expect("yielding contention resources");
-                        let mut reports = AssertReclaimed;
+                        let mut reports = Shutdown;
                         let result = ().try_run(
                             config,
                             layout,

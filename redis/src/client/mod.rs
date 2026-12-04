@@ -196,7 +196,7 @@ impl usage::Footprint for Failure<'_> {
     fn footprint(&self) -> usage::Usage {
         match self {
             Self::Handshake(error) => match &error.frame {
-                Ok(frame) => usage::Usage::new(usage::Bytes::new(frame.len()), usage::Values::ZERO),
+                Ok(frame) => usage::Usage::new(usage::Bytes::new(frame.len()), 0),
                 Err(_) => usage::Usage::ZERO,
             },
             _ => usage::Usage::ZERO,

@@ -68,12 +68,15 @@ pub const LIMITS: Limits = Limits {
     },
 };
 
-pub const MEMORY: Memory = Memory {
-    results: Results {
-        rows: 2,
-        bytes: 4 << 10,
-    },
-    ..common::MEMORY
+pub const MEMORY: Option<Memory> = match common::MEMORY {
+    Some(base) => Some(Memory {
+        results: Results {
+            rows: 2,
+            bytes: 4 << 10,
+        },
+        ..base
+    }),
+    None => None,
 };
 
 cartel_sqlite::sqlite_database! {

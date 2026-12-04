@@ -2,11 +2,13 @@ use crate::common::postgres::accept;
 use crate::common::postgres::retire;
 use cartel_pg::api::results::Row;
 use cartel_pg::api::tx::Builder;
+use cartel_pg::port::ready::RoundRobin;
 use dope::core::executor::{Build as _, session::Session};
 use dope::core::platform::thread;
 use dope::manifold::network::listener::topology::Layout;
 use dope::runtime::process;
 use dope::runtime::random::HashState;
+use std::mem::MaybeUninit;
 use std::{
     net::{SocketAddr, TcpListener},
     num::NonZero,
@@ -42,7 +44,7 @@ pub mod common;
 fn keeps_healthy_connection() {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
-    let ((), peer) = thread::raw::scope(
+    let ((), peer) = thread::Join::scope(
         move || retire::partial_pool(listener),
         process::STACK,
         |join| {
@@ -51,7 +53,8 @@ fn keeps_healthy_connection() {
                     .expect("PostgreSQL capacity")
                     .capacities();
                 capacity.connections = 2;
-                let config = config::Config::new(capacity).expect("two connection capacity");
+                let config: config::Config =
+                    config::Config::new(capacity).expect("two connection capacity");
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
                     config,
@@ -127,7 +130,7 @@ fn keeps_healthy_connection() {
 #[test]
 fn reconnects_stalled_input() {
     AcceptScript::with(retire::stalled_partial, |server| {
-        let config = config::Config::with_window(
+        let config: config::Config = config::Config::with_window(
             Queries::try_reply()
                 .expect("PostgreSQL capacity")
                 .capacities(),
@@ -173,8 +176,9 @@ fn rejects_unsolicited_tail() {
             .expect("PostgreSQL capacity")
             .capacities();
         capacity.inflight = 1;
-        let config = config::Config::with_window(capacity, Positive::from_millis::<100>())
-            .expect("PostgreSQL admission deadline");
+        let config: config::Config =
+            config::Config::with_window(capacity, Positive::from_millis::<100>())
+                .expect("PostgreSQL admission deadline");
         AcceptScript::with(
             |peer| retire::unsolicited_partial(peer.accept()?),
             |server| {
@@ -208,7 +212,7 @@ fn rejects_unsolicited_tail() {
                             Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
                                 if timeout.phase() == cartel_pg::RequestPhase::Admission
                         ),
-                        "an unsolicited partial response must not admit the next request; throttled={throttled}"
+                        "an unsolicited partial response must not admit the next request; limited={limited}"
                     );
                 },|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL topology");
                 assert!(
@@ -433,7 +437,7 @@ fn pending_ready_settles() {
         |server| {
             let address = server.addr();
             let mut server = Some(server);
-            let config = config::Config::new(config::Capacities {
+            let config: config::Config = config::Config::new(config::Capacities {
                 connections: 1,
                 inflight: CAPACITY,
                 admission_waiters: 2,
@@ -481,11 +485,12 @@ fn pending_ready_settles() {
                             .expect("transaction"),
                     );
                     let tx_ptr: *mut Option<_> = &mut tx;
+                    let mut out = MaybeUninit::uninit();
                     let query = Box::pin(Task::new(
                         tx.as_ref()
                             .expect("transaction")
                             .query()
-                            .run_group::<TextQuery, _, _, COMMANDS>([(); COMMANDS]),
+                            .run_group::<TextQuery, _, _, COMMANDS>([(); COMMANDS], &mut out),
                     ));
                     runtime
                         .drive_on(
@@ -584,7 +589,7 @@ fn late_error_keeps_batch() {
                 }))) = full else {
                     panic!("expected a full collected reply");
                 };
-                assert_eq!((current.get(), added.get(), limit.get()), (2, 1, 2));
+                assert_eq!((current, added, limit), (2, 1, 2));
                 let row = client.run_first::<TextQuery, _, _, Row<'_, '_, _>>(()).await.ok().expect("replacement query");
                 assert_eq!(row.decode().expect("replacement row").name, "replacement");
             });
@@ -611,7 +616,7 @@ fn keeps_completed_rows() {
         caps.responses.frame_bytes = 128;
         let plan = port::Port::<Database>::plan(
             Queries::try_config().expect("database config"),
-            config::Config::new(caps).expect("two retained values"),
+            config::Config::<RoundRobin>::new(caps).expect("two retained values"),
         );
         topology::try_run(
             plan,
@@ -652,7 +657,7 @@ fn keeps_completed_rows() {
                     .expect("original driver")
                     .ok()
                     .expect("completed original batch");
-                assert_eq!(rows.len().get(), 2);
+                assert_eq!(rows.len(), 2);
                 for (row, expected) in rows
                     .iter()
                     .zip([(3, "retained-first"), (7, "retained-second")])
@@ -670,7 +675,7 @@ fn keeps_completed_rows() {
                     .expect("reused capacity driver");
                 command.ok().expect("second entry reused");
                 let rows = rows.ok().expect("reply capacity returned");
-                assert_eq!(rows.len().get(), 2);
+                assert_eq!(rows.len(), 2);
                 for (row, expected) in rows
                     .iter()
                     .zip([(11, "replacement-first"), (13, "replacement-second")])
