@@ -1,5 +1,5 @@
 use crate::common::connect::App;
-use crate::common::connect::expect;
+use crate::common::connect::Request;
 use crate::common::session;
 use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
@@ -36,7 +36,6 @@ use dope::{
 };
 use dope_fiber::net::server;
 use dope_test::{alloc::Tracker, fibers, harness::GUARD, reclaim::Reports};
-use o3::base::time::Positive;
 
 pub mod common;
 
@@ -45,7 +44,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn keeps_first_refusal() {
-    let config = session::config(Positive::from_secs::<1>()).expect("Redis config");
+    let config = session::BASE.build().expect("Redis config");
     let plan = connect::Plan::<0>::new(config, frame::Plan::new()).expect("one connection");
     let second = connect::Plan::<1>::new(config, frame::Plan::new()).expect("second source");
     let layout = claim::Needs::from_tree(&(&plan, &second))
@@ -130,7 +129,7 @@ fn initialization_lifetime() {
     ] {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let addr = bound.local_addr();
-        let config = session::config(Positive::from_secs::<1>()).expect("Redis config");
+        let config = session::BASE.build().expect("Redis config");
         let init = frame::Plan::new()
             .user(b"user", b"secret")
             .expect("ACL auth")
@@ -213,16 +212,19 @@ fn initialization_lifetime() {
                 });
                 let server = dope_fiber::fiber!('_ => async move {
                     let mut io = peer.accept().await.ok().expect("accept first connection");
-                    expect(&mut io, b"*3\r\n$4\r\nAUTH\r\n$4\r\nuser\r\n$6\r\nsecret\r\n").await;
+                    let login = b"*3\r\n$4\r\nAUTH\r\n$4\r\nuser\r\n$6\r\nsecret\r\n";
+                    assert!(Request(login).try_read(&mut io).await.is_ok(), "peer read");
                     let Some(reply) = auth else { return; };
                     assert!(io.write_all(reply).await.is_ok());
                     if reply == b"+OK\r\n" {
-                        expect(&mut io, b"*2\r\n$6\r\nSELECT\r\n$1\r\n3\r\n").await;
-                        assert!(io.write_all(b"+OK\r\n").await.is_ok());
-                        expect(&mut io, b"*1\r\n$4\r\nPING\r\n").await;
-                        assert!(io.write_all(b"+PONG\r\n").await.is_ok());
-                        expect(&mut io, b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n").await;
-                        assert!(io.write_all(b"$3\r\nfoo\r\n").await.is_ok());
+                        for (request, response) in [
+                            (b"*2\r\n$6\r\nSELECT\r\n$1\r\n3\r\n".as_slice(), b"+OK\r\n".as_slice()),
+                            (session::held::PING, b"+PONG\r\n"),
+                            (b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n", b"$3\r\nfoo\r\n"),
+                        ] {
+                            assert!(Request(request).try_read(&mut io).await.is_ok(), "peer read");
+                            assert!(io.write_all(response).await.is_ok());
+                        }
                     }
                     assert!(matches!(io.read().await, Ok(None)), "client must close owned attempt");
                 });

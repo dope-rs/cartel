@@ -1,6 +1,6 @@
 use crate::common::{Shutdown, database::Db, plan};
 use cartel_sqlite::{
-    Error, open,
+    Error, First, open,
     runtime::{self, Runtime},
 };
 use dope_core::executor::{Build as _, session::Session};
@@ -23,7 +23,7 @@ fn smoke_contracts() -> Result<(), plan::Error> {
                     let name = fibers::TEST
                         .try_run(
                             driver,
-                            Db::USER_NAME.first::<String, _>(
+                            Db::USER_NAME.run::<First<String>, _>(
                                 &mut native,
                                 arena.reborrow(),
                                 (1_i64, ()),
@@ -42,7 +42,7 @@ fn smoke_contracts() -> Result<(), plan::Error> {
                 let name = fibers::TEST
                     .try_run(
                         driver,
-                        Db::USER_NAME.first::<String, _>(
+                        Db::USER_NAME.run::<First<String>, _>(
                             &mut native,
                             arena.reborrow(),
                             (2_i64, ()),

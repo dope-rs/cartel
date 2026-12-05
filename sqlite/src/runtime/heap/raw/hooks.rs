@@ -1,20 +1,6 @@
 use std::{alloc, cell, num::NonZero, ptr};
 
 use crate::runtime::heap;
-use heap::scopes::Scope;
-
-pub(in crate::runtime) fn methods() -> libsqlite3_sys::sqlite3_mem_methods {
-    libsqlite3_sys::sqlite3_mem_methods {
-        xMalloc: Some(malloc),
-        xFree: Some(free),
-        xRealloc: Some(realloc),
-        xSize: Some(size),
-        xRoundup: Some(roundup),
-        xInit: Some(initialize),
-        xShutdown: None,
-        pAppData: ptr::null_mut(),
-    }
-}
 
 unsafe extern "C" fn malloc(bytes: std::ffi::c_int) -> *mut std::ffi::c_void {
     let Some(bytes) = Len::new(bytes) else {
@@ -65,7 +51,7 @@ thread_local! {
 }
 
 #[derive(Clone, Copy)]
-enum Origin {
+pub(in crate::runtime) enum Origin {
     Core,
     Foreign,
 }
@@ -80,22 +66,36 @@ enum Block {
     Foreign(Allocation),
 }
 
-/// Native initialization and VFS allocations have lifetimes independent of connection arenas.
-pub(in crate::runtime) fn foreign<T>(op: impl FnOnce() -> T) -> T {
-    let previous = CURRENT.replace(Origin::Foreign);
-    let result = op();
-    CURRENT.set(previous);
-    result
-}
-
 impl Origin {
+    pub(in crate::runtime) const METHODS: libsqlite3_sys::sqlite3_mem_methods =
+        libsqlite3_sys::sqlite3_mem_methods {
+            xMalloc: Some(malloc),
+            xFree: Some(free),
+            xRealloc: Some(realloc),
+            xSize: Some(size),
+            xRoundup: Some(roundup),
+            xInit: Some(initialize),
+            xShutdown: None,
+            pAppData: ptr::null_mut(),
+        };
+
+    /// Native initialization and VFS allocations can outlive connection arenas.
+    pub(in crate::runtime) fn foreign<T>(op: impl FnOnce() -> T) -> T {
+        CURRENT.with(|origin| {
+            let previous = origin.replace(Self::Foreign);
+            let result = op();
+            origin.set(previous);
+            result
+        })
+    }
+
     pub(super) fn allocate(bytes: Len) -> *mut u8 {
         match CURRENT.get() {
             Self::Core => {
                 let Some(order) = bytes.order() else {
                     return ptr::null_mut();
                 };
-                Scope::allocate(order)
+                heap::raw::Retained::allocate(order)
             }
             Self::Foreign => Allocation::allocate(bytes),
         }

@@ -13,12 +13,12 @@ fn retains_fields_and_pid() {
         |peer| {
             let mut socket = peer.accept().expect("notification peer connection");
             Stream::try_start(&mut socket, None).expect("peer handshake");
-            notice::try_write(&socket, &notice::SEED).expect("notification frames");
+            socket.notify(&notice::SEED).expect("notification frames");
             for (cases, ..) in notice::BATCHES {
-                notice::try_batch(&socket, cases).expect("notification fence");
+                socket.notify_batch(cases).expect("notification fence");
             }
             while socket.peek(&mut [0]).expect("notification round") != 0 {
-                notice::try_batch(&socket, &notice::BUDGET).expect("budget fence");
+                socket.notify_batch(&notice::BUDGET).expect("budget fence");
             }
         },
         |server| {
@@ -40,8 +40,7 @@ fn retains_fields_and_pid() {
                     bytes: 10,
                 },
             };
-            let limits = config::Config::new(limits);
-            let limits = limits.expect("valid pg configuration");
+            let limits = <config::Config>::new(limits).expect("valid pg configuration");
             let (_, channel, payload) = notice::BUDGET[0];
             let attempts = limits.memory_bound().ingress.retained.bytes()
                 / (channel.len() + payload.len())
@@ -49,83 +48,72 @@ fn retains_fields_and_pid() {
             let login = Queries::try_config().expect("valid PostgreSQL credentials");
             {
                 let plan = port::Port::<Queries>::plan(login, limits);
-                topology::try_run(
-                    plan,
-                    server.addr(),
-                    (1, 1_024),
-                    Throughput,
-                    |mut runtime| {
-                        let client: api::Client<'_, '_, '_, _> = runtime.root_client();
+                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
-                        assert!(
-                            matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
-                            "notification connection ready"
-                        );
-                        for (cases, range, dropped) in
-                            iter::once((&notice::SEED[..], 0..notice::SEED.len(), 0))
-                                .chain(notice::BATCHES)
-                        {
-                            if dropped != 0 {
-                                assert!(matches!(
-                                    runtime.drive(client.command(notice::COMMAND)),
-                                    Ok(Ok(()))
-                                ));
-                            }
-                            assert_eq!(client.dropped(), dropped);
-                            for index in range {
-                                let (pid, channel, payload) = cases[index];
-                                let notice = runtime
-                                    .drive(client.next())
-                                    .expect("notification runtime")
-                                    .ok()
-                                    .expect("the public notification API must deliver every frame");
-                                assert_eq!(
-                                    (notice.pid(), notice.channel(), notice.payload()),
-                                    (pid, channel, payload)
-                                );
-                            }
-                        }
-                        let dropped = client.dropped();
-                        let mut held = Vec::new();
-                        for _ in 0..attempts {
+                    assert!(
+                        matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
+                        "notification connection ready"
+                    );
+                    for (cases, range, dropped) in
+                        iter::once((&notice::SEED[..], 0..notice::SEED.len(), 0))
+                            .chain(notice::BATCHES)
+                    {
+                        if dropped != 0 {
                             assert!(matches!(
                                 runtime.drive(client.command(notice::COMMAND)),
                                 Ok(Ok(()))
                             ));
-                            if client.dropped() != dropped {
-                                break;
-                            }
-                            held.push(
-                                runtime
-                                    .drive(client.next())
-                                    .expect("notification runtime")
-                                    .ok()
-                                    .expect("retained notification"),
+                        }
+                        assert_eq!(client.dropped(), dropped);
+                        for index in range {
+                            let (pid, channel, payload) = cases[index];
+                            let notice = runtime
+                                .drive(client.next())
+                                .expect("notification runtime")
+                                .ok()
+                                .expect("the public notification API must deliver every frame");
+                            assert_eq!(
+                                (notice.pid(), notice.channel(), notice.payload()),
+                                (pid, channel, payload)
                             );
                         }
-                        assert_eq!(client.dropped(), dropped + 1);
-                        drop(held);
+                    }
+                    let dropped = client.dropped();
+                    let mut held = Vec::new();
+                    for _ in 0..attempts {
                         assert!(matches!(
                             runtime.drive(client.command(notice::COMMAND)),
                             Ok(Ok(()))
                         ));
-                        let notice = runtime
-                            .drive(client.next())
-                            .expect("notification runtime")
-                            .ok()
-                            .expect("released notification budget");
-                        assert_eq!(
-                            (notice.pid(), notice.channel(), notice.payload()),
-                            notice::BUDGET[0]
+                        if client.dropped() != dropped {
+                            break;
+                        }
+                        held.push(
+                            runtime
+                                .drive(client.next())
+                                .expect("notification runtime")
+                                .ok()
+                                .expect("retained notification"),
                         );
-                    },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("PostgreSQL installation")
-                            .expect("PostgreSQL session")
-                    },
-                )
+                    }
+                    assert_eq!(client.dropped(), dropped + 1);
+                    drop(held);
+                    assert!(matches!(
+                        runtime.drive(client.command(notice::COMMAND)),
+                        Ok(Ok(()))
+                    ));
+                    let notice = runtime
+                        .drive(client.next())
+                        .expect("notification runtime")
+                        .ok()
+                        .expect("released notification budget");
+                    assert_eq!(
+                        (notice.pid(), notice.channel(), notice.payload()),
+                        notice::BUDGET[0]
+                    );
+                })
+                .map_err(topology::diagnostic)
                 .expect("PostgreSQL topology");
             }
             server.finish().expect("notification server");

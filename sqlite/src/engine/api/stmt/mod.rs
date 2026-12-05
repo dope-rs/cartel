@@ -1,17 +1,13 @@
-pub(crate) use crate::sys::Step;
 use crate::{
     api::{self, stmt},
     catalogs, config, sys,
 };
 use api::{exec, work};
-use std::{marker, mem, ptr, result};
+use std::{mem, ptr, result};
 use stmt::control::Program;
 
-mod binder;
 pub(crate) mod control;
 mod storage;
-pub(crate) use binder::Binder;
-pub(crate) use control::Controls;
 pub(crate) use storage::Storage;
 
 pub(crate) enum Inventory {
@@ -19,51 +15,21 @@ pub(crate) enum Inventory {
     Populated,
 }
 
-impl<I: catalogs::Catalog> Storage<I> {
-    pub(crate) fn prepare(
-        &mut self,
-        db: &sys::Connection,
-        work: &work::Work,
-        capacity: config::Capacity,
-        used: &mut usize,
-    ) -> result::Result<bool, sys::Failure> {
-        let index = self.len();
-        let statement = if let Some(sql) = control::SQL.get(index) {
-            let _grant = work.meter.grant();
-            persistent(db, work, sql, 0, 0)?
-        } else {
-            // SAFETY: this sole opening owner retains the next vacant catalog slot.
-            let meta = unsafe { I::STATEMENTS.get_unchecked(index - control::SQL.len()) };
-            persistent(db, work, meta.sql, meta.parameters, meta.columns)?
-        };
-        let required = *used + statement.prepared.bytes();
-        let limit = capacity.get();
-        if required > limit {
-            return Err(crate::Error::StatementBytes {
-                required,
-                available: limit,
-            }
-            .into());
-        }
-        // SAFETY: this prefix still owns index and its original admitted capacity.
-        unsafe { self.insert(index, statement) };
-        *used = required;
-        Ok(index + 1 == control::SQL.len() + I::STATEMENTS.len())
-    }
-}
-
 fn persistent<'connection>(
     db: &'connection sys::Connection,
-    work: &'connection work::Work,
+    work: &work::Work,
     sql: &str,
     params: usize,
     columns: usize,
-) -> result::Result<Temporary<'connection>, sys::Failure> {
-    let prepared = Prepared::new::<{ libsqlite3_sys::SQLITE_PREPARE_PERSISTENT }>(
-        db, work, sql, params, columns,
-    );
+) -> result::Result<Prepared<'connection>, sys::Failure> {
+    let prepared = Prepared::new(db, work, sql, params, columns);
     let work = work.charge();
-    work.output(prepared.map_err(|error| error.charged(work))?)
+    let prepared = prepared.map_err(|error| error.charged(work))?;
+    if let Err(error) = work.output(()) {
+        prepared.statement.retire(work);
+        return Err(error);
+    }
+    Ok(prepared)
 }
 
 pub(crate) fn bytes(items: usize) -> Option<usize> {
@@ -75,26 +41,14 @@ pub(crate) fn bytes(items: usize) -> Option<usize> {
 
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::align_of::<Prepared<'static>>() == mem::align_of::<usize>());
-    assert!(mem::size_of::<Prepared<'static>>() == word + 2 * mem::size_of::<u32>());
+    assert!(mem::align_of::<Prepared<'_>>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<Prepared<'_>>() == word + 2 * mem::size_of::<u32>());
 };
 
-pub(crate) struct Temporary<'connection> {
-    pub(crate) prepared: Prepared<'connection>,
-    work: &'connection work::Work,
-}
-
-impl Drop for Temporary<'_> {
-    fn drop(&mut self) {
-        retire(self.prepared.statement, self.work);
-    }
-}
-
 pub struct Prepared<'connection> {
-    statement: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
+    statement: sys::Statement<'connection>,
     parameters: u32,
     columns: u32,
-    connection: marker::PhantomData<&'connection crate::sys::Connection>,
 }
 
 impl<'connection> Prepared<'connection> {
@@ -105,7 +59,7 @@ impl<'connection> Prepared<'connection> {
         declared: usize,
     ) -> result::Result<(), crate::Error> {
         let expected = if declared == usize::MAX {
-            self.params()
+            self.parameters as usize
         } else {
             declared
         };
@@ -123,25 +77,27 @@ impl<'connection> Prepared<'connection> {
             });
         }
         let result = {
-            let mut binder = Binder::new(self, config.param_bytes());
+            let mut binder = self.statement.binder(config.param_bytes());
             params.bind(&mut binder, 1)
         };
         if let Err(error) = result {
-            self.clear();
+            self.statement.clear();
             return Err(error);
         }
         Ok(())
     }
 
-    pub(in crate::engine::api) fn check_columns<const CURRENT: bool>(
+    pub(in crate::engine::api) fn check_cols<const CURRENT: bool>(
         &self,
         expected: usize,
         declared: usize,
     ) -> result::Result<(), crate::Error> {
-        let actual = if !CURRENT && declared != usize::MAX {
-            declared
+        let actual = if CURRENT {
+            self.statement.columns() as usize
+        } else if declared == usize::MAX {
+            self.columns as usize
         } else {
-            self.columns::<CURRENT>()
+            declared
         };
         if actual != expected {
             return Err(crate::Error::ColumnCount { expected, actual });
@@ -150,89 +106,45 @@ impl<'connection> Prepared<'connection> {
     }
 
     pub(crate) const fn as_non_null(&self) -> ptr::NonNull<libsqlite3_sys::sqlite3_stmt> {
-        self.statement
+        self.statement.as_non_null()
     }
 
     pub(in crate::engine) fn transaction(&self) -> sys::Tx {
-        // SAFETY: this prepared owner retains its live statement and original database.
-        unsafe { sys::statement_tx(self.statement) }
+        self.statement.transaction()
     }
 
-    pub(crate) fn new<const FLAGS: u32>(
-        db: &'connection crate::sys::Connection,
-        work: &'connection work::Work,
+    fn new(
+        db: &'connection sys::Connection,
+        work: &work::Work,
         sql: &str,
         params: usize,
         columns: usize,
-    ) -> result::Result<Temporary<'connection>, sys::Failure> {
-        let sql = crate::sys::Sql::new(sql)?;
-        let stmt = sql
-            .prepare(db, work, FLAGS)
-            .map_err(sys::Failure::from)?
-            .into_raw();
-        let mut pending = Temporary {
-            prepared: Self {
+    ) -> result::Result<Self, sys::Failure> {
+        let sql = sys::Sql::new(sql)?;
+        let stmt =
+            sys::Statement::prepare(db, work, sql, libsqlite3_sys::SQLITE_PREPARE_PERSISTENT)?;
+        match stmt.shape(params, columns) {
+            Ok((params, columns)) => Ok(Self {
                 statement: stmt,
-                parameters: 0,
-                columns: 0,
-                connection: marker::PhantomData,
-            },
-            work,
-        };
-        let prepared = &mut pending.prepared;
-        // SAFETY: this prepared owner retains the live statement and database.
-        prepared.parameters = unsafe { sys::statement_parameters(stmt, params) }?;
-        prepared.columns = unsafe { sys::statement_columns(stmt) };
-        if columns != usize::MAX && prepared.columns as usize != columns {
-            return Err(crate::Error::ColumnCount {
-                expected: columns,
-                actual: prepared.columns as usize,
+                parameters: params,
+                columns,
+            }),
+            Err(error) => {
+                stmt.retire(work);
+                Err(error.into())
             }
-            .into());
         }
-        Ok(pending)
     }
 
-    /// Samples only fresh persistent preparations, before binding or stepping.
-    /// Persistent preparation excludes lookaside; every counted allocation is
-    /// owned by the retained Core arena admitted at no more than i32::MAX bytes.
-    fn bytes(&self) -> usize {
-        let bytes = unsafe {
-            libsqlite3_sys::sqlite3_stmt_status(
-                self.statement.as_ptr(),
-                libsqlite3_sys::SQLITE_STMTSTATUS_MEMUSED,
-                0,
-            )
-        };
-        bytes as usize
-    }
-
-    fn params(&self) -> usize {
-        self.parameters as usize
-    }
-
-    fn columns<const CURRENT: bool>(&self) -> usize {
-        if !CURRENT {
-            return self.columns as usize;
-        }
-        // SAFETY: this owner retains the live statement and original database.
-        unsafe { sys::statement_columns(self.statement) as usize }
-    }
-
-    #[inline(always)]
     pub(crate) fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
         &mut self,
         txn: exec::Tx<'_, N>,
         work: &work::Work,
-    ) -> Result<Step, sys::Fault> {
-        let code = unsafe { libsqlite3_sys::sqlite3_step(self.statement.as_ptr()) };
-        match sys::step_result(code) {
+    ) -> Result<sys::Step, sys::Fault> {
+        match self.statement.step() {
             Ok(step) => Ok(step),
             Err(code) => {
-                // SAFETY: this owner retains the failed statement and connection.
-                // The admitted native build repeats this step failure on reset;
-                // its built-in cleanup cannot replace it with a new error.
-                unsafe { libsqlite3_sys::sqlite3_reset(self.statement.as_ptr()) };
+                self.statement.reset();
                 Err(txn.failure::<I, C>(self, work, sys::Action::Step, code))
             }
         }
@@ -243,7 +155,7 @@ impl<'connection> Prepared<'connection> {
         txn: exec::Tx<'_, N>,
         work: &work::Work,
     ) -> Result<(), sys::Fault> {
-        let code = unsafe { libsqlite3_sys::sqlite3_reset(self.statement.as_ptr()) };
+        let code = self.statement.reset();
         self.clear_for::<I, C>();
         if code == libsqlite3_sys::SQLITE_OK {
             Ok(())
@@ -254,19 +166,7 @@ impl<'connection> Prepared<'connection> {
 
     pub(in crate::engine::api) fn clear_for<I: catalogs::Catalog, C: Program<I>>(&mut self) {
         if !C::CONTROL {
-            self.clear();
+            self.statement.clear();
         }
-    }
-
-    fn clear(&mut self) {
-        // SAFETY: this owner retains its admitted live, nonnull statement.
-        // libsqlite3-sys 0.38.1's native clear only fails its null-handle check.
-        unsafe { libsqlite3_sys::sqlite3_clear_bindings(self.statement.as_ptr()) };
-    }
-}
-
-fn retire(statement: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, work: &work::Work) {
-    if let Some(fault) = sys::finalize(statement) {
-        work.finalized(fault);
     }
 }

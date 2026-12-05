@@ -5,7 +5,7 @@ use crate::{
         self, Failure, Phase,
         parser::{
             Kind, Parser, Span,
-            frame::{Pending, Step, start},
+            frame::{self, Step, start},
             limit,
             nodes::Tag,
             number,
@@ -23,7 +23,7 @@ use dope::{
     manifold::client::{close::Request as _, conn, session::response},
 };
 use o3::buffer::{self, hold, resident, storage::Shared};
-use std::mem::MaybeUninit;
+use std::{mem::MaybeUninit, num::NonZero};
 
 fn retain<'d, S: hold::raw::Retain<'d>>(
     view: buffer::View<'_, S>,
@@ -41,7 +41,7 @@ pub(super) fn read<'s, 'd, const ID: u8>(
     source: &mut (impl hold::raw::Retain<'d> + buffer::raw::Consume),
     parser: &mut Parser<'s, 'd>,
     state: &mut protocol::ConnState,
-    pending: &mut response::raw::Pending<Pending<'s, 'd>>,
+    pending: &mut response::raw::Pending<frame::raw::Pending<'s, 'd>>,
     port: &Port<'s, 'd, ID>,
     id: conn::Id<'d, route::KeyTag<ID>>,
     budget: &resident::Budget<'d>,
@@ -207,13 +207,21 @@ pub(super) fn read<'s, 'd, const ID: u8>(
                     }
                 };
                 builder.try_push(slot, value)?;
-                if grammar.finish_value(end) {
-                    let root = if builder.declared == 0 {
-                        value
-                    } else {
-                        Kind::Array(builder.declared).into()
+                loop {
+                    let Some(left) = grammar.left.last_mut() else {
+                        let root = if builder.declared == 0 {
+                            value
+                        } else {
+                            Kind::Array(builder.declared).into()
+                        };
+                        break 'complete (end.consumed(), root, slot);
                     };
-                    break 'complete (end.consumed(), root, slot);
+                    if let Some(next) = NonZero::<u32>::new(left.get() - 1) {
+                        *left = next;
+                        grammar.mode = Mode::Marker(end);
+                        break;
+                    }
+                    grammar.left.pop();
                 }
             };
             parser.reset();
@@ -286,9 +294,9 @@ pub(super) fn read<'s, 'd, const ID: u8>(
                 }
                 Phase::Ready => {
                     let (start, end) = root.span().map_or((0, extent), Span::parts);
-                    let mut frame = MaybeUninit::uninit();
-                    let retained = end != 0;
-                    if retained {
+                    let mut frame = if end == 0 {
+                        None
+                    } else {
                         // SAFETY: the original grammar validated these normalized root or child bounds.
                         let view = unsafe {
                             <_ as hold::raw::Retain<'d>>::project(
@@ -296,25 +304,27 @@ pub(super) fn read<'s, 'd, const ID: u8>(
                                 &*source,
                             )
                         };
-                        if let Err(error) = retain(view, budget, &mut frame) {
+                        let mut retained = MaybeUninit::uninit();
+                        if let Err(error) = retain(view, budget, &mut retained) {
                             break 'dispatch Some(error);
                         }
-                    }
+                        // SAFETY: Retain initializes its destination on success.
+                        Some(unsafe { retained.assume_init() })
+                    };
                     let amount = usage::Counted::new(count.get() as u32, values);
-                    // SAFETY: these fields come from this completed frame and its original response arena.
+                    // SAFETY: this grammar completed the root and charged its original tape.
                     if unsafe {
-                        Pending::publish(
-                            port, root, &mut frame, &mut tail, retained, amount, storage, id,
-                            state, close, driver,
+                        frame::raw::publish(
+                            port, root, &mut frame, &mut tail, amount, storage, id, state, close,
+                            driver,
                         )
                     }
                     .is_pending()
                     {
-                        pending.clear().write(Pending {
+                        *pending = response::raw::Pending::Blocked(frame::raw::Pending {
                             root,
                             frame,
                             tail,
-                            retained,
                             amount,
                             storage,
                         });

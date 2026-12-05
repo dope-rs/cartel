@@ -1,11 +1,21 @@
-use crate::runtime::raw::Memory;
+use crate::runtime;
 use o3::base::marker::ThreadBound;
-use std::ptr;
+use std::{cell, marker, ptr};
+
+thread_local! {
+    static CURRENT: cell::Cell<Option<super::Owner>> = const { cell::Cell::new(None) };
+}
 
 pub(crate) struct Retained(ptr::NonNull<super::Arena>, ThreadBound);
 
+#[must_use]
+pub(crate) struct Scope<'heap> {
+    previous: Option<super::Owner>,
+    loan: marker::PhantomData<&'heap Retained>,
+}
+
 impl Retained {
-    pub(crate) fn new(span: super::Span, memory: Memory) -> Self {
+    pub(crate) fn new(span: super::Span, memory: runtime::raw::Memory) -> Self {
         let (storage, layout) = span.into_parts();
         let arena = storage.cast::<super::Arena>();
         // SAFETY: the unpublished span is aligned and contains this layout and its backing.
@@ -13,17 +23,36 @@ impl Retained {
         Self(arena, ThreadBound::NEW)
     }
 
-    pub(in crate::runtime::heap) fn owner(&self) -> super::Owner {
-        super::Owner(self.0)
+    pub(crate) fn enter(&self) -> Scope<'_> {
+        Scope {
+            previous: CURRENT.replace(Some(super::Owner(self.0))),
+            loan: marker::PhantomData,
+        }
+    }
+
+    pub(super) fn allocate(order: super::Order) -> *mut u8 {
+        let Some(owner) = CURRENT.get() else {
+            return ptr::null_mut();
+        };
+        owner.allocate(order)
     }
 }
 
 impl Drop for Retained {
     fn drop(&mut self) {
-        let memory = self.owner().with_state(|_, state| state.release());
-        // All arena and allocator-state borrows end before reclaiming the backing.
-        drop(memory);
+        drop(super::Owner(self.0).with_state(|_, state| state.release()));
     }
 }
 
-const _: () = assert!(size_of::<Retained>() == size_of::<usize>());
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        CURRENT.set(self.previous);
+    }
+}
+
+const _: () = {
+    let word = size_of::<usize>();
+    assert!(size_of::<Retained>() == word);
+    assert!(size_of::<Option<super::Owner>>() == word);
+    assert!(size_of::<Scope>() == word);
+};

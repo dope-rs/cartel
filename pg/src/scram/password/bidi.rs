@@ -1,19 +1,8 @@
+//! PostgreSQL uses the Unicode 3.2 bidi tables in [RFC 3454, Appendix D](https://www.rfc-editor.org/rfc/rfc3454.html#appendix-D).
+
 use std::cmp::Ordering;
 
-// PostgreSQL password admission uses the fixed Unicode 3.2 bidi properties.
-// These sorted ranges are RFC 3454 tables D.1 and D.2, also used by
-// PostgreSQL src/common/saslprep.c; newer Unicode properties change passwords.
-// https://www.rfc-editor.org/rfc/rfc3454.html#appendix-D
-
-pub(super) fn right(ch: char) -> bool {
-    contains(RIGHT, ch)
-}
-
-pub(super) fn left(ch: char) -> bool {
-    contains(LEFT, ch)
-}
-
-fn contains(ranges: &[(u32, u32)], ch: char) -> bool {
+pub(super) fn contains(ranges: &[(u32, u32)], ch: char) -> bool {
     let ch = u32::from(ch);
     ranges
         .binary_search_by(|&(start, end)| {
@@ -28,7 +17,7 @@ fn contains(ranges: &[(u32, u32)], ch: char) -> bool {
         .is_ok()
 }
 
-const RIGHT: &[(u32, u32)] = &[
+pub(super) const RIGHT: &[(u32, u32)] = &[
     (0x05BE, 0x05BE),
     (0x05C0, 0x05C0),
     (0x05C3, 0x05C3),
@@ -65,7 +54,7 @@ const RIGHT: &[(u32, u32)] = &[
     (0xFE76, 0xFEFC),
 ];
 
-const LEFT: &[(u32, u32)] = &[
+pub(super) const LEFT: &[(u32, u32)] = &[
     (0x0041, 0x005A),
     (0x0061, 0x007A),
     (0x00AA, 0x00AA),

@@ -18,13 +18,14 @@ use std::{cell::Cell, num::NonZero};
 
 pub mod common;
 
-fn request_capacity(failure: &reply::Error<'_>) -> (usize, usize) {
-    match failure.as_driver() {
-        Some(cartel_pg::Error::Request(encode::Error::Capacity { required, capacity })) => {
-            (required.get(), *capacity)
-        }
-        _ => panic!("unexpected request failure {:?}", failure.kind()),
-    }
+fn assert_capacity(failure: &reply::Error<'_>, expected: (usize, usize)) {
+    assert!(
+        matches!(failure.as_driver(),
+            Some(cartel_pg::Error::Request(encode::Error::Capacity { required, capacity }))
+                if (required.get(), *capacity) == expected),
+        "expected {expected:?}, got {:?}",
+        failure.kind()
+    );
 }
 
 #[test]
@@ -98,16 +99,11 @@ fn reports_prefix_capacity() {
                             .err()
                     }
                     .expect("undersized request frame");
-                    assert_eq!(request_capacity(&failure), expected);
+                    assert_capacity(&failure, expected);
                 }
             },
-            |native| {
-                native
-                    .expect("native runtime")
-                    .expect("PostgreSQL installation")
-                    .expect("PostgreSQL session")
-            },
         )
+        .map_err(topology::diagnostic)
         .expect("PostgreSQL topology");
     }
 }
@@ -126,98 +122,88 @@ fn bind_failures_recover() {
             .expect("one request frame and group");
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database credentials"), config);
-        topology::try_run(
-            plan,
-            server.addr(),
-            (1, 1_000),
-            Throughput,
-            |runtime| {
-                let client = runtime.root_client();
-                runtime
-                    .drive(client.wait_ready())
-                    .expect("ready driver")
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("ready");
+        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let client = runtime.root_client();
+            runtime
+                .drive(client.wait_ready())
+                .expect("ready driver")
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("ready");
+            let calls = Cell::new(0);
+            let single = Cell::new(0);
+            let held = client.run_command::<Bind, _, _, false>((7, "held", &[]));
+            let blocked = client.run_command::<Bind, _, _, false>((7, "held", &[]));
+            assert!(matches!(
+                runtime.drive(blocked),
+                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
+            ));
+            let fresh = {
                 let calls = Cell::new(0);
-                let single = Cell::new(0);
-                let held = client.run_command::<Bind, _, _, false>((7, "held", &[]));
-                let blocked = client.run_command::<Bind, _, _, false>((7, "held", &[]));
-                assert!(matches!(
-                    runtime.drive(blocked),
-                    Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
-                ));
-                let fresh = {
-                    let calls = Cell::new(0);
-                    let ordinal = Cell::new(0);
-                    let query = client.run_all::<CountedBind, _, _>((&calls, &ordinal));
-                    assert_eq!((calls.get(), ordinal.get()), (1, 1));
-                    query
-                };
-                let fresh = runtime.drive(fresh).expect("static request driver");
-                fresh
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("static request with held frame");
-                drop(fresh);
-                drop(held);
-                let acquired = runtime
-                    .drive(client.acquire())
-                    .expect("acquire driver")
-                    .unwrap_or_else(|error| panic!("released writer: {:?}", error.kind()));
-                let query = acquired
-                    .run_first::<CountedBind, _, _, Option<Row<'_, '_, _>>>((&calls, &single));
-                assert_eq!(single.get(), 1);
-                assert!(matches!(
-                    runtime.drive(client.command("\0")),
-                    Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
-                ));
-                let rows = runtime.drive(query).expect("query driver");
-                let first = rows
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("fixed request");
-                assert!(first.is_none());
-                let order = [const { Cell::new(0) }; 13];
-                let params = order.each_ref().map(|ordinal| (&calls, ordinal));
-                let mut out = MaybeUninit::uninit();
+                let ordinal = Cell::new(0);
+                let query = client.run_all::<CountedBind, _, _>((&calls, &ordinal));
+                assert_eq!((calls.get(), ordinal.get()), (1, 1));
+                query
+            };
+            let fresh = runtime.drive(fresh).expect("static request driver");
+            fresh
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("static request with held frame");
+            drop(fresh);
+            drop(held);
+            let acquired = runtime
+                .drive(client.acquire())
+                .expect("acquire driver")
+                .map_err(|error| format!("{:?}", error.kind()))
+                .expect("released writer");
+            let query =
+                acquired.run_first::<CountedBind, _, _, Option<Row<'_, '_, _>>>((&calls, &single));
+            assert_eq!(single.get(), 1);
+            assert!(matches!(
+                runtime.drive(client.command("\0")),
+                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
+            ));
+            let rows = runtime.drive(query).expect("query driver");
+            let first = rows
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("fixed request");
+            assert!(first.is_none());
+            let order = [const { Cell::new(0) }; 13];
+            let params = order.each_ref().map(|ordinal| (&calls, ordinal));
+            let mut out = MaybeUninit::uninit();
+            let failure = runtime
+                .drive(client.run_group::<CountedBind, _, _, 13>(params, &mut out))
+                .expect("group driver")
+                .err()
+                .expect("thirteen requests exceed the 512-byte frame");
+            let cause = failure.cause().expect("group cause");
+            assert_capacity(cause, (564, 512));
+            assert_eq!(
+                order.map(Cell::into_inner),
+                [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]
+            );
+            for (text, array, expected) in [
+                (OVERSIZED, &["x"][..], (512, 483)),
+                ("ok", &["kept", OVERSIZED][..], (512, 445)),
+                (&OVERSIZED[..456], &[][..], (4, 3)),
+            ] {
                 let failure = runtime
-                    .drive(client.run_group::<CountedBind, _, _, 13>(params, &mut out))
-                    .expect("group driver")
-                    .err()
-                    .expect("thirteen requests exceed the 512-byte frame");
-                let cause = failure.cause().expect("group cause");
-                assert_eq!(request_capacity(cause), (564, 512));
-                assert_eq!(
-                    order.map(Cell::into_inner),
-                    [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]
-                );
-                for (text, array, expected) in [
-                    (OVERSIZED, &["x"][..], (512, 483)),
-                    ("ok", &["kept", OVERSIZED][..], (512, 445)),
-                    (&OVERSIZED[..456], &[][..], (4, 3)),
-                ] {
-                    let failure = runtime
-                        .drive(client.run_command::<Bind, _, _, false>((7, text, array)))
-                        .expect("bind driver")
-                        .err()
-                        .expect("short request frame");
-                    assert_eq!(request_capacity(&failure), expected);
-                }
-                runtime
-                    .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
+                    .drive(client.run_command::<Bind, _, _, false>((7, text, array)))
                     .expect("bind driver")
-                    .as_ref()
-                    .map_err(reply::Error::kind)
-                    .expect("reused request frame");
-            },
-            |native| {
-                native
-                    .expect("native runtime")
-                    .expect("PostgreSQL installation")
-                    .expect("PostgreSQL session")
-            },
-        )
+                    .err()
+                    .expect("short request frame");
+                assert_capacity(&failure, expected);
+            }
+            runtime
+                .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
+                .expect("bind driver")
+                .as_ref()
+                .map_err(reply::Error::kind)
+                .expect("reused request frame");
+        })
+        .map_err(topology::diagnostic)
         .expect("PostgreSQL topology");
         let wire = server
             .finish()

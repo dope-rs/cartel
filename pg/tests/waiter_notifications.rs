@@ -31,8 +31,8 @@ fn finishes_each_wake() {
         |peer| {
             let mut socket = peer.accept()?;
             Stream::try_start(&mut socket, None)?;
-            notice::try_batch(&socket, &notice::SEED[..1])?;
-            notice::try_batch(&socket, &notice::SEED[1..])?;
+            socket.notify_batch(&notice::SEED[..1])?;
+            socket.notify_batch(&notice::SEED[1..])?;
             assert_eq!(socket.read(&mut [0])?, 0);
             Ok::<_, postgres::Error>(())
         },

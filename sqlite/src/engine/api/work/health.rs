@@ -2,7 +2,7 @@ use crate::sys;
 use std::{cell, mem};
 
 /// Retains independently owned native and terminal cleanup failures in their delivery order.
-pub(crate) struct Health {
+pub(in crate::engine) struct Health {
     mode: cell::Cell<Mode>,
     native: cell::Cell<Option<crate::Error>>,
     cleanup: cell::Cell<Option<crate::Error>>,
@@ -48,7 +48,7 @@ impl Health {
 
     /// A consumed native error receipt belongs to the sole unre-wound statement.
     /// Fully reset statements cannot issue another receipt for a deferred reset.
-    pub(super) fn finalized(&self, error: sys::Finalized) {
+    pub(in crate::engine) fn finalized(&self, error: sys::Finalized) {
         self.native.set(Some(error.into_error()));
         match self.mode.get() {
             Mode::Healthy | Mode::Recoverable => self.mode.set(Mode::NativeFirst),

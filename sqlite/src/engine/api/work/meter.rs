@@ -31,7 +31,7 @@ impl Meter {
         }
     }
 
-    pub(super) fn reset(&self) {
+    pub(in crate::engine) fn reset(&self) {
         self.mode.set(Mode::Idle);
         self.permission.set(false);
     }
@@ -74,8 +74,12 @@ impl Meter {
         Grant(&self.permission)
     }
 
-    pub(super) fn denied(&self) -> bool {
+    pub(super) fn is_denied(&self) -> bool {
         !self.permission.get()
+    }
+
+    pub(in crate::engine) fn has_budget(&self) -> bool {
+        self.primary.get() != 0
     }
 
     fn begin(&self, mode: Mode, primary: limits::Progress) -> Result<(), crate::Error> {
@@ -85,12 +89,6 @@ impl Meter {
         self.primary.set(primary.get());
         self.mode.set(mode);
         Ok(())
-    }
-}
-
-impl super::Work {
-    pub(crate) fn available(&self) -> bool {
-        self.meter.primary.get() != 0
     }
 }
 

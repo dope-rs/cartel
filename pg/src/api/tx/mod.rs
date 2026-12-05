@@ -333,4 +333,9 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
 }
 
 mod finish;
-use finish::{End, finish};
+use finish::finish;
+
+pub(in crate::api) enum End {
+    Commit,
+    Rollback,
+}

@@ -152,7 +152,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
             return Ok(());
         };
         // SAFETY: the native connection retains this same Port's admitted SCRAM slot.
-        let Some(keys) = scram::Runtime::poll(
+        let Some(keys) = raw::Scram::poll(
             unsafe { depot::raw::Proof::new((&self.shared.scram, scram.slot)) },
             derive.key(),
             self.shared.database.password().as_bytes(),

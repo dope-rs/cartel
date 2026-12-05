@@ -38,12 +38,12 @@ impl Capacity {
             });
         }
         let roots = retained.div_ceil(values);
-        let retained_nodes = if entries < roots {
+        let held = if entries < roots {
             entries * (values - 1)
         } else {
             retained - roots
         };
-        let nodes = lanes - active + retained_nodes;
+        let nodes = lanes - active + held;
         Ok(Self {
             nodes: nodes as u32,
             connections: conns,

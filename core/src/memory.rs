@@ -9,10 +9,6 @@ use o3::{
 
 pub const RETENTION: Policy = Policy::new(4 * 1024, 2);
 
-pub fn try_staging(frame: usize) -> Result<staging::Plan, staging::Error> {
-    staging::Plan::new(frame.min(16 * 1024), frame)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     admitted_bytes: limits::Bound,
@@ -75,8 +71,12 @@ impl Layout {
 }
 
 impl Ingress {
+    pub fn try_staging(frame: usize) -> Result<staging::Plan, staging::Error> {
+        staging::Plan::new(frame.min(16 * 1024), frame)
+    }
+
     pub fn try_resident(self, conns: usize, frame: usize) -> Result<limits::Bound, Error> {
-        let plan = try_staging(frame).map_err(Error::Staging)?;
+        let plan = Self::try_staging(frame).map_err(Error::Staging)?;
         let shared = ingress::Local::new(self.owners)
             .shared(ingress::Bytes::from_limit(self.retained), plan.warm());
         let layout = staging::Layout::new(conns, plan, shared.get(), self.retained.bytes())

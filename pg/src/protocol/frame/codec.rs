@@ -22,6 +22,14 @@ impl Codec {
         let Some(header) = bytes.first_chunk::<5>() else {
             return Ok(5);
         };
+        Self::length(limit, header, bytes.len())
+    }
+
+    fn length(
+        limit: u32,
+        header: &[u8; 5],
+        available: usize,
+    ) -> Result<u32, (protocol::Reason, usize)> {
         let declared = frame::declared(header);
         if declared < 4 {
             return Err((
@@ -29,7 +37,7 @@ impl Codec {
                     declared,
                     minimum: 4,
                 },
-                bytes.len(),
+                available,
             ));
         }
         if declared >= limit {
@@ -48,8 +56,8 @@ impl Codec {
     pub fn rows(limit: u32, input: protocol::Wire<'_>) -> (usize, num::NonZero<u32>) {
         let mut tail = input.as_slice();
         let mut rows = num::NonZero::<u32>::MIN;
-        while let Some([Be::DATA_ROW, ..]) = tail.first_chunk::<5>() {
-            let Ok(len) = Self::required(limit, tail) else {
+        while let Some(header @ [Be::DATA_ROW, ..]) = tail.first_chunk::<5>() {
+            let Ok(len) = Self::length(limit, header, tail.len()) else {
                 break;
             };
             let Some(next) = tail.get(len as usize..) else {
@@ -69,7 +77,7 @@ impl codec::Codec for Codec {
     type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
-        memory::try_staging(self.max_frame_bytes as usize)
+        memory::Ingress::try_staging(self.max_frame_bytes as usize)
     }
 
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {

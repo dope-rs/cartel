@@ -4,7 +4,7 @@ use cartel_redis::{
     value::reply,
 };
 use common::{
-    command::{list, scored::*},
+    command::scored::*,
     topology,
 };
 use dope_test::harness::peer::TcpScript;
@@ -22,7 +22,6 @@ fn scored_reply_contracts() {
         Scored::ScoreEncoding,
         Scored::Text,
     ] {
-        let config = list::try_config(1).expect("valid redis configuration");
         let reply = case.reply();
         TcpScript::with(
             move |socket| {
@@ -36,10 +35,7 @@ fn scored_reply_contracts() {
                 let addr = server.addr();
 
                 {
-                    let reports = topology::Prepared::try_from((
-                        config,
-                        addr,
-                    ))
+                    let reports = topology::Prepared::try_commands(1, addr)
                         .expect("Redis topology")
                         .run(
                             |runtime| {
@@ -145,7 +141,6 @@ fn scored_reply_contracts() {
                                     },
                                 }
                             },
-                            |native| native.expect("native runtime").expect("Redis build").expect("Redis session"),
                         );
                     reports.events().expect("valid reclaim observations");
                 };

@@ -88,10 +88,3 @@ cartel_pg::pg_database! {
         }
     }
 }
-
-impl User {
-    pub fn conflicting() -> [(i64, String, i32, f64, bool); 3] {
-        [(101, "group-first"), (1, "duplicate"), (102, "skipped")]
-            .map(|(id, name)| (id, name.to_owned(), 30, 1.0, true))
-    }
-}

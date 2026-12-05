@@ -7,7 +7,9 @@ use cartel_pg::{
 };
 use common::port::Reply;
 use common::topology;
-use common::wire::checked::{ArrayQuery, Database, MixedRow, MixedRowAllRows, TextQuery, TextRow};
+use common::wire::checked::{
+    ArrayQuery, Database, MixedRow, MixedRowAllRows, RowError, TextQuery, TextRow,
+};
 use dope::core::executor::task::Task;
 use dope::manifold::timing::Throughput;
 use dope_test::alloc::Tracker;
@@ -21,33 +23,16 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn retains_source() {
+fn retains_source() -> Result<(), RowError> {
     let bytes = Database::text(i64::MIN, "여름".as_bytes());
-    Database::with_row::<TextQuery, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                let (view, count) = Tracker::count(|| row.decode());
-                let view = view.expect("decoded row");
-                assert_eq!(count, 0);
-                assert_eq!(view.lease, i64::MIN);
-                assert_eq!(view.name, "여름");
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<TextQuery, _, _>(&bytes, |row| {
+        let (view, count) = Tracker::count(|| row.decode());
+        let view = view.expect("decoded row");
+        assert_eq!(count, 0);
+        assert_eq!(view.lease, i64::MIN);
+        assert_eq!(view.name, "여름");
+    })?;
+    Ok(())
 }
 
 #[test]
@@ -82,18 +67,16 @@ fn collects_multiple_rows() {
                 .capacities();
             caps.responses.items = 2;
             caps.responses.bytes = 65536;
-            let config = config::Config::new(caps).expect("two retained rows");
+            let config = <config::Config>::new(caps).expect("two retained rows");
             let plan = port::Port::<Database>::plan(login, config);
-            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|app| {
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = app.root_client();
                 app.drive(client.wait_ready())
                     .expect("driver ready")
                     .ok()
                     .expect("PostgreSQL ready");
                 let held = client.command("SELECT 1");
-                let mut query = pin!(Task::new(
-                    MixedRow::all_rows(client)
-                ));
+                let mut query = pin!(Task::new(MixedRow::all_rows(client)));
                 assert!(
                     app.drive(fibers::TEST.poll_once(query.as_mut()))
                         .expect("frame pressure")
@@ -132,7 +115,12 @@ fn collects_multiple_rows() {
                     Err(()),
                 ] {
                     let row = app
-                        .drive(client.run_first::<ArrayQuery<true>, _, _, Option<Row<'_, '_, _, true>>>(()))
+                        .drive(
+                            client
+                                .run_first::<ArrayQuery<true>, _, _, Option<Row<'_, '_, _, true>>>(
+                                    (),
+                                ),
+                        )
                         .expect("driver scalar")
                         .map_err(|error| format!("{:?}", Reply::from(&error)))
                         .expect("scalar query")
@@ -163,11 +151,13 @@ fn collects_multiple_rows() {
                         }
                     }
                 }
-                let (row, allocs) =
-                    Tracker::count(|| app.drive(client.run_first::<TextQuery, _, _, Row<'_, '_, _>>(())));
+                let (row, allocs) = Tracker::count(|| {
+                    app.drive(client.run_first::<TextQuery, _, _, Row<'_, '_, _>>(()))
+                });
                 let row = row
                     .expect("driver tiny row")
-                    .unwrap_or_else(|error| panic!("{:?}", Reply::from(&error)));
+                    .map_err(|error| format!("{:?}", Reply::from(&error)))
+                    .expect("tiny row");
                 assert_eq!(allocs, 0);
                 assert!(matches!(
                     row.validate(),
@@ -176,7 +166,9 @@ fn collects_multiple_rows() {
                         expected: 2,
                     }))
                 ));
-            },|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL topology");
+            })
+            .map_err(topology::diagnostic)
+            .expect("PostgreSQL topology");
             server
                 .finish()
                 .expect("script execution")
@@ -192,57 +184,46 @@ fn owned_batch_failure() {
     let mut second = Database::text(7, b"second");
     second.push(9);
     TcpScript::with(
-        |socket| Database::serve_batch(socket, [first.as_slice(), second.as_slice()]),
+        |socket| Database::serve(socket, [[first.as_slice(), second.as_slice()]]),
         |server| {
             let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
                 .expect("database credentials");
             let config = Database::config().expect("bounded PostgreSQL config");
             let plan = port::Port::<Database>::plan(login, config);
-            topology::try_run(
-                plan,
-                server.addr(),
-                (1, 1_000),
-                Throughput,
-                |app| {
-                    let client = app.root_client();
-                    app.drive(client.wait_ready())
-                        .expect("driver ready")
-                        .ok()
-                        .expect("PostgreSQL ready");
-                    let (rows, receive) = Tracker::measure(|| {
-                        app.drive(client.run_all::<TextQuery, _, _>(()))
-                            .expect("driver query")
-                    });
-                    let rows = rows.ok().expect("query rows");
-                    {
-                        let mut views = rows.iter();
-                        let first = views.next().expect("first row").expect("decoded row");
-                        assert_eq!(first.name, "first");
-                        assert!(matches!(
-                            views.next(),
-                            Some(Err(cartel_pg::Error::Protocol(Reason::RowTrailing { actual })))
-                                if actual.get() == 1
-                        ));
-                    }
-                    let (result, counts) = Tracker::measure(|| rows.into_owned());
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+                let client = app.root_client();
+                app.drive(client.wait_ready())
+                    .expect("driver ready")
+                    .ok()
+                    .expect("PostgreSQL ready");
+                let (rows, receive) = Tracker::measure(|| {
+                    app.drive(client.run_all::<TextQuery, _, _>(()))
+                        .expect("driver query")
+                });
+                let rows = rows.ok().expect("query rows");
+                {
+                    let mut views = rows.iter();
+                    let first = views.next().expect("first row").expect("decoded row");
+                    assert_eq!(first.name, "first");
                     assert!(matches!(
-                        result,
-                        Err(cartel_pg::Error::Protocol(Reason::RowTrailing {
-                            actual
-                        })) if actual.get() == 1
+                        views.next(),
+                        Some(Err(cartel_pg::Error::Protocol(Reason::RowTrailing { actual })))
+                            if actual.get() == 1
                     ));
-                    let bytes = 2 * size_of::<TextRow>() + 11;
-                    assert_eq!(counts[..2], [3, bytes]);
-                    assert_eq!(receive[0] + counts[0], receive[2] + counts[2]);
-                    assert_eq!(receive[1] + counts[1], receive[3] + counts[3]);
-                },
-                |native| {
-                    native
-                        .expect("native runtime")
-                        .expect("PostgreSQL installation")
-                        .expect("PostgreSQL session")
-                },
-            )
+                }
+                let (result, counts) = Tracker::measure(|| rows.into_owned());
+                assert!(matches!(
+                    result,
+                    Err(cartel_pg::Error::Protocol(Reason::RowTrailing {
+                        actual
+                    })) if actual.get() == 1
+                ));
+                let bytes = 2 * size_of::<TextRow>() + 11;
+                assert_eq!(counts[..2], [3, bytes]);
+                assert_eq!(receive[0] + counts[0], receive[2] + counts[2]);
+                assert_eq!(receive[1] + counts[1], receive[3] + counts[3]);
+            })
+            .map_err(topology::diagnostic)
             .expect("PostgreSQL topology");
             server
                 .finish()
@@ -254,417 +235,192 @@ fn owned_batch_failure() {
 }
 
 #[test]
-fn rejects_invalid_utf8() {
-    Database::with_row::<TextQuery, _, _>(
-        &Database::text(3, &[0xff]),
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::TextUtf8 {
-                        column: 1,
-                        ..
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+fn rejects_invalid_utf8() -> Result<(), RowError> {
+    Database::try_row::<TextQuery, _, _>(&Database::text(3, &[0xff]), |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::TextUtf8 {
+                column: 1,
+                ..
+            }))
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn rejects_scalar_width() {
+fn rejects_scalar_width() -> Result<(), RowError> {
     let mut bytes = Database::text(3, b"name");
     bytes[2..6].copy_from_slice(&7i32.to_be_bytes());
-    Database::with_row::<TextQuery, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
-                        column: 0,
-                        ..
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<TextQuery, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
+                column: 0,
+                ..
+            }))
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn reports_missing_bytes() {
-    Database::with_row::<TextQuery, _, _>(
-        &[0, 2, 0, 0, 0, 7, 0, 0],
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.decode(),
-                    Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
-                        column: 0, actual, required,
-                    })) if actual.get() == 2 && required.get() == 7
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+fn reports_missing_bytes() -> Result<(), RowError> {
+    Database::try_row::<TextQuery, _, _>(&[0, 2, 0, 0, 0, 7, 0, 0], |row| {
+        assert!(matches!(
+            row.decode(),
+            Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
+                column: 0, actual, required,
+            })) if actual.get() == 2 && required.get() == 7
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn rejects_null_text() {
+fn rejects_null_text() -> Result<(), RowError> {
     let mut bytes = Database::text(3, b"");
     bytes[14..18].copy_from_slice(&(-1i32).to_be_bytes());
-    Database::with_row::<TextQuery, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::ColumnNull { column: 1 }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<TextQuery, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::ColumnNull { column: 1 }))
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn rejects_row_shape() {
+fn rejects_row_shape() -> Result<(), RowError> {
     let mut bytes = Database::text(3, b"name");
     bytes[..2].copy_from_slice(&1u16.to_be_bytes());
-    Database::with_row::<TextQuery, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::ColumnCount {
-                        actual: 1,
-                        expected: 2
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<TextQuery, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::ColumnCount {
+                actual: 1,
+                expected: 2
+            }))
+        ));
+    })?;
     bytes[..2].copy_from_slice(&2u16.to_be_bytes());
     bytes.push(0);
-    Database::with_row::<TextQuery, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::RowTrailing { .. }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<TextQuery, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::RowTrailing { .. }))
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn rejects_truncated_text() {
+fn rejects_truncated_text() -> Result<(), RowError> {
     let mut bytes = Database::text(3, b"name");
     bytes.pop();
-    Database::with_row::<TextQuery, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
-                        column: 1,
-                        ..
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<TextQuery, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
+                column: 1,
+                ..
+            }))
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn retains_mixed_widths() {
+fn retains_mixed_widths() -> Result<(), RowError> {
     let mut bytes = Database::mixed(i64::MIN, i32::MIN, 1, "\x01[\"여름\"]".as_bytes(), i64::MAX);
-    Database::with_row::<MixedRowAllRows, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                let (view, count) = Tracker::count(|| row.decode());
-                let view = view.expect("mixed scalar fields");
-                assert_eq!(count, 0);
-                assert_eq!(
-                    (view.low, view.middle, view.active, view.tags, view.high),
-                    (i64::MIN, i32::MIN, true, "[\"여름\"]", i64::MAX)
-                );
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        let (view, count) = Tracker::count(|| row.decode());
+        let view = view.expect("mixed scalar fields");
+        assert_eq!(count, 0);
+        assert_eq!(
+            (view.low, view.middle, view.active, view.tags, view.high),
+            (i64::MIN, i32::MIN, true, "[\"여름\"]", i64::MAX)
+        );
+    })?;
     bytes[14..18].copy_from_slice(&3i32.to_be_bytes());
-    Database::with_row::<MixedRowAllRows, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
-                        column: 1,
-                        ..
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
+                column: 1,
+                ..
+            }))
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn rejects_mixed_fields() {
+fn rejects_mixed_fields() -> Result<(), RowError> {
     let bytes = Database::mixed(3, 4, 2, b"\x01[]", 5);
-    Database::with_row::<MixedRowAllRows, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::Bool {
-                        column: 2,
-                        actual: 2
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::Bool {
+                column: 2,
+                actual: 2
+            }))
+        ));
+    })?;
     let bytes = Database::mixed(3, 4, 1, b"\x02[]", 5);
-    Database::with_row::<MixedRowAllRows, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::JsonVersion {
-                        column: 3,
-                        actual: 2
-                    }))
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::JsonVersion {
+                column: 3,
+                actual: 2
+            }))
+        ));
+    })?;
     let bytes = Database::mixed(3, 4, 1, b"\x01[\xff]", 5);
-    Database::with_row::<MixedRowAllRows, _, _>(
-        &bytes,
-        |row| {
-            assert!(
-                row.is_ok(),
-                "PostgreSQL row: {:?}",
-                row.as_ref().err().map(Reply::from)
-            );
-            if let Ok(row) = row {
-                assert!(matches!(
-                    row.validate(),
-                    Err(cartel_pg::Error::Protocol(Reason::JsonUtf8 { column: 3, valid, error }))
-                        if valid.get() == 1 && error == cartel_pg::protocol::Utf8::One
-                ));
-            }
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-                .expect("PostgreSQL driver")
-        },
-    )
-    .expect("PostgreSQL row fixture");
+    Database::try_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        assert!(matches!(
+            row.validate(),
+            Err(cartel_pg::Error::Protocol(Reason::JsonUtf8 { column: 3, valid, error }))
+                if valid.get() == 1 && error == cartel_pg::protocol::Utf8::One
+        ));
+    })?;
+    Ok(())
 }
 
 #[test]
-fn owns_json_once() {
+fn owns_json_once() -> Result<(), RowError> {
     let bytes = Database::mixed(3, 4, 1, b"\x01[]", 5);
     for allowed in 0..=1 {
-        Database::with_row::<MixedRowAllRows, _, _>(
-            &bytes,
-            |row| {
-                assert!(
-                    row.is_ok(),
-                    "PostgreSQL row: {:?}",
-                    row.as_ref().err().map(Reply::from)
-                );
-                if let Ok(row) = row {
-                    let (result, counts) =
-                        Tracker::measure(|| Tracker::fail_after(allowed, || row.into_owned()));
-                    if allowed == 0 {
-                        assert!(matches!(
-                            result,
-                            Err(cartel_pg::Error::Allocation(o3::alloc::Error::Exhausted))
-                        ));
-                        assert_eq!(&counts[..2], &[0, 0]);
-                    } else {
-                        let row = result.expect("owned JSON row");
-                        assert_eq!(row.tags.as_ref(), "[]");
-                        assert_eq!(&counts[..2], &[1, 2]);
-                        let ((), counts) = Tracker::measure(|| drop(row));
-                        assert_eq!(counts, [0, 0, 1, 2]);
-                    }
-                }
-            },
-            |native| {
-                native
-                    .expect("native runtime")
-                    .expect("PostgreSQL installation")
-                    .expect("PostgreSQL session")
-                    .expect("PostgreSQL driver")
-            },
-        )
-        .expect("PostgreSQL row fixture");
+        Database::try_row::<MixedRowAllRows, _, _>(&bytes, |row| {
+            let (result, counts) =
+                Tracker::measure(|| Tracker::fail_after(allowed, || row.into_owned()));
+            if allowed == 0 {
+                assert!(matches!(
+                    result,
+                    Err(cartel_pg::Error::Allocation(o3::alloc::Error::Exhausted))
+                ));
+                assert_eq!(&counts[..2], &[0, 0]);
+            } else {
+                let row = result.expect("owned JSON row");
+                assert_eq!(row.tags.as_ref(), "[]");
+                assert_eq!(&counts[..2], &[1, 2]);
+                let ((), counts) = Tracker::measure(|| drop(row));
+                assert_eq!(counts, [0, 0, 1, 2]);
+            }
+        })?;
     }
-    let total = Database::with_row::<MixedRowAllRows, _, _>(&bytes[..bytes.len() - 1],|row| { assert!(row.is_ok(), "PostgreSQL row: {:?}", row.as_ref().err().map(Reply::from)); if let Ok(row) = row {
-            let (result, bytes) = Tracker::usage(|| row.into_owned());
-            assert!(matches!(
-                result,
-                Err(cartel_pg::Error::Protocol(Reason::ColumnBytes { column: 4, actual, required }))
-                    if actual.get() == 7 && required.get() == 8
-            ));
-            assert_eq!(bytes, (1, 2));
-        } },|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session").expect("PostgreSQL driver")).expect("PostgreSQL row fixture");
+    let total = Database::try_row::<MixedRowAllRows, _, _>(&bytes[..bytes.len() - 1], |row| {
+        let (result, bytes) = Tracker::usage(|| row.into_owned());
+        assert!(matches!(
+            result,
+            Err(cartel_pg::Error::Protocol(Reason::ColumnBytes { column: 4, actual, required }))
+                if actual.get() == 7 && required.get() == 8
+        ));
+        assert_eq!(bytes, (1, 2));
+    })?;
     assert_eq!(&total[..2], &total[2..]);
+    Ok(())
 }
 
 #[test]
@@ -723,43 +479,26 @@ fn array_error_progress() {
 }
 
 #[test]
-fn array_collect_owns() {
+fn array_collect_owns() -> Result<(), RowError> {
     for (len, count, bytes) in [(0, 0, 0), (2, 3, 2 * size_of::<String>() + 11)] {
         let values: &[&[u8]] = &[b"first", b"second"];
         let input = ArrayQuery::wire(&values[..len], &[]);
-        Database::with_row::<ArrayQuery, _, _>(
-            &input,
-            |row| {
-                assert!(
-                    row.is_ok(),
-                    "PostgreSQL row: {:?}",
-                    row.as_ref().err().map(Reply::from)
-                );
-                if let Ok(row) = row {
-                    let array = row.decode().expect("array row");
-                    let (owned, counts) =
-                        Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
-                    let owned = owned.expect("owned array");
-                    assert_eq!(owned, &["first", "second"][..len]);
-                    assert_eq!(counts, [count, bytes, 0, 0]);
-                    let ((), counts) = Tracker::measure(|| drop(owned));
-                    assert_eq!(counts, [0, 0, count, bytes]);
-                }
-            },
-            |native| {
-                native
-                    .expect("native runtime")
-                    .expect("PostgreSQL installation")
-                    .expect("PostgreSQL session")
-                    .expect("PostgreSQL driver")
-            },
-        )
-        .expect("PostgreSQL row fixture");
+        Database::try_row::<ArrayQuery, _, _>(&input, |row| {
+            let array = row.decode().expect("array row");
+            let (owned, counts) =
+                Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
+            let owned = owned.expect("owned array");
+            assert_eq!(owned, &["first", "second"][..len]);
+            assert_eq!(counts, [count, bytes, 0, 0]);
+            let ((), counts) = Tracker::measure(|| drop(owned));
+            assert_eq!(counts, [0, 0, count, bytes]);
+        })?;
     }
+    Ok(())
 }
 
 #[test]
-fn array_collect_fails() {
+fn array_collect_fails() -> Result<(), RowError> {
     use cartel_pg::Error::{Allocation, Protocol};
     let outer = 2 * size_of::<String>();
     type Case<'a, 'b, 'c> = (&'a [&'b [u8]], &'c [u8], usize, usize);
@@ -770,29 +509,29 @@ fn array_collect_fails() {
     ];
     for (values, trailing, count, size) in cases {
         let bytes = ArrayQuery::wire(values, trailing);
-        Database::with_row::<ArrayQuery, _, _>(&bytes,|row| { assert!(row.is_ok(), "PostgreSQL row: {:?}", row.as_ref().err().map(Reply::from)); if let Ok(row) = row {
-                let array = row.decode().expect("array row");
-                if count == 3 {
-                    for (allows, bytes) in [0, outer, outer + 5].into_iter().enumerate() {
-                        let (result, counts) = Tracker::measure(|| {
-                            Tracker::fail_after(allows, || array.try_collect())
-                        });
-                        assert!(matches!(
-                            result,
-                            Err(Allocation(o3::alloc::Error::Exhausted))
-                        ));
-                        assert_eq!(counts, [allows, bytes, allows, bytes]);
-                    }
+        Database::try_row::<ArrayQuery, _, _>(&bytes, |row| {
+            let array = row.decode().expect("array row");
+            if count == 3 {
+                for (allows, bytes) in [0, outer, outer + 5].into_iter().enumerate() {
+                    let (result, counts) =
+                        Tracker::measure(|| Tracker::fail_after(allows, || array.try_collect()));
+                    assert!(matches!(
+                        result,
+                        Err(Allocation(o3::alloc::Error::Exhausted))
+                    ));
+                    assert_eq!(counts, [allows, bytes, allows, bytes]);
                 }
-                let (result, counts) =
-                    Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
-                assert!(matches!(result, Err(Protocol(reason)) if match reason {
-                    Reason::ArrayTrailing { actual } => !trailing.is_empty() && actual.get() == 1,
-                    Reason::ArrayTextUtf8 { valid, error } => trailing.is_empty()
-                        && valid.get() == 1 && error == cartel_pg::protocol::Utf8::One,
-                    _ => false,
-                }));
-                assert_eq!(counts, [count, size, count, size]);
-            } },|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session").expect("PostgreSQL driver")).expect("PostgreSQL row fixture");
+            }
+            let (result, counts) =
+                Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
+            assert!(matches!(result, Err(Protocol(reason)) if match reason {
+                Reason::ArrayTrailing { actual } => !trailing.is_empty() && actual.get() == 1,
+                Reason::ArrayTextUtf8 { valid, error } => trailing.is_empty()
+                    && valid.get() == 1 && error == cartel_pg::protocol::Utf8::One,
+                _ => false,
+            }));
+            assert_eq!(counts, [count, size, count, size]);
+        })?;
     }
+    Ok(())
 }

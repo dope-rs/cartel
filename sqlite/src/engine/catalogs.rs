@@ -1,16 +1,14 @@
-use std::marker;
-
 /// One SQL program in a connection's compile-time statement catalog.
 #[derive(Clone, Copy)]
-pub struct Entry {
-    pub sql: &'static str,
+pub struct Entry<'sql> {
+    pub sql: &'sql str,
     pub parameters: usize,
     pub columns: usize,
 }
 
 /// Closed SQL program set accepted by a database.
 pub trait Catalog {
-    const STATEMENTS: &[Entry];
+    const STATEMENTS: &[Entry<'_>];
 }
 
 /// Exact static SQL shape of a catalog.
@@ -55,24 +53,5 @@ pub(crate) fn validate<I: Catalog>() -> Result<(), crate::Error> {
 pub struct Empty;
 
 impl Catalog for Empty {
-    const STATEMENTS: &[Entry] = &[];
-}
-
-/// Dense, catalog-branded statement selector.
-#[doc(hidden)]
-pub struct Statement<I: Catalog, const SLOT: usize>(marker::PhantomData<I>);
-
-impl<I: Catalog, const SLOT: usize> Statement<I, SLOT> {
-    /// Admits this catalog slot at compile time.
-    pub const fn of() -> Self {
-        const { assert!(SLOT < I::STATEMENTS.len(), "statement") };
-        Self(marker::PhantomData)
-    }
-}
-
-impl<I: Catalog, const SLOT: usize> Copy for Statement<I, SLOT> {}
-impl<I: Catalog, const SLOT: usize> Clone for Statement<I, SLOT> {
-    fn clone(&self) -> Self {
-        *self
-    }
+    const STATEMENTS: &[Entry<'_>] = &[];
 }

@@ -97,4 +97,4 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Retainer<'static, u64>>() == 4 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Retainer<'_, u64>>() == 4 * mem::size_of::<usize>());

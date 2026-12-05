@@ -3,231 +3,56 @@
 //! Driver storage cannot mint a client before attachment:
 //!
 
-use dope::core::{Errno, driver::result::SubmitCause};
-use o3::buffer::storage::Shared;
+use std::{mem, num::NonZero};
 
-use o3::buffer::write::consume::scope;
-use o3::buffer::{hold, resident};
-
-use crate::protocol::{self, parser};
-use crate::request;
-use crate::value::{self, reply};
-use crate::{api, request::encode};
-use cartel_core::{
-    deadline::Elapsed,
-    reply::{order, usage},
+use dope::{
+    core::{client, executor::task::Fiber},
+    manifold::{app::env, service},
+    net,
 };
-use dope::core::{client, executor::task::Fiber};
-use dope::manifold::network::conn::egress::reserve::exact;
-use dope::manifold::{
-    app::receive,
-    client::{close, conn::Transmit, deadline},
-};
-use dope::net::link::egress;
 use o3::{
     buffer::pool,
     mem::{Lease, Return, lease},
 };
+
+use crate::{
+    api,
+    port::command::Command,
+    request::{self, encode},
+    value::{self, reply},
+};
+use conn::acquire;
 use ops::scripts;
-use parser::limit;
-use std::{mem, num::NonZero};
 
 pub mod conn;
 pub mod connect;
+mod failure;
 mod node;
 pub mod nonempty;
 pub mod ops;
 pub mod plan;
 pub mod settings;
 
-use crate::port::command::Command;
-use conn::acquire;
+pub(crate) use failure::Failure;
 pub use node::Node;
 
 pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
 
-pub(crate) enum Failure<'d> {
-    Input(scope::Error),
-    Closed(close::Reason),
-    Receive(Errno),
-    Transmit(Transmit),
-    Timeout(deadline::Kind),
-    RequestTimeout(Elapsed),
-    Protocol(protocol::Error),
-    Handshake(crate::init::Failure<Shared<resident::State<'d>>>),
-    InitReply(crate::init::Mismatch),
-    UnexpectedResponse,
-    ResponseCapacity(usage::Capacity),
-    ResponseFront(order::Front),
-    Request(request::Error),
-    RequestEgress(egress::Rejection),
-    RequestReserve(exact::Failure),
-    ResponseFrameCapacity(limit::Exceeded<limit::Frame>),
-    ResponseRetention(hold::Error),
-    ResponseValueCapacity(limit::Exceeded<limit::Value>),
-}
+type Snapshot<E> = service::Snapshot<
+    service::Endpoint<
+        <<E as env::Spec>::Transport as net::Transport>::Addr,
+        <<E as env::Spec>::Transport as net::Transport>::Addr,
+    >,
+>;
 
-impl<'d> Failure<'d> {
-    pub(crate) const fn protocol(error: protocol::Failure) -> Self {
-        match error {
-            protocol::Failure::Invalid(error) => Self::Protocol(error),
-            protocol::Failure::FrameCapacity(error) => Self::ResponseFrameCapacity(error),
-            protocol::Failure::ValueCapacity(error) => Self::ResponseValueCapacity(error),
-        }
-    }
-
-    pub(crate) fn from_close(reason: close::Reason) -> Self {
-        if let close::Reason::Timeout(kind) = reason {
-            Self::Timeout(kind)
-        } else {
-            Self::Closed(reason)
-        }
-    }
-
-    pub(crate) fn close_reason(&self) -> close::Reason {
-        match self {
-            Self::Closed(reason) => *reason,
-            Self::Receive(_) => close::Reason::Transport,
-            Self::Transmit(Transmit::Rejected(failure)) => match failure.into_error().cause() {
-                SubmitCause::Full => close::Reason::Capacity(close::Capacity::Transport),
-                SubmitCause::IdentityExhausted => {
-                    close::Reason::Capacity(close::Capacity::IdentityExhausted)
-                }
-            },
-            Self::Transmit(Transmit::Io(_) | Transmit::Invalid(_)) => close::Reason::Transport,
-            Self::Timeout(kind) => close::Reason::Timeout(*kind),
-            Self::RequestTimeout(_) => close::Reason::Timeout(deadline::Kind::Inbound),
-            Self::Input(_)
-            | Self::Protocol(_)
-            | Self::Handshake(_)
-            | Self::InitReply(_)
-            | Self::UnexpectedResponse
-            | Self::ResponseFront(_) => close::Reason::Protocol,
-            Self::ResponseCapacity(_) => close::Reason::Capacity(close::Capacity::IngressRetention),
-            Self::ResponseRetention(error) => receive::Failure::Hold(*error).into(),
-            Self::ResponseFrameCapacity(_) | Self::ResponseValueCapacity(_) => {
-                close::Reason::Capacity(close::Capacity::IngressStaging)
-            }
-            Self::RequestEgress(error) => match error {
-                egress::Rejection::Empty(_) | egress::Rejection::Changed { .. } => {
-                    close::Reason::Local(close::LocalOrigin::ResourceFailure)
-                }
-                egress::Rejection::LaneUnavailable => close::Reason::Transport,
-                egress::Rejection::Transfer(_)
-                | egress::Rejection::Resident(_)
-                | egress::Rejection::LaneCapacity { .. }
-                | egress::Rejection::BatchCapacity { .. }
-                | egress::Rejection::Capacity { .. } => {
-                    close::Reason::Capacity(close::Capacity::Transport)
-                }
-            },
-            Self::RequestReserve(_) => close::Reason::Capacity(close::Capacity::Transport),
-            Self::Request(_) => close::Reason::Local(close::LocalOrigin::ResourceFailure),
-        }
-    }
-
-    pub(crate) fn start_policy(&self) -> close::Policy {
-        match self {
-            Self::Transmit(_) => match self.close_reason() {
-                close::Reason::Capacity(close::Capacity::IdentityExhausted) => {
-                    close::Policy::Permanent
-                }
-                _ => close::Policy::Reconnect,
-            },
-            Self::Request(request::Error::Entries { .. }) => close::Policy::Reconnect,
-            Self::Input(_)
-            | Self::Protocol(_)
-            | Self::Handshake(_)
-            | Self::InitReply(_)
-            | Self::UnexpectedResponse
-            | Self::Request(_)
-            | Self::ResponseFrameCapacity(_)
-            | Self::ResponseValueCapacity(_) => close::Policy::Permanent,
-            Self::RequestEgress(
-                egress::Rejection::LaneCapacity { .. }
-                | egress::Rejection::BatchCapacity { .. }
-                | egress::Rejection::Capacity { .. },
-            )
-            | Self::RequestReserve(_) => close::Policy::Permanent,
-            Self::Closed(_)
-            | Self::Receive(_)
-            | Self::Timeout(_)
-            | Self::RequestTimeout(_)
-            | Self::ResponseCapacity(_)
-            | Self::ResponseFront(_)
-            | Self::RequestEgress(
-                egress::Rejection::Empty(_)
-                | egress::Rejection::Changed { .. }
-                | egress::Rejection::LaneUnavailable
-                | egress::Rejection::Transfer(_)
-                | egress::Rejection::Resident(_),
-            )
-            | Self::ResponseRetention(_) => close::Policy::Reconnect,
-        }
-    }
-
-    pub(crate) fn into_error<const ID: u8>(self) -> crate::Error<'d, ID> {
-        match self {
-            Self::Input(cause) => crate::Error::Input(cause),
-            Self::Closed(reason) => crate::Error::Closed(reason),
-            Self::Receive(error) => crate::Error::Receive(error),
-            Self::Transmit(error) => crate::Error::Transmit(error),
-            Self::Timeout(kind) => crate::Error::Timeout(kind),
-            Self::RequestTimeout(due) => crate::Error::RequestTimeout(due),
-            Self::Protocol(error) => crate::Error::Protocol(error),
-            Self::Handshake(error) => crate::Error::Handshake(error),
-            Self::InitReply(error) => crate::Error::InitReply(error),
-            Self::UnexpectedResponse => crate::Error::UnexpectedResponse,
-            Self::ResponseCapacity(cause) => crate::Error::ResponseCapacity(cause),
-            Self::ResponseFront(front) => crate::Error::ResponseFront(front),
-            Self::Request(error) => crate::Error::Request(error),
-            Self::RequestEgress(cause) => crate::Error::RequestEgress(cause),
-            Self::RequestReserve(cause) => crate::Error::RequestReserve(cause),
-            Self::ResponseFrameCapacity(error) => crate::Error::ResponseFrameCapacity(error),
-            Self::ResponseRetention(error) => crate::Error::ResponseRetention(error),
-            Self::ResponseValueCapacity(error) => crate::Error::ResponseValueCapacity(error),
-        }
-    }
-}
-
-impl usage::Footprint for Failure<'_> {
-    type Amount = usage::Usage;
-
-    fn footprint(&self) -> usage::Usage {
-        match self {
-            Self::Handshake(error) => match &error.frame {
-                Ok(frame) => usage::Usage::new(usage::Bytes::new(frame.len()), 0),
-                Err(_) => usage::Usage::ZERO,
-            },
-            _ => usage::Usage::ZERO,
-        }
-    }
-}
-
-impl<'d> From<&Failure<'d>> for Failure<'d> {
-    fn from(cause: &Failure<'d>) -> Self {
-        match cause {
-            Self::Input(error) => Self::Input(*error),
-            Self::Closed(reason) => Self::Closed(*reason),
-            Self::Receive(error) => Self::Receive(*error),
-            Self::Transmit(error) => Self::Transmit(*error),
-            Self::Timeout(kind) => Self::Timeout(*kind),
-            Self::RequestTimeout(error) => Self::RequestTimeout(*error),
-            Self::Protocol(error) => Self::Protocol(*error),
-            Self::Handshake(error) => Self::Handshake(error.observe()),
-            Self::InitReply(error) => Self::InitReply(*error),
-            Self::UnexpectedResponse => Self::UnexpectedResponse,
-            Self::ResponseCapacity(error) => Self::ResponseCapacity(*error),
-            Self::ResponseFront(error) => Self::ResponseFront(*error),
-            Self::Request(error) => Self::Request(*error),
-            Self::RequestEgress(error) => Self::RequestEgress(*error),
-            Self::RequestReserve(error) => Self::RequestReserve(*error),
-            Self::ResponseFrameCapacity(error) => Self::ResponseFrameCapacity(*error),
-            Self::ResponseRetention(error) => Self::ResponseRetention(*error),
-            Self::ResponseValueCapacity(error) => Self::ResponseValueCapacity(*error),
-        }
-    }
-}
+type Response<'app, 's, 'd, T, R, const ID: u8> = Command<
+    'app,
+    's,
+    'd,
+    T,
+    Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
+    ID,
+>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct GeoCoord {
@@ -277,14 +102,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
     pub fn command<R, const N: usize>(
         self,
         args: &[&[u8]; N],
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -296,14 +114,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         self,
         prefix: &[&[u8]; N],
         tail: impl AsRef<[&'a [u8]]>,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -315,14 +126,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         self,
         prefix: &[&[u8]; N],
         tail: impl AsRef<[&'a [u8]]>,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -335,14 +139,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         prefix: &[&[u8]; N],
         declared: usize,
         items: impl Iterator<Item = [impl AsRef<[u8]>; W]> + Clone,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -361,14 +158,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         key: &[u8],
         start: i64,
         stop: i64,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -386,14 +176,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         cursor: u64,
         pattern: Option<&[u8]>,
         count: Option<NonZero<u64>>,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -411,14 +194,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         key: &[u8],
         value: f64,
         member: &[u8],
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -436,14 +212,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         value: &[u8],
         unit: &[u8],
         ttl: NonZero<u64>,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    ) -> Response<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
             Err(error) => return Command::rejected(self, error),
@@ -455,17 +224,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         )
     }
 
-    pub fn eval<R>(
-        self,
-        call: &impl scripts::Invocation,
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    > {
+    pub fn eval<R>(self, call: &impl scripts::Invocation) -> Response<'app, 's, 'd, Self, R, ID> {
         let (source, keys, args) = (call.script(), call.keys(), call.arguments());
         let length = match encode::Length::eval(source, keys, args) {
             Ok(length) => length,
@@ -576,21 +335,8 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
 
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<egress::Rejection>() == 7 * word);
-    assert!(mem::size_of::<Failure<'static>>() == mem::size_of::<egress::Rejection>());
-    assert!(mem::size_of::<Option<Failure<'static>>>() == mem::size_of::<Failure<'static>>());
-    assert!(mem::size_of::<Redis<'static, 'static, 'static, ()>>() == word);
-    assert!(mem::align_of::<Redis<'static, 'static, 'static, ()>>() == mem::align_of::<usize>());
-    assert!(mem::size_of::<Option<Redis<'static, 'static, 'static, ()>>>() == word);
-    assert!(!mem::needs_drop::<Redis<'static, 'static, 'static, ()>>());
+    assert!(mem::size_of::<Redis<'_, '_, '_, ()>>() == word);
+    assert!(mem::align_of::<Redis<'_, '_, '_, ()>>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<Option<Redis<'_, '_, '_, ()>>>() == word);
+    assert!(!mem::needs_drop::<Redis<'_, '_, '_, ()>>());
 };
-
-type Snapshot<E> = service::Snapshot<
-    service::Endpoint<
-        <<E as env::Spec>::Transport as net::Transport>::Addr,
-        <<E as env::Spec>::Transport as net::Transport>::Addr,
-    >,
->;
-
-use dope::manifold::{app::env, service};
-use dope::net;

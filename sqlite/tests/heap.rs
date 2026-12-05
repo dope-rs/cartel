@@ -1,7 +1,7 @@
 use crate::common::{Shutdown, plan};
 use cartel_sqlite::OpenOptions;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error, Memory, Progress, open};
+use cartel_sqlite::{Action, Command, Error, Memory, Progress, Value, open};
 use common::engine::heap::*;
 use dope_core::{
     executor::{Build as _, session::Session},
@@ -57,16 +57,20 @@ fn nested_heaps(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
                     .try_run(
                         |driver, mut conn| {
                             let (mut native, _) = conn.split();
-                            fibers::TEST
-                                .try_run(driver, Stable::INSERT.execute(&mut native, (2_i64, ())))
+                            fibers::TEST.try_run(
+                                driver,
+                                Stable::INSERT.run::<Command, _>(&mut native, (), (2_i64, ())),
+                            )
                         },
                         |native| native.expect("native runtime"),
                     )
                     .expect("ledger cleanup")
                     .expect("ledger insert");
                 let (mut native, _) = business.split();
-                let rows =
-                    fibers::TEST.try_run(driver, Stable::COUNT.value::<i64, _>(&mut native, ()))?;
+                let rows = fibers::TEST.try_run(
+                    driver,
+                    Stable::COUNT.run::<Value<i64>, _>(&mut native, (), ()),
+                )?;
                 assert_eq!(rows.expect("business count"), 1);
                 Ok(Ok(()))
             },
@@ -84,7 +88,7 @@ fn realloc_recovers(runtime: Runtime, memory: Memory) -> Result<(), plan::Error>
                 dope_fiber::fiber!('_ => async move {
                     let (mut native, _) = database.split();
                     for rows in [16_i64, 256, 16] {
-                        let result = Db::GROW.value::<i64, _>(&mut native, (rows, ())).await;
+                        let result = Db::GROW.run::<Value<i64>, _>(&mut native, (), (rows, ())).await;
                         if rows == 256 {
                             assert!(
                                 matches!(&result, Err(Error::Sqlite {
@@ -113,16 +117,16 @@ fn column_reset_recovery(runtime: Runtime, memory: Memory) -> Result<(), plan::E
                 driver,
                 dope_fiber::fiber!('_ => async move {
                     let (mut native, _) = database.split();
-                    Db::INSERT_SMALL.execute(&mut native, ()).await?;
+                    Db::INSERT_SMALL.run::<Command, _>(&mut native, (), ()).await?;
                     let mut txn = native.transaction().await?;
-                    let result = Db::MATERIALIZE.value::<i64, _>(&mut txn, ()).await;
+                    let result = Db::MATERIALIZE.run::<Value<i64>, _>(&mut txn, (), ()).await;
                     assert!(
                         matches!(&result, Err(Error::Sqlite {
                             action: Action::ColumnBlob, code,
                         }) if code.primary() == 7),
                         "blob materialization: {result:?}"
                     );
-                    let result = Db::CHECK.value::<i64, _>(&mut txn, ()).await;
+                    let result = Db::CHECK.run::<Value<i64>, _>(&mut txn, (), ()).await;
                     assert!(
                         matches!(&result, Err(Error::TransactionAborted {
                             action: Action::Reset, code,
@@ -130,14 +134,14 @@ fn column_reset_recovery(runtime: Runtime, memory: Memory) -> Result<(), plan::E
                         "aborted transaction: {result:?}"
                     );
                     drop(txn);
-                    let result = Db::CHECK.value::<i64, _>(&mut native, ()).await;
+                    let result = Db::CHECK.run::<Value<i64>, _>(&mut native, (), ()).await;
                     assert!(
                         matches!(&result, Err(Error::Sqlite {
                             action: Action::Reset, code,
                         }) if code.primary() == 7),
                         "deferred reset: {result:?}"
                     );
-                    let value = Db::CHECK.value::<i64, _>(&mut native, ()).await?;
+                    let value = Db::CHECK.run::<Value<i64>, _>(&mut native, (), ()).await?;
                     assert_eq!(value, 1);
                     Ok::<(), Error>(())
                 }),
@@ -158,9 +162,9 @@ fn failed_query_keeps_reset(runtime: Runtime, memory: Memory) -> Result<(), plan
                     driver,
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, _) = database.split();
-                        Db::INSERT_SMALL.execute(&mut native, ()).await?;
+                        Db::INSERT_SMALL.run::<Command, _>(&mut native, (), ()).await?;
                         let mut txn = native.transaction().await?;
-                        let value = Db::MATERIALIZE.value::<i64, _>(&mut txn, ()).await?;
+                        let value = Db::MATERIALIZE.run::<Value<i64>, _>(&mut txn, (), ()).await?;
                         Ok::<_, Error>(value)
                     }),
                 )
@@ -192,7 +196,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                 let mut conn = driver.root_client().map_err(plan::Error::Client)?;
                 let (mut native, _) = conn.split();
                 fibers::TEST
-                    .try_run(driver, Db::INSERT_SMALL.execute(&mut native, ()))
+                    .try_run(driver, Db::INSERT_SMALL.run::<Command, _>(&mut native, (), ()))
                     .map_err(plan::Error::Run)?
                     .map_err(plan::Error::Call)?;
             }
@@ -205,7 +209,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                         dope_fiber::fiber!('_ => async move {
                             let (mut native, _) = conn.split();
                             let mut txn = native.transaction().await?;
-                            let result = Db::LOCAL_BLOB.value::<i64, _>(&mut txn, ()).await;
+                            let result = Db::LOCAL_BLOB.run::<Value<i64>, _>(&mut txn, (), ()).await;
                             assert!(
                                 matches!(&result, Err(Error::Sqlite {
                                     action: Action::ColumnBlob, code,
@@ -226,7 +230,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                 let mut conn = driver.root_client().map_err(plan::Error::Client)?;
                 let (mut native, _) = conn.split();
                 let result = fibers::TEST
-                    .try_run(driver, Db::CHECK.value::<i64, _>(&mut native, ()))
+                    .try_run(driver, Db::CHECK.run::<Value<i64>, _>(&mut native, (), ()))
                     .map_err(plan::Error::Run)?;
                 assert!(
                     matches!(&result, Err(Error::Sqlite {
@@ -235,7 +239,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                     "retained reset: {result:?}"
                 );
                 let result = fibers::TEST
-                    .try_run(driver, Db::CHECK.value::<i64, _>(&mut native, ()))
+                    .try_run(driver, Db::CHECK.run::<Value<i64>, _>(&mut native, (), ()))
                     .map_err(plan::Error::Run)?;
                 if matches!(result, Ok(1)) {
                     continue;
@@ -247,7 +251,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                     "retained cleanup: {result:?}"
                 );
                 let result = fibers::TEST
-                    .try_run(driver, Db::CHECK.value::<i64, _>(&mut native, ()))
+                    .try_run(driver, Db::CHECK.run::<Value<i64>, _>(&mut native, (), ()))
                     .map_err(plan::Error::Run)?;
                 assert!(matches!(result, Err(Error::ConnectionPoisoned)));
                 limited = true;
@@ -298,8 +302,11 @@ fn heaps_are_isolated(runtime: Runtime, memory: Memory) -> Result<(), plan::Erro
                                             let (mut native, _) = conn.split();
                                             let spent = fibers::TEST.try_run(
                                                 app,
-                                                Db::GROW
-                                                    .value::<i64, _>(&mut native, (256_i64, ())),
+                                                Db::GROW.run::<Value<i64>, _>(
+                                                    &mut native,
+                                                    (),
+                                                    (256_i64, ()),
+                                                ),
                                             );
                                             let stopped =
                                                 app.run(Duration::from_secs(5)).map(|_| ());
@@ -326,8 +333,10 @@ fn heaps_are_isolated(runtime: Runtime, memory: Memory) -> Result<(), plan::Erro
                     process::STACK,
                     |join| {
                         let result = main.run(Duration::from_secs(5), || {
-                            fibers::TEST
-                                .try_run(driver, Db::GROW.value::<i64, _>(&mut native, (1_i64, ())))
+                            fibers::TEST.try_run(
+                                driver,
+                                Db::GROW.run::<Value<i64>, _>(&mut native, (), (1_i64, ())),
+                            )
                         });
                         (result, join.finish())
                     },

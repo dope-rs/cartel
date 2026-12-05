@@ -46,10 +46,7 @@ fn array() {
             }
         },
         |server| {
-            let reports = topology::Prepared::try_from((
-                try_config(1).expect("list configuration"),
-                server.addr(),
-            ))
+            let reports = topology::Prepared::try_commands(1, server.addr())
             .expect("Redis topology")
             .run(
                 |runtime| {
@@ -221,12 +218,6 @@ fn array() {
                         ),
                         "an odd array was accepted as key/value pairs"
                     );
-                },
-                |native| {
-                    native
-                        .expect("native runtime")
-                        .expect("Redis build")
-                        .expect("Redis session")
                 },
             );
             reports.events().expect("valid reclaim observations");

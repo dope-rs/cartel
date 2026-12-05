@@ -1,8 +1,7 @@
 use dope::core::driver::route::indices::SlotIndex;
+use dope::core::executor::Build as _;
 use dope_test::reclaim;
 use o3::base::num::Epoch;
-mod common;
-use dope::core::executor::Build as _;
 
 use std::mem;
 
@@ -11,7 +10,6 @@ use cartel_core::{
     queue, reply,
     reply::{layout, recv, usage},
 };
-use common::frame;
 use dope::core::executor::task::wait;
 use dope::{core::driver::settings, manifold::network::conn::egress};
 use o3::{
@@ -22,16 +20,8 @@ use o3::{
         write::{Commit, Sink as _},
     },
     depot::queue::pool::fair,
+    mem::Rejected,
 };
-
-#[test]
-fn decimal_suffix() {
-    for (value, expected) in [(0, b"0".as_slice()), (u64::MAX, b"18446744073709551615")] {
-        let mut buffer = [0; 20];
-        let digits = cartel_core::raw::write_digits(&mut buffer, value);
-        assert_eq!(digits, expected);
-    }
-}
 
 #[test]
 fn completed_frames() {
@@ -52,10 +42,9 @@ fn completed_frames() {
             let mut out = frame.spare();
             out.write_slice(bytes).expect("the frame fits");
             Commit::commit(out);
-            let frame = match egress::NonEmpty::try_new(frame) {
-                Ok(frame) => frame,
-                Err(rejected) => panic!("nonempty initialized frame: {:?}", rejected.error()),
-            };
+            let frame = egress::NonEmpty::try_new(frame)
+                .map_err(Rejected::discard)
+                .expect("nonempty initialized frame");
             assert_eq!(frame.as_inner().as_ref(), bytes);
             assert_eq!(pool.available(), 0);
         }
@@ -93,11 +82,14 @@ fn restores_input_credit() {
         let slot = requests.reserve().expect("request slot");
         let first = reply::raw::Receiver::try_new(replies, token, [recv::Accepted::Unit], ())
             .expect("reply slot");
-        slot.push(token, frame(&[11; 7]));
+        slot.push(token, egress::NonEmpty::from_array(&[11; 7]));
         assert_eq!(replies.depth(token).get(), 1);
         assert_eq!(requests.weight(token), 7);
         assert_eq!(
-            requests.pop_front(token).map(egress::NonEmpty::into_inner),
+            requests
+                .pop_front(token)
+                .as_ref()
+                .map(|f| f.as_inner().as_ref()),
             Some([11; 7].as_slice())
         );
         assert_eq!(requests.weight(token), 0);
@@ -117,7 +109,7 @@ fn restores_input_credit() {
         requests
             .reserve()
             .expect("queue slot")
-            .push(token, frame(&[29; 3]));
+            .push(token, egress::NonEmpty::from_array(&[29; 3]));
         assert!(matches!(
             requests.reserve(),
             Err(o3::mem::credit::fair::Cause::Exhausted {
@@ -128,7 +120,10 @@ fn restores_input_credit() {
         ));
         assert_eq!(requests.weight(token), 3);
         assert_eq!(
-            requests.pop_front(token).map(egress::NonEmpty::into_inner),
+            requests
+                .pop_front(token)
+                .as_ref()
+                .map(|f| f.as_inner().as_ref()),
             Some([29; 3].as_slice())
         );
         assert_eq!(requests.weight(token), 0);
@@ -178,12 +173,13 @@ fn queue_domain() {
         let slot = second.reserve().expect("request slot");
         let response = reply::raw::Receiver::try_new(reply, &mut token, [recv::Accepted::Unit], ())
             .expect("reply slot");
-        slot.push(&mut token, frame(&[7]));
+        slot.push(&mut token, egress::NonEmpty::from_array(&[7]));
         assert!(first.is_empty(&token));
         assert_eq!(
             second
                 .pop_front(&mut token)
-                .map(egress::NonEmpty::into_inner),
+                .as_ref()
+                .map(|f| f.as_inner().as_ref()),
             Some([7].as_slice())
         );
         response.retire();
@@ -199,14 +195,14 @@ fn lane_weights() {
         let right = arena.lane(1).expect("right lane");
         left.reserve()
             .expect("left slot")
-            .push(&mut token, frame(&[1; 10]));
+            .push(&mut token, egress::NonEmpty::from_array(&[1; 10]));
         left.reserve()
             .expect("shared slot")
-            .push(&mut token, frame(&[2; 20]));
+            .push(&mut token, egress::NonEmpty::from_array(&[2; 20]));
         right
             .reserve()
             .expect("right slot")
-            .push(&mut token, frame(&[5; 50]));
+            .push(&mut token, egress::NonEmpty::from_array(&[5; 50]));
         assert_eq!(left.weight(&token), 30);
         assert_eq!(right.weight(&token), 50);
     });
@@ -260,7 +256,7 @@ fn clear_budget() {
 
 #[test]
 fn deadline_hits_limit() {
-    use cartel_core::deadline::{self, Source, Start as _};
+    use cartel_core::deadline::{Source, Start as _};
     use dope::core::driver::{route, schedule::clock};
     use dope::core::executor::task::context::Context;
     use o3::base::time::Positive;
@@ -290,7 +286,7 @@ fn deadline_hits_limit() {
             {
                 let mut context = Context::new(ready.target(), turn.turn().app(), driver);
                 assert_eq!(
-                    deadline::poll(&alarm, Some(&source.window), &mut context),
+                    source.poll(&alarm, &mut context),
                     Poll::Ready(())
                 );
             }

@@ -1,7 +1,9 @@
 use crate::common::catalog::{STABLE_COMMANDS, Stable};
 use crate::common::database::{COMMANDS, Db};
 use crate::common::{Shutdown, schema};
-use cartel_sqlite::{Catalog, Connection, Installed, Limits, Memory, OpenOptions, Statement};
+use cartel_sqlite::{
+    Catalog, Connection, Installed, Limits, Memory, OpenOptions, Statement, Value,
+};
 use cartel_sqlite::{database, open, runtime};
 use dope_core::{
     dope_sys::io::reactor::event,
@@ -226,7 +228,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self.try_run(
             move |driver, mut conn| {
                 let (mut native, _) = conn.split();
-                fibers::TEST.try_run(driver, stmt.value::<i64, _>(&mut native, ()))
+                fibers::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&mut native, (), ()))
             },
             finish,
         )

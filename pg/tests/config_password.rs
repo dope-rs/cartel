@@ -7,20 +7,23 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn password_failures() {
-    for (value, allocations) in [("\u{c0}", 1), ("\u{2168}", 2)] {
-        for allows in 0..=allocations {
+    let chars = 256 * size_of::<char>();
+    for (value, costs) in [
+        ("\u{c0}", &[0, chars][..]),
+        ("\u{2168}", &[0, chars, chars + 256]),
+    ] {
+        for (allows, &bytes) in costs.iter().enumerate() {
             let user = "user".to_owned();
             let password = value.repeat(128);
             let database = "database".to_owned();
             let (error, activity) = Tracker::activity(|| {
                 Tracker::fail_after(allows, || Config::new(user, password, database)).err()
             });
-            let expected =
-                (allows < allocations).then_some(ConfigError::Allocation(alloc::Error::Exhausted));
+            let expected = (allows + 1 < costs.len())
+                .then_some(ConfigError::Allocation(alloc::Error::Exhausted));
             assert_eq!(error, expected);
             assert_eq!(activity.allocations, allows);
-            // Both decompose to 256 ordered chars; only À can reuse its exact UTF-8 capacity.
-            assert_eq!(activity.allocated_bytes, [0, 1024, 1280][allows]);
+            assert_eq!(activity.allocated_bytes, bytes);
             assert_eq!(activity.deallocations, allows + 3);
         }
     }
@@ -39,7 +42,7 @@ fn password_failures() {
 }
 
 #[test]
-fn password_fallback_does_not_allocate() {
+fn no_alloc_fallback() {
     for password in ["\u{ad}", "A\u{0340}", "\u{1d2c}", "\u{0627}a\u{0627}"] {
         let user = "user".to_owned();
         let password = password.to_owned();

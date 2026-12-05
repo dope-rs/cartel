@@ -1,6 +1,6 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error, OpenOptions, open};
+use cartel_sqlite::{Action, Command, Error, OpenOptions, Value, open};
 use common::engine::foreign::*;
 use dope_test::{fibers, harness::support::file::Directory};
 use libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY;
@@ -45,11 +45,11 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
             dope_fiber::fiber!('_ => async move {
                 let (mut native, _) = conn.split();
                 assert!(matches!(
-                    Relations::INSERT_CHILD.execute(&mut native, (3_i64, (8_i64, ()))).await,
+                    Relations::INSERT_CHILD.run::<Command, _>(&mut native, (), (3_i64, (8_i64, ()))).await,
                     Err(Error::Sqlite { action: Action::Step, code })
                         if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
                 ));
-                assert_eq!(Relations::COUNT_CHILDREN.value::<i64, _>(&mut native, ()).await?, 1);
+                assert_eq!(Relations::COUNT_CHILDREN.run::<Value<i64>, _>(&mut native, (), ()).await?, 1);
                 Ok::<(), Error>(())
             }),
         )
@@ -95,14 +95,14 @@ fn assert_relations(plan: plan::Plan<'_, Relations>) -> Result<(), plan::Error> 
             driver,
             dope_fiber::fiber!('_ => async move {
                 let (mut native, _) = conn.split();
-                Relations::INSERT_PARENT.execute(&mut native, (7_i64, ())).await?;
-                Relations::INSERT_CHILD.execute(&mut native, (1_i64, (7_i64, ()))).await?;
+                Relations::INSERT_PARENT.run::<Command, _>(&mut native, (), (7_i64, ())).await?;
+                Relations::INSERT_CHILD.run::<Command, _>(&mut native, (), (1_i64, (7_i64, ()))).await?;
                 assert!(matches!(
-                    Relations::INSERT_CHILD.execute(&mut native, (2_i64, (8_i64, ()))).await,
+                    Relations::INSERT_CHILD.run::<Command, _>(&mut native, (), (2_i64, (8_i64, ()))).await,
                     Err(Error::Sqlite { action: Action::Step, code })
                         if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
                 ));
-                assert_eq!(Relations::COUNT_CHILDREN.value::<i64, _>(&mut native, ()).await?, 1);
+                assert_eq!(Relations::COUNT_CHILDREN.run::<Value<i64>, _>(&mut native, (), ()).await?, 1);
                 Ok::<(), Error>(())
             }),
         )

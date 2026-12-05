@@ -10,7 +10,7 @@ use cartel_redis::{
     },
 };
 use common::{
-    command::{list, restored::SCRIPT},
+    command::restored::SCRIPT,
     topology,
 };
 use dope_test::{
@@ -46,10 +46,7 @@ fn preserves_wire_and_geo() {
                 }
             }
         }, |server| {
-        let reports = topology::Prepared::try_from((
-            list::try_config(2).expect("Redis configuration"),
-            server.addr(),
-        ))
+        let reports = topology::Prepared::try_commands(2, server.addr())
             .expect("Redis topology")
             .run(
                 |runtime| {
@@ -168,7 +165,6 @@ fn preserves_wire_and_geo() {
                         Ok(Err(reply::Failure::Server(value)))
                             if value.as_ref() == b"ERR invalid ACL rule"));
                 },
-                |native| native.expect("native runtime").expect("Redis build").expect("Redis session"),
             );
         reports.events().expect("valid reclaim observations");
         server.finish().expect("Redis peer completion");

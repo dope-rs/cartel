@@ -26,7 +26,11 @@ use dope::{
         network::{conn::egress, wire},
     },
 };
-use o3::{base::cell::region, buffer::write::Commit, mem::slot};
+use o3::{
+    base::{cell::region, time::Positive},
+    buffer::write::Commit,
+    mem::slot,
+};
 use std::{ops::ControlFlow, pin::Pin};
 
 mod drain;
@@ -41,6 +45,29 @@ pub(super) use state::State;
 pub struct Session<'port, 'd: 'port, I: Instance, const ID: u8> {
     pub(crate) port: &'port Port<'d, I, ID>,
     pub(crate) codec: Codec,
+}
+
+impl<'port, 'd: 'port, I: Instance, const ID: u8>
+    session::Observation<'d, Self, State<I>, KeyTag<ID>> for Session<'port, 'd, I, ID>
+{
+    type Receipt = ();
+
+    fn inbound(
+        app: &Self,
+        id: conn::Id<'d, KeyTag<ID>>,
+        state: &State<I>,
+        idle: Positive,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Inbound {
+        match &state.phase {
+            state::Phase::Startup
+            | state::Phase::Sasl { .. }
+            | state::Phase::AwaitingReady
+            | state::Phase::Preparing { .. } => app::Inbound::Awaiting(idle),
+            _ if app.port.is_idle::<true>(id, token) => app::Inbound::Quiescent,
+            _ => app::Inbound::Awaiting(idle),
+        }
+    }
 }
 
 impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> lending::Root<'d>

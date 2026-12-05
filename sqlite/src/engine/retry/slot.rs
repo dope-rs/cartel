@@ -128,16 +128,13 @@ impl<'d> Slot<'d> {
 }
 
 const _: () = {
+    assert!(mem::size_of::<Option<timer::Alarm<'_>>>() == mem::size_of::<timer::Alarm<'_>>());
     assert!(
-        mem::size_of::<Option<timer::Alarm<'static>>>() == mem::size_of::<timer::Alarm<'static>>()
+        mem::size_of::<State<'_>>() <= mem::size_of::<Budget<'_>>() + mem::align_of::<Budget<'_>>()
     );
     assert!(
-        mem::size_of::<State<'static>>()
-            <= mem::size_of::<Budget<'static>>() + mem::align_of::<Budget<'static>>()
+        mem::size_of::<Slot<'_>>()
+            == mem::size_of::<timer::Alarm<'_>>() + mem::size_of::<State<'_>>()
     );
-    assert!(
-        mem::size_of::<Slot<'static>>()
-            == mem::size_of::<timer::Alarm<'static>>() + mem::size_of::<State<'static>>()
-    );
-    assert!(mem::align_of::<Slot<'static>>() == mem::align_of::<timer::Alarm<'static>>());
+    assert!(mem::align_of::<Slot<'_>>() == mem::align_of::<timer::Alarm<'_>>());
 };

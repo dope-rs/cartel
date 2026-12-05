@@ -17,7 +17,7 @@ use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::core::{Errno, driver::route, executor::task::wait};
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::{client::conn::open as opening, network::conn::egress::reserve::exact};
+use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact};
 use dope::net::link::egress;
 use dope_fiber::reply::{order, usage};
 use o3::{
@@ -46,7 +46,7 @@ pub enum Diagnostic<'a, 'd, const ID: u8 = 0> {
     Unavailable,
     ConnectionExhausted {
         key: &'a attempt::Id<'d, route::KeyTag<ID>>,
-        cause: &'a opening::Exhaustion,
+        cause: &'a open::Exhaustion,
     },
     Closed(&'a close::Reason),
     Receive(&'a Errno),

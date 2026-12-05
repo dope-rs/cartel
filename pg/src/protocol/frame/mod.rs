@@ -3,6 +3,7 @@ use o3::buffer::{self, bytes::bounded};
 use crate::protocol::Wire;
 
 mod codec;
+pub(crate) mod raw;
 pub use codec::Codec;
 
 pub(crate) fn declared(header: &[u8; 5]) -> u32 {

@@ -72,21 +72,6 @@ impl State {
         self.mode = Mode::Start;
     }
 
-    pub(in crate::protocol::parser) fn finish_value(&mut self, end: limit::End) -> bool {
-        loop {
-            let Some(left) = self.left.last_mut() else {
-                return true;
-            };
-            let Some(next) = num::NonZero::<u32>::new(left.get() - 1) else {
-                self.left.pop();
-                continue;
-            };
-            *left = next;
-            self.mode = Mode::Marker(end);
-            return false;
-        }
-    }
-
     /// The retained inline-array extent bounds parents by MAX_DEPTH - 1.
     pub(super) fn finish(&self, actual: limit::End) -> protocol::Error {
         match &self.mode {

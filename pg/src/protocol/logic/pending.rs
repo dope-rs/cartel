@@ -1,7 +1,7 @@
 use crate::{
     port::{
         Instance,
-        ready::{self, entries::Entry},
+        ready::entries::Entry,
         replies,
         sessions::peers::Status,
     },
@@ -11,7 +11,7 @@ use crate::{
     },
     reply::server::Diagnostic,
 };
-use cartel_core::reply::{self, order::Front, usage};
+use cartel_core::reply::{order::Front, usage};
 use dope::{
     core::driver::{self, route::KeyTag},
     manifold::client::{
@@ -20,6 +20,7 @@ use dope::{
     },
 };
 use o3::{
+    base::Either,
     buffer::{self, hold, resident},
     depot,
     mem::slot,
@@ -85,40 +86,8 @@ impl<'d> Pending<'d> {
         replies::Row::try_retain::<_, false>(row, payload, budget, logical, headroom)
     }
 
-    pub(super) fn try_publish<'port, P: ready::Policy, const ID: u8>(
-        pending: &mut response::raw::Pending<Self>,
-        mut entry: Entry<'_, 'd, ID, P>,
-        lane: reply::raw::Lane<
-            'port,
-            'd,
-            replies::Row<'d>,
-            usage::Counted,
-            replies::ReplyFailure<'d>,
-            replies::Tag<'d>,
-        >,
-        slot: reply::raw::Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
-        report: Diagnostic<'d>,
-    ) -> Result<(), crate::Error> {
-        let amount = usage::Footprint::footprint(&report);
-        // SAFETY: this Open entry retains the original lane. Server uses
-        // the exact same diagnostic footprint as this admission.
-        let (lease, order, end, signal) = match unsafe { slot.try_reserve(amount) } {
-            Ok(admitted) => admitted,
-            Err(usage::Acquire::Backpressure(_)) => {
-                *pending = response::raw::Pending::Blocked(Self(Kind::Diagnostic(
-                    MaybeUninit::new(report),
-                )));
-                return Ok(());
-            }
-            Err(usage::Acquire::Capacity(cause)) => {
-                return Err(crate::Error::ReplyCapacity(cause));
-            }
-        };
-        // SAFETY: the value has exactly the footprint held by this lease.
-        unsafe { end.fail(replies::ReplyFailure::Server(report), *lease.item()) };
-        let _ = lease.into_parts();
-        entry.reindex(replies::Tag::settle(order.completed(signal), lane));
-        Ok(())
+    pub(super) fn blocked(report: Diagnostic<'d>) -> response::raw::Pending<Self> {
+        response::raw::Pending::Blocked(Self(Kind::Diagnostic(MaybeUninit::new(report))))
     }
 }
 
@@ -135,8 +104,7 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
         driver: &mut driver::Local<'d>,
     ) {
         let port = app.port;
-        let current = pending.get_mut();
-        match &mut current.0 {
+        let payload = match &mut pending.get_mut().0 {
             Kind::Ready(status) => {
                 match drain::try_settle::<false, _, ID>(port, id, native, driver, *status, work) {
                     Ok(true) => {}
@@ -144,26 +112,32 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
                     Err(error) => native.fail(&port.shared, id, driver.region_token(), error),
                 }
                 pending.clear();
+                return;
             }
-            Kind::Row(row) => {
-                if work.admit().is_pending() {
-                    return;
-                }
-                let Some(index) = native.entry() else {
-                    native.fail(
-                        &port.shared,
-                        id,
-                        driver.region_token(),
-                        crate::Error::Protocol(Reason::RowUnknown),
-                    );
-                    pending.clear();
-                    return;
-                };
-                // SAFETY: this continuation retains the same native Port's Ready index.
-                let entry =
-                    Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, index)) });
-                let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
-                let selected = queue.ordered();
+            Kind::Row(row) => Either::Left(row),
+            Kind::Diagnostic(report) => Either::Right(report),
+        };
+        if work.admit().is_pending() {
+            return;
+        }
+        let Some(index) = native.entry() else {
+            native.fail(
+                &port.shared,
+                id,
+                driver.region_token(),
+                crate::Error::Protocol(Reason::RowUnknown),
+            );
+            pending.clear();
+            return;
+        };
+        // SAFETY: this continuation retains the Ready index from this native Port.
+        let mut entry =
+            Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, index)) });
+        let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
+        let lane = queue.lane;
+        let selected = queue.ordered();
+        match payload {
+            Either::Left(row) => {
                 'insert: {
                     // SAFETY: this private Row variant owns this one initialized field.
                     let row = unsafe { slot::raw::Vacant::new(row).assume_init() };
@@ -202,63 +176,39 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
                 }
                 pending.block();
             }
-            Kind::Diagnostic(report) => {
-                if work.admit().is_pending() {
-                    return;
-                }
-                let Some(index) = native.entry() else {
-                    native.fail(
-                        &port.shared,
-                        id,
-                        driver.region_token(),
-                        crate::Error::Protocol(Reason::RowUnknown),
-                    );
-                    pending.clear();
-                    return;
-                };
-                // SAFETY: this continuation retains the same native Port's Ready index.
-                let mut entry =
-                    Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, index)) });
-                let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
-                let lane = queue.lane;
-                let selected = queue.ordered();
+            Either::Right(report) => {
                 match selected.try_failure() {
                     Ok(slot) => {
-                        // SAFETY: the private Diagnostic variant owns this initialized field.
-                        let report = unsafe { slot::raw::Vacant::new(report).assume_init() };
-                        let amount = usage::Footprint::footprint(&*report);
-                        // SAFETY: this Open end admits the same unchanged diagnostic.
-                        let cause = match unsafe { slot.try_reserve(amount) } {
-                            Ok((lease, order, end, signal)) => {
-                                // SAFETY: this exact field supplied the admitted diagnostic footprint.
-                                unsafe {
-                                    end.fail(
-                                        replies::ReplyFailure::Server(report.into_inner()),
-                                        *lease.item(),
-                                    )
-                                };
-                                let _ = lease.into_parts();
-                                entry.reindex(replies::Tag::settle(order.completed(signal), lane));
-                                // SAFETY: the sole diagnostic field was moved to its final end.
-                                unsafe { pending.release() };
-                                return;
+                        'publish: {
+                            // SAFETY: the private Diagnostic owns this initialized field.
+                            let report = unsafe { slot::raw::Vacant::new(report).assume_init() };
+                            let failure = match crate::port::raw::try_report(slot, lane, report) {
+                                Ok(depth) => {
+                                    entry.reindex(depth);
+                                    None
+                                }
+                                Err((usage::Acquire::Backpressure(_), report)) => {
+                                    drop(report.into_uninit());
+                                    break 'publish;
+                                }
+                                Err((usage::Acquire::Capacity(cause), report)) => {
+                                    drop(report);
+                                    Some(cause)
+                                }
+                            };
+                            // SAFETY: the diagnostic has been published or dropped in place.
+                            unsafe { pending.release() };
+                            if let Some(cause) = failure {
+                                native.fail(
+                                    &port.shared,
+                                    id,
+                                    driver.region_token(),
+                                    crate::Error::ReplyCapacity(cause),
+                                );
                             }
-                            Err(usage::Acquire::Backpressure(_)) => {
-                                drop(report.into_uninit());
-                                pending.block();
-                                return;
-                            }
-                            Err(usage::Acquire::Capacity(cause)) => cause,
-                        };
-                        drop(report);
-                        // SAFETY: the sole diagnostic field was consumed.
-                        unsafe { pending.release() };
-                        native.fail(
-                            &port.shared,
-                            id,
-                            driver.region_token(),
-                            crate::Error::ReplyCapacity(cause),
-                        );
+                            return;
+                        }
+                        pending.block();
                     }
                     Err(Front::Detached) => {
                         queue.complete();

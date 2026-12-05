@@ -1,12 +1,11 @@
-use o3::buffer;
-use o3::buffer::{resident, storage::alloc as copy};
-
 use crate::reply;
+use o3::buffer::{resident, storage, storage::alloc};
+use o3::mem::credit;
 
 /// One PostgreSQL notification retained in one exact domain allocation.
 #[repr(C)]
 pub struct Notice<'d> {
-    text: buffer::storage::Str<resident::Exact<'d>>,
+    text: storage::Str<resident::Exact<'d>>,
     cut: u32,
     pid: u32,
 }
@@ -16,8 +15,8 @@ impl<'d> Notice<'d> {
         fields: reply::raw::Fields<'_>,
         pid: u32,
         budget: &resident::Budget<'d>,
-    ) -> Result<Self, copy::Error<o3::mem::credit::Error>> {
-        let cut = fields.get::<0>().len() as u32;
+    ) -> Result<Self, alloc::Error<credit::Error>> {
+        let cut = fields.channel_len();
         let text = fields.try_compact(budget)?;
         Ok(Self { text, cut, pid })
     }
@@ -37,11 +36,11 @@ impl<'d> Notice<'d> {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.text.as_str().len()
+        self.text.len()
     }
 }
 
 const _: () = {
-    assert!(size_of::<Notice<'static>>() == 2 * size_of::<usize>());
-    assert!(align_of::<Notice<'static>>() == align_of::<usize>());
+    assert!(size_of::<Notice<'_>>() == 2 * size_of::<usize>());
+    assert!(align_of::<Notice<'_>>() == align_of::<usize>());
 };

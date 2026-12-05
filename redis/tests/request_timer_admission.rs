@@ -15,7 +15,6 @@ use dope::{
     net::tcp::Tcp,
 };
 use dope_test::{harness::GUARD, reclaim::Reports};
-use o3::base::time::Positive;
 use std::net::SocketAddr;
 use std::pin::pin;
 
@@ -23,7 +22,7 @@ pub mod common;
 
 #[test]
 fn encoding_precedes_timer() {
-    let config = session::config(Positive::from_secs::<1>()).expect("Redis configuration");
+    let config = session::BASE.build().expect("Redis configuration");
     let prepared =
         topology::Prepared::try_new(config, SocketAddr::from(([127, 0, 0, 1], 0)), Plan::new())
             .expect("Redis topology")

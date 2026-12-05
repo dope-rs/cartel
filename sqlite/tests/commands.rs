@@ -1,6 +1,6 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error, OpenOptions, open};
+use cartel_sqlite::{Action, Error, OpenOptions, Value, open};
 use common::catalog::*;
 use dope_test::{fibers, harness::support::file::Directory, reclaim::Events};
 use std::path::Path;
@@ -45,8 +45,8 @@ fn commands() -> Result<(), plan::Error> {
                     driver,
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, _) = conn.split();
-                        let count = Staged::COUNT.value::<i64, _>(&mut native, ()).await?;
-                        let sum = Staged::SUM.value::<i64, _>(&mut native, ()).await?;
+                        let count = Staged::COUNT.run::<Value<i64>, _>(&mut native, (), ()).await?;
+                        let sum = Staged::SUM.run::<Value<i64>, _>(&mut native, (), ()).await?;
                         assert_eq!((count, sum), (2, 5));
                         Ok::<(), Error>(())
                     }),

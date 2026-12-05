@@ -1,5 +1,6 @@
 use crate::common::{catalog::Commands, plan};
 use cartel_sqlite::runtime::{self, Runtime};
+use cartel_sqlite::{Command, Value};
 use common::{MEMORY, engine::contend::LIMITS, wal::*};
 use dope_core::platform::thread;
 use dope_runtime::process;
@@ -86,7 +87,10 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("reader driver")
                     .expect("read transaction");
                 fibers::TEST
-                    .try_run(driver, Db::INSERT_ITEM.execute(&mut tx, (1_i64, ())))
+                    .try_run(
+                        driver,
+                        Db::INSERT_ITEM.run::<Command, _>(&mut tx, (), (1_i64, ())),
+                    )
                     .expect("reader driver")
                     .expect("uncommitted row");
                 let pending = thread::Join::scope(
@@ -108,7 +112,10 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("rollback");
                 assert_eq!(
                     fibers::TEST
-                        .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                        .try_run(
+                            driver,
+                            Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut native, (), ())
+                        )
                         .expect("reader driver")
                         .expect("rolled back rows"),
                     1
@@ -123,7 +130,11 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                                     let (mut native, _) = writer.split();
                                     fibers::TEST.try_run(
                                         driver,
-                                        Db::INSERT_ITEM.execute(&mut native, (1_i64, ())),
+                                        Db::INSERT_ITEM.run::<Command, _>(
+                                            &mut native,
+                                            (),
+                                            (1_i64, ()),
+                                        ),
                                     )
                                 },
                                 |native| native.expect("native runtime"),
@@ -137,7 +148,10 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                 .expect("peer writer start and join");
                 assert_eq!(
                     fibers::TEST
-                        .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                        .try_run(
+                            driver,
+                            Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut native, (), ())
+                        )
                         .expect("reader driver")
                         .expect("committed rows"),
                     2

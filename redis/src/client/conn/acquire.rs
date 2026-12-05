@@ -91,12 +91,11 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> task::Fiber<'d> for Acquire<'a
             }
             Active::Waiting => {}
         }
-        if deadline::poll(
-            unsafe { &this.clock.alarm },
-            Some(&redis.port.deadline.window),
-            cx,
-        )
-        .is_ready()
+        if redis
+            .port
+            .deadline
+            .poll(unsafe { &this.clock.alarm }, cx)
+            .is_ready()
         {
             *this.phase = Phase::Empty;
             unsafe { ManuallyDrop::drop(&mut this.clock.alarm) };

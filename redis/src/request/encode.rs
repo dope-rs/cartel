@@ -1,9 +1,9 @@
-use std::{fmt, mem::ManuallyDrop, num, slice};
+use std::{fmt, mem::ManuallyDrop, num};
 
 use cartel_core::frame::{Buffer, Sensitivity};
 use dope::manifold::network::conn::egress::NonEmpty;
 use dope::net::link::egress::Geometry;
-use o3::buffer::pool;
+use o3::buffer::{pool, write::Sink as _};
 
 use crate::request;
 
@@ -96,7 +96,7 @@ impl Encoder {
             length = length.bulk(argument.len())?;
         }
         let mut out = self.admit(length, kind)?;
-        out.array(count)?;
+        out.header(b'*', count)?;
         for argument in prefix.iter().chain(tail) {
             out.bulk(*argument)?;
         }
@@ -127,7 +127,7 @@ impl Encoder {
         }
         check_items(declared, actual)?;
         let mut out = self.admit(length, Sensitivity::Plain)?;
-        out.array(count)?;
+        out.header(b'*', count)?;
         for value in prefix {
             out.bulk(*value)?;
         }
@@ -251,13 +251,23 @@ impl Writer {
     }
 
     fn extend(&mut self, bytes: &[u8]) -> Result<(), request::Error> {
-        self.out.try_extend(bytes).map_err(request::Error::Write)
+        self.out.write_slice(bytes).map_err(request::Error::Write)
+    }
+
+    fn header(&mut self, marker: u8, count: usize) -> Result<(), request::Error> {
+        let mut digits = fmt::NumBuffer::new();
+        self.out
+            .write_slices([
+                &[marker],
+                count.format_into(&mut digits).as_bytes(),
+                b"\r\n",
+            ])
+            .map_err(request::Error::Write)
     }
 
     fn bulk(&mut self, payload: &(impl request::Bulk + ?Sized)) -> Result<(), request::Error> {
         let declared = payload.len();
-        let mut header = [0; 23];
-        self.extend(format_header_into(&mut header, b'$', declared as u64))?;
+        self.header(b'$', declared)?;
         let mut actual = 0usize;
         for chunk in payload.chunks() {
             actual = actual.checked_add(chunk.len()).ok_or(request::Error::Add {
@@ -275,11 +285,6 @@ impl Writer {
         self.extend(b"\r\n")
     }
 
-    fn array(&mut self, count: usize) -> Result<(), request::Error> {
-        let mut header = [0; 23];
-        self.extend(format_header_into(&mut header, b'*', count as u64))
-    }
-
     pub(crate) fn eval<K, A>(
         mut self,
         source: &[u8],
@@ -293,7 +298,7 @@ impl Writer {
         let count = eval_count(keys.len(), args.len())?;
         let mut wire = fmt::NumBuffer::new();
         let arity = (keys.len() as u64).format_into(&mut wire).as_bytes();
-        self.array(count)?;
+        self.header(b'*', count)?;
         self.bulk(b"EVAL")?;
         self.bulk(source)?;
         self.bulk(arity)?;
@@ -365,11 +370,7 @@ impl Length {
             .map(Self::get)
     }
 
-    pub(crate) fn eval<K, A>(
-        source: &[u8],
-        keys: &[K],
-        args: &[A],
-    ) -> Result<Self, request::Error>
+    pub(crate) fn eval<K, A>(source: &[u8], keys: &[K], args: &[A]) -> Result<Self, request::Error>
     where
         K: AsRef<[u8]>,
         A: request::Bulk,
@@ -403,19 +404,6 @@ impl Length {
         }
         check_items(declared, actual)?;
         Ok(self)
-    }
-}
-
-fn format_header_into(buffer: &mut [u8; 23], marker: u8, value: u64) -> &[u8] {
-    let [_, digits @ .., cr, lf] = buffer;
-    *cr = b'\r';
-    *lf = b'\n';
-    let size = cartel_core::raw::write_digits(digits, value).len() + 3;
-    // SAFETY: write_digits yields 1..=20 bytes before the initialized CRLF and leaves one marker byte.
-    unsafe {
-        let start = buffer.as_mut_ptr().add(23 - size);
-        start.write(marker);
-        slice::from_raw_parts(start, size)
     }
 }
 

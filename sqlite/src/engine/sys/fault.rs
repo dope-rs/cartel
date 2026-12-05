@@ -1,4 +1,4 @@
-use crate::sys;
+use crate::{api::work::Work, sys};
 use cartel_core::deadline;
 
 #[derive(Clone, Copy)]
@@ -38,7 +38,7 @@ impl From<Fault> for Failure {
 }
 
 impl Failure {
-    pub(crate) fn charged(self, work: &crate::api::work::Work) -> Self {
+    pub(crate) fn charged(self, work: &Work) -> Self {
         match self {
             Self::Native(fault) => Self::Native(fault.charged(work)),
             error => error,
@@ -82,8 +82,8 @@ impl Fault {
         matches!(self.kind, Kind::Busy)
     }
 
-    pub(crate) fn charged(mut self, work: &crate::api::work::Work) -> Self {
-        if matches!(self.kind, Kind::Interrupt) && !work.available() {
+    pub(crate) fn charged(mut self, work: &Work) -> Self {
+        if matches!(self.kind, Kind::Interrupt) && !work.meter.has_budget() {
             self.kind = Kind::Limited;
         }
         self

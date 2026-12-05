@@ -4,7 +4,7 @@ use crate::{
     runtime::{self, heap, slot},
 };
 use dope_core::{driver::storage, executor::boot};
-use std::{cell, marker, pin};
+use std::{cell, marker, mem, pin};
 
 /// Pinned SQLite resources owned by one generative driver domain.
 pub struct State<'d, I: catalogs::Catalog> {
@@ -47,7 +47,12 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
             settings,
             retry: cell::UnsafeCell::new(retry),
             work,
-            local: cell::UnsafeCell::new(slot::Local::new(stmts, storage, aside)),
+            local: cell::UnsafeCell::new(slot::Local {
+                connection: mem::ManuallyDrop::new(None),
+                statements: stmts,
+                lookaside: storage,
+                lookaside_layout: aside,
+            }),
             rows: cell::UnsafeCell::new(rows),
             borrow: cell::Cell::new(conn::Borrow::Vacant),
             proof: marker::PhantomData,

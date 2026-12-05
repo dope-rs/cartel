@@ -4,7 +4,6 @@ use crate::protocol::{
     encode::Error,
     value::{decode, encode, encode::Param},
 };
-use cartel_core::sql;
 use desc::Validate as _;
 use o3::base::marker::ThreadBound;
 use std::mem;
@@ -23,7 +22,7 @@ mod prepare;
 
 pub use bind::Bind;
 pub use prepare::Prepare;
-pub(crate) use prepare::catalog::Cursor;
+pub(crate) use prepare::Cursor;
 
 const LTREE_PROBE_NAME: &str = "__cartel_type_ltree";
 
@@ -52,7 +51,7 @@ impl QueryMeta<'_> {
         if Q::STATEMENT_NAME.is_empty() {
             return Err(Error::StatementNameEmpty);
         }
-        if sql::eq(Q::STATEMENT_NAME, LTREE_PROBE_NAME) {
+        if is_same_name(Q::STATEMENT_NAME, LTREE_PROBE_NAME) {
             return Err(Error::StatementNameReserved);
         }
         if let Some(position) = nul(Q::STATEMENT_NAME) {
@@ -140,6 +139,20 @@ pub(crate) const fn format_at(codes: &[u16], index: usize) -> u16 {
     }
 }
 
+const fn is_same_name(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left.as_bytes()[index] != right.as_bytes()[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 const fn nul(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     let mut index = 0;
@@ -178,7 +191,7 @@ pub trait QuerySet: Sized {
     #[doc(hidden)]
     type Groups: groups::List;
 
-    const PREPARE: Prepare<Self>;
+    const PREPARE: Prepare<'static, Self>;
 }
 
 pub trait Row: Sized {

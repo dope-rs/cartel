@@ -1,5 +1,7 @@
 use crate::port::ready::targets::Candidate;
 use dope_fiber::reply::recv::groups::Members;
+mod scram;
+pub(crate) use scram::Scram;
 mod start;
 use crate::{
     api,
@@ -10,10 +12,10 @@ use crate::{
         requests,
         sessions::peers::Sync,
     },
-    reply::{Error, Pressure},
+    reply::{Error, Pressure, server::Diagnostic},
 };
 use cartel_core::reply::{
-    self,
+    self, order, usage,
     recv::{Accepted, attach},
 };
 use dope::{
@@ -34,6 +36,28 @@ use std::{
     ptr,
     task::Poll,
 };
+
+pub(crate) fn try_report<'a, 'port, 'd>(
+    slot: reply::raw::Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
+    lane: Orders<'port, 'd>,
+    report: slot::Occupied<'a, Diagnostic<'d>>,
+) -> Result<order::Depth, (usage::Acquire, slot::Occupied<'a, Diagnostic<'d>>)> {
+    let amount = usage::Footprint::footprint(&*report);
+    // SAFETY: this open end reserves the footprint of this exact diagnostic.
+    let (lease, order, end, signal) = match unsafe { slot.try_reserve(amount) } {
+        Ok(admitted) => admitted,
+        Err(cause) => return Err((cause, report)),
+    };
+    // SAFETY: transfer the diagnostic and its unchanged charge to the admitted end.
+    unsafe {
+        end.fail(
+            replies::ReplyFailure::Server(report.into_inner()),
+            *lease.item(),
+        )
+    };
+    let _ = lease.into_parts();
+    Ok(replies::Tag::settle(order.completed(signal), lane))
+}
 
 pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
     type Observer: IntoIterator<Item = pool::raw::Shared<'p, State<'d>>>;

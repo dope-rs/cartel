@@ -1,4 +1,4 @@
-use crate::common::session::held;
+use crate::common::session::held::{self, Socket as _};
 use cartel_redis::client;
 use cartel_redis::client::plan;
 use cartel_redis::protocol::parser::frame::Plan;
@@ -9,7 +9,7 @@ use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::manifold;
 use dope::{
     core::driver::route::Id,
-    core::executor::session::Completion,
+    core::executor::session::Session,
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
@@ -19,7 +19,6 @@ use dope_test::{
     harness::{GUARD, peer::AcceptScript},
     reclaim::Reports,
 };
-use o3::base::time::Positive;
 use std::pin::pin;
 use std::{cell::Cell, time::Duration};
 
@@ -30,23 +29,22 @@ fn wakes_waiters() {
     AcceptScript::with(
         |peer| {
             let socket = peer.accept()?;
-            held::pong_once(&socket)?;
+            socket.pong()?;
             assert_eq!(socket.read(&mut [0])?, 0);
             Ok::<_, held::Error>(())
         },
         |server| {
-            let config = session::config(Positive::from_secs::<1>()).expect("Redis configuration");
+            let config = session::BASE.build().expect("Redis configuration");
             let prepared = topology::Prepared::try_new(
                 config, server.addr(), Plan::new(),
             ).expect("Redis topology").into_parts();
             let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-            let mut report = Completion::new();
             ().run(
                 prepared.0,
                 (),
-                (prepared.1, &mut report),
+                prepared.1,
                 &mut reports,
-                |(node, report), _, core| {
+                |node, _, core| {
                     let client::Node { config, set, plan, init } = node;
                     let mut parser = storage::Storage::default();
                     let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
@@ -58,7 +56,7 @@ fn wakes_waiters() {
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<plan::Error>>({
                         let timer = core.driver().driver_ref().timer();
-                        core.with_quiesce(report, host, GUARD, |runtime| {
+                        Session::run_for(core, host, GUARD, |runtime| {
                             let redis = runtime.root_client();
                             let mut held = fibers::TEST.try_run(runtime, redis.connection())
                                 .expect("acquire runtime").ok().expect("held connection");
@@ -85,14 +83,15 @@ fn wakes_waiters() {
                         })
                     })
                 },
-                |entry| assert!(
-                    matches!(entry, Ok(Ok(Ok(())))),
-                    "Redis scope: {:?}",
-                    entry.as_ref().err(),
-                ),
+                |entry| {
+                    entry
+                        .expect("native runtime")
+                        .expect("Redis build")
+                        .expect("Redis session")
+                },
             );
             assert!(reports.events().expect("reclamation events").is_empty());
-            assert!(matches!(server.finish(), Ok(Ok(()))));
+            server.finish().expect("Redis peer").expect("Redis PING exchange");
         },
     ).expect("Redis peer");
 }

@@ -41,8 +41,10 @@ impl<'d> Source<'d> {
         Self { timer, window }
     }
 
-    pub const fn into_parts(self) -> (timer::Timer<'d>, Positive) {
-        (self.timer, self.window)
+    pub fn poll(&self, alarm: &timer::Alarm<'d>, cx: &mut Context<'_, 'd>) -> Poll<()> {
+        let wake = cx.completion();
+        let now = cx.driver().driver_ref().clock().now();
+        alarm.poll_after(self.window.borrow(), now, wake)
     }
 }
 
@@ -52,25 +54,12 @@ pub trait Start<'d> {
 
 impl<'d> Start<'d> for Source<'d> {
     fn reserve(self) -> Result<timer::Alarm<'d>, timer::Exhausted> {
-        self.into_parts().0.try_alarm()
+        self.timer.try_alarm()
     }
 }
 
 impl<'d> Start<'d> for timer::Alarm<'d, true> {
     fn reserve(self) -> Result<timer::Alarm<'d>, timer::Exhausted> {
         Ok(self.into())
-    }
-}
-
-pub fn poll<'d>(
-    alarm: &timer::Alarm<'d>,
-    window: Option<&Positive>,
-    cx: &mut Context<'_, 'd>,
-) -> Poll<()> {
-    let wake = cx.completion();
-    let now = cx.driver().driver_ref().clock().now();
-    match window {
-        Some(window) => alarm.poll_after(window.borrow(), now, wake),
-        None => alarm.poll(now, wake),
     }
 }

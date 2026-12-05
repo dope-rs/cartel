@@ -8,11 +8,11 @@ use o3::{
     mem::rc,
 };
 
-use crate::{init, protocol, protocol::parser::limit, request};
+use crate::{client::Failure, init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::{client::conn::open as opening, network::conn::egress::reserve::exact};
+use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact};
 use dope::net::link::egress;
 use dope_fiber::reply::{order, usage};
 
@@ -25,7 +25,7 @@ pub enum Error<'d, const ID: u8 = 0> {
     Unavailable,
     ConnectionExhausted {
         key: attempt::Id<'d, route::KeyTag<ID>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
     },
     Closed(close::Reason),
     Receive(Errno),
@@ -100,9 +100,28 @@ impl<'d, const ID: u8> Error<'d, ID> {
     }
 }
 
-impl<'d, const ID: u8> From<crate::client::Failure<'d>> for Error<'d, ID> {
-    fn from(failure: crate::client::Failure<'d>) -> Self {
-        failure.into_error()
+impl<'d, const ID: u8> From<Failure<'d>> for Error<'d, ID> {
+    fn from(failure: Failure<'d>) -> Self {
+        match failure {
+            Failure::Input(cause) => Self::Input(cause),
+            Failure::Closed(reason) => Self::Closed(reason),
+            Failure::Receive(error) => Self::Receive(error),
+            Failure::Transmit(error) => Self::Transmit(error),
+            Failure::Timeout(kind) => Self::Timeout(kind),
+            Failure::RequestTimeout(due) => Self::RequestTimeout(due),
+            Failure::Protocol(error) => Self::Protocol(error),
+            Failure::Handshake(error) => Self::Handshake(error),
+            Failure::InitReply(error) => Self::InitReply(error),
+            Failure::UnexpectedResponse => Self::UnexpectedResponse,
+            Failure::ResponseCapacity(cause) => Self::ResponseCapacity(cause),
+            Failure::ResponseFront(front) => Self::ResponseFront(front),
+            Failure::Request(error) => Self::Request(error),
+            Failure::RequestEgress(cause) => Self::RequestEgress(cause),
+            Failure::RequestReserve(cause) => Self::RequestReserve(cause),
+            Failure::ResponseFrameCapacity(error) => Self::ResponseFrameCapacity(error),
+            Failure::ResponseRetention(error) => Self::ResponseRetention(error),
+            Failure::ResponseValueCapacity(error) => Self::ResponseValueCapacity(error),
+        }
     }
 }
 

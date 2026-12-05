@@ -1,10 +1,11 @@
-use crate::common::external::runtime::Limits;
-use crate::common::port::Reply;
+use crate::common::external::runtime::{Drive, Limits, Operation};
 use crate::{
     common::external::runtime::try_suffix,
     common::{external::Db, port::Queries},
 };
 use common::env::{self, Env};
+use common::topology::diagnostic;
+use dope::core::client::provider;
 use dope_test::fibers;
 use std::env::var_os;
 use std::num::NonZero;
@@ -55,7 +56,7 @@ fn deferred_commit_fails() {
             reused.as_ref().err().map(cartel_pg::reply::Error::kind),
         );
         Ok(())
-    },|reply| assert!(reply.is_ok(), "PostgreSQL reply: {:?}", reply.as_ref().err().map(Reply::from)),|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL runtime");
+    }).map_err(diagnostic).expect("PostgreSQL runtime");
 }
 
 #[test]
@@ -83,19 +84,37 @@ fn failure_stops_retry() {
                 );
                 Ok(())
             },
-            |reply| {
-                assert!(
-                    reply.is_ok(),
-                    "PostgreSQL reply: {:?}",
-                    reply.as_ref().err().map(Reply::from)
-                )
-            },
-            |native| {
-                native
-                    .expect("native runtime")
-                    .expect("PostgreSQL installation")
-                    .expect("PostgreSQL session")
+        )
+        .map_err(diagnostic)
+        .expect("PostgreSQL runtime");
+}
+
+#[test]
+#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
+fn body_and_cleanup_fail() {
+    let input = Env::try_load(env::NAMES.map(var_os)).expect("PostgreSQL environment");
+    let name = format!("cartel_pg_absent_{}", try_suffix().expect("fixture suffix"));
+    let error = Limits::default()
+        .try_run::<Queries>(
+            input.address(),
+            input.try_config().expect("PostgreSQL credentials"),
+            name,
+            true,
+            |rt, client| {
+                rt.drive(client.wait_ready())??;
+                rt.drive(client.command("SET default_transaction_read_only = on"))??;
+                rt.drive(client.command("SELECT 1 / 0"))??;
+                Ok(())
             },
         )
-        .expect("PostgreSQL runtime");
+        .err()
+        .expect("query and schema cleanup fail");
+    assert!(
+        matches!(&error, provider::Error::Output(Drive {
+            body: Err(Operation::Reply(body)),
+            cleanup: Err(Operation::Reply(cleanup)),
+        }) if body.contains("22012") && cleanup.contains("25006")),
+        "{:?}",
+        error.cause()
+    );
 }

@@ -17,7 +17,7 @@ use crate::{
     },
     reply,
 };
-use cartel_core::reply::order::Front;
+use cartel_core::reply::{order::Front, usage::Acquire};
 use dope::{
     core::driver::{self, route::KeyTag},
     manifold::{
@@ -32,7 +32,9 @@ use o3::{
     base::cell::region,
     buffer::{hold, resident},
     depot::{self, queue::links},
+    mem::slot,
 };
+use std::mem::MaybeUninit;
 
 pub struct State<I: Instance> {
     pub(super) phase: Phase<I>,
@@ -86,7 +88,7 @@ impl<I: Instance> State<I> {
         match &self.phase {
             Phase::Sasl { scram } => {
                 // SAFETY: this native state retains the slot admitted by this same Port.
-                scram::Runtime::cancel(
+                crate::port::raw::Scram::cancel(
                     unsafe { depot::raw::Proof::new((&shared.scram, scram.slot)) },
                     token,
                 )
@@ -309,7 +311,7 @@ impl<I: Instance> State<I> {
         pending: &mut response::raw::Pending<logic::Pending<'d>>,
         budget: &resident::Budget<'d>,
         scope: reply::Scope,
-        entry: Entry<'_, 'd, ID, I::Policy>,
+        mut entry: Entry<'_, 'd, ID, I::Policy>,
     ) -> Result<(), crate::Error> {
         use crate::{api::results::group::Position, port::replies};
 
@@ -368,13 +370,20 @@ impl<I: Instance> State<I> {
             }
         } else {
             match selected.try_failure() {
-                Ok(slot) => logic::Pending::try_publish(
-                    pending,
-                    entry,
-                    lane,
-                    slot,
-                    plan.try_build(budget)?,
-                )?,
+                Ok(slot) => {
+                    let mut storage = MaybeUninit::uninit();
+                    let report =
+                        slot::raw::Vacant::new(&mut storage).insert(plan.try_build(budget)?);
+                    match port::raw::try_report(slot, lane, report) {
+                        Ok(depth) => entry.reindex(depth),
+                        Err((Acquire::Backpressure(_), report)) => {
+                            *pending = logic::Pending::blocked(report.into_inner());
+                        }
+                        Err((Acquire::Capacity(cause), _)) => {
+                            return Err(crate::Error::ReplyCapacity(cause));
+                        }
+                    };
+                }
                 Err(Front::Detached) => {
                     queue.complete();
                 }

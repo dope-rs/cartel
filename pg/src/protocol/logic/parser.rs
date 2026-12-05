@@ -6,7 +6,7 @@ use crate::{
         replies::{self, Kind, Tag},
     },
     protocol::{
-        Length, Reason, Wire, frame,
+        Length, Reason, frame,
         logic::{Pending, Session, State, drain, payloads, startup, state},
         messages,
     },
@@ -20,7 +20,6 @@ use dope::{
     manifold::{
         app::receive,
         client::{
-            app,
             close::{self, Request as _},
             conn,
             session::{
@@ -35,34 +34,11 @@ use dope::{
     },
 };
 use o3::{
-    base::{cell::region, time::Positive},
-    buffer::{self, bytes::bounded, resident, write::consume::scope},
+    base::cell::region,
+    buffer::{self, resident},
     depot,
 };
 use std::num;
-
-impl<'port, 'd: 'port, I: Instance, const ID: u8>
-    session::Observation<'d, Self, State<I>, KeyTag<ID>> for Session<'port, 'd, I, ID>
-{
-    type Receipt = ();
-
-    fn inbound(
-        app: &Self,
-        id: conn::Id<'d, KeyTag<ID>>,
-        state: &State<I>,
-        idle: Positive,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Inbound {
-        match &state.phase {
-            state::Phase::Startup
-            | state::Phase::Sasl { .. }
-            | state::Phase::AwaitingReady
-            | state::Phase::Preparing { .. } => app::Inbound::Awaiting(idle),
-            _ if app.port.is_idle::<true>(id, token) => app::Inbound::Quiescent,
-            _ => app::Inbound::Awaiting(idle),
-        }
-    }
-}
 
 impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8> session::Parser<'w, 'd, W, KeyTag<ID>>
     for Session<'port, 'd, I, ID>
@@ -129,7 +105,7 @@ where
         }
         let port = self.port;
         let codec = &self.codec;
-        let parsed: Result<(), scope::Error> = 'parse: {
+        'parse: {
             use messages::Be;
             use state::Phase;
 
@@ -145,7 +121,19 @@ where
                                 num::NonZero::<usize>::MIN.saturating_add(discard - 1),
                             ) {
                             Ok(selected) => selected,
-                            Err(error) => break 'parse Err(error),
+                            Err(error) => {
+                                state.fail(
+                                    &port.shared,
+                                    id,
+                                    driver.region_token(),
+                                    crate::Error::Input(error),
+                                );
+                                close.request(close::Directive::with_policy(
+                                    close::Reason::Protocol,
+                                    close::Policy::Reconnect,
+                                ));
+                                return Ok(false);
+                            }
                         };
                     state.fail(
                         &port.shared,
@@ -154,15 +142,15 @@ where
                         crate::Error::Protocol(reason),
                     );
                     selected.commit();
-                    break 'parse Ok(());
+                    break 'parse;
                 }
             };
             if len > bytes.len() {
                 return conn.wait(Some(len));
             }
-            // SAFETY: required is at least five; the complete input contains this tag.
-            let typ = unsafe { *bytes.get_unchecked(0) };
-            let input = buffer::raw::Input::from(source);
+            // SAFETY: the configured frame limit fits one native transfer; required
+            // admitted its full header and the length check covers this same source.
+            let (typ, selected) = unsafe { frame::raw::complete(source, len) };
             let (selected, result) = match (typ, &state.phase) {
                 (Be::DATA_ROW, Phase::Ready(entry))
                 | (Be::COPY_DATA, Phase::CopyOutActive(entry))
@@ -188,34 +176,15 @@ where
                         }
                         Ok(Some(_)) => match current.input() {
                             Ok(Target::Collected(target)) => {
-                                let (end, rows) = if typ == Be::DATA_ROW {
-                                    let bytes = input.as_parts().0.as_ref();
-                                    let bytes = match bytes.get(..transfer::MAX_BYTES) {
-                                        Some(prefix) => prefix,
-                                        None => bytes,
-                                    };
-                                    // SAFETY: the complete first frame was admitted within MAX_BYTES.
-                                    let tail = unsafe { bytes.get_unchecked(len..) };
-                                    // SAFETY: this suffix retains the admitted native input extent.
-                                    let tail =
-                                        Wire::from_raw(unsafe { bounded::raw::Input::new(tail) });
-                                    let (rest, rows) =
-                                        frame::Codec::rows(codec.max_frame_bytes, tail);
-                                    (bytes.len() - rest, rows)
-                                } else {
-                                    (len, num::NonZero::<u32>::MIN)
-                                };
-                                let selected = match input
-                                    .try_prefix::<{ transfer::MAX_BYTES as u32 }>(
-                                        0,
-                                        num::NonZero::<usize>::MIN.saturating_add(end - 1),
-                                    ) {
-                                    Ok(selected) => selected,
-                                    Err(error) => break 'parse Err(error),
-                                };
-                                let bytes =
-                                    (end - rows.get() as usize * config::FRAME_HEADER_BYTES) as u32;
+                                let (selected, rows) = frame::raw::collected(
+                                    selected,
+                                    codec.max_frame_bytes,
+                                    typ == Be::DATA_ROW,
+                                );
                                 let payload = selected.view();
+                                let bytes = (payload.len()
+                                    - rows.get() as usize * config::FRAME_HEADER_BYTES)
+                                    as u32;
                                 let result = match target.reserve(usage::Counted::new(bytes, rows))
                                 {
                                     Ok(mut slot) => match replies::Row::try_retain::<_, true>(
@@ -231,10 +200,7 @@ where
                                             unsafe { slot.assume_init() };
                                             Ok(())
                                         }
-                                        Err(error) => {
-                                            drop(slot);
-                                            Err(crate::Error::ResponseRetention(error))
-                                        }
+                                        Err(error) => Err(crate::Error::ResponseRetention(error)),
                                     },
                                     Err(usage::Acquire::Backpressure(cause)) => {
                                         Err(crate::Error::ReplyCapacity(
@@ -248,16 +214,8 @@ where
                                 break 'row (selected, result);
                             }
                             Ok(Target::Single(target)) => {
-                                let selected = match input
-                                    .try_prefix::<{ transfer::MAX_BYTES as u32 }>(
-                                        config::FRAME_HEADER_BYTES,
-                                        num::NonZero::<usize>::MIN.saturating_add(len - 1),
-                                    ) {
-                                    Ok(selected) => selected,
-                                    Err(error) => break 'parse Err(error),
-                                };
-                                let bytes = (len - config::FRAME_HEADER_BYTES) as u32;
                                 let payload = selected.view();
+                                let bytes = payload.len() as u32;
                                 let amount = usage::Counted::new(bytes, num::NonZero::<u32>::MIN);
                                 let reserved = target.reserve(amount);
                                 let result = match reserved {
@@ -274,10 +232,7 @@ where
                                             unsafe { slot.assume_init() };
                                             Ok(())
                                         }
-                                        Err(error) => {
-                                            drop(slot);
-                                            Err(crate::Error::ResponseRetention(error))
-                                        }
+                                        Err(error) => Err(crate::Error::ResponseRetention(error)),
                                     },
                                     Err(usage::Acquire::Backpressure(_)) => {
                                         drop(reserved);
@@ -323,23 +278,9 @@ where
                             },
                         },
                     };
-                    let selected = match input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(
-                        config::FRAME_HEADER_BYTES,
-                        num::NonZero::<usize>::MIN.saturating_add(len - 1),
-                    ) {
-                        Ok(selected) => selected,
-                        Err(error) => break 'parse Err(error),
-                    };
                     (selected, result)
                 }
                 (typ, phase) => {
-                    let selected = match input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(
-                        config::FRAME_HEADER_BYTES,
-                        num::NonZero::<usize>::MIN.saturating_add(len - 1),
-                    ) {
-                        Ok(selected) => selected,
-                        Err(error) => break 'parse Err(error),
-                    };
                     let result = match (typ, phase) {
                         (
                             Be::READY_FOR_QUERY,
@@ -362,7 +303,7 @@ where
                                 Err(error) => {
                                     state.fail(&port.shared, id, driver.region_token(), error);
                                     selected.commit();
-                                    break 'parse Ok(());
+                                    break 'parse;
                                 }
                             };
                             selected.commit();
@@ -410,32 +351,13 @@ where
                             Ok(())
                         }
                     };
-                    if let Err(error) = result {
-                        state.fail(&port.shared, id, driver.region_token(), error);
-                    }
-                    selected.commit();
-                    break 'parse Ok(());
+                    (selected, result)
                 }
             };
             if let Err(error) = result {
                 state.fail(&port.shared, id, driver.region_token(), error);
             }
             selected.commit();
-            Ok(())
-        };
-        if let Err(error) = parsed {
-            let (_, _, state, _) = conn.parts();
-            state.fail(
-                &port.shared,
-                id,
-                driver.region_token(),
-                crate::Error::Input(error),
-            );
-            close.request(close::Directive::with_policy(
-                close::Reason::Protocol,
-                close::Policy::Reconnect,
-            ));
-            return Ok(false);
         }
         conn.direct();
         Ok(true)

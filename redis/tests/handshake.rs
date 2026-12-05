@@ -10,7 +10,7 @@ use cartel_redis::{
     init,
 };
 use common::{
-    session::{config, hello::*},
+    session::{BASE, held::PING, hello::*},
     topology,
 };
 use dope::core::executor::task::Join;
@@ -79,7 +79,9 @@ fn reconnect_replays_init() {
             let scope = *b"scope";
             let init = init.eval::<0, _>(Verify([&scope]));
             let prepared = topology::Prepared::try_new(
-                config(Positive::from_millis::<25>()).expect("valid redis configuration"),
+                BASE.window(Positive::from_millis::<25>())
+                    .build()
+                    .expect("valid redis configuration"),
                 server.addr(),
                 init,
             )
@@ -412,16 +414,10 @@ fn lane_failure_survives() {
                         .expect("healthy lane accept driver")
                         .ok()
                         .expect("healthy lane connection");
-                    TEST.try_run(
-                        rt,
-                        connect::expect(&mut bad, b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n"),
-                    )
-                    .expect("bad lane AUTH request");
-                    TEST.try_run(
-                        rt,
-                        connect::expect(&mut good, b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n"),
-                    )
-                    .expect("healthy lane AUTH request");
+                    for (lane, io) in [("bad", &mut bad), ("healthy", &mut good)] {
+                        let read = TEST.try_run(rt, connect::Request(connect::PASSWORD).try_read(io));
+                        assert!(matches!(read, Ok(Ok(()))), "{lane} lane AUTH request");
+                    }
                     assert!(matches!(
                         TEST.try_run(rt, bad.write_all(DENIED)),
                         Ok(Ok(()))
@@ -443,9 +439,9 @@ fn lane_failure_survives() {
                         redis.command::<(), _>(&[b"PING"]).await
                     });
                     let server = dope_fiber::fiber!('_ => async move {
-                        connect::expect(&mut good, PING).await;
+                        assert!(connect::Request(PING).try_read(&mut good).await.is_ok(), "peer read");
                         assert!(good.write_all(b"+PONG\r\n").await.is_ok());
-                        connect::expect(&mut good, PING).await;
+                        assert!(connect::Request(PING).try_read(&mut good).await.is_ok(), "peer read");
                         if invalid {
                             assert!(good.write_all(b"?\r\n").await.is_ok());
                         }

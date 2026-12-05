@@ -7,7 +7,7 @@ use crate::{
     },
     protocol::{
         self,
-        parser::frame::{Pending, Plan, Step},
+        parser::frame::{Plan, Step},
     },
 };
 use cartel_core::reply::order::Cutoff;
@@ -89,7 +89,7 @@ where
 
     type Observation = Self;
     type Codec = protocol::Codec<'s, 'd>;
-    type Pending = Pending<'s, 'd>;
+    type Pending = frame::raw::Pending<'s, 'd>;
 
     fn codec(&self) -> &Self::Codec {
         &self.root.port().codec
@@ -116,11 +116,7 @@ where
         ) {
             Ok(None) => conn.wait(None),
             Ok(Some(again)) => {
-                let pending = conn.direct();
-                if !again {
-                    // SAFETY: read initialized the final idle slot on output backpressure.
-                    unsafe { pending.assume_block() };
-                }
+                conn.direct();
                 Ok(again)
             }
             Err(shortage) => {

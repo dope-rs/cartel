@@ -1,5 +1,8 @@
 use crate::{
-    api::stmt::{self, control::Program},
+    api::{
+        stmt::{self, control::Program},
+        work::Work,
+    },
     catalogs, sys,
 };
 use std::{cell, mem, result};
@@ -44,7 +47,7 @@ impl<const N: usize> Tx<'_, N> {
     pub(crate) fn failure<I: catalogs::Catalog, C: Program<I>>(
         self,
         stmt: &stmt::Prepared<'_>,
-        work: &crate::api::work::Work,
+        work: &Work,
         action: sys::Action,
         code: sys::Code,
     ) -> sys::Fault {
@@ -86,7 +89,6 @@ impl<const N: usize> Tx<'_, N> {
 }
 
 const _: () = assert!(
-    mem::size_of::<Tx<'static, 0>>() == 0
-        && mem::size_of::<Tx<'static, 1>>()
-            == mem::size_of::<&'static cell::Cell<Option<sys::Fault>>>()
+    mem::size_of::<Tx<'_, 0>>() == 0
+        && mem::size_of::<Tx<'_, 1>>() == mem::size_of::<&cell::Cell<Option<sys::Fault>>>()
 );

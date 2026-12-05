@@ -1,6 +1,8 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error, OpenOptions, Progress, Static, open};
+use cartel_sqlite::{
+    Action, Collect, Command, Error, First, OpenOptions, Progress, Static, Value, open,
+};
 use common::engine::capacity::*;
 use dope_test::fibers;
 use std::{mem, num::NonZero};
@@ -31,10 +33,10 @@ fn collect_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
                 fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
                 let (mut native, mut arena) = conn.split();
                 for (id, name) in [Static("a"), Static("b"), Static("c")].into_iter().enumerate() {
-                    Db::INSERT_ENTRY.execute(&mut native, (id as i64, (name, ()))).await?;
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (id as i64, (name, ()))).await?;
                 }
                 assert!(matches!(
-                    Db::ALL_COLUMNS.collect::<(i64, String), _>(
+                    Db::ALL_COLUMNS.run::<Collect<(i64, String)>, _>(
                         &mut native, arena.reborrow(), (),
                     ).await,
                     Err(Error::CollectRows { required: 3, available: 2 })
@@ -62,10 +64,10 @@ fn collect_text_storage(runtime: Runtime) -> Result<(), plan::Error> {
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, mut arena) = conn.split();
                         for (id, name) in ["a".repeat(600), "b".repeat(600)].iter().enumerate() {
-                            Db::INSERT_ENTRY.execute(&mut native, (id as i64, (name, ()))).await?;
+                            Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (id as i64, (name, ()))).await?;
                         }
                         assert!(matches!(
-                            Db::ALL_COLUMNS.collect::<(i64, String), _>(
+                            Db::ALL_COLUMNS.run::<Collect<(i64, String)>, _>(
                                 &mut native, arena.reborrow(), (),
                             ).await,
                             Err(Error::CollectValueBytes { required: 600, available: 399 })
@@ -86,10 +88,10 @@ fn scan_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
                 fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
                 let (mut native, mut arena) = conn.split();
                 for (id, name) in [Static("a"), Static("b"), Static("c")].into_iter().enumerate() {
-                    Db::INSERT_ENTRY.execute(&mut native, (id as i64, (name, ()))).await?;
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (id as i64, (name, ()))).await?;
                 }
                 assert!(matches!(
-                    Db::ALL_COLUMNS.first::<(i64, String), _>(
+                    Db::ALL_COLUMNS.run::<First<(i64, String)>, _>(
                         &mut native, arena.reborrow(), (),
                     ).await,
                     Err(Error::ScanRows { capacity: 2 })
@@ -110,30 +112,30 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
         .try_run(|driver, mut conn| {
             fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
                 let (mut native, _) = conn.split();
-                Db::INSERT_ENTRY.execute(&mut native, (0_i64, (Static("small"), ()))).await?;
+                Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (0_i64, (Static("small"), ()))).await?;
                 assert!(matches!(
-                    Db::INSERT_ENTRY.execute(&mut native, (0_i64, ())).await,
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (0_i64, ())).await,
                     Err(Error::ParameterCount { expected: 2, actual: 1 })
                 ));
                 assert!(matches!(
-                    Db::INSERT_ENTRY.execute(&mut native, (0_i64, (Static("unused"), (0_i64, ())))).await,
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (0_i64, (Static("unused"), (0_i64, ())))).await,
                     Err(Error::ParameterItems { required: 3, available: 2 })
                 ));
                 let name = "x".repeat(256);
                 assert!(matches!(
-                    Db::INSERT_ENTRY.execute(&mut native, (1_i64, (&name, ()))).await,
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (1_i64, (&name, ()))).await,
                     Err(Error::ParameterBytes { required: 256, available: 56 })
                 ));
                 assert!(matches!(
-                    Db::INSERT_ENTRY.execute(&mut native, (u64::MAX, (Static("u64"), ()))).await,
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (u64::MAX, (Static("u64"), ()))).await,
                     Err(Error::ParameterU64 { value: u64::MAX })
                 ));
                 assert!(matches!(
-                    Db::INSERT_ENTRY.execute(&mut native, (usize::MAX, (Static("usize"), ()))).await,
+                    Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (usize::MAX, (Static("usize"), ()))).await,
                     Err(Error::ParameterUsize { value: usize::MAX })
                 ));
                 assert!(matches!(
-                    Db::WIDE_INTEGER.value::<i32, _>(&mut native, ()).await,
+                    Db::WIDE_INTEGER.run::<Value<i32>, _>(&mut native, (), ()).await,
                     Err(Error::ColumnI32 { column: 0, value: 2_147_483_648 })
                 ));
                 Ok::<(), Error>(())
@@ -150,25 +152,25 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                 fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
                 let (mut native, mut arena) = conn.split();
                 assert!(matches!(
-                    Native::VALUE.value::<i64, _>(&mut native, ()).await,
+                    Native::VALUE.run::<Value<i64>, _>(&mut native, (), ()).await,
                     Err(Error::ParameterCount { expected: 1, actual: 0 })
                 ));
                 assert!(matches!(
-                    Native::VALUE.value::<i64, _>(&mut native, (1_i64, (2_i64, (3_i64, ())))).await,
+                    Native::VALUE.run::<Value<i64>, _>(&mut native, (), (1_i64, (2_i64, (3_i64, ())))).await,
                     Err(Error::ParameterItems { required: 3, available: 2 })
                 ));
-                assert_eq!(Native::VALUE.value::<i64, _>(&mut native, (7_i64, ())).await?, 7);
+                assert_eq!(Native::VALUE.run::<Value<i64>, _>(&mut native, (), (7_i64, ())).await?, 7);
                 let empty = String::new();
-                assert_eq!(Native::VALUE.first::<Option<String>, _>(
+                assert_eq!(Native::VALUE.run::<First<Option<String>>, _>(
                     &mut native, arena.reborrow(), (empty.as_str(), ()),
                 ).await?, Some(""));
                 let mut bytes = vec![0xca, 0xfe];
-                let retained = Native::VALUE.first::<Option<Vec<u8>>, _>(
+                let retained = Native::VALUE.run::<First<Option<Vec<u8>>>, _>(
                     &mut native, arena.reborrow(), (bytes.as_slice(), ()),
                 ).await?;
                 bytes.clear();
                 assert_eq!(retained, Some(&[0xca, 0xfe][..]));
-                assert_eq!(Native::VALUE.first::<Option<Vec<u8>>, _>(
+                assert_eq!(Native::VALUE.run::<First<Option<Vec<u8>>>, _>(
                     &mut native, arena.reborrow(), (bytes.as_slice(), ()),
                 ).await?, Some(&[][..]));
                 Ok::<(), Error>(())
@@ -193,7 +195,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                     driver,
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, mut arena) = conn.split();
-                        let row = Db::EXACT_ROW.first::<(i64, String), _>(
+                        let row = Db::EXACT_ROW.run::<First<(i64, String)>, _>(
                             &mut native, arena.reborrow(), (),
                         ).await?;
                         assert_eq!(row, (7, "abc"));
@@ -213,7 +215,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, mut arena) = conn.split();
                         assert!(matches!(
-                            Db::EXACT_ROW.first::<(i64, String), _>(
+                            Db::EXACT_ROW.run::<First<(i64, String)>, _>(
                                 &mut native, arena.reborrow(), (),
                             ).await,
                             Err(Error::RowBytes { required: 3, available: 2 })
@@ -242,12 +244,12 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, mut arena) = conn.split();
                         assert!(matches!(
-                            Db::RECURSIVE_SUM.value::<(i64, i64), _>(&mut native, ()).await,
+                            Db::RECURSIVE_SUM.run::<Value<(i64, i64)>, _>(&mut native, (), ()).await,
                             Err(Error::ColumnCount { expected: 2, actual: 1 })
                         ));
-                        Db::ADD_COLUMN.execute(&mut native, ()).await?;
+                        Db::ADD_COLUMN.run::<Command, _>(&mut native, (), ()).await?;
                         assert!(matches!(
-                            Db::ALL_COLUMNS.optional_first::<(i64, String), _>(
+                            Db::ALL_COLUMNS.run::<First<(i64, String), false>, _>(
                                 &mut native, arena.reborrow(), (),
                             ).await,
                             Err(Error::ColumnCount { expected: 2, actual: 3 })
@@ -273,7 +275,7 @@ fn vm_work_is_interrupted(runtime: Runtime) -> Result<(), plan::Error> {
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, _) = conn.split();
                         assert!(matches!(
-                            Db::RECURSIVE_SUM.value::<i64, _>(&mut native, ()).await,
+                            Db::RECURSIVE_SUM.run::<Value<i64>, _>(&mut native, (), ()).await,
                             Err(Error::WorkLimit { action: Action::Step, code })
                                 if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
                         ));

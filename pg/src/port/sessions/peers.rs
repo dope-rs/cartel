@@ -205,11 +205,8 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         )
     }
 
-    pub(in crate::port) fn set_access(&self, access: Kind) {
-        self.phase.set(Some(Lifecycle::Ready {
-            access,
-            receiving: self.is_receiving(),
-        }));
+    pub(in crate::port) fn set_access(&self, access: Kind, recv: bool) {
+        self.phase.set(Some(Lifecycle::Ready { access, receiving: recv }));
     }
 
     pub(in crate::port) fn access_value(&self, kind: Kind) -> State {
@@ -287,26 +284,21 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
     ) -> Result<(), protocol::Reason> {
-        if self.current(token).is_none()
-            || !matches!(self.phase.get(), Some(Lifecycle::Handshaking))
-        {
+        if !matches!(self.current(token), Some((_, Lifecycle::Handshaking))) {
             return Err(protocol::Reason::PrepareReady);
         }
         // SAFETY: Handshaking has no value borrower; initialize before Ready publication.
         unsafe { (*self.value.get()).sequence = Sequence::INITIAL };
-        self.phase.set(Some(Lifecycle::Ready {
-            access: Kind::Shared,
-            receiving: false,
-        }));
+        self.set_access(Kind::Shared, false);
         Ok(())
     }
 
     pub(in crate::port) fn current(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
-    ) -> Option<Bound<'d, ID>> {
-        let (bound, _) = self.snapshot()?;
-        (bound.token == token).then_some(bound)
+    ) -> Option<(Bound<'d, ID>, Lifecycle)> {
+        let (bound, phase) = self.snapshot()?;
+        (bound.token == token).then_some((bound, phase))
     }
 
     pub(in crate::port) fn is_settled(&self) -> bool {
@@ -363,9 +355,8 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
 
 impl<'d, const ID: u8> Slot<'d, ID> {
     pub(crate) fn access(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<State> {
-        self.current(token)?;
-        match self.phase.get() {
-            Some(Lifecycle::Ready { access, .. }) => Some(self.access_value(access)),
+        match self.current(token)?.1 {
+            Lifecycle::Ready { access, .. } => Some(self.access_value(access)),
             _ => None,
         }
     }

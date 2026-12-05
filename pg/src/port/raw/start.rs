@@ -8,7 +8,7 @@ use crate::{
             targets::{Candidate, Finalizing, Generation, Route, Transaction},
         },
         replies,
-        sessions::peers::{Kind, Lifecycle, Ready, Sync},
+        sessions::peers::{Kind, Ready, Sync},
     },
 };
 use cartel_core::reply::order;
@@ -100,10 +100,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::
         use ready::raw::Order as _;
         let Listed { ready, index, rank } = selected;
         let id = ready.connection();
-        ready.slot.phase.set(Some(Lifecycle::Ready {
-            access: Kind::Draining,
-            receiving: false,
-        }));
+        ready.slot.set_access(Kind::Draining, false);
         unsafe { port.shared.index.order.remove(index, rank) };
         if ready.slot.is_settled() && port.lane(id.lane()).depth(token).get() == 0 {
             port.shared.reconnect(id, crate::Error::Closed);
@@ -128,10 +125,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::
         use ready::raw::Order as _;
         let Listed { ready, index, rank } = selected;
         unsafe { (*ready.slot.value.get()).generation = epoch };
-        ready.slot.phase.set(Some(Lifecycle::Ready {
-            access: Kind::Reserved,
-            receiving: false,
-        }));
+        ready.slot.set_access(Kind::Reserved, false);
         unsafe { core.index.order.remove(index, rank) };
         let blockers = &core.index.blockers;
         blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() + 1) });
@@ -174,10 +168,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, Trans
         output: &mut MaybeUninit<Self>,
     ) {
         let core = &port.shared;
-        ready.slot.phase.set(Some(Lifecycle::Ready {
-            access: Kind::Finalizing,
-            receiving: false,
-        }));
+        ready.slot.set_access(Kind::Finalizing, false);
         let blockers = &core.index.blockers;
         blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
         output.write(Finalizing(origin));

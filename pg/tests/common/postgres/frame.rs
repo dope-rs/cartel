@@ -19,17 +19,30 @@ impl<'a> Frame<'a> {
         let mut bytes = ingress.spare();
         bytes.fill(0);
         write::Commit::commit(bytes);
-        ingress[0] = self.tag;
-        ingress[1..5].copy_from_slice(&((self.body.len() + 4) as u32).to_be_bytes());
+        ingress[..5].copy_from_slice(&Self::header(self.tag, self.body.len()));
         ingress[5..complete].copy_from_slice(self.body);
         Ok(ingress.freeze())
     }
 
+    pub(crate) fn header(tag: u8, length: usize) -> [u8; 5] {
+        let [a, b, c, d] = ((length + 4) as u32).to_be_bytes();
+        [tag, a, b, c, d]
+    }
+
     pub fn encode(self) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(self.body.len() + 5);
-        frame.push(self.tag);
-        frame.extend_from_slice(&((self.body.len() + 4) as u32).to_be_bytes());
-        frame.extend_from_slice(self.body);
-        frame
+        Self::batch([self])
+    }
+
+    pub(crate) fn batch<const N: usize>(frames: [Self; N]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(frames.iter().map(|frame| frame.body.len() + 5).sum());
+        for frame in frames {
+            frame.append(&mut bytes);
+        }
+        bytes
+    }
+
+    pub(crate) fn append(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(&Self::header(self.tag, self.body.len()));
+        output.extend_from_slice(self.body);
     }
 }

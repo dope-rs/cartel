@@ -1,16 +1,15 @@
-use crate::{api, config, limits, runtime::heap, sys};
-use api::work;
-use health::Health;
+use crate::{api::stmt::Storage, catalogs, config, limits, runtime::heap, sys};
+use meter::{Meter, Tick};
 use std::{cell, mem, ptr};
-use work::meter::{Meter, Tick};
 
 mod health;
 mod meter;
+pub(in crate::engine) use health::Health;
 
 pub(crate) struct Work {
     pub(crate) heap: heap::raw::Retained,
     pub(in crate::engine) meter: Meter,
-    pub(crate) health: Health,
+    pub(in crate::engine) health: Health,
     debt: cell::Cell<Debt>,
 }
 
@@ -31,30 +30,26 @@ impl Work {
         }
     }
 
-    pub(crate) fn reset(&self) {
-        self.meter.reset();
-    }
-
     pub(crate) fn rollback(&self) {
         if !matches!(self.debt.get(), Debt::Failed) {
             self.debt.set(Debt::Rollback);
         }
     }
 
-    pub(crate) fn pending(&self) -> bool {
+    pub(in crate::engine) fn has_rollback(&self) -> bool {
         matches!(self.debt.get(), Debt::Rollback)
     }
 
-    pub(crate) fn cleanup(
+    pub(crate) fn cleanup<I: catalogs::Catalog>(
         &self,
-        controls: &mut api::stmt::Controls<'_>,
+        slots: &mut Storage<I>,
         progress: limits::Progress,
     ) -> Result<(), crate::Error> {
-        if !self.pending() {
+        if !self.has_rollback() {
             return Ok(());
         }
         let result = match self.meter.cleanup(progress) {
-            Ok(()) => self.native(api::stmt::control::execute::<2>(controls, self)),
+            Ok(()) => self.native(slots.rollback(self)),
             Err(error) => Err(error),
         };
         match result {
@@ -72,20 +67,16 @@ impl Work {
         }
     }
 
-    pub(crate) fn finalized(&self, error: sys::Finalized) {
-        self.health.finalized(error);
-    }
-
     pub(crate) fn native<T>(&self, result: Result<T, sys::Fault>) -> Result<T, crate::Error> {
         match result {
-            Ok(_) if !self.available() => Err(crate::Error::WorkExhausted),
+            Ok(_) if !self.meter.has_budget() => Err(crate::Error::WorkExhausted),
             Ok(value) => Ok(value),
             Err(fault) => Err(fault.charged(self).error()),
         }
     }
 
     pub(crate) fn output<T>(&self, value: T) -> Result<T, sys::Failure> {
-        if self.available() {
+        if self.meter.has_budget() {
             Ok(value)
         } else {
             Err(crate::Error::WorkExhausted.into())
@@ -136,7 +127,7 @@ impl Work {
 const _: () = assert!(mem::size_of::<Work>() <= 12 * mem::size_of::<usize>());
 
 unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> std::ffi::c_int {
-    let work = unsafe { &*context.cast::<work::Work>() };
+    let work = unsafe { &*context.cast::<Work>() };
     match work.meter.tick() {
         Tick::Continue => 0,
         Tick::Stop => 1,
@@ -151,7 +142,7 @@ unsafe extern "C" fn authorize(
     _: *const std::ffi::c_char,
     _: *const std::ffi::c_char,
 ) -> std::ffi::c_int {
-    let work = unsafe { &*context.cast::<work::Work>() };
+    let work = unsafe { &*context.cast::<Work>() };
     let denied = match action {
         libsqlite3_sys::SQLITE_PRAGMA
         | libsqlite3_sys::SQLITE_ATTACH
@@ -165,7 +156,7 @@ unsafe extern "C" fn authorize(
                     .eq_ignore_ascii_case(b"load_extension")
         }
         libsqlite3_sys::SQLITE_TRANSACTION | libsqlite3_sys::SQLITE_SAVEPOINT => {
-            work.meter.denied()
+            work.meter.is_denied()
         }
         action => !(libsqlite3_sys::SQLITE_CREATE_INDEX..=libsqlite3_sys::SQLITE_RECURSIVE)
             .contains(&action),

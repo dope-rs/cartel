@@ -1,6 +1,6 @@
 use std::{num::NonZero, ptr};
 
-use crate::runtime::{heap, raw::Memory};
+use crate::runtime::{self, heap};
 
 /// One complete physical block retaining the arena whose extent admitted it.
 pub(super) struct Segment<'a> {
@@ -82,7 +82,7 @@ impl Vacant<'_> {
 impl Occupied<'_> {
     /// This capability owns one native-admitted live block in this exact state.
     /// Consuming it removes that counted allocation exactly once.
-    pub(super) fn release(self) -> Option<Memory> {
+    pub(super) fn release(self) -> Option<runtime::raw::Memory> {
         let memory = self.source.release();
         if memory.is_none() {
             self.source.recycle(self.block.into_segment());
@@ -91,14 +91,14 @@ impl Occupied<'_> {
     }
 
     pub(super) fn grow(mut self, order: heap::raw::Order) -> *mut u8 {
-        if let Some(pointer) = self.grow_adjacent(order) {
+        if let Some(pointer) = self.merge(order) {
             return pointer;
         }
         let Self { source, block } = self;
         source.reserve(block.arena, order, |next| next.replace(block))
     }
 
-    fn grow_adjacent(&mut self, order: heap::raw::Order) -> Option<*mut u8> {
+    fn merge(&mut self, order: heap::raw::Order) -> Option<*mut u8> {
         let start = self.block.index.get();
         let width = 1usize << order.index();
         let base = start & !(width - 1);

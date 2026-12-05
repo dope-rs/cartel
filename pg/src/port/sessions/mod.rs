@@ -9,7 +9,7 @@ use crate::{
         },
         sessions::peers::{Lifecycle, Ready, Settlement, Slot, State},
     },
-    protocol::{self, scram},
+    protocol,
     reply::server,
 };
 use dope::{
@@ -40,7 +40,7 @@ pub(crate) struct Shared<'d, const ID: u8, P: ready::Policy> {
     pub(super) transactions: Table<'d, ID>,
     pub(crate) notifications: notify::Queue<'d>,
     pub(crate) signals: Signals<'d, ID>,
-    pub(crate) scram: scram::Runtime<'d, ID>,
+    pub(crate) scram: crate::port::raw::Scram<'d, ID>,
 }
 
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
@@ -72,7 +72,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
                 ready: wait::Notifier::new(driver, wait),
                 frames: wait::Notifier::new(driver, wait),
             },
-            scram: scram::Runtime::try_new(cap, proof)?,
+            scram: crate::port::raw::Scram::try_new(cap, proof)?,
         })
     }
 
@@ -125,25 +125,13 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         epoch: Generation,
         cause: &crate::Error,
     ) {
-        let Some(entry) = Entry::lookup(self, conn.index().into_usize()) else {
-            return;
-        };
-        let slot = entry.slot();
-        match (FINAL, slot.access(conn)) {
-            (true, Some(State::Finalizing(current)))
-            | (false, Some(State::Reserved(current) | State::Held(current)))
-                if current == epoch => {}
-            _ => return,
+        if let Some(entry) = Entry::lookup(self, conn.index().into_usize()) {
+            entry.abort::<FINAL>(conn, epoch, cause);
         }
-        slot.start_close(cause, Disposition::Reconnect);
-        entry.remove_tx::<FINAL>(conn, epoch);
-        // SAFETY: the matching generation retains this initialized binding through close.
-        let target = unsafe { (&*slot.bound.as_ptr()).assume_init_ref().ready };
-        target.wake();
     }
 
     pub(crate) fn wake(&self, id: conn::Id<'d, KeyTag<ID>>) {
-        if let Some(bound) = self.slot(id.lane()).and_then(|slot| slot.current(id)) {
+        if let Some((bound, _)) = self.slot(id.lane()).and_then(|slot| slot.current(id)) {
             bound.ready.wake();
         }
     }
@@ -152,8 +140,8 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         &self,
         id: conn::Id<'d, KeyTag<ID>>,
     ) -> Option<crate::Error> {
-        let slot = self.connection(id)?;
-        let Some(Lifecycle::Closing { .. }) = slot.phase.get() else {
+        let slot = self.slot(id.lane())?;
+        let (_, Lifecycle::Closing { .. }) = slot.current(id)? else {
             return None;
         };
         // SAFETY: the same live slot is Closing for this exact connection.

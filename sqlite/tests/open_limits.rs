@@ -1,6 +1,6 @@
 use crate::common::{Shutdown, plan};
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Access, Action, Error, OpenOptions, Progress, RequestPhase, open};
+use cartel_sqlite::{Access, Action, Command, Error, OpenOptions, Progress, RequestPhase, open};
 use common::catalog::*;
 use dope_core::executor::Build as _;
 use dope_core::{
@@ -202,7 +202,7 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
             fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
                 let (mut native, _) = conn.split();
                 let mut tx = native.transaction().await?;
-                Stable::INSERT.execute(&mut tx, (2_i64, ())).await?;
+                Stable::INSERT.run::<Command, _>(&mut tx, (), (2_i64, ())).await?;
             thread::Join::scope(
                 move || {
                     for (retries, expected) in [

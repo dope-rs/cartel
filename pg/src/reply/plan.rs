@@ -1,5 +1,7 @@
 use crate::{port::Disposition, protocol::frame::Payload, reply::server};
+use cartel_core::memory;
 use o3::buffer::{hold, resident};
+use std::mem::MaybeUninit;
 
 pub(crate) struct Plan<'input, S: ?Sized> {
     payload: Payload<'input, S>,
@@ -20,9 +22,9 @@ impl<'input, S: ?Sized> Plan<'input, S> {
     pub(crate) fn parse(
         payload: Payload<'input, S>,
     ) -> Result<(Self, Scope, Disposition), crate::Error> {
-        let (scope, disposition) =
+        let (scope, effect) =
             server::Fields::try_classify(payload.wire()).map_err(crate::Error::Protocol)?;
-        Ok((Self { payload }, scope, disposition))
+        Ok((Self { payload }, scope, effect))
     }
 
     pub(crate) fn try_build<'d>(
@@ -33,8 +35,8 @@ impl<'input, S: ?Sized> Plan<'input, S> {
         S: hold::raw::Retain<'d>,
     {
         let source = self.payload.into_inner();
-        let mut payload = std::mem::MaybeUninit::uninit();
-        if cartel_core::memory::RETENTION.can_share(source.len(), &source) {
+        let mut payload = MaybeUninit::uninit();
+        if memory::RETENTION.can_share(source.len(), &source) {
             S::try_retain(source, budget, &mut payload)
         } else {
             S::try_copy(source, budget, &mut payload)

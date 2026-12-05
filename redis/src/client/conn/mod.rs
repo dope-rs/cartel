@@ -1,10 +1,9 @@
-use dope::{core::driver::route, manifold::client::conn};
+use dope::{core::driver::{route, schedule::ready}, manifold::client::conn};
 
 use crate::{
     client,
     port::{command::Command, routes::slot},
     request::encode,
-    value::{self, reply},
 };
 
 pub(super) mod acquire;
@@ -24,14 +23,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID
     pub fn command<'lease, R, const N: usize>(
         &'lease mut self,
         args: &[&[u8]; N],
-    ) -> Command<
-        'app,
-        's,
-        'd,
-        &'lease mut Self,
-        Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-        ID,
-    >
+    ) -> client::Response<'app, 's, 'd, &'lease mut Self, R, ID>
     where
         's: 'app,
         'd: 's,
@@ -55,8 +47,9 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID
         self.redis
     }
 
-    pub(crate) const fn target(&self) -> conn::Id<'d, route::KeyTag<ID>> {
-        self.slot.connection()
+    pub(crate) fn target(&self) -> Option<(conn::Id<'d, route::KeyTag<ID>>, ready::Target<'d>)> {
+        let (id, ready) = self.slot.target::<true>()?;
+        (id == self.slot.connection()).then_some((id, ready))
     }
 }
 

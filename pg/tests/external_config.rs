@@ -1,6 +1,12 @@
 use cartel_pg::{port, port::config};
 use dope::{
-    core::{driver::route::table::conn, io::transfer},
+    core::{
+        driver::{
+            route::{self, table::conn},
+            schedule::ready,
+        },
+        io::transfer,
+    },
     manifold::client::side,
 };
 use o3::base::time::Positive;
@@ -19,7 +25,7 @@ fn factory_keeps_config() {
         String::from("database"),
     )
     .expect("valid database configuration");
-    let settings = config::Config::new(config::Capacities {
+    let settings = <config::Config>::new(config::Capacities {
         connections: conns,
         inflight: conns * 2,
         admission_waiters: conns,
@@ -46,6 +52,9 @@ fn factory_keeps_config() {
 
 #[test]
 fn validates_capacities() {
+    use o3::mem::raw::Storage;
+
+    let build = <config::Config>::new;
     let valid = config::Capacities {
         connections: 2,
         inflight: 3,
@@ -67,7 +76,7 @@ fn validates_capacities() {
     let invalid = conn::Capacity::try_from(0).err();
     assert!(invalid.is_some(), "test precondition");
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             connections: 0,
             ..valid
         })
@@ -78,7 +87,7 @@ fn validates_capacities() {
     let invalid = side::Capacity::try_new(primary).err();
     assert!(invalid.is_some(), "test precondition");
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             connections: 0x0080_0000,
             ..valid
         })
@@ -86,7 +95,7 @@ fn validates_capacities() {
             == invalid.map(|error| config::Error::Connections(config::Connection::Side(error)))
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             inflight: 1,
             ..valid
         })
@@ -98,7 +107,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             admission_waiters: 0,
             ..valid
         })
@@ -106,7 +115,7 @@ fn validates_capacities() {
             == Some(config::Error::AdmissionWaitersZero)
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             requests: config::Request {
                 frames: 2,
                 ..valid.requests
@@ -121,7 +130,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             requests: config::Request {
                 frame_bytes: 0,
                 ..valid.requests
@@ -135,7 +144,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             responses: config::Response {
                 items: 2,
                 ..valid.responses
@@ -150,7 +159,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             responses: config::Response {
                 bytes: 0,
                 ..valid.responses
@@ -161,7 +170,7 @@ fn validates_capacities() {
             == Some(config::Error::ResponseBytesZero)
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             responses: config::Response {
                 frame_bytes: 4,
                 ..valid.responses
@@ -176,7 +185,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             responses: config::Response {
                 frame_bytes: 4097,
                 ..valid.responses
@@ -191,7 +200,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             responses: config::Response {
                 frame_bytes: 3500,
                 ..valid.responses
@@ -206,7 +215,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             responses: config::Response {
                 frame_bytes: 4102,
                 ..valid.responses
@@ -221,7 +230,7 @@ fn validates_capacities() {
             })
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             notifications: config::Notification {
                 items: 0,
                 ..valid.notifications
@@ -232,7 +241,7 @@ fn validates_capacities() {
             == Some(config::Error::NotificationItemsZero)
     );
     ::core::assert!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             notifications: config::Notification {
                 bytes: 0,
                 ..valid.notifications
@@ -243,7 +252,7 @@ fn validates_capacities() {
             == Some(config::Error::NotificationBytesZero)
     );
     ::core::assert!(matches!(
-        config::Config::new(config::Capacities {
+        build(config::Capacities {
             notifications: config::Notification {
                 bytes: usize::MAX,
                 ..valid.notifications
@@ -268,10 +277,10 @@ fn validates_capacities() {
         },
         ..valid
     };
-    assert!(config::Config::new(boundary).is_ok());
+    assert!(build(boundary).is_ok());
     boundary.requests.frame_bytes += 1;
     assert_eq!(
-        config::Config::new(boundary).err(),
+        build(boundary).err(),
         Some(config::Error::RequestFrameBytes {
             actual: maximum + 1,
             maximum,
@@ -280,14 +289,14 @@ fn validates_capacities() {
     boundary.requests.frame_bytes = maximum;
     boundary.responses.frame_bytes += 1;
     assert_eq!(
-        config::Config::new(boundary).err(),
+        build(boundary).err(),
         Some(config::Error::ResponseFrameBytes {
             actual: maximum + 1,
             minimum: 5,
             maximum,
         })
     );
-    let config = config::Config::new(valid).expect("valid port config");
+    let config = build(valid).expect("valid port config");
     assert!(config.capacities() == valid);
     ::core::assert_eq!(config.socket_limit(), 4);
     ::core::assert_eq!(config.memory_bound().request_bytes, 10240);
@@ -298,12 +307,18 @@ fn validates_capacities() {
     ::core::assert_eq!(config.memory_bound().resident_bytes.bytes(), 42_024);
     ::core::assert_eq!(config.memory_bound().notification_bytes, 2048);
     ::core::assert_eq!(config.memory_bound().diagnostic_bytes, 1024);
-    let ready = 2 * 136 + 2 * 8;
+    let binding = size_of::<(route::Token, ready::Target<'_>)>();
+    let (sync, phase) = (8, 3);
+    let batch = size_of::<u64>();
+    let pending = size_of::<u32>();
+    let key = size_of::<Storage<[u8; 8]>>();
+    let peer = binding + size_of::<cartel_pg::Error>() + sync + batch + pending + phase + key;
+    let ready = valid.connections * (peer + size_of::<[u32; 2]>());
     ::core::assert_eq!(
         config.memory_bound().total_bytes.bytes(),
         42_024 + 10240 + 32 + ready + 1024
     );
-    let empty = config::Config::new(config::Capacities {
+    let empty = build(config::Capacities {
         responses: config::Response {
             frame_bytes: 5,
             ..valid.responses
@@ -314,7 +329,7 @@ fn validates_capacities() {
     assert_eq!(empty.memory_bound().ingress.retained.bytes(), 10_290);
     let window = Positive::from_millis::<17>();
     assert!(
-        config::Config::with_window(valid, window).is_ok(),
+        <config::Config>::with_window(valid, window).is_ok(),
         "timed port config"
     );
 

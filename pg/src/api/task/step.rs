@@ -17,7 +17,6 @@ use dope::{
 use o3::buffer::write::{self, SpareExt as _};
 use std::{
     mem::MaybeUninit,
-    ptr,
     task::{Poll, ready},
 };
 
@@ -67,20 +66,11 @@ where
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
-        let waiter = this.waiter.as_ref();
-        if !this.stream.check_time(this.deadline, waiter, cx)? {
+        if matches!(this.stream.state.phase(), task::raw::Phase::Empty) {
             return Poll::Ready(Ok(None));
         }
-        match ready!(this.stream.receive(cx, waiter)) {
-            Ok(()) => {}
-            Err(error) => {
-                *this.deadline = Ok(None);
-                return Poll::Ready(Err(error));
-            }
-        };
-        let phase = &mut this.stream.phase;
-        let value = &mut this.stream.value;
-        let active = unsafe { &mut *value.active.receiving };
+        let ready = ready!(this.stream.receive(this.deadline, this.waiter.as_ref(), cx))?;
+        let active = ready.entry();
         let wake = cx.completion();
         let result = match ready!(
             active
@@ -95,10 +85,7 @@ where
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
-        // SAFETY: EOF or error consumes only this active entry; no Slot loan survives.
-        let entry = unsafe { ptr::read(&active.terminal) };
-        entry.retire();
-        *phase = task::raw::Phase::Empty;
+        ready.take().terminal.retire();
         *this.deadline = Ok(None);
         Poll::Ready(result)
     }
@@ -120,29 +107,16 @@ where
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
-        let waiter = this.waiter.as_ref();
-        this.stream.check_time(this.deadline, waiter, cx)?;
-        match ready!(this.stream.receive(cx, waiter)) {
-            Ok(()) => {}
-            Err(error) => {
-                *this.deadline = Ok(None);
-                return Poll::Ready(Err(error));
-            }
-        };
         let port = this.stream.port;
-        let phase = &mut this.stream.phase;
-        let value = &mut this.stream.value;
-        let active = unsafe { &mut *value.active.receiving };
+        let ready = ready!(this.stream.receive(this.deadline, this.waiter.as_ref(), cx))?;
+        let active = ready.entry();
         let result = 'write: {
             use o3::mem::slot;
             if let Poll::Ready(outcome) = active.terminal.poll_unit(cx.region_token(), None) {
                 let outcome: Result<(), Error<'d, ID>> = outcome.map_err(Error::from);
-                let conn = active.target;
-                // SAFETY: terminal observation completed; no Slot loan survives.
-                let entry = unsafe { ptr::read(&active.terminal) };
-                entry.retire();
-                *phase = task::raw::Phase::Empty;
-                port.shared.reconnect(conn, crate::Error::Closed);
+                let entry = ready.take();
+                entry.terminal.retire();
+                port.shared.reconnect(entry.target, crate::Error::Closed);
                 break 'write match outcome {
                     Err(error) => Err(error),
                     Ok(()) => Err(crate::Error::Closed.into()),
@@ -189,30 +163,17 @@ where
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
-        let waiter = this.waiter.as_ref();
-        this.stream.check_time(this.deadline, waiter, cx)?;
-        match ready!(this.stream.receive(cx, waiter)) {
-            Ok(()) => {}
-            Err(error) => {
-                *this.deadline = Ok(None);
-                return Poll::Ready(Err(error));
-            }
-        };
         let port = this.stream.port;
-        let phase = &mut this.stream.phase;
-        let value = &mut this.stream.value;
-        let active = unsafe { &mut *value.active.receiving };
+        let ready = ready!(this.stream.receive(this.deadline, this.waiter.as_ref(), cx))?;
+        let active = ready.entry();
         let result = 'finish: {
             let wake = cx.completion();
             if let Poll::Ready(outcome) = active.terminal.poll_unit(cx.region_token(), Some(wake)) {
                 let outcome: Result<(), Error<'d, ID>> = outcome.map_err(Error::from);
-                let conn = active.target;
-                // SAFETY: terminal observation completed; no Slot loan survives.
-                let entry = unsafe { ptr::read(&active.terminal) };
-                entry.retire();
-                *phase = task::raw::Phase::Empty;
+                let entry = ready.take();
+                entry.terminal.retire();
                 if matches!(*this.action, Finishing::Opening) {
-                    port.shared.reconnect(conn, crate::Error::Closed);
+                    port.shared.reconnect(entry.target, crate::Error::Closed);
                 }
                 break 'finish outcome;
             }

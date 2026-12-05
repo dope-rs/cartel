@@ -5,20 +5,18 @@ mod span;
 use std::{cell, cmp, mem, num, ptr};
 
 use heap::layout::Layout;
-pub(in crate::runtime) use hooks::{foreign, methods};
+pub(in crate::runtime) use hooks::Origin;
 use o3::{base::marker::ThreadBound, depot::array};
 pub(crate) use retained::Retained;
 pub(crate) use span::Span;
 
-use crate::runtime::{heap, raw::Memory};
+use crate::runtime::{self, heap};
 const UNIT_BYTES: usize = Layout::UNIT_BYTES;
-// Runtime admission bounds physical blocks by MAX_ORDER; Level::mask retains
-// the smallest power-of-two domain containing every admitted block order.
 const ORDERS: usize = (MAX_ORDER + 1).next_power_of_two();
 const FREE: u8 = 1 << 7;
 const MAX_BLOCK_BYTES: usize = 1 << 30;
 const MAX_ORDER: usize = 25;
-pub(in crate::runtime::heap) type Order = array::Index<{ MAX_ORDER + 1 }>;
+type Order = array::Index<{ MAX_ORDER + 1 }>;
 type Level = array::Index<ORDERS>;
 
 #[repr(C)]
@@ -52,11 +50,11 @@ impl<'a> Free<'a> {
 struct State {
     heads: [Option<Index>; ORDERS],
     references: usize,
-    backing: mem::ManuallyDrop<Memory>,
+    backing: mem::ManuallyDrop<runtime::raw::Memory>,
 }
 
 impl State {
-    const fn new(backing: Memory) -> Self {
+    const fn new(backing: runtime::raw::Memory) -> Self {
         Self {
             heads: [None; ORDERS],
             references: 1,
@@ -65,7 +63,7 @@ impl State {
     }
 
     /// Consumes one runtime or native owner; the last owner takes the backing.
-    fn release(&mut self) -> Option<Memory> {
+    fn release(&mut self) -> Option<runtime::raw::Memory> {
         self.references -= 1;
         if self.references == 0 {
             // SAFETY: the unique last runtime/native owner takes the initialized
@@ -184,10 +182,10 @@ impl Index {
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::runtime::heap) struct Owner(ptr::NonNull<Arena>);
+struct Owner(ptr::NonNull<Arena>);
 
 impl Owner {
-    pub(super) fn new(arena: &Arena) -> Self {
+    fn new(arena: &Arena) -> Self {
         Self(ptr::NonNull::from(arena))
     }
 
@@ -196,7 +194,7 @@ impl Owner {
         unsafe { op(arena, &mut *arena.state.get()) }
     }
 
-    pub(super) fn allocate(self, order: Order) -> *mut u8 {
+    fn allocate(self, order: Order) -> *mut u8 {
         self.with_state(|arena, state| state.reserve(arena, order, |block| block.publish()))
     }
 }
@@ -292,7 +290,11 @@ impl Arena {
     /// # Safety
     /// Pointer is the unpublished aligned Arena prefix in backing, followed by
     /// the admitted layout's disjoint block and control regions.
-    unsafe fn initialize(pointer: ptr::NonNull<Self>, layout: Layout, backing: Memory) {
+    unsafe fn initialize(
+        pointer: ptr::NonNull<Self>,
+        layout: Layout,
+        backing: runtime::raw::Memory,
+    ) {
         let base = unsafe { pointer.cast::<u8>().add(Self::BYTES) };
         let units = layout.units();
         // SAFETY: complete placement precedes the first Arena reference.
@@ -315,9 +317,7 @@ impl Arena {
     }
 
     fn release(header: Decoded) {
-        let memory = header.with_state(|block| block.release());
-        // The allocator-state borrow ends before its backing is reclaimed.
-        drop(memory);
+        drop(header.with_state(|block| block.release()));
     }
     fn grow(header: Decoded, order: Order) -> *mut u8 {
         header.with_state(|block| block.grow(order))

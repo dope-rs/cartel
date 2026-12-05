@@ -9,10 +9,9 @@ pub(crate) struct Span {
 }
 
 impl Span {
-    /// Binds a validated layout to its externally retained bytes.
     /// # Safety
-    /// Storage is a 64-byte-aligned, uniquely writable layout.backing() region
-    /// in the Memory handed to Local::from_span, retained until its last owner releases it.
+    /// Storage must be a 64-byte-aligned, uniquely writable `layout.backing()` region
+    /// of the memory transferred to this heap and retained until its last owner releases it.
     pub(crate) unsafe fn new(storage: ptr::NonNull<u8>, layout: layout::Layout) -> Self {
         Self { storage, layout }
     }

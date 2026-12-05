@@ -22,7 +22,7 @@ impl<'d> Due<'d> {
             Self::Elapsed => return Poll::Ready(()),
             Self::Armed(due) => due,
             Self::Fresh => {
-                let due = now.clamp_add(source.into_parts().1);
+                let due = now.clamp_add(source.window);
                 *self = Self::Armed(due);
                 due
             }

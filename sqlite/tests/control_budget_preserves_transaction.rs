@@ -1,5 +1,5 @@
 use cartel_sqlite::{
-    Action, Error, Progress,
+    Action, Error, Progress, Value,
     runtime::{self, Runtime},
 };
 use common::{
@@ -36,7 +36,7 @@ fn control_budget_keeps_tx() -> Result<(), plan::Error> {
                                 "transaction budget: {error:?}");
                         }
                     }
-                    assert_eq!(Stable::SELECT_ITEM.value::<i64, _>(&mut native, ()).await?, 1);
+                    assert_eq!(Stable::SELECT_ITEM.run::<Value<i64>, _>(&mut native, (), ()).await?, 1);
                     Ok::<(), Error>(())
                 }),
             )

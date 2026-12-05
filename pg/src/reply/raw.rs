@@ -1,6 +1,7 @@
 use crate::reply::{group, server};
-use o3::buffer::{self, resident, storage::alloc as copy};
-use std::{array, num::NonZero, ops::Range, str};
+use o3::buffer::{self, resident, storage, storage::alloc};
+use o3::mem::credit;
+use std::{num::NonZero, ops::Range};
 
 /// The two validated notification fields in their original source.
 #[must_use]
@@ -29,17 +30,9 @@ impl<'input> Fields<'input> {
         }
     }
 
-    pub(crate) fn get<const I: usize>(&self) -> &'input str {
-        const { assert!(I < 2) };
-        self.field(I)
-    }
-
-    fn field(&self, index: usize) -> &'input str {
-        let [start, end] = self.fields[index];
-        // SAFETY: construction binds these validated spans to this exact source.
-        let bytes = unsafe { self.source.get_unchecked(start as usize..end as usize) };
-        // SAFETY: notification parsing proved UTF-8 for this complete field.
-        unsafe { str::from_utf8_unchecked(bytes) }
+    pub(super) fn channel_len(&self) -> u32 {
+        let [start, end] = self.fields[0];
+        end.wrapping_sub(start)
     }
 
     pub(crate) fn retained_len(&self) -> usize {
@@ -49,11 +42,14 @@ impl<'input> Fields<'input> {
     pub(super) fn try_compact<'d>(
         self,
         budget: &resident::Budget<'d>,
-    ) -> Result<buffer::storage::Str<resident::Exact<'d>>, copy::Error<o3::mem::credit::Error>> {
+    ) -> Result<storage::Str<resident::Exact<'d>>, alloc::Error<credit::Error>> {
         let owner = match NonZero::new(self.len) {
             None => resident::Exact::new(),
             Some(capacity) => {
-                let slices: [&[u8]; 2] = array::from_fn(|index| self.field(index).as_bytes());
+                let slices = self.fields.map(|[start, end]| {
+                    // SAFETY: construction binds both complete ranges to this unchanged source.
+                    unsafe { self.source.get_unchecked(start as usize..end as usize) }
+                });
                 // SAFETY: the stored capacity is the exact sum of these validated spans.
                 let slices = unsafe { buffer::raw::Slices::new(capacity, slices) };
                 slices.try_copy(budget)?
@@ -64,7 +60,7 @@ impl<'input> Fields<'input> {
     }
 }
 
-const _: () = assert!(size_of::<Fields<'static>>() == 5 * size_of::<usize>());
+const _: () = assert!(size_of::<Fields<'_>>() == 5 * size_of::<usize>());
 
 pub(super) fn group_fields(payload: &[u8], record: group::Record) -> server::Fields<'_> {
     // SAFETY: group admission reserves the aggregate owner; record publication

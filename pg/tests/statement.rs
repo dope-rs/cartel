@@ -19,8 +19,7 @@ use std::time::Duration;
 pub mod common;
 
 #[test]
-fn probe_is_counted() {
-    assert_eq!(LTREE.statements(), 2);
+fn probe_precedes_query() {
     assert_eq!(
         LTREE.wire(),
         b"P\0\0\0-__cartel_type_ltree\0SELECT NULL::ltree\0\0\0\
@@ -48,27 +47,16 @@ fn probe_keeps_preparation() {
                 Queries::try_config().expect("database configuration"),
                 Queries::try_reply().expect("port configuration"),
             );
-            topology::try_run(
-                plan,
-                server.addr(),
-                (1, 1_000),
-                Throughput,
-                |app| {
-                    let client = app.root_client();
-                    assert!(matches!(
-                        app.drive(client.wait_ready()).expect("driver"),
-                        Err(reply::Error::Driver(cartel_pg::Error::Protocol(
-                            Reason::ReadyBeforeDescription
-                        )))
-                    ));
-                },
-                |native| {
-                    native
-                        .expect("native runtime")
-                        .expect("PostgreSQL installation")
-                        .expect("PostgreSQL session")
-                },
-            )
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+                let client = app.root_client();
+                assert!(matches!(
+                    app.drive(client.wait_ready()).expect("driver"),
+                    Err(reply::Error::Driver(cartel_pg::Error::Protocol(
+                        Reason::ReadyBeforeDescription
+                    )))
+                ));
+            })
+            .map_err(topology::diagnostic)
             .expect("PostgreSQL topology");
             server
                 .finish()
@@ -91,7 +79,7 @@ fn ltree_absent() {
 #[test]
 fn duplicate_name_rejects() {
     assert!(matches!(
-        schema::groups::try_size::<(Duplicates, ())>(),
+        <(Duplicates, ()) as schema::groups::List>::LAYOUT,
         Err(protocol::encode::Error::DuplicateStatement {
             first: protocol::encode::Position { group: 0, query: 0 },
             second: protocol::encode::Position { group: 0, query: 1 },

@@ -1,5 +1,5 @@
 use crate::{
-    api::stmt,
+    api::stmt::{self, control},
     catalogs, config,
     runtime::{Error, heap::layout::Layout},
 };
@@ -146,7 +146,7 @@ impl Statements {
         let items = catalog
             .statements
             .checked_add(config::CONTROL_STATEMENT_ITEMS)?;
-        let sql = catalog.max_sql_bytes.max(stmt::control::MAX_SQL_BYTES);
+        let sql = catalog.max_sql_bytes.max(control::MAX_SQL_BYTES);
         let bytes = stmt::bytes(items)?;
         Some(Self {
             catalog,

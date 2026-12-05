@@ -31,7 +31,7 @@ use o3::{
 use std::{
     alloc::Layout,
     cell,
-    marker::{self, PhantomData},
+    marker,
     mem::{needs_drop, size_of},
     num::NonZero,
     pin,
@@ -134,41 +134,66 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         self.index
     }
 
-    fn remove_live(self) {
-        // SAFETY: the matching generation just left Ready for the first time.
-        let live = &self.core.index.live;
-        live.set(unsafe { bounded::raw::U32::from_proven(live.get().get() - 1) });
-    }
-
-    pub(in crate::port) fn remove_tx<const FINAL: bool>(
+    pub(in crate::port) fn abort<const FINAL: bool>(
         self,
-        conn: conn::Id<'d, route::KeyTag<ID>>,
+        conn: conn::Id<'d, KeyTag<ID>>,
         epoch: Generation,
+        cause: &crate::Error,
     ) {
-        self.remove_live();
-        if !FINAL {
-            // SAFETY: Reserved and Held retain one counted blocker; Finalizing already consumed it.
-            let blockers = &self.core.index.blockers;
-            blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
+        let slot = self.slot();
+        let Some((bound, Lifecycle::Ready { access, receiving: recv })) = slot.current(conn) else {
+            return;
+        };
+        let access = slot.access_value(access);
+        match (FINAL, access) {
+            (true, State::Finalizing(current))
+            | (false, State::Reserved(current) | State::Held(current))
+                if current == epoch => {}
+            _ => return,
         }
-        self.wake_tx(conn, epoch);
+        self.close_bound(
+            slot,
+            conn,
+            Some((access, recv)),
+            cause,
+            Disposition::Reconnect,
+        );
+        bound.ready.wake();
     }
 
-    pub(in crate::port) fn remove_ready(self, id: conn::Id<'d, route::KeyTag<ID>>, state: State) {
-        match state {
-            State::Reserved(epoch) | State::Held(epoch) => {
-                return self.remove_tx::<false>(id, epoch);
+    fn close_bound(
+        self,
+        slot: &Slot<'d, ID>,
+        conn: conn::Id<'d, KeyTag<ID>>,
+        access: Option<(State, bool)>,
+        cause: &crate::Error,
+        fate: Disposition,
+    ) {
+        slot.start_close(cause, fate);
+        if let Some((access, recv)) = access {
+            // SAFETY: this generation has just left Ready and held one live count.
+            let live = &self.core.index.live;
+            live.set(unsafe { bounded::raw::U32::from_proven(live.get().get() - 1) });
+            let epoch = match access {
+                State::Reserved(epoch) | State::Held(epoch) => {
+                    // SAFETY: these transaction roles retain one counted blocker.
+                    let blockers = &self.core.index.blockers;
+                    blockers.set(unsafe {
+                        bounded::raw::U32::from_proven(blockers.get().get() - 1)
+                    });
+                    Some(epoch)
+                }
+                State::Finalizing(epoch) => Some(epoch),
+                State::Shared if !recv => {
+                    ready::raw::unlist(&self);
+                    None
+                }
+                State::Shared | State::Draining => None,
+            };
+            if let Some(epoch) = epoch {
+                self.wake_tx(conn, epoch);
+                return;
             }
-            State::Finalizing(epoch) => {
-                return self.remove_tx::<true>(id, epoch);
-            }
-            State::Shared | State::Draining => {}
-        }
-        self.remove_live();
-        if matches!(state, State::Shared)
-            && let Some(listed) = self.listed()
-        {
-            listed.remove(self.core);
         }
         self.core.wake_ready();
     }
@@ -198,39 +223,10 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         unsafe { self.core.index.values().get_unchecked(self.index.get()) }
     }
 
-    pub(in crate::port) fn listed(self) -> Option<Listed<'a, 'd, ID, P>> {
-        use ready::raw::Order as _;
-        let rank = unsafe { self.core.index.order.rank(self.index) }?;
-        Some(Listed {
-            ready: Ready {
-                slot: self.slot(),
-                proof: PhantomData,
-            },
-            index: self.index,
-            rank,
-        })
-    }
-
     pub(in crate::port) fn insert(self, depth: usize) {
         use ready::raw::Order as _;
         // SAFETY: the successful slot transition admits this previously unlisted member.
         unsafe { self.core.index.order.insert(self.index, None, depth) };
-    }
-}
-
-impl<'a, 'd, const ID: u8, P: Policy> Listed<'a, 'd, ID, P> {
-    pub(crate) fn slot(&self) -> &'a Slot<'d, ID> {
-        self.ready.slot
-    }
-
-    pub(in crate::port) fn remove(self, core: &'a Shared<'d, ID, P>) -> Entry<'a, 'd, ID, P> {
-        use ready::raw::Order as _;
-        // SAFETY: this consuming witness carries the exact current member and its rank.
-        unsafe { core.index.order.remove(self.index, self.rank) };
-        Entry {
-            core,
-            index: self.index,
-        }
     }
 }
 
@@ -268,22 +264,15 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         if current == recv {
             return;
         }
-        slot.phase.set(Some(Lifecycle::Ready {
-            access,
-            receiving: recv,
-        }));
-        let entry = Self {
-            core: self.core,
-            index: self.index,
-        };
+        slot.set_access(access, recv);
         if recv {
-            if let Some(listed) = entry.listed() {
-                listed.remove(self.core);
+            if matches!(access, Kind::Shared) {
+                ready::raw::unlist(self);
             }
             return;
         }
         if matches!(access, Kind::Shared) {
-            entry.insert(if P::Order::RANKED {
+            self.insert(if P::Order::RANKED {
                 orders.depth(token).get() + slot.barriers()
             } else {
                 0
@@ -293,44 +282,26 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
     }
 
     pub(crate) fn reindex(&mut self, depth: Depth) {
-        use ready::raw::Order as _;
-        match self.slot().phase.get() {
-            Some(Lifecycle::Ready {
-                access: Kind::Shared,
-                ..
-            }) => {
-                if P::Order::RANKED
-                    && let Some(listed) = self.listed()
-                {
-                    let load = depth.get() + listed.slot().barriers();
-                    // SAFETY: this witness retains the exact current member and rank.
-                    unsafe {
-                        self.core
-                            .index
-                            .order
-                            .insert(listed.index, Some(listed.rank), load)
-                    };
-                }
-            }
-            Some(Lifecycle::Ready {
-                access: Kind::Draining,
-                ..
-            }) => {
-                let slot = self.slot();
-                if depth.get() != 0 || !slot.is_settled() {
-                    return;
-                }
-                // SAFETY: both private callers retain this exact Ready/Draining binding.
-                let id = unsafe { (&*slot.bound.as_ptr()).assume_init_ref().token };
-                let entry = Self {
-                    core: self.core,
-                    index: self.index,
-                };
-                if let Some(wake) =
-                    entry.close(id, &mut crate::Error::Closed, Disposition::Reconnect)
-                {
-                    wake.wake();
-                }
+        let slot = self.slot();
+        if let Some(Lifecycle::Ready { access, receiving: recv }) = slot.phase.get() {
+            self.update_depth(slot, access, recv, depth);
+        }
+    }
+
+    fn update_depth(&self, slot: &Slot<'d, ID>, access: Kind, recv: bool, depth: Depth) {
+        match access {
+            Kind::Shared if !recv => ready::raw::reweight(self, slot, depth),
+            Kind::Draining if depth.get() == 0 && slot.is_settled() => {
+                // SAFETY: this unchanged Ready/Draining slot owns the initialized binding.
+                let bound = unsafe { slot.bound.get().assume_init() };
+                self.close_bound(
+                    slot,
+                    bound.token,
+                    Some((State::Draining, recv)),
+                    &crate::Error::Closed,
+                    Disposition::Reconnect,
+                );
+                bound.ready.wake();
             }
             _ => {}
         }
@@ -339,11 +310,11 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
     pub(crate) fn try_settle(&mut self, status: Status, depth: Depth) -> Option<Readiness> {
         use ready::raw::Order as _;
         let slot = self.slot();
-        let (access, recv) = match slot.phase.get() {
+        let (kind, recv) = match slot.phase.get() {
             Some(Lifecycle::Ready {
                 access,
                 receiving: recv,
-            }) => (slot.access_value(access), recv),
+            }) => (access, recv),
             Some(Lifecycle::Closing { .. }) => return Some(Readiness::Ready),
             None | Some(Lifecycle::Handshaking) => return None,
         };
@@ -351,17 +322,13 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         // SAFETY: checked subtraction preserves the retained inclusive upper bound.
         slot.pending
             .set(unsafe { bounded::raw::U32::from_proven(next) });
-        let epoch = match (access, status) {
-            (State::Shared, _) => {
-                self.reindex(depth);
-                return Some(Readiness::Ready);
-            }
-            (State::Draining, _) => {
-                self.reindex(depth);
+        let epoch = match (slot.access_value(kind), status) {
+            (State::Shared | State::Draining, _) => {
+                self.update_depth(slot, kind, recv, depth);
                 return Some(Readiness::Ready);
             }
             (State::Reserved(epoch), Status::Transaction) => {
-                slot.set_access(Kind::Held);
+                slot.set_access(Kind::Held, recv);
                 epoch
             }
             (State::Reserved(epoch) | State::Held(epoch), _) => epoch,
@@ -369,13 +336,9 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
                 return Some(Readiness::Pending);
             }
             (State::Finalizing(epoch), Status::Idle) => {
-                slot.set_access(Kind::Shared);
+                slot.set_access(Kind::Shared, recv);
                 if !recv {
-                    Self {
-                        core: self.core,
-                        index: self.index,
-                    }
-                    .insert(if P::Order::RANKED {
+                    self.insert(if P::Order::RANKED {
                         depth.get() + slot.barriers()
                     } else {
                         0
@@ -399,8 +362,8 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         fate: Disposition,
     ) -> Option<Target<'d>> {
         let slot = self.slot();
-        let bound = slot.current(id)?;
-        let access = match slot.phase.get()? {
+        let (bound, phase) = slot.current(id)?;
+        let access = match phase {
             Lifecycle::Closing { disposition: prior } => {
                 if fate == Disposition::Permanent {
                     // SAFETY: this arm retains the same initialized Closing failure.
@@ -413,13 +376,9 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
                 return Some(bound.ready);
             }
             Lifecycle::Handshaking => None,
-            Lifecycle::Ready { access, .. } => Some(slot.access_value(access)),
+            Lifecycle::Ready { access, receiving: recv } => Some((slot.access_value(access), recv)),
         };
-        slot.start_close(cause, fate);
-        match access {
-            Some(access) => self.remove_ready(id, access),
-            None => self.core.wake_ready(),
-        }
+        self.close_bound(slot, id, access, cause, fate);
         Some(bound.ready)
     }
 }

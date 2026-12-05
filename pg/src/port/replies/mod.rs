@@ -1,7 +1,7 @@
 use crate::{
     api::results::group::Position,
     port::{
-        self,
+        self, Orders,
         ready::{self, entries::Entry},
         requests::{self, Boundary},
         sessions::peers::{Readiness, Status},
@@ -31,9 +31,6 @@ mod batch;
 pub(crate) mod groups;
 
 pub(crate) use batch::Batch;
-
-type Orders<'port, 'd> =
-    reply::raw::Lane<'port, 'd, Row<'d>, usage::Counted, ReplyFailure<'d>, Tag<'d>>;
 
 pub struct Tag<'d> {
     pub(crate) batch: Batch,

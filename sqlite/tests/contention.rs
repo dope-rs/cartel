@@ -1,6 +1,6 @@
 use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Error, OpenOptions, Work};
+use cartel_sqlite::{Action, Command, Error, OpenOptions, Value, Work};
 use common::{MEMORY, engine::contend::*};
 use dope_core::{driver::settings::demands::slots::Slots, executor::task::Task};
 use dope_test::{fibers, harness::support::file::Directory};
@@ -69,7 +69,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                 main.try_run(|driver, mut conn| {
                 let (mut native, _) = conn.split();
                 fibers::TEST
-                    .try_run(peerloop, Db::INSERT_ITEM.execute(&mut peerdb, (1_i64, ())))
+                    .try_run(peerloop, Db::INSERT_ITEM.run::<Command, _>(&mut peerdb, (), (1_i64, ())))
                     .expect("peer driver")
                     .expect("seed peer");
                 let mut blocker = fibers::TEST
@@ -78,7 +78,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("read transaction");
                 assert_eq!(
                     fibers::TEST
-                        .try_run(peerloop, Db::COUNT_ITEMS.value::<i64, _>(&mut blocker, ()))
+                        .try_run(peerloop, Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut blocker, (), ()))
                         .expect("peer driver")
                         .expect("read lock"),
                     1
@@ -86,7 +86,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                 let result = fibers::TEST
                     .try_run(
                         driver,
-                        Db::INSERT_RETURNING.value::<i64, _>(&mut native, (2_i64, ())),
+                        Db::INSERT_RETURNING.run::<Value<i64>, _>(&mut native, (), (2_i64, ())),
                     )
                     .expect("query driver");
                 assert!(
@@ -98,7 +98,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("peer driver")
                     .expect("read release");
                 fibers::TEST
-                    .try_run(driver, Db::INSERT_ITEM.execute(&mut native, (2_i64, ())))
+                    .try_run(driver, Db::INSERT_ITEM.run::<Command, _>(&mut native, (), (2_i64, ())))
                     .expect("query driver")
                     .expect("retry write");
 
@@ -106,7 +106,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     fibers::TEST
                         .try_run(
                             driver,
-                            Db::INSERT_RETURNING.value::<i64, _>(&mut native, (5_i64, ()))
+                            Db::INSERT_RETURNING.run::<Value<i64>, _>(&mut native, (), (5_i64, ()))
                         )
                         .expect("query driver")
                         .expect("returned row"),
@@ -117,7 +117,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("peer driver")
                     .expect("write transaction");
                 fibers::TEST
-                    .try_run(peerloop, Db::INSERT_ITEM.execute(&mut blocker, (3_i64, ())))
+                    .try_run(peerloop, Db::INSERT_ITEM.run::<Command, _>(&mut blocker, (), (3_i64, ())))
                     .expect("peer driver")
                     .expect("peer write after reset");
 
@@ -126,14 +126,14 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("query driver")
                     .expect("transaction");
                 let result = fibers::TEST
-                    .try_run(driver, Db::INSERT_ITEM.execute(&mut tx, (4_i64, ())))
+                    .try_run(driver, Db::INSERT_ITEM.run::<Command, _>(&mut tx, (), (4_i64, ())))
                     .expect("query driver");
                 assert!(
                     matches!(result, Err(Error::TransactionBusy { action: Action::Step, code })
                     if code.primary() == libsqlite3_sys::SQLITE_BUSY)
                 );
                 let result = fibers::TEST
-                    .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut tx, ()))
+                    .try_run(driver, Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut tx, (), ()))
                     .expect("query driver");
                 assert!(
                     matches!(result, Err(Error::TransactionBusy { action: Action::Step, code })
@@ -149,7 +149,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                     .expect("write release");
                 assert_eq!(
                     fibers::TEST
-                        .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                        .try_run(driver, Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut native, (), ()))
                         .expect("query driver")
                         .expect("final rows"),
                     4
@@ -198,7 +198,10 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                     |driver, mut conn| {
                         let (mut native, _) = conn.split();
                         fibers::TEST
-                            .try_run(driver, Db::INSERT_ITEM.execute(&mut native, (0_i64, ())))
+                            .try_run(
+                                driver,
+                                Db::INSERT_ITEM.run::<Command, _>(&mut native, (), (0_i64, ())),
+                            )
                             .expect("query driver")
                             .expect("seed");
                         let mut blocker = fibers::TEST
@@ -206,13 +209,18 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                             .expect("peer driver")
                             .expect("peer transaction");
                         fibers::TEST
-                            .try_run(peerloop, Db::INSERT_ITEM.execute(&mut blocker, (1_i64, ())))
+                            .try_run(
+                                peerloop,
+                                Db::INSERT_ITEM.run::<Command, _>(&mut blocker, (), (1_i64, ())),
+                            )
                             .expect("peer driver")
                             .expect("hold write");
                         {
-                            let mut cancel = pin!(Task::new(
-                                Db::INSERT_ITEM.execute(&mut native, (99_i64, ()))
-                            ));
+                            let mut cancel = pin!(Task::new(Db::INSERT_ITEM.run::<Command, _>(
+                                &mut native,
+                                (),
+                                (99_i64, ())
+                            )));
                             assert!(
                                 fibers::TEST
                                     .try_run(driver, fibers::TEST.poll_once(cancel.as_mut()))
@@ -221,8 +229,11 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                             );
                         }
                         {
-                            let mut query =
-                                pin!(Task::new(Db::INSERT_ITEM.execute(&mut native, (2_i64, ()))));
+                            let mut query = pin!(Task::new(Db::INSERT_ITEM.run::<Command, _>(
+                                &mut native,
+                                (),
+                                (2_i64, ())
+                            )));
                             assert!(
                                 fibers::TEST
                                     .try_run(driver, fibers::TEST.poll_once(query.as_mut()))
@@ -240,7 +251,10 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                         }
                         assert_eq!(
                             fibers::TEST
-                                .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                                .try_run(
+                                    driver,
+                                    Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut native, (), ())
+                                )
                                 .expect("query driver")
                                 .expect("final rows"),
                             3
@@ -250,12 +264,18 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                             .expect("peer driver")
                             .expect("second write transaction");
                         fibers::TEST
-                            .try_run(peerloop, Db::INSERT_ITEM.execute(&mut blocker, (4_i64, ())))
+                            .try_run(
+                                peerloop,
+                                Db::INSERT_ITEM.run::<Command, _>(&mut blocker, (), (4_i64, ())),
+                            )
                             .expect("peer driver")
                             .expect("hold second write");
                         let input = String::from("99");
-                        let mut leaked =
-                            Task::new(Db::INSERT_ITEM.execute(&mut native, (input.as_str(), ())));
+                        let mut leaked = Task::new(Db::INSERT_ITEM.run::<Command, _>(
+                            &mut native,
+                            (),
+                            (input.as_str(), ()),
+                        ));
                         assert!(
                             fibers::TEST
                                 .try_run(driver, fibers::TEST.poll_once(Pin::new(&mut leaked),))
@@ -266,7 +286,10 @@ fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
                         drop(input);
                         assert!(matches!(
                             fibers::TEST
-                                .try_run(driver, Db::COUNT_ITEMS.value::<i64, _>(&mut native, ()))
+                                .try_run(
+                                    driver,
+                                    Db::COUNT_ITEMS.run::<Value<i64>, _>(&mut native, (), ())
+                                )
                                 .expect("query driver"),
                             Err(Error::ReentrantQuery)
                         ));

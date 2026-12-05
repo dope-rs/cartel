@@ -3,11 +3,8 @@ use cartel_pg::port::{self, ready::RoundRobin};
 use cartel_pg::{port::config, reply, schema};
 use dope::core::executor::task::wait;
 use dope::{
-    core::{
-        driver::life::creation,
-        executor::{drive, session},
-    },
-    manifold::{self, timing::Throughput},
+    core::{client::provider, executor::drive},
+    manifold::timing::Throughput,
 };
 use std::num::NonZero;
 use std::{convert::Infallible, net::SocketAddr};
@@ -40,7 +37,7 @@ pub struct Queries;
 
 impl schema::QuerySet for Queries {
     type Groups = ();
-    const PREPARE: schema::Prepare<Self> = schema::Prepare::fixed::<
+    const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
         { schema::Prepare::<Self>::size() },
         { schema::Prepare::<Self>::QUERIES },
     >();
@@ -132,39 +129,25 @@ impl Queries {
 }
 
 impl Queries {
-    pub fn startup<T>(
+    pub fn startup(
         address: SocketAddr,
         capacity: config::Capacities,
-        finish: impl for<'error> FnOnce(
-            Result<
-                Result<
-                    Result<
-                        Result<Option<cartel_pg::Error>, drive::Error>,
-                        session::Error<Result<Option<cartel_pg::Error>, drive::Error>>,
-                    >,
-                    manifold::BuildError<port::Build>,
-                >,
-                creation::Cause<'error, &'error Infallible>,
-            >,
-        ) -> T,
-    ) -> Result<T, Error> {
+    ) -> Result<
+        Result<Option<cartel_pg::Error>, drive::Error>,
+        provider::Error<(), Error, Result<Option<cartel_pg::Error>, drive::Error>, Infallible>,
+    > {
         let plan = port::Port::<Queries>::plan(
-            Queries::try_config().map_err(Error::Credentials)?,
-            config::Config::<RoundRobin>::new(capacity).map_err(Error::Config)?,
+            Queries::try_config()
+                .map_err(|error| provider::Error::build(Error::Credentials(error)))?,
+            config::Config::<RoundRobin>::new(capacity)
+                .map_err(|error| provider::Error::build(Error::Config(error)))?,
         );
-        topology::try_run(
-            plan,
-            address,
-            (1, 1_000),
-            Throughput,
-            |runtime| {
-                let client = runtime.root_client();
-                match runtime.drive(client.wait_ready())? {
-                    Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
-                    _ => Ok(None),
-                }
-            },
-            finish,
-        )
+        topology::try_run(plan, address, (1, 1_000), Throughput, |runtime| {
+            let client = runtime.root_client();
+            match runtime.drive(client.wait_ready())? {
+                Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
+                _ => Ok(None),
+            }
+        })
     }
 }

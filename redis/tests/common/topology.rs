@@ -2,21 +2,20 @@ use cartel_redis::client::ops::scripts;
 use cartel_redis::protocol::parser::storage;
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim;
+use o3::base::{Either, time::Positive};
 use std::pin::pin;
 use std::{convert::Infallible, net::SocketAddr};
 
+use crate::common::session::CAPACITIES;
 use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     client,
     client::plan,
-    client::settings::{Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM},
+    client::settings::{Builder, Capacities, Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, Error},
 };
 use dope::{
     core::{
-        driver::{
-            life::creation,
-            route::{Id, KeyTag},
-        },
+        driver::route::{Id, KeyTag},
         executor::{
             Build as _,
             session::{self, Session},
@@ -76,6 +75,22 @@ impl TryFrom<(Config, SocketAddr)> for Prepared {
     }
 }
 impl Prepared {
+    pub fn try_commands(
+        inflight: usize,
+        address: SocketAddr,
+    ) -> Result<Self, Either<Error, plan::Error>> {
+        let config = Builder::new(Capacities {
+            inflight,
+            admission_waiters: 1,
+            response_values: 8,
+            response_frame_values: 8,
+            ..CAPACITIES
+        })
+        .window(Positive::from_secs::<1>())
+        .build()?;
+        Self::try_from((config, address)).map_err(Either::Right)
+    }
+
     pub fn run(
         self,
         test: impl for<'app, 'life, 'port, 'parser, 'd> FnOnce(
@@ -102,12 +117,6 @@ impl Prepared {
                 Reports<1>,
             >,
         ),
-        finish: impl for<'error> FnOnce(
-            Result<
-                Result<Result<(), session::Error<()>>, manifold::BuildError<plan::Error>>,
-                creation::Cause<'error, &'error Infallible>,
-            >,
-        ) -> (),
     ) -> Reports<1> {
         let mut reports = Reports::new(self.layout, [Id::fixed::<0>()]);
         ().run(
@@ -135,7 +144,7 @@ impl Prepared {
                     core, host, GUARD, test,
                 ))
             },
-            finish,
+            |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis session {result:?}"),
         );
         reports
     }

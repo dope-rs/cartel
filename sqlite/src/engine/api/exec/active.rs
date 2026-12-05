@@ -1,19 +1,18 @@
-use crate::{api, catalogs, config, retry};
+use crate::{api, catalogs, config, retry, sys};
 use api::{exec, stmt, work::Work};
 use dope_core::driver::schedule::{clock, ready::wake};
 use dope_core::executor::task::context::Context;
 use std::task;
 use stmt::control::Program;
 
-#[inline(always)]
 pub(super) fn step<'d, const FIRST: bool, I: catalogs::Catalog, C: Program<I>, const N: usize>(
-    statement: &mut stmt::Prepared<'_>,
-    transaction: exec::Tx<'_, N>,
+    stmt: &mut stmt::Prepared<'_>,
+    txn: exec::Tx<'_, N>,
     retry: &mut retry::Slot<'d>,
     work: &Work,
     limits: &config::Contention,
     context: &mut Context<'_, 'd>,
-) -> task::Poll<Result<stmt::Step, crate::Error>> {
+) -> task::Poll<Result<sys::Step, crate::Error>> {
     loop {
         let fault = {
             let _grant = if C::CONTROL {
@@ -21,8 +20,8 @@ pub(super) fn step<'d, const FIRST: bool, I: catalogs::Catalog, C: Program<I>, c
             } else {
                 None
             };
-            match statement.step::<I, C, N>(transaction, work) {
-                Ok(_) if !work.available() => {
+            match stmt.step::<I, C, N>(txn, work) {
+                Ok(_) if !work.meter.has_budget() => {
                     return task::Poll::Ready(Err(crate::Error::WorkExhausted));
                 }
                 Ok(step) => return task::Poll::Ready(Ok(step)),
@@ -32,7 +31,7 @@ pub(super) fn step<'d, const FIRST: bool, I: catalogs::Catalog, C: Program<I>, c
         if !fault.is_busy() {
             return task::Poll::Ready(Err(fault.error()));
         }
-        if !FIRST || !work.available() {
+        if !FIRST || !work.meter.has_budget() {
             return task::Poll::Ready(Err(fault.busy()));
         }
         let (now, wake) = sample(context);
@@ -41,11 +40,11 @@ pub(super) fn step<'d, const FIRST: bool, I: catalogs::Catalog, C: Program<I>, c
 }
 
 pub(super) fn reject<I: catalogs::Catalog, C: Program<I>, const N: usize>(
-    statement: &mut stmt::Prepared<'_>,
-    transaction: exec::Tx<'_, N>,
+    stmt: &mut stmt::Prepared<'_>,
+    txn: exec::Tx<'_, N>,
     work: &Work,
 ) {
-    if let Err(fault) = statement.reset::<I, C, N>(transaction, work) {
+    if let Err(fault) = stmt.reset::<I, C, N>(txn, work) {
         work.health.defer(fault.charged(work).error());
     }
 }

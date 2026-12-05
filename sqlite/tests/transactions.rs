@@ -4,7 +4,7 @@ use crate::common::{
     plan::{self, late},
 };
 use cartel_sqlite::{
-    open,
+    Command, First, Value, open,
     runtime::{self, Runtime},
 };
 use dope_core::driver::{Driver, life::domain};
@@ -36,15 +36,15 @@ fn transaction_queries(runtime: Runtime) -> Result<(), plan::Error> {
         fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
             let (mut native, mut arena) = conn.split();
             let mut tx = native.transaction().await?;
-            assert_eq!(Db::USER_NAME.first::<String, _>(&mut tx, arena.reborrow(), (1_i64, ())).await?, "alice");
-            Db::RENAME_USER.execute(&mut tx, (1_i64, ("TX-renamed", ()))).await?;
-            assert_eq!(Db::USER_NAME.first::<String, _>(&mut tx, arena.reborrow(), (1_i64, ())).await?, "TX-renamed");
+            assert_eq!(Db::USER_NAME.run::<First<String>, _>(&mut tx, arena.reborrow(), (1_i64, ())).await?, "alice");
+            Db::RENAME_USER.run::<Command, _>(&mut tx, (), (1_i64, ("TX-renamed", ()))).await?;
+            assert_eq!(Db::USER_NAME.run::<First<String>, _>(&mut tx, arena.reborrow(), (1_i64, ())).await?, "TX-renamed");
             tx.rollback().await?;
-            assert_eq!(Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "alice");
+            assert_eq!(Db::USER_NAME.run::<First<String>, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "alice");
             let mut tx = native.transaction().await?;
-            Db::RENAME_USER.execute(&mut tx, (1_i64, ("committed", ()))).await?;
+            Db::RENAME_USER.run::<Command, _>(&mut tx, (), (1_i64, ("committed", ()))).await?;
             tx.commit().await?;
-            assert_eq!(Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "committed");
+            assert_eq!(Db::USER_NAME.run::<First<String>, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "committed");
             Ok::<(), cartel_sqlite::Error>(())
         }))
     },
@@ -58,9 +58,9 @@ fn unpolled_restore(runtime: Runtime) -> Result<(), plan::Error> {
             let (mut native, mut arena) = conn.split();
             for commit in [false, true] {
                 let mut tx = native.transaction().await?;
-                Db::RENAME_USER.execute(&mut tx, (1_i64, ("cancelled", ()))).await?;
+                Db::RENAME_USER.run::<Command, _>(&mut tx, (), (1_i64, ("cancelled", ()))).await?;
                 if commit { drop(tx.commit()); } else { drop(tx.rollback()); }
-                assert_eq!(Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "alice");
+                assert_eq!(Db::USER_NAME.run::<First<String>, _>(&mut native, arena.reborrow(), (1_i64, ())).await?, "alice");
             }
             Ok::<(), cartel_sqlite::Error>(())
         }))
@@ -78,7 +78,7 @@ fn shutdown_drains_scope(runtime: Runtime) -> Result<(), plan::Error> {
                     dope_fiber::fiber!('_ => async move {
                         let (mut native, _) = conn.split();
                         let mut tx = native.transaction().await?;
-                        Db::RENAME_USER.execute(&mut tx, (1_i64, ("uncommitted", ()))).await?;
+                        Db::RENAME_USER.run::<Command, _>(&mut tx, (), (1_i64, ("uncommitted", ()))).await?;
                         drop(tx);
                         Ok::<(), cartel_sqlite::Error>(())
                     }),
@@ -97,17 +97,17 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
             let (mut native, mut arena) = conn.split();
             let mut tx = native.transaction().await?;
             fibers::Yield::new().await;
-            let scan = Db::ROWS_OVER_LIMIT.value::<i64, _>(&mut tx, ());
+            let scan = Db::ROWS_OVER_LIMIT.run::<Value<i64>, _>(&mut tx, (), ());
             let mut task = Task::new(scan);
             assert!(fibers::TEST.poll_once(pin::Pin::new(&mut task)).await.is_none());
             mem::forget(task);
             drop(tx);
             assert!(matches!(
-                Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (1_i64, ())).await,
+                Db::USER_NAME.run::<First<String>, _>(&mut native, arena.reborrow(), (1_i64, ())).await,
                 Err(cartel_sqlite::Error::ReentrantQuery)
             ));
             assert!(matches!(
-                Db::USER_NAME.first::<String, _>(&mut native, arena.reborrow(), (1_i64, ())).await,
+                Db::USER_NAME.run::<First<String>, _>(&mut native, arena.reborrow(), (1_i64, ())).await,
                 Err(cartel_sqlite::Error::ConnectionPoisoned)
             ));
             Ok::<(), cartel_sqlite::Error>(())
@@ -129,7 +129,7 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
                         let (mut native, _) = conn.split();
                         let mut tx = native.transaction().await?;
                         fibers::Yield::new().await;
-                        let scan = Db::ROWS_OVER_LIMIT.value::<i64, _>(&mut tx, ());
+                        let scan = Db::ROWS_OVER_LIMIT.run::<Value<i64>, _>(&mut tx, (), ());
                         let mut task = Task::new(scan);
                         assert!(fibers::TEST.poll_once(pin::Pin::new(&mut task)).await.is_none());
                         mem::forget(task);
@@ -187,7 +187,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
                             let (mut native, _) = conn.split();
                             let mut tx = native.transaction().await?;
                             fibers::Yield::new().await;
-                            let scan = Db::ROWS_OVER_LIMIT.value::<i64, _>(&mut tx, ());
+                            let scan = Db::ROWS_OVER_LIMIT.run::<Value<i64>, _>(&mut tx, (), ());
                             let mut task = Task::new(scan);
                             assert!(fibers::TEST.poll_once(pin::Pin::new(&mut task)).await.is_none());
                             mem::forget(task);

@@ -2,7 +2,7 @@ use cartel_redis::value::list::Scan;
 
 use cartel_redis::value::reply;
 use common::{
-    command::{list, unsigned},
+    command::unsigned,
     topology,
 };
 use dope_test::harness::peer::TcpScript;
@@ -19,10 +19,7 @@ fn unsigned_domain() {
                 socket.write_all(reply).expect("Redis response");
             }
         }, |server| {
-        let reports = topology::Prepared::try_from((
-            list::try_config(1).expect("Redis configuration"),
-            server.addr(),
-        ))
+        let reports = topology::Prepared::try_commands(1, server.addr())
             .expect("Redis topology")
             .run(
                 |runtime| {
@@ -73,7 +70,6 @@ fn unsigned_domain() {
                         Ok(Ok(scan)) if scan.cursor() == 0 && scan.keys().is_empty()
                     ));
                 },
-                |native| native.expect("native runtime").expect("Redis build").expect("Redis session"),
             );
         reports.events().expect("valid reclaim observations");
         server.finish().expect("Redis peer completion");

@@ -22,14 +22,14 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
                         // SAFETY: the selected Shared is the entire owning payload.
                         let field = ptr::from_ref(frame);
                         return Err(reply::Failure::Number(reply::Number::Integer {
-                            value: unsafe { wire.bytes(field) },
+                            value: unsafe { super::raw::bytes(wire, field) },
                             cause: reason,
                         }));
                     }
                 }
             }
             _ => {
-                return Err(wire.actual(reply::Expectation::Integer));
+                return Err(super::raw::actual(wire, reply::Expectation::Integer));
             }
         };
         drop(wire);
@@ -59,14 +59,14 @@ fn unsigned<'s, 'arena, 'region: 'arena, const ID: u8>(
                     // SAFETY: the selected Shared is the entire owning payload.
                     let field = ptr::from_ref(frame);
                     return Err(reply::Failure::Number(reply::Number::Integer {
-                        value: unsafe { wire.bytes(field) },
+                        value: unsafe { super::raw::bytes(wire, field) },
                         cause: reason,
                     }));
                 }
             }
         }
         _ => {
-            return Err(wire.actual(expected));
+            return Err(super::raw::actual(wire, expected));
         }
     };
     drop(wire);
@@ -86,14 +86,14 @@ fn float<'s, 'arena, 'region: 'arena, const ID: u8>(
                     // SAFETY: the selected Shared is the entire owning payload.
                     let field = ptr::from_ref(frame);
                     return Err(reply::Failure::Number(reply::Number::Float {
-                        value: unsafe { wire.bytes(field) },
+                        value: unsafe { super::raw::bytes(wire, field) },
                         cause: reason,
                     }));
                 }
             }
         }
         _ => {
-            return Err(wire.actual(expected));
+            return Err(super::raw::actual(wire, expected));
         }
     };
     drop(wire);
@@ -150,7 +150,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
             value::Event::Ok => true,
             value::Event::Nil => false,
             _ => {
-                return Err(wire.actual(reply::Expectation::Boolean));
+                return Err(super::raw::actual(wire, reply::Expectation::Boolean));
             }
         };
         drop(wire);
@@ -166,11 +166,11 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
         let frame = match wire.0.get() {
             value::Event::Nil => return Ok(None),
             value::Event::Bulk(frame) => frame,
-            _ => return Err(wire.actual(reply::Expectation::BulkOrNil)),
+            _ => return Err(super::raw::actual(wire, reply::Expectation::BulkOrNil)),
         };
         // SAFETY: the selected Shared is this variant's entire owning payload.
         let field = ptr::from_ref(frame);
-        Ok(Some(unsafe { wire.bytes(field) }))
+        Ok(Some(unsafe { super::raw::bytes(wire, field) }))
     }
 }
 
@@ -182,11 +182,11 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
         let frame = match wire.0.get() {
             value::Event::Bulk(frame) => frame,
             _ => {
-                return Err(wire.actual(reply::Expectation::Bulk));
+                return Err(super::raw::actual(wire, reply::Expectation::Bulk));
             }
         };
         // SAFETY: the selected Shared is this variant's entire owning payload.
         let field = ptr::from_ref(frame);
-        Ok(unsafe { wire.bytes(field) })
+        Ok(unsafe { super::raw::bytes(wire, field) })
     }
 }

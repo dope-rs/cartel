@@ -1,5 +1,7 @@
+use hmac::digest;
 use std::str::Utf8Error;
 use dope_test::harness::peer;
+use startup::Stream as _;
 pub mod accept;
 mod frame;
 pub use frame::Frame;
@@ -77,6 +79,8 @@ pub enum Error {
     Io(peer::Error),
     InvalidLength(u32),
     Utf8(Utf8Error),
+    Key(digest::InvalidLength),
+    Base64(base64::DecodeError),
     NonemptyFrame,
     UnexpectedRequest,
 }
@@ -102,10 +106,8 @@ pub enum SettleError {
 
 pub(crate) fn read_empty(stream: &peer::Stream<'_>, expected: u8) -> Result<(), Error> {
     loop {
-        let mut tag = [0_u8; 1];
-        stream.read_exact(&mut tag)?;
-        let body = startup::read(stream)?;
-        if tag[0] == expected {
+        let (tag, body) = stream.frame()?;
+        if tag == expected {
             if !body.is_empty() {
                 return Err(Error::NonemptyFrame);
             }

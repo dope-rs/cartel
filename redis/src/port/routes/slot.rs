@@ -5,7 +5,7 @@ use o3::depot::queue::indexed::fifo::store;
 
 use crate::{
     Port, client,
-    port::{Link, publish, routes::{Access, Conn}},
+    port::{Link, publish, routes::Conn},
     protocol::parser::frame,
     value::Event,
 };
@@ -18,7 +18,7 @@ pub(crate) struct Slot<'a, 'd, const ID: u8>(
 
 pub(crate) struct Bound<'a, 'd, const ID: u8> {
     pub(super) slot: Slot<'a, 'd, ID>,
-    pub(super) connection: conn::Id<'d, route::KeyTag<ID>>,
+    pub(super) id: conn::Id<'d, route::KeyTag<ID>>,
 }
 
 impl<'d, const ID: u8> Bound<'_, 'd, ID> {
@@ -36,14 +36,19 @@ impl<'d, const ID: u8> Bound<'_, 'd, ID> {
         >,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        let token = self.connection;
-        self.unlink::<0>(token);
-        self.unlink::<1>(token);
+        self.unlink::<0>(self.id);
+        self.unlink::<1>(self.id);
         reps.deactivate(region);
     }
 
     pub(crate) const fn connection(&self) -> conn::Id<'d, route::KeyTag<ID>> {
-        self.connection
+        self.id
+    }
+
+    pub(in crate::port) fn schedule<const P: usize>(&self) {
+        if self.slot.0.get::<P>() != Some(self.id) {
+            self.slot.0.push::<P>(self.id);
+        }
     }
 }
 
@@ -56,15 +61,6 @@ impl<'a, 'd, const ID: u8> ops::Deref for Bound<'a, 'd, ID> {
 }
 
 impl<'a, 'd, const ID: u8> Slot<'a, 'd, ID> {
-    pub(in crate::port) fn schedule<const P: usize>(
-        &self,
-        target: conn::Id<'d, route::KeyTag<ID>>,
-    ) {
-        if self.0.get::<P>() != Some(target) {
-            self.0.push::<P>(target);
-        }
-    }
-
     pub(in crate::port) fn unlink<const P: usize>(&self, target: conn::Id<'d, route::KeyTag<ID>>) {
         if self.0.get::<P>() == Some(target) {
             self.0.clear::<P>();
@@ -95,15 +91,15 @@ pub(in crate::port) fn refresh<'s, 'd, const ID: u8>(
             return;
         };
         let token = conn.connection();
-        if !matches!(conn.access(), Some((id, Access::Shared)) if id == token) {
+        if !matches!(conn.target::<false>(), Some((id, _)) if id == token) {
             continue;
         }
-        let reps = state.lane(conn.connection());
-        let reqs = state.request_lane(conn.connection());
+        let reps = state.lane(token);
+        let reqs = state.request_lane(token);
         match publish(&conn, reps.depth(region), reqs, region) {
             Link::Unchanged => {
                 deferred.get_or_insert(token);
-                conn.schedule::<1>(conn.connection());
+                conn.schedule::<1>();
             }
             Link::Added => {}
         }

@@ -39,7 +39,7 @@ impl<'d, const ID: u8> Activity<'d, ID> {
             return Some(cause);
         }
         self.terminal.get().map(|cause| match cause {
-            Stop::Closed(reason) => client::Failure::from_close(reason).into_error(),
+            Stop::Closed(reason) => client::Failure::from_close(reason).into(),
             Stop::ParserWait(cause) => crate::Error::ParserWait(cause),
             Stop::Exhausted { key, cause } => crate::Error::ConnectionExhausted { key, cause },
         })

@@ -1,4 +1,4 @@
-use crate::api::{stmt, work::Work};
+use crate::api::{exec, stmt, work::Work};
 use crate::{catalogs, conn, database, options, retry, runtime, sys};
 use dope_core::driver::schedule::{clock, ready::wake};
 use dope_core::executor::boot;
@@ -32,12 +32,11 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
         let (budget, clock) = context.into_poll();
         let now = clock.now();
         let source = match &self {
-            Self::Input { local, .. } => ptr::NonNull::from(local.get_ref()),
+            Self::Input { local, .. } => local.get_ref(),
             Self::Active(owner, ..) => owner.source,
         };
-        let raw = source.as_ptr();
-        // SAFETY: these shared fields remain separate from every native projection.
-        let (work, config) = unsafe { (&(*raw).work, &(*raw).settings.config) };
+        let work = &source.work;
+        let config = &source.settings.config;
         let retry;
         let stmts;
         let scope;
@@ -47,15 +46,15 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
                     Ok(report) => report,
                     Err(error) => return boot::Poll::Ready(Err(error)),
                 };
-                let target = match unsafe { &(*raw).database }.take() {
+                let target = match source.database.take() {
                     Some(target) => target,
                     None => return boot::Poll::Ready(Err(crate::open::Error::AlreadyStarted)),
                 };
                 // SAFETY: successful Target consumption grants the sole native installation.
                 (retry, stmts) = unsafe {
                     (
-                        &mut *(*raw).retry.get(),
-                        &mut (*(*raw).local.get()).statements,
+                        &mut *source.retry.get(),
+                        &mut (*source.local.get()).statements,
                     )
                 };
                 scope = work.heap.enter();
@@ -87,11 +86,11 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
                 work.progress(&db, crate::config::Budget::PROGRESS_INTERVAL);
                 // SAFETY: the same consumed admission owns this vacant connection field.
                 let db =
-                    ptr::NonNull::from(unsafe { &mut (*(*raw).local.get()).connection }.insert(db));
+                    ptr::NonNull::from(unsafe { &mut (*source.local.get()).connection }.insert(db));
                 let owner = conn::Installed {
                     source,
                     report,
-                    ownership: marker::PhantomData,
+                    pinned: marker::PhantomPinned,
                 };
                 (
                     owner,
@@ -103,8 +102,8 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
                 // SAFETY: this sole admitted owner has not published any client.
                 (retry, stmts) = unsafe {
                     (
-                        &mut *(*raw).retry.get(),
-                        &mut (*(*raw).local.get()).statements,
+                        &mut *source.retry.get(),
+                        &mut (*source.local.get()).statements,
                     )
                 };
                 if !matches!(phase, Phase::Failing(_)) {
@@ -129,29 +128,25 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
         let native = unsafe { db.as_ref() };
         let phase = loop {
             phase = match phase {
-                Phase::Configure(mut opening, commands) => {
-                    match opening.advance(native, source) {
-                        Ok(Progress::Pending) => Phase::Configure(opening, commands),
-                        Ok(Progress::Ready) => {
-                            work.authorizer(native);
-                            Phase::Commands(commands)
-                        }
-                        Err(sys::Failure::Native(fault)) if fault.is_busy() => {
-                            match defer(retry, work, config, fault, now, budget.target().into()) {
-                                task::Poll::Ready(Ok(())) => Phase::Configure(opening, commands),
-                                task::Poll::Pending => break Phase::Configure(opening, commands),
-                                task::Poll::Ready(Err(error)) => {
-                                    return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
-                                }
+                Phase::Configure(mut opening, commands) => match opening.advance(native, source) {
+                    Ok(Progress::Pending) => Phase::Configure(opening, commands),
+                    Ok(Progress::Ready) => {
+                        work.authorizer(native);
+                        Phase::Commands(commands)
+                    }
+                    Err(sys::Failure::Native(fault)) if fault.is_busy() => {
+                        match defer(retry, work, config, fault, now, budget.target().into()) {
+                            task::Poll::Ready(Ok(())) => Phase::Configure(opening, commands),
+                            task::Poll::Pending => break Phase::Configure(opening, commands),
+                            task::Poll::Ready(Err(error)) => {
+                                return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
                             }
                         }
-                        Err(error) => {
-                            return boot::Poll::Ready(Err(crate::open::Error::Step(
-                                error.finish(),
-                            )));
-                        }
                     }
-                }
+                    Err(error) => {
+                        return boot::Poll::Ready(Err(crate::open::Error::Step(error.finish())));
+                    }
+                },
                 Phase::Commands(commands) => match commands.split_first() {
                     None => {
                         native.limit(
@@ -178,26 +173,24 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, '
                         }
                     },
                 },
-                Phase::Prepare(mut used) => {
-                    match stmts.prepare(native, work, config.stmt_bytes(), &mut used) {
-                        Ok(true) => return boot::Poll::Ready(Ok(owner.ready())),
-                        Ok(false) => Phase::Prepare(used),
-                        Err(sys::Failure::Native(fault)) if fault.is_busy() => {
-                            match defer(retry, work, config, fault, now, budget.target().into()) {
-                                task::Poll::Ready(Ok(())) => Phase::Prepare(used),
-                                task::Poll::Pending => break Phase::Prepare(used),
-                                task::Poll::Ready(Err(error)) => {
-                                    phase = Phase::Failing(error);
-                                    continue;
-                                }
+                Phase::Prepare(mut used) => match stmts.prepare(native, work, config, &mut used) {
+                    Ok(true) => return boot::Poll::Ready(Ok(exec::raw::ready(owner))),
+                    Ok(false) => Phase::Prepare(used),
+                    Err(sys::Failure::Native(fault)) if fault.is_busy() => {
+                        match defer(retry, work, config, fault, now, budget.target().into()) {
+                            task::Poll::Ready(Ok(())) => Phase::Prepare(used),
+                            task::Poll::Pending => break Phase::Prepare(used),
+                            task::Poll::Ready(Err(error)) => {
+                                phase = Phase::Failing(error);
+                                continue;
                             }
                         }
-                        Err(error) => {
-                            phase = Phase::Failing(error.finish());
-                            continue;
-                        }
                     }
-                }
+                    Err(error) => {
+                        phase = Phase::Failing(error.finish());
+                        continue;
+                    }
+                },
                 Phase::Failing(error) => match stmts.retire_one(work) {
                     stmt::Inventory::Empty => {
                         return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
@@ -222,7 +215,7 @@ fn defer<'d>(
     now: clock::Moment<'d>,
     wake: wake::Waker<'d>,
 ) -> task::Poll<Result<(), crate::Error>> {
-    if work.available() {
+    if work.meter.has_budget() {
         retry.defer(&config.work.open.contention, now, fault, wake)
     } else {
         task::Poll::Ready(Err(fault.busy()))
@@ -269,24 +262,18 @@ impl Opening {
     fn advance<I: catalogs::Catalog>(
         &mut self,
         db: &sys::Connection,
-        source: ptr::NonNull<local::State<'_, I>>,
+        source: &local::State<'_, I>,
     ) -> Result<Progress, sys::Failure> {
-        // SAFETY: the admitted opening owner retains these disjoint shared fields.
-        let (work, config) =
-            unsafe { (&(*source.as_ptr()).work, &(*source.as_ptr()).settings.config) };
+        let work = &source.work;
+        let config = &source.settings.config;
         self.phase = match self.phase {
             Step::Limits => {
-                let source = source.as_ptr();
                 // SAFETY: opening alone owns lookaside. DB and Work are disjoint fields.
-                let (aside, layout, values, sql) = unsafe {
-                    (
-                        &mut (*(*source).local.get()).lookaside,
-                        (*(*source).local.get()).lookaside_layout,
-                        (*source).settings.value_bytes,
-                        (*source).settings.statement_sql_bytes,
-                    )
-                };
+                let local = source.local.get();
+                let (aside, layout) =
+                    unsafe { (&mut (*local).lookaside, (*local).lookaside_layout) };
                 db.lookaside(aside.as_mut_ptr(), layout)?;
+                let sql = source.settings.statement_sql_bytes;
                 let max = db.limit(libsqlite3_sys::SQLITE_LIMIT_SQL_LENGTH, -1);
                 if sql > max {
                     return Err(crate::Error::StatementSqlLimit {
@@ -295,7 +282,10 @@ impl Opening {
                     }
                     .into());
                 }
-                db.limit(libsqlite3_sys::SQLITE_LIMIT_LENGTH, values);
+                db.limit(
+                    libsqlite3_sys::SQLITE_LIMIT_LENGTH,
+                    source.settings.value_bytes,
+                );
                 db.limit(libsqlite3_sys::SQLITE_LIMIT_ATTACHED, 0);
                 db.limit(libsqlite3_sys::SQLITE_LIMIT_WORKER_THREADS, 0);
                 db.limit(libsqlite3_sys::SQLITE_LIMIT_VDBE_OP, config.program_ops());

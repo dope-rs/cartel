@@ -59,79 +59,67 @@ fn least_inflight_selects() {
                         Queries::try_config().expect("database config"),
                         config,
                     );
-                    topology::try_run(
-                        plan,
-                        server.addr(),
-                        (1, 1_024),
-                        Throughput,
-                        |runtime| {
-                            let client = runtime.root_client();
+                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                        let client = runtime.root_client();
 
-                            let deadline = Instant::now() + Duration::from_secs(1);
-                            runtime
-                                .drive(PollFn::new(|context| {
-                                    if client.live_count() != 0 {
-                                        return Poll::Ready(());
-                                    }
-                                    assert!(Instant::now() < deadline, "first connection ready");
-                                    context.wake();
-                                    Poll::Pending
-                                }))
-                                .expect("first connection runtime");
-
-                            {
-                                let mut first = pin!(Task::new(client.command("SELECT 1")));
-                                assert!(
-                                    matches!(
-                                        runtime.drive(fibers::TEST.poll_once(first.as_mut())),
-                                        Ok(None)
-                                    ),
-                                    "first singleton request remains in flight"
-                                );
-                                for _ in 1..initial {
-                                    assert!(
-                                        matches!(
-                                            runtime.drive(
-                                                fibers::TEST.poll_once(client.command("SELECT 1"))
-                                            ),
-                                            Ok(None)
-                                        ),
-                                        "singleton request remains in flight"
-                                    );
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        runtime
+                            .drive(PollFn::new(|context| {
+                                if client.live_count() != 0 {
+                                    return Poll::Ready(());
                                 }
+                                assert!(Instant::now() < deadline, "first connection ready");
+                                context.wake();
+                                Poll::Pending
+                            }))
+                            .expect("first connection runtime");
 
-                                assert!(
-                                    matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
-                                    "both PostgreSQL connections ready"
-                                );
+                        {
+                            let mut first = pin!(Task::new(client.command("SELECT 1")));
+                            assert!(
+                                matches!(
+                                    runtime.drive(fibers::TEST.poll_once(first.as_mut())),
+                                    Ok(None)
+                                ),
+                                "first singleton request remains in flight"
+                            );
+                            for _ in 1..initial {
                                 assert!(
                                     matches!(
                                         runtime.drive(
-                                            fibers::TEST.poll_once(client.command("SELECT 1")),
+                                            fibers::TEST.poll_once(client.command("SELECT 1"))
                                         ),
                                         Ok(None)
                                     ),
-                                    "idle connection request remains in flight"
+                                    "singleton request remains in flight"
                                 );
-                                if initial == 3 {
-                                    assert!(
-                                        matches!(runtime.drive(first.as_mut()), Ok(Ok(()))),
-                                        "first connection settles one of three requests"
-                                    );
-                                }
                             }
+
                             assert!(
-                                matches!(runtime.drive(client.command("SELECT 1")), Ok(Ok(()))),
-                                "least-inflight command"
+                                matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
+                                "both PostgreSQL connections ready"
                             );
-                        },
-                        |native| {
-                            native
-                                .expect("native runtime")
-                                .expect("PostgreSQL installation")
-                                .expect("PostgreSQL session")
-                        },
-                    )
+                            assert!(
+                                matches!(
+                                    runtime
+                                        .drive(fibers::TEST.poll_once(client.command("SELECT 1")),),
+                                    Ok(None)
+                                ),
+                                "idle connection request remains in flight"
+                            );
+                            if initial == 3 {
+                                assert!(
+                                    matches!(runtime.drive(first.as_mut()), Ok(Ok(()))),
+                                    "first connection settles one of three requests"
+                                );
+                            }
+                        }
+                        assert!(
+                            matches!(runtime.drive(client.command("SELECT 1")), Ok(Ok(()))),
+                            "least-inflight command"
+                        );
+                    })
+                    .map_err(topology::diagnostic)
                     .expect("PostgreSQL topology");
                 }
                 server.finish().expect("server").expect("selection peer");

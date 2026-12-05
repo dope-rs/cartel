@@ -1,5 +1,5 @@
 use o3::alloc::VecExt as _;
-use std::{mem, ptr};
+use std::{iter, mem, ptr};
 use stringprep::tables;
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_compatible};
 use zeroize::Zeroizing;
@@ -43,43 +43,43 @@ fn prepare(value: &mut Zeroizing<String>) -> Result<(), crate::ConfigError> {
     let Some(first) = chars.next() else {
         return Ok(());
     };
-    let mut last_right = false;
+    let mut ends_rtl = false;
     let mut right = false;
     let mut left = false;
     let mut length = Some(0usize);
     let mut start = 0;
     let mut last = 0;
-    let mut disordered = false;
+    let mut unsorted = false;
     let mut scratch = 0;
-    for ch in std::iter::once(first).chain(chars) {
+    for ch in iter::once(first).chain(chars) {
         if is_prohibited(ch) || tables::unassigned_code_point(ch) {
             return Ok(());
         }
-        last_right = bidi::right(ch);
-        right |= last_right;
-        left |= bidi::left(ch);
+        ends_rtl = bidi::contains(bidi::RIGHT, ch);
+        right |= ends_rtl;
+        left |= bidi::contains(bidi::LEFT, ch);
         decompose_compatible(ch, |ch| {
             length = length.and_then(|len| {
                 let class = canonical_combining_class(ch);
                 if class == 0 {
-                    if disordered {
+                    if unsorted {
                         scratch = scratch.max(len - start);
                     }
                     start = len;
-                    disordered = false;
+                    unsorted = false;
                 } else {
-                    disordered |= last > class;
+                    unsorted |= last > class;
                 }
                 last = class;
                 len.checked_add(1)
             });
         });
     }
-    if right && (left || !bidi::right(first) || !last_right) {
+    if right && (left || !bidi::contains(bidi::RIGHT, first) || !ends_rtl) {
         return Ok(());
     }
     let length = length.ok_or(crate::ConfigError::PasswordCapacity)?;
-    if disordered {
+    if unsorted {
         scratch = scratch.max(length - start);
     }
     let mut source = Decomposed(Zeroizing::new(
@@ -113,9 +113,10 @@ fn mapped(value: &str) -> impl Iterator<Item = char> + '_ {
         .filter(|ch| !tables::commonly_mapped_to_nothing(*ch))
 }
 
+/// Zeroizing clears the scratch space and the truncated input when the composed value drops.
 fn compose_all(mut input: Decomposed) -> Composed {
     let len = input.0.len();
-    let ordered_all = input.0.capacity() == len;
+    let in_order = input.0.capacity() == len;
     let values = input.0.as_mut_ptr();
     // SAFETY: decomposition initialized len characters and retained enough spare
     // slots for every disordered segment. Exact capacity == len proves none exist.
@@ -125,7 +126,7 @@ fn compose_all(mut input: Decomposed) -> Composed {
     let mut previous = 0;
     let mut start = 0;
     while start < len {
-        let mut end = if ordered_all { len } else { start };
+        let mut end = if in_order { len } else { start };
         let mut last = 0;
         let mut ordered = true;
         while end < len {
@@ -142,14 +143,14 @@ fn compose_all(mut input: Decomposed) -> Composed {
             // SAFETY: this complete canonical segment remains initialized in place.
             unsafe { values.add(start) }
         } else {
-            let mut positions = Zeroizing::new([0usize; 256]);
+            let mut buckets = Zeroizing::new([0usize; 256]);
             for index in start..end {
                 // SAFETY: the complete unconsumed segment lies in the initialized prefix.
                 let ch = unsafe { values.add(index).read() };
-                positions[canonical_combining_class(ch) as usize] += 1;
+                buckets[canonical_combining_class(ch) as usize] += 1;
             }
             let mut offset = 0;
-            for count in positions.iter_mut() {
+            for count in buckets.iter_mut() {
                 let next = offset + *count;
                 *count = offset;
                 offset = next;
@@ -158,7 +159,7 @@ fn compose_all(mut input: Decomposed) -> Composed {
                 // SAFETY: the source and scratch ranges are disjoint; source-order
                 // scatter fills each counted position exactly once, preserving ties.
                 let ch = unsafe { values.add(index).read() };
-                let at = &mut positions[canonical_combining_class(ch) as usize];
+                let at = &mut buckets[canonical_combining_class(ch) as usize];
                 unsafe { scratch.add(*at).write(ch) };
                 *at += 1;
             }
@@ -186,7 +187,6 @@ fn compose_all(mut input: Decomposed) -> Composed {
         }
         start = end;
     }
-    // Zeroizing clears the full capacity, including scratch and the truncated tail.
     input.0.truncate(written);
     Composed(input.0)
 }
@@ -203,11 +203,10 @@ fn is_prohibited(ch: char) -> bool {
         || tables::tagging_character(ch)
 }
 
+/// Each admitted char bounds its UTF-8 length by four. Reuse overwrites the entire original allocation.
 fn encode(value: &Composed, original: &mut Zeroizing<String>) -> Result<(), crate::ConfigError> {
-    // The admitted char allocation bounds this unchanged output by four bytes per char.
     let bytes = value.0.iter().map(|ch| ch.len_utf8()).sum();
     let mut output = if original.capacity() == bytes {
-        // Every original and spare byte is overwritten before this allocation is returned.
         mem::take(&mut **original).into_bytes()
     } else {
         Vec::try_new(bytes).map_err(crate::ConfigError::Allocation)?

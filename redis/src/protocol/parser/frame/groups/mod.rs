@@ -1,12 +1,15 @@
 use crate::{
     protocol::parser::{
         self,
-        frame::{Array, Bulk, Exact, Iter, Maybe, Reply, Row, Scored, Stored},
+        frame::{self, Array, Bulk, Exact, Iter, Maybe, Reply, ReplyNode, Row, Scored, reply},
         storage,
     },
-    value::{self, reply},
+    value::{
+        self,
+        reply::{Decode, Expectation, Failure},
+    },
 };
-use cartel_core::reply::{retain, usage};
+use cartel_core::reply::retain;
 use o3::mem::{Rejected, slot};
 use std::{
     marker,
@@ -22,22 +25,14 @@ use fault::Fault;
 use shape::Shape;
 
 pub(super) struct Batch<'s, 'arena, 'region> {
-    node: retain::raw::Node<
-        'arena,
-        'region,
-        Stored<'s, 'region>,
-        usage::Counted,
-        retain::Held<'arena, 'region>,
-    >,
+    node: ReplyNode<'s, 'arena, 'region>,
     pub(super) array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
 }
 
 impl<'s, 'arena, 'region> Batch<'s, 'arena, 'region> {
     pub(super) unsafe fn into_parts(self) -> (Array<'s, 'region>, retain::Held<'arena, 'region>) {
         // SAFETY: a positive selection holds the sole live Array field, with all its loans ended.
-        let array = unsafe { self.array.assume_init().as_ptr().read() };
-        let keep = unsafe { self.node.recycle() };
-        (array, keep)
+        unsafe { frame::raw::take(self.node, self.array.assume_init().as_ptr()) }
     }
 }
 
@@ -164,11 +159,11 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1, Maybe> {
     pub fn try_array<const N: usize>(
         &self,
-    ) -> Result<[Option<&[u8]>; N], reply::Decode<value::Bytes<'arena, 'region>>> {
+    ) -> Result<[Option<&[u8]>; N], Decode<value::Bytes<'arena, 'region>>> {
         const { assert!(N != 0 && N <= u32::MAX as usize) };
         let actual = self.len();
         if actual != N {
-            return Err(reply::Decode::ArrayLength {
+            return Err(Decode::ArrayLength {
                 expected: N,
                 actual,
             });
@@ -184,7 +179,7 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1, Maybe> {
 impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Shape<W>>
     TryFrom<Reply<'s, 'arena, 'region, ID>> for Groups<'s, 'arena, 'region, W, K>
 {
-    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    type Error = Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let (array, start) = match wire.0.get() {
@@ -203,7 +198,7 @@ impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Shape<W>>
                 },
             ),
             _ => {
-                return Err(wire.actual(reply::Expectation::Array));
+                return Err(reply::raw::actual(wire, Expectation::Array));
             }
         };
         Self::read(wire, array, start)
@@ -217,7 +212,7 @@ impl<'s, 'arena, 'region: 'arena, const W: usize, K> Groups<'s, 'arena, 'region,
         start: storage::Array,
     ) -> Result<
         Groups<'s, 'arena, 'region, W, K>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
+        Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
     >
     where
         K: Shape<W>,
@@ -226,12 +221,12 @@ impl<'s, 'arena, 'region: 'arena, const W: usize, K> Groups<'s, 'arena, 'region,
         let actual = start.len as usize;
         if !actual.is_multiple_of(W) {
             // SAFETY: a nonmultiple width has positive length and a live Array.
-            let Array { frame, nodes, .. } = unsafe { array.assume_init().as_ptr().read() };
-            let keep = unsafe { wire.0.recycle() };
+            let (Array { frame, nodes, .. }, keep) =
+                unsafe { frame::raw::take(wire.0, array.assume_init().as_ptr()) };
             drop(nodes);
             drop(frame);
             drop(keep);
-            return Err(reply::Decode::ArrayMultiple { width: W, actual }.into());
+            return Err(Decode::ArrayMultiple { width: W, actual }.into());
         }
         let left = (actual / W) as u32;
         let mut cursor: storage::Cursor = storage::Cursor {

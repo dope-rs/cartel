@@ -1,13 +1,13 @@
-use cartel_pg::api::tx::Builder;
 use crate::common::external::Db;
-use crate::common::port::Reply;
 use crate::{
     common::external::own, common::external::own::Convert as _,
     common::external::reports::Aggregate, common::external::user::Lookup,
     common::external::user::Write,
 };
+use cartel_pg::api::tx::Builder;
 use cartel_pg::{Identifier, api::sql, api::tx::Isolation};
 use common::env;
+use common::topology::diagnostic;
 use std::env::var_os;
 use std::time::Duration;
 
@@ -42,129 +42,94 @@ fn cancels_close() {
                 "cancelled save closes must release the route"
             );
             Ok(())
-        },|reply| assert!(reply.is_ok(), "PostgreSQL reply: {:?}", reply.as_ref().err().map(Reply::from)),|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL fixture");
+        }).map_err(diagnostic).expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn drop_rolls_back() {
-    Db::try_run(
-        env::NAMES.map(var_os),
-        Default::default(),
-        |rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
-                {
-                    let tx = Builder::new(client)
-                        .begin()
-                        .await
-                        .map_err(own::Error::Query)?;
-                    Write::rename(tx.query(), 1, "drop-rollback".into())
-                        .await
-                        .try_own()?;
-                }
-                let u = Lookup::by_id(client, 1)
+    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
+            {
+                let tx = Builder::new(client)
+                    .begin()
+                    .await
+                    .map_err(own::Error::Query)?;
+                Write::rename(tx.query(), 1, "drop-rollback".into())
                     .await
                     .try_own()?;
-                ::core::assert_eq!(u.name, "alice");
-                Ok::<(), own::Error<'_>>(())
-            }))?;
-            assert!(result.is_ok(), "dropped transactions must roll back");
-            Ok(())
-        },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
-    )
+            }
+            let u = Lookup::by_id(client, 1)
+                .await
+                .try_own()?;
+            ::core::assert_eq!(u.name, "alice");
+            Ok::<(), own::Error<'_>>(())
+        }))?;
+        assert!(result.is_ok(), "dropped transactions must roll back");
+        Ok(())
+    })
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn isolation() {
-    Db::try_run(
-        env::NAMES.map(var_os),
-        Default::default(),
-        |rt, client| {
-            let result = (|| -> Result<(), own::Error<'_>> {
-                for level in [
-                    Isolation::ReadCommitted,
-                    Isolation::RepeatableRead,
-                    Isolation::Serializable,
-                ] {
-                    let tx = rt
-                        .drive(Builder::new(client).isolation(level).begin())
-                        .expect("runtime drive")
-                        .map_err(own::Error::Query)?;
-                    ::core::assert_eq!(
-                        rt.drive(Lookup::by_id(tx.query(), 1))
-                            .expect("runtime drive")
-                            .try_own()?
-                            .id,
-                        1
-                    );
-                    rt.drive(tx.commit())
-                        .expect("runtime drive")
-                        .map_err(own::Error::Query)?;
-                }
+    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = (|| -> Result<(), own::Error<'_>> {
+            for level in [
+                Isolation::ReadCommitted,
+                Isolation::RepeatableRead,
+                Isolation::Serializable,
+            ] {
                 let tx = rt
-                    .drive(
-                        Builder::new(client)
-                            .isolation(Isolation::Serializable)
-                            .read_only()
-                            .deferrable()
-                            .begin(),
-                    )
+                    .drive(Builder::new(client).isolation(level).begin())
                     .expect("runtime drive")
                     .map_err(own::Error::Query)?;
                 ::core::assert_eq!(
-                    rt.drive(Aggregate::count_all(tx.query()))
+                    rt.drive(Lookup::by_id(tx.query(), 1))
                         .expect("runtime drive")
-                        .try_own()?,
-                    5
+                        .try_own()?
+                        .id,
+                    1
                 );
                 rt.drive(tx.commit())
                     .expect("runtime drive")
                     .map_err(own::Error::Query)?;
-                Ok(())
-            })();
-            assert!(result.is_ok(), "tx isolation modes must commit");
+            }
+            let tx = rt
+                .drive(
+                    Builder::new(client)
+                        .isolation(Isolation::Serializable)
+                        .read_only()
+                        .deferrable()
+                        .begin(),
+                )
+                .expect("runtime drive")
+                .map_err(own::Error::Query)?;
+            ::core::assert_eq!(
+                rt.drive(Aggregate::count_all(tx.query()))
+                    .expect("runtime drive")
+                    .try_own()?,
+                5
+            );
+            rt.drive(tx.commit())
+                .expect("runtime drive")
+                .map_err(own::Error::Query)?;
             Ok(())
-        },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
-    )
+        })();
+        assert!(result.is_ok(), "tx isolation modes must commit");
+        Ok(())
+    })
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn timeout() {
-    Db::try_run(
-        env::NAMES.map(var_os),
-        Default::default(),
-        |rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = Builder::new(client)
                 .timeout(
                     sql::Timeout::new(Duration::from_secs(10)).expect("positive statement timeout"),
@@ -181,23 +146,10 @@ fn timeout() {
             tx.commit().await.map_err(own::Error::Query)?;
             Ok::<(), own::Error<'_>>(())
         }))?;
-            assert!(result.is_ok(), "tx statement timeout must permit the query");
-            Ok(())
-        },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
-    )
+        assert!(result.is_ok(), "tx statement timeout must permit the query");
+        Ok(())
+    })
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }
 
@@ -289,7 +241,7 @@ fn savepoint_end() {
             }))?;
             assert!(result.is_ok(), "nested save ends must preserve values");
             Ok(())
-        },|reply| assert!(reply.is_ok(), "PostgreSQL reply: {:?}", reply.as_ref().err().map(Reply::from)),|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL fixture");
+        }).map_err(diagnostic).expect("PostgreSQL fixture");
 }
 
 #[test]
@@ -320,5 +272,5 @@ fn releases_server() {
             }))?;
             assert!(result.is_ok(), "rollback must release the server save");
             Ok(())
-        },|reply| assert!(reply.is_ok(), "PostgreSQL reply: {:?}", reply.as_ref().err().map(Reply::from)),|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL fixture");
+        }).map_err(diagnostic).expect("PostgreSQL fixture");
 }

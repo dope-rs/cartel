@@ -3,11 +3,17 @@ use crate::{
     dialect::{pg, row, sqlite},
 };
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{ToTokens, quote};
 use std::{collections::BTreeMap, mem};
+use syn::punctuated::Punctuated;
 
+mod bindings;
 mod compiler;
-use compiler::{Compiler, Model};
+mod model;
+mod select;
+
+use compiler::Compiler;
+use model::Model;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Dialect {
@@ -20,6 +26,12 @@ impl Dialect {
         match self {
             Self::Postgres => syn::parse_quote!(::cartel_pg),
             Self::Sqlite => syn::parse_quote!(::cartel_sqlite),
+        }
+    }
+    pub(crate) fn row(self) -> TokenStream {
+        match self {
+            Self::Postgres => quote!(::cartel_pg::schema::Row),
+            Self::Sqlite => quote!(::cartel_sqlite::row::raw::Decode),
         }
     }
 }
@@ -92,7 +104,7 @@ pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result
             quote! {
                 impl ::cartel_pg::schema::QuerySet for #name {
                     type Groups = #groups;
-                    const PREPARE: ::cartel_pg::schema::Prepare<Self> =
+                    const PREPARE: ::cartel_pg::schema::Prepare<'_, Self> =
                         ::cartel_pg::schema::Prepare::<Self>::fixed::<
                             { ::cartel_pg::schema::Prepare::<Self>::size() },
                             { ::cartel_pg::schema::Prepare::<Self>::QUERIES },
@@ -135,7 +147,6 @@ fn contents(
     let mut groups = Vec::new();
     let mut impls = TokenStream::new();
     let mut output = Vec::new();
-    let mut used = BTreeMap::new();
     for item in items {
         if let syn::Item::Mod(module) = &item {
             return Err(syn::Error::new_spanned(
@@ -204,20 +215,13 @@ fn contents(
             let method = fun.sig.ident.clone();
             let code = if let Some(index) = literal {
                 let mode = fun.attrs.remove(index).parse_args::<Mode>()?;
-                backend::Query::parse(fun.sig, &fun.attrs, fun.block, mode, &root, &owner)?
+                backend::Query::parse(fun.sig, &fun.attrs, fun.block, mode, &root, id)?
             } else {
-                Compiler::compile(
-                    &models,
-                    &owner,
-                    root.clone(),
-                    fun.sig,
-                    &fun.attrs,
-                    fun.block,
-                )?
+                let (query, checks) =
+                    Compiler::compile(&models, id, dialect, &root, fun.sig, &fun.attrs, fun.block)?;
+                impls.extend(checks);
+                query
             };
-            for model in &code.models {
-                used.insert(model.to_string(), ());
-            }
             let marker = query_name(id, &method);
             let vis = if matches!(&fun.vis, syn::Visibility::Public(_)) {
                 access.get(&id.to_string()).unwrap_or(&fun.vis).clone()
@@ -266,11 +270,6 @@ fn contents(
             groups.push(owner);
         }
     }
-    for model in &models {
-        if used.contains_key(&model.name.to_string()) {
-            impls.extend(fields(model, &root, dialect));
-        }
-    }
     Ok((quote!(#(#output)* #(#rows)* #impls), groups, queries))
 }
 
@@ -310,35 +309,8 @@ fn query_name(owner: &syn::Ident, method: &syn::Ident) -> syn::Ident {
     syn::Ident::new(&name, method.span())
 }
 
-fn fields(model: &Model, root: &syn::Path, dialect: Dialect) -> TokenStream {
-    let name = &model.name;
-    let vis = &model.vis;
-    let fields = quote::format_ident!("{name}Fields");
-    let row = match dialect {
-        Dialect::Postgres => quote!(#root::schema::Row),
-        Dialect::Sqlite => quote!(#root::row::raw::Decode),
-    };
-    let decls = model.fields.iter().map(|(id, ty, _, vis)| {
-        quote! {
-            #vis #id: #root::sql::Column<#ty, <#ty as #row>::Description>
-        }
-    });
-    let values = model.fields.iter().map(|(id, _, _, _)| {
-        quote! {
-            #id: #root::sql::Column::VALUE
-        }
-    });
-    quote! {
-        #[derive(Clone, Copy)]
-        #vis struct #fields { #(#decls,)* }
-        impl #root::sql::Projection for #fields {
-            type Shape = <#name as #row>::Description;
-        }
-        impl #root::sql::Fields for #fields {
-            const VALUE: Self = Self { #(#values,)* };
-        }
-        impl #root::sql::Table for #name {
-            type Fields = #fields;
-        }
-    }
+fn one<'a, T, P>(args: &'a Punctuated<T, P>, at: &impl ToTokens) -> syn::Result<&'a T> {
+    args.first()
+        .filter(|_| args.len() == 1)
+        .ok_or_else(|| syn::Error::new_spanned(at, "expected one argument"))
 }

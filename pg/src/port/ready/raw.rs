@@ -1,5 +1,8 @@
-use crate::port::ready::{Error, Part, layout};
-use cartel_core::reply::layout::Layout;
+use crate::port::{
+    ready::{Error, Part, Policy, entries::Entry, layout},
+    sessions::peers::Slot,
+};
+use cartel_core::reply::{layout::Layout, order::Depth};
 use o3::depot::{
     self,
     index::bitmap::{self, Access},
@@ -46,9 +49,35 @@ pub trait Order: Sized {
     ) -> Option<(links::Index, Self::Rank)>;
 }
 
+pub(super) fn rank<const ID: u8, P: Policy>(
+    entry: &Entry<'_, '_, ID, P>,
+) -> Option<<P::Order as Order>::Rank> {
+    // SAFETY: Entry retains the physical index of this installed policy.
+    unsafe { entry.core.index.order.rank(entry.index) }
+}
+
+pub(super) fn unlist<const ID: u8, P: Policy>(entry: &Entry<'_, '_, ID, P>) {
+    if let Some(rank) = rank(entry) {
+        // SAFETY: this rank was read from the same member in this admission turn.
+        unsafe { entry.core.index.order.remove(entry.index, rank) };
+    }
+}
+
+pub(super) fn reweight<const ID: u8, P: Policy>(
+    entry: &Entry<'_, '_, ID, P>,
+    slot: &Slot<'_, ID>,
+    depth: Depth,
+) {
+    if P::Order::RANKED && let Some(rank) = rank(entry) {
+        let load = depth.get() + slot.barriers();
+        // SAFETY: reindex this same member with its just-read rank.
+        unsafe { entry.core.index.order.insert(entry.index, Some(rank), load) };
+    }
+}
+
 pub struct Round {
     hooks: NonNull<links::Hook>,
-    head: links::Cycle,
+    head: links::raw::Cycle,
 }
 
 // SAFETY: this plane is the fixed hook array of its original ready slots.
@@ -85,15 +114,14 @@ impl Order for Round {
         }
         Self {
             hooks,
-            head: links::Cycle::new(),
+            head: links::raw::Cycle::new(),
         }
     }
 
     fn pick(&self) -> Option<(links::Index, Self::Rank)> {
-        use o3::depot::raw::Hooks as _;
         let first = self.head.first()?;
         // SAFETY: this is the observed front of the retained cycle.
-        unsafe { self.cycle_step(&self.head, first) };
+        unsafe { self.head.advance(self, first) };
         Some((first, ()))
     }
 
@@ -105,15 +133,13 @@ impl Order for Round {
     }
 
     unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, _: usize) {
-        use o3::depot::raw::Hooks as _;
         if rank.is_none() {
-            unsafe { self.cycle_push(&self.head, index) };
+            unsafe { self.head.push(self, index) };
         }
     }
 
     unsafe fn remove(&self, index: links::Index, (): ()) {
-        use o3::depot::raw::Hooks as _;
-        unsafe { self.cycle_unlink(&self.head, index) };
+        unsafe { self.head.unlink::<false, 0>(self, index) };
     }
 
     unsafe fn remaining(
@@ -136,8 +162,7 @@ impl Order for Round {
         (): (),
         first: &links::Index,
     ) -> Option<(links::Index, Self::Rank)> {
-        use o3::depot::raw::Hooks as _;
-        let next = unsafe { self.cycle_step(&self.head, index) };
+        let next = unsafe { self.head.advance(self, index) };
         (next != *first).then_some((next, ()))
     }
 }

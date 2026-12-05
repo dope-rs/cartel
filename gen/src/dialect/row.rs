@@ -1,6 +1,7 @@
 use crate::{backend, database::Dialect};
 use proc_macro2::TokenStream;
 use quote::quote;
+use std::mem;
 use syn::visit::Visit as _;
 
 pub(crate) fn emit(input: &mut syn::ItemStruct, dialect: Dialect) -> syn::Result<TokenStream> {
@@ -17,17 +18,10 @@ pub(crate) fn emit(input: &mut syn::ItemStruct, dialect: Dialect) -> syn::Result
     let name = input.ident.clone();
     let view = quote::format_ident!("{name}View");
     let vis = input.vis.clone();
-    let (root, row, read) = match dialect {
-        Dialect::Postgres => (
-            quote!(::cartel_pg),
-            quote!(::cartel_pg::schema::Row),
-            quote!(decode),
-        ),
-        Dialect::Sqlite => (
-            quote!(::cartel_sqlite),
-            quote!(::cartel_sqlite::row::raw::Decode),
-            quote!(borrow),
-        ),
+    let row = dialect.row();
+    let (root, read) = match dialect {
+        Dialect::Postgres => (quote!(::cartel_pg), quote!(decode)),
+        Dialect::Sqlite => (quote!(::cartel_sqlite), quote!(borrow)),
     };
     let mut names = backend::Names::default();
     names.visit_item_struct(input);
@@ -39,14 +33,14 @@ pub(crate) fn emit(input: &mut syn::ItemStruct, dialect: Dialect) -> syn::Result
             quote!(#id: <#ty as #row>::#read(reader)?)
         })
         .collect();
-    let descriptions: Vec<_> = fields
+    let descs: Vec<_> = fields
         .iter()
         .map(|field| {
             let ty = &field.ty;
             quote!(<#ty as #row>::Description)
         })
         .collect();
-    let shape = shape(&descriptions);
+    let shape = shape(&descs);
     Ok(match dialect {
         Dialect::Postgres => {
             let owned: Vec<_> = fields
@@ -58,20 +52,18 @@ pub(crate) fn emit(input: &mut syn::ItemStruct, dialect: Dialect) -> syn::Result
                 })
                 .collect();
             let record = names.fresh(&format!("__{name}Record_"));
-            let parameters: Vec<_> = fields
+            let params: Vec<_> = fields
                 .iter()
                 .map(|_| names.fresh("__CartelField_"))
                 .collect();
             let types: Vec<_> = input
                 .fields
                 .iter_mut()
-                .zip(&parameters)
-                .map(|(field, parameter)| {
-                    std::mem::replace(&mut field.ty, syn::parse_quote!(#parameter))
-                })
+                .zip(&params)
+                .map(|(field, param)| mem::replace(&mut field.ty, syn::parse_quote!(#param)))
                 .collect();
             input.ident = record.clone();
-            input.generics = syn::parse_quote!(<#(#parameters),*>);
+            input.generics = syn::parse_quote!(<#(#params),*>);
             input.attrs.push(syn::parse_quote!(#[doc(hidden)]));
             quote! {
                 #vis type #name = #record<#(#types),*>;

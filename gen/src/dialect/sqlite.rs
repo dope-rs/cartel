@@ -21,7 +21,7 @@ pub(crate) fn catalogue(name: &syn::Ident, entries: &[Entry]) -> TokenStream {
     });
     quote! {
         impl ::cartel_sqlite::Catalog for #name {
-            const STATEMENTS: &[::cartel_sqlite::Entry] = &[#(#values,)*];
+            const STATEMENTS: &[::cartel_sqlite::Entry<'_>] = &[#(#values,)*];
         }
         impl #name { #(#decls)* }
     }
@@ -42,7 +42,6 @@ pub(crate) fn emit_query(
     names.visit_type(owner);
     names.visit_ident(query);
     let input = names.lifetime("__cartel_input_");
-    let borrow = names.lifetime("__cartel_borrow_");
     let call = names.lifetime("__cartel_call_");
     let rows = names.lifetime("__cartel_rows_");
     let storage = names.lifetime("__cartel_storage_");
@@ -50,9 +49,9 @@ pub(crate) fn emit_query(
     let source = names.fresh("__CartelSource");
     let depth = names.fresh("__CARTEL_DEPTH_");
     let client = names.fresh("__cartel_client_");
-    let args = names.fresh("__cartel_arguments_");
+    let args = &code.params.args;
     let arena = names.fresh("__cartel_rows_");
-    let (_, binding) = code.bindings(&args)?;
+    let binding = code.params.bindings();
     let row = if matches!(code.mode, backend::Mode::Scalar) {
         let row = code.row;
         syn::parse_quote!(Option<#row>)
@@ -60,8 +59,8 @@ pub(crate) fn emit_query(
         code.row
     };
     let sql = code.sql;
-    let count = code.captures.len();
-    let mut params = code.params;
+    let count = code.params.captures.len();
+    let mut params = code.params.inputs;
     let (output, result) = match code.mode {
         backend::Mode::One => (
             quote!(::cartel_sqlite::First<#rows, #row, true>),
@@ -113,7 +112,7 @@ pub(crate) fn emit_query(
     };
     let ids = params.iter().map(|(id, _)| id);
     let mut values = quote!(#(#ids),*);
-    let _ = param::Param::apply(params.iter_mut().map(|(_, ty)| ty), &input);
+    let bound = param::Param::apply(params.iter_mut().map(|(_, ty)| ty), &input).into_iter();
     let decls = params.iter().map(|(id, ty)| quote!(#id: #ty));
     let types = params.iter().map(|(_, ty)| ty);
     let mut shape = quote!(#(#types),*);
@@ -121,21 +120,29 @@ pub(crate) fn emit_query(
         values = quote!((#values));
         shape = quote!((#shape));
     }
+    let decl = if params.is_empty() {
+        quote!(#access struct #query;)
+    } else {
+        values = quote!(#query(#values));
+        quote! {
+            #access struct #query<P = ()>(P);
+
+            impl #(<#bound>)* ::cartel_sqlite::Query<::cartel_sqlite::Statement<#schema, #slot>, #row>
+                for #query<#shape>
+            {
+                fn bindings(&self) -> impl ::cartel_sqlite::Bind {
+                    let #args = &self.0;
+                    #binding
+                }
+            }
+        }
+    };
     Ok(quote! {
-        #access struct #query;
+        #decl
         impl #query {
-            pub const ENTRY: ::cartel_sqlite::Entry = ::cartel_sqlite::Entry {
+            pub const ENTRY: ::cartel_sqlite::Entry<'_> = ::cartel_sqlite::Entry {
                 sql: #sql, parameters: #count, columns: #columns,
             };
-        }
-        impl ::cartel_sqlite::Query<#schema, #slot> for #query {
-            type Params<#input> = #shape;
-            type Row = #row;
-            fn bind<#borrow, #input>(#args: &#borrow Self::Params<#input>)
-                -> impl ::cartel_sqlite::Bind + use<#borrow, #input>
-            {
-                #binding
-            }
         }
         impl #owner {
             #(#attrs)*
@@ -150,7 +157,7 @@ pub(crate) fn emit_query(
                 #schema: #driver,
             {
                 ::cartel_sqlite::Statement::<#schema, #slot>::of()
-                    .request::<#query, #output, #depth>(#client, #values, #target)
+                    .run::<#output, #depth>(#client, #target, #values)
             }
         }
     })

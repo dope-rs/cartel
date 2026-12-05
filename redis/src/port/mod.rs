@@ -51,7 +51,7 @@ pub(crate) mod routes;
 
 pub(crate) use activity::Activity;
 use requests::Pools;
-use routes::{Acquire, Bind, Routes, slot};
+use routes::{Bind, Routes, slot};
 
 #[derive(Clone, Copy)]
 pub(super) enum Stop<'d, const ID: u8> {
@@ -234,7 +234,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         };
         let id = conn.connection();
         let reps = self.lane(id);
-        let lane = self.request_lane(conn.connection());
+        let lane = self.request_lane(id);
         publish(&conn, reps.depth(region), lane, region);
         let owner = region.borrow_mut(&self.activity.failures);
         // SAFETY: this Port admitted the id against responses; failures has that same extent.
@@ -300,20 +300,18 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         slot::refresh(self, region);
         for _ in 0..self.routes.len() {
             let conn = self.routes.pop::<0>()?;
-            let token = conn.connection();
-            match conn.acquire(token) {
-                Acquire::Acquired => {}
-                Acquire::Stale => continue,
-            }
-            self.lane(conn.connection()).deactivate(region);
+            let Some(id) = conn.lease::<true>(conn.connection()) else {
+                continue;
+            };
+            self.lane(id).deactivate(region);
             return Some(Connection::new(redis, conn));
         }
         None
     }
 
     pub(super) fn release(&self, conn: &slot::Bound<'_, 'd, ID>) {
-        if let Release::Shared = conn.release(conn.connection()) {
-            conn.schedule::<1>(conn.connection());
+        if conn.lease::<false>(conn.connection()).is_some() {
+            conn.schedule::<1>();
             self.activity.wake_all();
         }
     }
@@ -391,11 +389,6 @@ pub(crate) enum Ready {
     Rejected,
 }
 
-enum Release {
-    Shared,
-    Retired,
-}
-
 pub(crate) enum Link {
     Unchanged,
     Added,
@@ -414,7 +407,7 @@ pub(crate) fn publish<'d, const ID: u8>(
     if depth != Depth::ZERO || !reqs.is_empty(region) {
         return Link::Unchanged;
     }
-    conn.schedule::<0>(conn.connection());
+    conn.schedule::<0>();
     Link::Added
 }
 

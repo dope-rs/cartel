@@ -5,18 +5,18 @@ pub(crate) mod stmt;
 pub(crate) mod work;
 
 use crate::{catalogs, conn};
-pub(crate) use bind::Direct;
 pub use bind::{Bind, Static};
 pub(crate) use state::Open;
 
 #[doc(hidden)]
-pub trait Query<I: catalogs::Catalog, const SLOT: usize> {
-    type Params<'p>;
-    type Row;
+pub trait Query<C, R> {
+    fn bindings(&self) -> impl Bind;
+}
 
-    fn bind<'bind, 'p>(
-        params: &'bind Self::Params<'p>,
-    ) -> impl Bind + use<'bind, 'p, Self, I, SLOT>;
+impl<C, R, P: Bind> Query<C, R> for P {
+    fn bindings(&self) -> impl Bind {
+        self
+    }
 }
 
 pub trait Sealed {}

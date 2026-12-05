@@ -1,9 +1,9 @@
 use crate::common::external::Db;
 use crate::common::external::runtime::Limits;
 use crate::common::external::runtime::try_suffix;
-use crate::common::port::Reply;
 use cartel_pg::Identifier;
 use common::env;
+use common::topology::diagnostic;
 use std::env::var_os;
 use std::num::NonZero;
 
@@ -14,35 +14,18 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn listen_unlisten_api() {
-    Db::try_run(
-        env::NAMES.map(var_os),
-        Default::default(),
-        |rt, client| {
-            let suffix = try_suffix().expect("fixture suffix");
-            let channel = ::std::format!("cartel_test_\"{suffix}");
-            let guard =
-                rt.drive(client.listen(
-                    Identifier::try_from(&mut channel.clone()).expect("channel identifier"),
-                ))?;
-            let guard = guard.ok().expect("LISTEN succeeds");
-            ::core::assert_eq!(guard.channel(), channel);
-            assert!(rt.drive(guard.unlisten())?.is_ok(), "UNLISTEN succeeds");
-            Ok(())
-        },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
-    )
+    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let suffix = try_suffix().expect("fixture suffix");
+        let channel = ::std::format!("cartel_test_\"{suffix}");
+        let guard = rt.drive(
+            client.listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier")),
+        )?;
+        let guard = guard.ok().expect("LISTEN succeeds");
+        ::core::assert_eq!(guard.channel(), channel);
+        assert!(rt.drive(guard.unlisten())?.is_ok(), "UNLISTEN succeeds");
+        Ok(())
+    })
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }
 
@@ -74,55 +57,39 @@ fn listen_cancel() {
                 );
             }))?;
             Ok(())
-        },|reply| assert!(reply.is_ok(), "PostgreSQL reply: {:?}", reply.as_ref().err().map(Reply::from)),|native| native.expect("native runtime").expect("PostgreSQL installation").expect("PostgreSQL session")).expect("PostgreSQL fixture");
+        }).map_err(diagnostic).expect("PostgreSQL fixture");
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn unlisten_cancel() {
-    Db::try_run(
-        env::NAMES.map(var_os),
-        Default::default(),
-        |rt, client| {
-            let channel = ::std::format!(
-                "cartel_cancel_close_{}",
-                try_suffix().expect("fixture suffix")
-            );
-            rt.drive(dope_fiber::fiber!('_ => async move {
-                let guard = client
-                    .listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier"))
-                    .await;
-                let guard = guard.ok().expect("LISTEN succeeds");
-                ::core::assert!(fibers::TEST.poll_once(guard.unlisten()).await.is_none());
+    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let channel = ::std::format!(
+            "cartel_cancel_close_{}",
+            try_suffix().expect("fixture suffix")
+        );
+        rt.drive(dope_fiber::fiber!('_ => async move {
+            let guard = client
+                .listen(Identifier::try_from(&mut channel.clone()).expect("channel identifier"))
+                .await;
+            let guard = guard.ok().expect("LISTEN succeeds");
+            ::core::assert!(fibers::TEST.poll_once(guard.unlisten()).await.is_none());
 
-                let sql = ::std::format!("NOTIFY \"{}\"", channel.replace('"', "\"\""));
-                ::core::assert!(client
-                    .command(&sql)
+            let sql = ::std::format!("NOTIFY \"{}\"", channel.replace('"', "\"\""));
+            ::core::assert!(client
+                .command(&sql)
+                .await
+                .is_ok(), "NOTIFY succeeds");
+            ::core::assert!(
+                fibers::TEST
+                    .poll_once(client.next())
                     .await
-                    .is_ok(), "NOTIFY succeeds");
-                ::core::assert!(
-                    fibers::TEST
-                        .poll_once(client.next())
-                        .await
-                        .is_none()
-                );
-            }))?;
-            Ok(())
-        },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
-    )
+                    .is_none()
+            );
+        }))?;
+        Ok(())
+    })
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }
 
@@ -157,19 +124,7 @@ fn listen_notify_delivery() {
         }))?;
             Ok(())
         },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
     )
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }

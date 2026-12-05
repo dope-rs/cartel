@@ -6,15 +6,14 @@ use dope::core::{Backend, dope_sys::thread::Thread as _};
 use o3::{buffer::bytes::bounded, depot::queue::links};
 use o3::buffer::write::Sink as _;
 use sha2::block_api::compress256;
-use std::mem;
+use std::{iter, mem, slice};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
-pub(in crate::protocol) mod kdf;
+pub(crate) mod kdf;
 mod parser;
 mod secret32;
 
-pub(crate) use kdf::Runtime;
 use secret32::Secret32;
 
 const MECH: &str = "SCRAM-SHA-256";
@@ -60,8 +59,8 @@ impl Mechanisms {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Mechanisms>() == std::mem::size_of::<bool>());
-    assert!(std::mem::align_of::<Mechanisms>() == std::mem::align_of::<bool>());
+    assert!(mem::size_of::<Mechanisms>() == mem::size_of::<bool>());
+    assert!(mem::align_of::<Mechanisms>() == mem::align_of::<bool>());
 };
 
 pub(super) enum Mechanism {
@@ -165,15 +164,18 @@ impl Scram {
         let mut outer = Zeroizing::new(IV);
         hmac(password, &mut first.state, &mut outer);
         decode_base64(salt, &mut first)?;
-        let iterations = kdf::try_iterations(count)?;
-        let server_first = parsed.try_retain()?;
+        let rounds = kdf::try_iterations(count)?;
+        let message = parsed.try_retain()?;
         let mut key = kdf::KdfKey {
             first: Secret32::new([0; 32]),
-            iterations,
+            iterations: rounds,
         };
         first.update(&1u32.to_be_bytes());
         first.hmac(&outer, &mut key.first);
-        self.state = State::Deriving(Deriving { server_first, key });
+        self.state = State::Deriving(Deriving {
+            server_first: message,
+            key,
+        });
         Ok(())
     }
 
@@ -253,7 +255,7 @@ impl Deriving {
             nonce,
             &mut proof,
         );
-        for (left, right) in std::iter::zip(proof.as_array_mut(), keys.client.as_array()) {
+        for (left, right) in iter::zip(proof.as_array_mut(), keys.client.as_array()) {
             *left ^= *right;
         }
         let mut encoded = Zeroizing::new([b'='; PROOF_BYTES]);
@@ -314,11 +316,11 @@ fn encode_nonce(input: &[u8; 18]) -> [u8; CLIENT_NONCE_BYTES] {
     output
 }
 
-const IV: [u32; 8] = [
+pub(crate) const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-fn hmac(key: &[u8], inner: &mut [u32; 8], outer: &mut [u32; 8]) {
+pub(crate) fn hmac(key: &[u8], inner: &mut [u32; 8], outer: &mut [u32; 8]) {
     let mut block = Zeroizing::new([0u8; 64]);
     if key.len() > block.len() {
         let mut hash = Sha256::new(0);
@@ -332,7 +334,7 @@ fn hmac(key: &[u8], inner: &mut [u32; 8], outer: &mut [u32; 8]) {
         for byte in block.iter_mut() {
             *byte ^= pad;
         }
-        compress256(seed, std::slice::from_ref(&*block));
+        compress256(seed, slice::from_ref(&*block));
     }
 }
 
@@ -361,7 +363,7 @@ impl Sha256 {
             if pos + take != 64 {
                 return;
             }
-            compress256(&mut self.state, std::slice::from_ref(&*self.block));
+            compress256(&mut self.state, slice::from_ref(&*self.block));
         }
         let (blocks, tail) = input.as_chunks::<64>();
         if !blocks.is_empty() {
@@ -372,7 +374,7 @@ impl Sha256 {
 
     fn finalize(&mut self) {
         pad(&mut self.state, &mut self.block, *self.len);
-        compress256(&mut self.state, std::slice::from_ref(&*self.block));
+        compress256(&mut self.state, slice::from_ref(&*self.block));
     }
 
     fn hmac(&mut self, outer: &[u32; 8], output: &mut Secret32) {
@@ -390,7 +392,7 @@ fn pad(state: &mut [u32; 8], block: &mut [u8; 64], len: u64) {
     block[pos] = 0x80;
     block[pos + 1..].fill(0);
     if pos >= 56 {
-        compress256(state, std::slice::from_ref(block));
+        compress256(state, slice::from_ref(block));
         block.fill(0);
     }
     block[56..].copy_from_slice(&len.wrapping_mul(8).to_be_bytes());

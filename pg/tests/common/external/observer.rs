@@ -14,7 +14,7 @@ pub struct Observer;
 
 impl schema::QuerySet for Observer {
     type Groups = (Observer, ());
-    const PREPARE: schema::Prepare<Self> = schema::Prepare::fixed::<
+    const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
         { schema::Prepare::<Self>::size() },
         { schema::Prepare::<Self>::QUERIES },
     >();

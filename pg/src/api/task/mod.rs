@@ -3,41 +3,28 @@ use crate::{
         self, request,
         traits::{self, Sealed},
     },
-    port::{
-        self, Instance,
-        ready::targets::Route,
-        replies::{self, groups::Collector},
-        requests,
-    },
+    port::{self, Instance, ready::targets::Route, replies, requests},
     reply::Error,
     schema::{self, groups},
 };
 use cartel_core::{
-    deadline,
+    deadline::{self, Start as _},
     reply::{order, recv::Accepted},
 };
-use dope::{
-    core::{
-        client::Bound,
-        driver::{route::KeyTag, schedule::clock::timer},
-        executor::task::{Fiber, context::Context, wait},
-    },
-    manifold::{client::conn, network::conn::egress::NonEmpty},
+use dope::core::{
+    client::Bound,
+    driver::schedule::clock::timer,
+    executor::task::{Fiber, context::Context, wait},
 };
-use o3::{base::cell::region, buffer::pool::Span, depot::arena::pool};
-use std::{
-    marker::PhantomData,
-    mem::ManuallyDrop,
-    pin::Pin,
-    ptr,
-    task::{Poll, ready},
-};
+use dope::manifold::network::conn::egress::NonEmpty;
+use o3::buffer::pool::Span;
+use std::{marker::PhantomData, pin::Pin, task::Poll};
 
-mod dispatch;
+mod due;
 pub(crate) mod lease;
 pub(crate) mod raw;
 
-pub(crate) use dispatch::Due;
+pub(crate) use due::Due;
 
 struct Mode<const COPY: bool, const OPEN: bool>;
 
@@ -65,71 +52,23 @@ pub(in crate::api) struct Stream<
     'app,
     'port: 'app,
     'd: 'port,
-    I: Instance<Queries: 'd>,
-    D: Route<'d, ID>,
+    I: Instance,
+    D,
     T,
     const ID: u8,
     const COPY: bool,
     const OPEN: bool,
-    B: api::Wire<'d> = Span,
+    B = Span,
 > {
     port: &'port port::Port<'d, I, ID>,
-    phase: raw::Phase,
-    value: raw::Values<
-        (D, NonEmpty<B>, PhantomData<fn() -> Mode<COPY, OPEN>>),
-        port::raw::Receiving<
-            'port,
-            'd,
-            conn::Id<'d, KeyTag<ID>>,
-            [pool::raw::Shared<'port, region::Value<region::Identity<'d, 1>, Collector>>; 0],
-            0,
-        >,
-    >,
+    state: raw::Storage<'port, 'd, D, B, ID, COPY, OPEN>,
     _bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     budget: Due<'d>,
     item: PhantomData<fn() -> T>,
 }
 
-impl<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    I,
-    D,
-    T,
-    const ID: u8,
-    const COPY: bool,
-    const OPEN: bool,
-    B: api::Wire<'d>,
-> Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN, B>
-where
-    I: Instance<Queries: 'd>,
-    D: Route<'d, ID>,
-{
-    fn try_alarm<const EOF: bool>(&self) -> Result<Option<timer::Alarm<'d>>, timer::Exhausted> {
-        match self.phase {
-            raw::Phase::Failed => Ok(None),
-            raw::Phase::Empty if EOF => Ok(None),
-            _ => self.port.deadline.into_parts().0.try_alarm().map(Some),
-        }
-    }
-}
-
-impl<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    I,
-    D,
-    T,
-    const ID: u8,
-    const COPY: bool,
-    const OPEN: bool,
-    B: api::Wire<'d>,
-> Sealed for Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN, B>
-where
-    I: Instance<Queries: 'd>,
-    D: Route<'d, ID>,
+impl<I: Instance, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B> Sealed
+    for Stream<'_, '_, '_, I, D, T, ID, COPY, OPEN, B>
 {
 }
 
@@ -143,7 +82,7 @@ where
     type Item = T;
 
     fn next(&mut self) -> impl Fiber<'d, Output = Result<Option<T>, Error<'d, ID>>> + '_ {
-        Step::new(self.try_alarm::<true>(), self, ())
+        Step::new(self.try_alarm(), self, ())
     }
 }
 
@@ -186,31 +125,23 @@ where
         port: &'port port::Port<'d, I, ID>,
         bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
         target: D,
-        result: Result<NonEmpty<B>, crate::Error>,
+        frame: Result<NonEmpty<B>, crate::Error>,
         clock: impl Into<Due<'d>>,
     ) -> Self {
-        let budget = clock.into();
-        match result {
-            Ok(frame) => Self {
-                port,
-                phase: raw::Phase::Encoded,
-                value: raw::Values {
-                    active: ManuallyDrop::new(port::raw::Transfer {
-                        encoded: ManuallyDrop::new((target, frame, PhantomData)),
-                    }),
-                },
-                _bound: bound,
-                budget,
-                item: PhantomData,
-            },
-            Err(error) => Self {
-                port,
-                phase: raw::Phase::Failed,
-                value: raw::Values { failed: error },
-                _bound: bound,
-                budget,
-                item: PhantomData,
-            },
+        Self {
+            port,
+            budget: clock.into(),
+            state: raw::Storage::new(target, frame),
+            _bound: bound,
+            item: PhantomData,
+        }
+    }
+
+    fn try_alarm(&self) -> Result<Option<timer::Alarm<'d>>, timer::Exhausted> {
+        match self.state.phase() {
+            raw::Phase::Failed => Ok(None),
+            raw::Phase::Empty if !COPY => Ok(None),
+            _ => self.port.deadline.reserve().map(Some),
         }
     }
 
@@ -233,144 +164,60 @@ where
 
     fn receive<'target>(
         &mut self,
-        cx: &mut Context<'_, 'd>,
+        alarm: &mut Result<Option<timer::Alarm<'d>>, timer::Exhausted>,
         waiter: Pin<&wait::Waiter<'target, 'd>>,
-    ) -> Poll<Result<(), Error<'d, ID>>>
+        cx: &mut Context<'_, 'd>,
+    ) -> Poll<Result<raw::Active<'_, raw::Storage<'port, 'd, D, B, ID, COPY, OPEN>>, Error<'d, ID>>>
     where
         'port: 'target,
     {
-        match self.phase {
-            raw::Phase::Failed => {
-                let error = unsafe { self.value.failed };
-                self.phase = raw::Phase::Empty;
-                Poll::Ready(Err(error.into()))
-            }
-            raw::Phase::Empty => Poll::Ready(Err(crate::Error::Closed.into())),
-            raw::Phase::Encoded => {
-                match ready!(unsafe {
-                    port::raw::register::<
-                        I,
-                        D,
-                        B,
-                        PhantomData<fn() -> Mode<COPY, OPEN>>,
-                        conn::Id<'d, KeyTag<ID>>,
-                        ID,
-                        0,
-                    >(self.port, &mut *self.value.active, cx, waiter)
-                }) {
-                    Ok(()) => {
-                        self.phase = raw::Phase::Receiving;
-                        waiter.unregister();
-                        Poll::Ready(Ok(()))
-                    }
-                    Err(error) => {
-                        self.phase = raw::Phase::Empty;
-                        unsafe { ManuallyDrop::drop(&mut (*self.value.active).encoded) };
-                        Poll::Ready(Err(error))
-                    }
-                }
-            }
-            _ => Poll::Ready(Ok(())),
-        }
-    }
-
-    fn check_time(
-        &mut self,
-        alarm: &mut Result<Option<timer::Alarm<'d>>, timer::Exhausted>,
-        waiter: Pin<&wait::Waiter<'_, 'd>>,
-        cx: &mut Context<'_, 'd>,
-    ) -> Result<bool, Error<'d, ID>> {
-        let mut cause = match alarm {
+        let cause = match alarm {
             Ok(Some(timer)) => {
                 if self
                     .budget
                     .poll_expired(timer, self.port.deadline, cx)
                     .is_pending()
                 {
-                    return Ok(true);
+                    return self.state.admit(self.port, alarm, waiter, cx);
                 }
-                let phase = match self.phase {
+                let phase = match self.state.phase() {
                     raw::Phase::Receiving => deadline::RequestPhase::Response,
                     _ => deadline::RequestPhase::Admission,
                 };
                 crate::Error::RequestTimeout(deadline::Elapsed::new(phase))
             }
             Err(error) => crate::Error::Deadline(*error),
-            Ok(None) => {
-                if matches!(self.phase, raw::Phase::Failed) {
-                    // SAFETY: Failed owns the original Copy constructor error.
-                    let error = unsafe { self.value.failed };
-                    self.phase = raw::Phase::Empty;
-                    return Err(error.into());
-                }
-                return Ok(false);
-            }
+            Ok(None) => return self.state.admit(self.port, alarm, waiter, cx),
         };
         waiter.unregister();
-        match self.phase {
-            raw::Phase::Encoded => {
-                // SAFETY: the selected field owns the original encoded frame.
-                unsafe { ptr::drop_in_place(&mut *(*self.value.active).encoded) };
-                self.phase = raw::Phase::Empty;
+        if let Some(entry) = self.state.take() {
+            let restart = if COPY {
+                entry.terminal.retire();
+                true
+            } else {
+                entry.terminal.retire_order(cx.region_token()) == order::State::Linked
+            };
+            if restart {
+                self.port.shared.reconnect(entry.target, cause);
             }
-            raw::Phase::Receiving => {
-                // SAFETY: phase selects this initialized field; no Slot loan survives.
-                let active = unsafe { &mut *(*self.value.active).receiving };
-                let conn = active.target;
-                // SAFETY: this phase owns the one non-Copy entry.
-                let entry = unsafe { ptr::read(&active.terminal) };
-                let restart = if COPY {
-                    entry.retire();
-                    true
-                } else {
-                    entry.retire_order(cx.region_token()) == order::State::Linked
-                };
-                self.phase = raw::Phase::Empty;
-                if restart {
-                    self.port.shared.reconnect(conn, cause);
-                }
-            }
-            raw::Phase::Failed => {
-                // SAFETY: constructor error precedes later admission failures.
-                cause = unsafe { self.value.failed };
-                self.phase = raw::Phase::Empty;
-            }
-            _ => {}
         }
         *alarm = Ok(None);
-        Err(cause.into())
+        Poll::Ready(Err(cause.into()))
     }
 }
 
-impl<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    I,
-    D,
-    T,
-    const ID: u8,
-    const COPY: bool,
-    const OPEN: bool,
-    B: api::Wire<'d>,
-> Drop for Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN, B>
-where
-    I: Instance<Queries: 'd>,
-    D: Route<'d, ID>,
+impl<I: Instance, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B> Drop
+    for Stream<'_, '_, '_, I, D, T, ID, COPY, OPEN, B>
 {
     fn drop(&mut self) {
-        unsafe {
-            raw::cancel::<
-                I,
-                D,
-                B,
-                PhantomData<fn() -> Mode<COPY, OPEN>>,
-                conn::Id<'d, KeyTag<ID>>,
-                COPY,
-                ID,
-                0,
-            >(self.phase, &mut self.value, self.port);
-        };
+        if let Some(entry) = self.state.take() {
+            if COPY {
+                self.port
+                    .shared
+                    .reconnect(entry.target, crate::Error::Closed);
+            }
+            entry.terminal.retire();
+        }
     }
 }
 
@@ -384,32 +231,20 @@ where
         &'a mut self,
         chunk: &'a [u8],
     ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + 'a {
-        Step::new(self.try_alarm::<false>(), self, chunk)
+        Step::new(self.try_alarm(), self, chunk)
     }
 
     fn cancel(mut self) {
-        match self.phase {
-            raw::Phase::Encoded => {
-                // SAFETY: this phase owns the initialized encoded frame.
-                unsafe { ptr::drop_in_place(&mut *(*self.value.active).encoded) };
-                self.phase = raw::Phase::Empty;
-            }
-            raw::Phase::Receiving => {
-                // SAFETY: the active field owns the connection identity and entry.
-                let active = unsafe { &mut *(*self.value.active).receiving };
-                let conn = active.target;
-                // SAFETY: cancellation consumes this entry once.
-                let entry = unsafe { ptr::read(&active.terminal) };
-                entry.retire();
-                self.phase = raw::Phase::Empty;
-                self.port.shared.reconnect(conn, crate::Error::Closed);
-            }
-            _ => {}
+        if let Some(entry) = self.state.take() {
+            entry.terminal.retire();
+            self.port
+                .shared
+                .reconnect(entry.target, crate::Error::Closed);
         }
     }
 
     fn finish(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        Step::new(self.try_alarm::<false>(), self, Finishing::Opening)
+        Step::new(self.try_alarm(), self, Finishing::Opening)
     }
 }
 

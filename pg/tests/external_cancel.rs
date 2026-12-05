@@ -1,5 +1,4 @@
 use crate::common::external::Db;
-use crate::common::port::Reply;
 use crate::{
     common::external::own::Convert as _, common::external::user::Lookup,
     common::external::user::Write,
@@ -10,6 +9,7 @@ use cartel_pg::port;
 use common::env::{self, Env};
 use common::external::runtime::Limits;
 use common::external::{Observer, own};
+use common::topology::diagnostic;
 use dope::core::executor::drive;
 use dope::core::executor::task::Join;
 use dope::core::executor::{Build as _, session::Session};
@@ -31,58 +31,42 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn quarantines_transaction() {
-    Db::try_run(
-        env::NAMES.map(var_os),
-        Default::default(),
-        |rt, client| {
-            let mut tx = rt
-                .drive(Builder::new(client).begin())?
-                .ok()
-                .expect("tx begins");
+    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let mut tx = rt
+            .drive(Builder::new(client).begin())?
+            .ok()
+            .expect("tx begins");
+        assert!(
+            matches!(
+                rt.drive(Write::rename(tx.query(), 1, "outer".into()))?,
+                Ok(())
+            ),
+            "outer update succeeds"
+        );
+        {
+            let name = cartel_pg::Identifier::try_from(&mut String::from("drop_me"))
+                .expect("identifier storage must allocate");
+            let point = rt.drive(tx.savepoint(name))?.ok().expect("save opens");
             assert!(
                 matches!(
-                    rt.drive(Write::rename(tx.query(), 1, "outer".into()))?,
+                    rt.drive(Write::rename(point.query(), 1, "inner".into()))?,
                     Ok(())
                 ),
-                "outer update succeeds"
+                "inner update succeeds"
             );
-            {
-                let name = cartel_pg::Identifier::try_from(&mut String::from("drop_me"))
-                    .expect("identifier storage must allocate");
-                let point = rt.drive(tx.savepoint(name))?.ok().expect("save opens");
-                assert!(
-                    matches!(
-                        rt.drive(Write::rename(point.query(), 1, "inner".into()))?,
-                        Ok(())
-                    ),
-                    "inner update succeeds"
-                );
-            }
-            drop(tx);
-            ::core::assert_eq!(
-                rt.drive(Lookup::by_id(client, 1))?
-                    .try_own()
-                    .ok()
-                    .expect("successful typed query")
-                    .name,
-                "alice"
-            );
-            Ok(())
-        },
-        |reply| {
-            assert!(
-                reply.is_ok(),
-                "PostgreSQL reply: {:?}",
-                reply.as_ref().err().map(Reply::from)
-            )
-        },
-        |native| {
-            native
-                .expect("native runtime")
-                .expect("PostgreSQL installation")
-                .expect("PostgreSQL session")
-        },
-    )
+        }
+        drop(tx);
+        ::core::assert_eq!(
+            rt.drive(Lookup::by_id(client, 1))?
+                .try_own()
+                .ok()
+                .expect("successful typed query")
+                .name,
+            "alice"
+        );
+        Ok(())
+    })
+    .map_err(diagnostic)
     .expect("PostgreSQL fixture");
 }
 

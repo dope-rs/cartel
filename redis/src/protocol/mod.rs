@@ -169,7 +169,7 @@ impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
     type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
-        memory::try_staging(self.frame.get())
+        memory::Ingress::try_staging(self.frame.get())
     }
 
     fn input<'d, S>(

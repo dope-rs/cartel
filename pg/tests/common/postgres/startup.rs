@@ -2,74 +2,118 @@ use crate::common::{
     postgres::{Error, Frame, read_empty},
     wire::queries::DIAGNOSTIC,
 };
+use dope::{
+    core::{driver::route::KeyTag, executor::task::Fiber},
+    manifold::network::{listener::conn, wire::Identity},
+};
+use dope_fiber::net::{Io, error::read::Read};
 use dope_test::harness::peer;
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
 pub const AUTHENTICATED: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 pub const IDLE: &[u8] = b"Z\0\0\0\x05I";
+const SELECT_ONE: &[u8] = b"C\0\0\0\x0dSELECT 1\0";
 
-pub fn request<'io, 'scope, 'w, 'd: 'w>(
-    io: &'io mut dope_fiber::net::Io<
-        'scope,
-        'w,
-        'd,
-        dope::manifold::network::wire::Identity,
-        dope::manifold::network::listener::conn::Id<'d, dope::core::driver::route::KeyTag<1>>,
-    >,
-    startup: bool,
-) -> impl dope::core::executor::task::Fiber<'d, Output = ()> + 'io {
-    dope_fiber::fiber!('d => async move {
-        let mut header = [0; 5];
-        let mut filled = 0;
-        let mut remaining = 0;
-        let width = 4 + usize::from(!startup);
-        loop {
-            let chunk = io.read().await.ok().expect("peer read").expect("request EOF");
-            let mut bytes = chunk.as_ref();
-            assert!(!bytes.is_empty(), "empty request chunk");
-            while !bytes.is_empty() {
-                if filled < width {
-                    let count = (width - filled).min(bytes.len());
-                    header[filled..filled + count].copy_from_slice(&bytes[..count]);
-                    filled += count;
-                    bytes = &bytes[count..];
-                    if filled < width {
-                        continue;
-                    }
-                    let length = u32::from_be_bytes(
-                        header[width - 4..width].try_into().expect("request length"),
-                    );
-                    assert!(length >= 4, "invalid request length: {length}");
-                    assert!(startup || header[0] != b'S' || length == 4, "nonempty Sync");
-                    remaining = length as usize - 4;
+pub enum Request {
+    Startup,
+    Sync,
+}
+
+#[derive(Debug)]
+pub enum ReadError {
+    Receive(Read<Infallible>),
+    Eof,
+    EmptyChunk,
+    InvalidLength(u32),
+    NonemptySync(u32),
+    Trailing(usize),
+}
+
+impl Request {
+    pub fn try_read<'io, 'scope, 'w, 'd: 'w>(
+        self,
+        io: &'io mut Io<'scope, 'w, 'd, Identity, conn::Id<'d, KeyTag<1>>>,
+    ) -> impl Fiber<'d, Output = Result<(), ReadError>> + 'io {
+        dope_fiber::fiber!('d => async move {
+            let startup = matches!(self, Self::Startup);
+            let mut header = [0; 5];
+            let mut filled = usize::from(startup);
+            let mut remaining = 0;
+            loop {
+                let chunk = io.read().await
+                    .map_err(|error| ReadError::Receive(error.map_ref(|wire| *wire.causes().0)))?
+                    .ok_or(ReadError::Eof)?;
+                let mut bytes = chunk.as_ref();
+                if bytes.is_empty() {
+                    return Err(ReadError::EmptyChunk);
                 }
-                let count = remaining.min(bytes.len());
-                remaining -= count;
-                bytes = &bytes[count..];
-                if remaining == 0 {
-                    if startup || header[0] == b'S' {
-                        assert!(bytes.is_empty(), "unexpected trailing request");
-                        return;
+                while !bytes.is_empty() {
+                    if filled < header.len() {
+                        let count = (header.len() - filled).min(bytes.len());
+                        header[filled..filled + count].copy_from_slice(&bytes[..count]);
+                        filled += count;
+                        bytes = &bytes[count..];
+                        if filled < header.len() {
+                            continue;
+                        }
+                        let [tag, a, b, c, d] = header;
+                        let length = u32::from_be_bytes([a, b, c, d]);
+                        remaining = length.checked_sub(4)
+                            .ok_or(ReadError::InvalidLength(length))? as usize;
+                        if tag == b'S' && remaining != 0 {
+                            return Err(ReadError::NonemptySync(length));
+                        }
                     }
-                    filled = 0;
+                    let consumed = remaining.min(bytes.len());
+                    remaining -= consumed;
+                    bytes = &bytes[consumed..];
+                    if remaining == 0 {
+                        if startup || header[0] == b'S' {
+                            return if bytes.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(ReadError::Trailing(bytes.len()))
+                            };
+                        }
+                        filled = 0;
+                    }
                 }
             }
-        }
-    })
+        })
+    }
 }
 
 pub trait Stream {
     fn prepare(&self) -> Result<(), peer::Error>;
     fn try_start(&mut self, key: Option<(i32, i32)>) -> Result<(), Error>;
+    fn frame(&self) -> Result<(u8, Vec<u8>), Error>;
+    fn tagged(&self, expected: u8) -> Result<Vec<u8>, Error>;
     fn recover(&self) -> Result<(), Error>;
     fn read_closed(&self) -> Result<(), Error>;
     fn reject(&self) -> Result<(), Error>;
+    fn notify(&self, cases: &[(u32, &str, &str)]) -> Result<(), peer::Error>;
+    fn notify_batch(&self, cases: &[(u32, &str, &str)]) -> Result<(), Error>;
 }
 
 impl Stream for peer::Stream<'_> {
     fn prepare(&self) -> Result<(), peer::Error> {
         self.set_nodelay(true)?;
         self.read_wait(Some(Duration::from_secs(1)))
+    }
+
+    fn frame(&self) -> Result<(u8, Vec<u8>), Error> {
+        let mut tag = [0];
+        self.read_exact(&mut tag)?;
+        Ok((tag[0], read(self)?))
+    }
+
+    fn tagged(&self, expected: u8) -> Result<Vec<u8>, Error> {
+        let mut tag = [0];
+        self.read_exact(&mut tag)?;
+        if tag != [expected] {
+            return Err(Error::UnexpectedRequest);
+        }
+        read(self)
     }
 
     fn try_start(&mut self, key: Option<(i32, i32)>) -> Result<(), Error> {
@@ -83,20 +127,20 @@ impl Stream for peer::Stream<'_> {
             bytes[4..].copy_from_slice(&secret.to_be_bytes());
             self.write_all(&Frame::new(b'K', &bytes).encode())?;
         }
-        self.write_all(&Frame::new(b'Z', b"I").encode())?;
+        self.write_all(IDLE)?;
 
         let mut sync = [0_u8; 5];
         self.read_exact(&mut sync)?;
         if sync != [b'S', 0, 0, 0, 4] {
             return Err(Error::UnexpectedRequest);
         }
-        self.write_all(&Frame::new(b'Z', b"I").encode())?;
+        self.write_all(IDLE)?;
         Ok(())
     }
 
     fn recover(&self) -> Result<(), Error> {
         read_empty(self, b'S')?;
-        self.write_all(b"C\0\0\0\x0dSELECT 1\0")?;
+        self.write_all(SELECT_ONE)?;
         self.write_all(IDLE).map_err(Error::Io)
     }
 
@@ -107,6 +151,33 @@ impl Stream for peer::Stream<'_> {
             Err(error) => Err(Error::Io(error)),
             Ok(_) => Err(Error::UnexpectedRequest),
         }
+    }
+
+    fn notify(&self, cases: &[(u32, &str, &str)]) -> Result<(), peer::Error> {
+        let mut packet = Vec::new();
+        for &(pid, channel, payload) in cases {
+            let length = 6 + channel.len() + payload.len();
+            packet.clear();
+            packet.reserve(5 + length);
+            packet.extend_from_slice(&Frame::header(b'A', length));
+            packet.extend_from_slice(&pid.to_be_bytes());
+            packet.extend_from_slice(channel.as_bytes());
+            packet.push(0);
+            packet.extend_from_slice(payload.as_bytes());
+            packet.push(0);
+            self.write_all(&packet)?;
+        }
+        Ok(())
+    }
+
+    fn notify_batch(&self, cases: &[(u32, &str, &str)]) -> Result<(), Error> {
+        read_empty(self, b'S')?;
+        self.write_all(b"1\0\0\0\x04")?;
+        self.write_all(b"2\0\0\0\x04")?;
+        self.notify(cases)?;
+        self.write_all(SELECT_ONE)?;
+        self.write_all(IDLE)?;
+        Ok(())
     }
 
     fn reject(&self) -> Result<(), Error> {

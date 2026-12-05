@@ -1,55 +1,74 @@
 mod active;
-mod query;
+pub(in crate::engine) mod raw;
 mod rows;
 mod tx;
 
-use crate::{api, catalogs, conn, retry};
-use api::stmt::{self, control::Program};
+use crate::{api, catalogs, conn, retry, sys};
+use api::stmt::control::Program;
 use dope_core::executor::task::{
     Fiber,
     context::{Continue, PollCall},
 };
 use std::{marker, mem::MaybeUninit, ptr, task};
 
-pub(crate) use rows::Output;
 pub use rows::{Collect, Command, First, Value};
 pub(crate) use tx::Tx;
 
+/// Dense, catalog-branded statement selector.
+#[doc(hidden)]
+pub struct Statement<I: catalogs::Catalog, const SLOT: usize>(marker::PhantomData<I>);
+
+impl<I: catalogs::Catalog, const SLOT: usize> Statement<I, SLOT> {
+    /// Admits this catalog slot at compile time.
+    pub const fn of() -> Self {
+        const { assert!(SLOT < I::STATEMENTS.len(), "statement") };
+        Self(marker::PhantomData)
+    }
+
+    pub fn run<'call, 'd: 'call, O: raw::Output, const N: usize>(
+        self,
+        source: &'call mut impl api::Source<'d, N, Catalog = I>,
+        output: O::Input,
+        params: impl api::Query<Self, O::Row>,
+    ) -> impl Fiber<'d, Output = Result<O::Result, crate::Error>>
+    where
+        I: 'd,
+    {
+        Task::<I, _, _, O, N>::new(source.native(), self, params, output)
+    }
+}
+
 #[must_use = "a SQLite request does nothing unless it is driven"]
 pub(crate) struct Task<
-    'params,
     'call,
     'd: 'call,
     I: catalogs::Catalog,
-    Q: api::Query<I, SLOT>,
+    P,
     C: Program<I>,
-    O: Output<Row = Q::Row>,
-    const SLOT: usize,
+    O: raw::Output,
     const N: usize,
 > {
     native: conn::Native<'call, 'd, I, N>,
-    phase: Phase<'call, Q::Params<'params>, O>,
+    phase: Phase<P, O>,
     program: marker::PhantomData<C>,
 }
 
-enum Phase<'call, P, O: Output> {
+enum Phase<P, O: raw::Output> {
     Input(P, O::Input),
-    Active(ptr::NonNull<stmt::Prepared<'call>>, O),
+    Active(O),
     Done,
 }
 
-impl<'params, 'call, 'd: 'call, I, Q, C, O, const SLOT: usize, const N: usize>
-    Task<'params, 'call, 'd, I, Q, C, O, SLOT, N>
+impl<'call, 'd: 'call, I, P, C, O, const N: usize> Task<'call, 'd, I, P, C, O, N>
 where
     I: catalogs::Catalog,
-    Q: api::Query<I, SLOT>,
     C: Program<I>,
-    O: Output<Row = Q::Row>,
+    O: raw::Output,
 {
     pub(crate) fn new(
         native: conn::Native<'call, 'd, I, N>,
         _: C,
-        params: Q::Params<'params>,
+        params: P,
         input: O::Input,
     ) -> Self {
         Self {
@@ -66,30 +85,23 @@ enum End {
     Failed(crate::Error),
 }
 
-impl<'params, 'call, 'd, I, Q, C, O, const SLOT: usize, const N: usize> Fiber<'d>
-    for Task<'params, 'call, 'd, I, Q, C, O, SLOT, N>
+impl<'call, 'd, I, P, C, O, const N: usize> Fiber<'d> for Task<'call, 'd, I, P, C, O, N>
 where
     I: catalogs::Catalog,
-    Q: api::Query<I, SLOT>,
+    P: api::Query<C, O::Row>,
     C: Program<I>,
-    O: Output<Row = Q::Row>,
+    O: raw::Output,
 {
     type Output = Result<O::Result, crate::Error>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, context) = call.into_parts();
         let Self { native, phase, .. } = this.get_mut();
-        let source = native.source.as_ptr();
-        // SAFETY: Native owns these disjoint execution fields for this call.
-        // Work/config remain shared; neither the State nor Local aggregate is mutably borrowed.
-        let (work, config, retry) = unsafe {
-            (
-                &(*source).work,
-                &(*source).settings.config,
-                &mut *(*source).retry.get(),
-            )
-        };
+        let source = native.source;
+        let work = &source.work;
+        let config = &source.settings.config;
         let tx = native.transaction;
+        let (retry, slots) = raw::execution(native);
         let scope;
         let mut fresh = MaybeUninit::uninit();
         let state;
@@ -100,10 +112,8 @@ where
                 'first: {
                     match phase {
                         Phase::Input(input, output) => {
-                            // SAFETY: this fresh native grant alone owns the completed registry.
-                            let slots = unsafe { &mut (*(*source).local.get()).statements };
                             scope = work.heap.enter();
-                            let cleanup = work.cleanup(slots.controls(), config.work.cleanup);
+                            let cleanup = work.cleanup(slots, config.work.cleanup);
                             // SAFETY: Input owns these unpinned values; terminal phase precedes their Drop.
                             let (params, output) = unsafe {
                                 let params = ptr::read(input);
@@ -120,14 +130,14 @@ where
                                 return task::Poll::Ready(Err(error));
                             }
                             stmt = slots.select::<C>();
-                            let bound = stmt.bind(Q::bind(&params), config, C::PARAMETERS);
+                            let bound = stmt.bind(params.bindings(), config, C::PARAMETERS);
                             drop(params);
                             if let Err(error) = bound {
                                 active::finish(work, retry);
                                 return task::Poll::Ready(Err(error));
                             }
                             let started = match O::COLUMNS {
-                                Some(expected) => stmt.check_columns::<false>(expected, C::COLUMNS),
+                                Some(expected) => stmt.check_cols::<false>(expected, C::COLUMNS),
                                 None => Ok(()),
                             };
                             let started = match started {
@@ -144,9 +154,8 @@ where
                             };
                             state = fresh.write(started);
                         }
-                        Phase::Active(selected, current) => {
-                            // SAFETY: this is the original selected slot retained by Native.
-                            stmt = unsafe { selected.as_mut() };
+                        Phase::Active(current) => {
+                            stmt = slots.select::<C>();
                             state = current;
                             if !matches!(retry.wait(), retry::Wait::Pending) {
                                 scope = work.heap.enter();
@@ -192,12 +201,12 @@ where
                         task::Poll::Pending => break 'suspend,
                     };
                     if let Some(expected) = O::COLUMNS
-                        && let Err(error) = stmt.check_columns::<true>(expected, C::COLUMNS)
+                        && let Err(error) = stmt.check_cols::<true>(expected, C::COLUMNS)
                     {
                         break 'ended End::Rejected(error);
                     }
                 }
-                while matches!(step, stmt::Step::Row) {
+                while matches!(step, sys::Step::Row) {
                     // SAFETY: state is initialized. An error terminalizes it without another row/finish.
                     if let Err(error) = unsafe { O::row(stmt, state, config) } {
                         break 'ended End::Rejected(error);
@@ -221,21 +230,17 @@ where
                 break 'ended End::Done;
             }
             if matches!(phase, Phase::Done) {
-                // SAFETY: Native retains this original database and exclusive slot for 'call.
-                // Only the short reference ends here; the referent is outside Phase.
-                let selected = ptr::NonNull::from(stmt).cast::<stmt::Prepared<'call>>();
-                unsafe { ptr::write(phase, Phase::Active(selected, fresh.assume_init())) };
+                // SAFETY: the first poll reached suspension with the output initialized locally.
+                *phase = Phase::Active(unsafe { fresh.assume_init() });
             }
             return task::Poll::Pending;
         };
-        let stmt = ptr::from_mut(stmt);
-        let state = ptr::from_mut(state);
-        // SAFETY: state is owned locally or in Active. Prepared remains in the original
-        // storage retained by Native; replacing Phase neither moves nor drops that referent.
-        let (state, stmt) = unsafe {
+        // SAFETY: the output is initialized locally or in Active. Its value is taken
+        // once and no longer belongs to the phase after terminalization.
+        let state = unsafe {
             let state = ptr::read(state);
             ptr::write(phase, Phase::Done);
-            (state, &mut *stmt)
+            state
         };
         let result = match end {
             End::Done => {
@@ -268,44 +273,38 @@ where
     }
 }
 
-impl<I, Q, C, O, const SLOT: usize, const N: usize> Drop for Task<'_, '_, '_, I, Q, C, O, SLOT, N>
+impl<I, P, C, O, const N: usize> Drop for Task<'_, '_, I, P, C, O, N>
 where
     I: catalogs::Catalog,
-    Q: api::Query<I, SLOT>,
     C: Program<I>,
-    O: Output<Row = Q::Row>,
+    O: raw::Output,
 {
     fn drop(&mut self) {
-        let Phase::Active(selected, _) = &mut self.phase else {
+        let Phase::Active(_) = self.phase else {
             return;
         };
-        let source = self.native.source.as_ptr();
-        // SAFETY: Native retains this original slot and the disjoint Work/retry fields.
-        let (work, retry, stmt) = unsafe {
-            (
-                &(*source).work,
-                &mut *(*source).retry.get(),
-                selected.as_mut(),
-            )
-        };
+        let source = self.native.source;
+        let work = &source.work;
+        let tx = self.native.transaction;
+        let (retry, slots) = raw::execution(&mut self.native);
+        let stmt = slots.select::<C>();
         let scope = work.heap.enter();
         if matches!(retry.wait(), retry::Wait::Pending) {
             stmt.clear_for::<I, C>();
             drop(scope);
             active::finish(work, retry);
         } else {
-            active::reject::<I, C, N>(stmt, self.native.transaction, work);
+            active::reject::<I, C, N>(stmt, tx, work);
             active::finish(work, retry);
             drop(scope);
         }
     }
 }
 
-impl<I, Q, C, O, const SLOT: usize, const N: usize> Unpin for Task<'_, '_, '_, I, Q, C, O, SLOT, N>
+impl<I, P, C, O, const N: usize> Unpin for Task<'_, '_, I, P, C, O, N>
 where
     I: catalogs::Catalog,
-    Q: api::Query<I, SLOT>,
     C: Program<I>,
-    O: Output<Row = Q::Row>,
+    O: raw::Output,
 {
 }

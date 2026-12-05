@@ -1,13 +1,13 @@
-use crate::common::session::held;
+use crate::common::connect::Request;
 use cartel_redis::value::reply;
 use std::{net::SocketAddr, pin::pin, time::Duration};
 
 use cartel_redis::client::settings::{self, Builder};
 use common::{
     session::{
-        CAPACITIES, config,
+        BASE, CAPACITIES,
         deadline::*,
-        held::{PING, first_request},
+        held::{PING, Socket as _},
     },
     topology,
 };
@@ -25,7 +25,10 @@ pub mod common;
 
 #[test]
 fn waits_expire() {
-    let config = config(Positive::from_millis::<5>()).expect("valid redis configuration");
+    let config = BASE
+        .window(Positive::from_millis::<5>())
+        .build()
+        .expect("valid redis configuration");
     let reports = topology::Prepared::try_from((config, SocketAddr::from(([127, 0, 0, 1], 0))))
         .expect("Redis topology")
         .run(
@@ -73,25 +76,22 @@ fn waits_expire() {
                         if timeout.phase() == cartel_redis::RequestPhase::Lease
                 ));
             },
-            |native| {
-                native
-                    .expect("native runtime")
-                    .expect("Redis build")
-                    .expect("Redis session")
-            },
         );
     reports.events().expect("valid reclaim observations");
 }
 
 #[test]
 fn detached_blocks_lease() {
-    let config = config(Positive::from_millis::<10>()).expect("valid redis configuration");
+    let config = BASE
+        .window(Positive::from_millis::<10>())
+        .build()
+        .expect("valid redis configuration");
     AcceptScript::with(
         |peer| {
-            let socket = accept_within(peer)?;
+            let socket = peer.accept_in(Some(Duration::from_secs(1)))?;
             socket.read_wait(Some(Duration::from_secs(1)))?;
             assert_ne!(socket.read(&mut [0; 128])?, 0);
-            wait_closed(&socket)
+            socket.wait_closed()
         },
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
@@ -116,12 +116,6 @@ fn detached_blocks_lease() {
                                 if timeout.phase() == cartel_redis::RequestPhase::Lease
                         ));
                     },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
-                    },
                 );
             reports.events().expect("valid reclaim observations");
             server
@@ -135,8 +129,11 @@ fn detached_blocks_lease() {
 
 #[test]
 fn pool_timeout_reconnects() {
-    let config = config(Positive::from_millis::<10>()).expect("valid redis configuration");
-    AcceptScript::with(recovery_server, |server| {
+    let config = BASE
+        .window(Positive::from_millis::<10>())
+        .build()
+        .expect("valid redis configuration");
+    AcceptScript::with(|peer| peer.recover(), |server| {
         let reports = topology::Prepared::try_from((config, server.addr()))
             .expect("Redis topology")
             .run(
@@ -176,12 +173,6 @@ fn pool_timeout_reconnects() {
                         "replacement connection serves the command"
                     );
                 },
-                |native| {
-                    native
-                        .expect("native runtime")
-                        .expect("Redis build")
-                        .expect("Redis session")
-                },
             );
         reports.events().expect("valid reclaim observations");
         server
@@ -194,16 +185,19 @@ fn pool_timeout_reconnects() {
 
 #[test]
 fn timeout_keeps_new_lease() {
-    let config = config(Positive::from_millis::<100>()).expect("valid redis configuration");
+    let config = BASE
+        .window(Positive::from_millis::<100>())
+        .build()
+        .expect("valid redis configuration");
     AcceptScript::with(
         |peer| {
-            let socket = accept_within(peer)?;
+            let socket = peer.accept_in(Some(Duration::from_secs(1)))?;
             socket.read_wait(Some(GUARD))?;
             let mut request = [0; PING.len()];
             socket.read_exact(&mut request)?;
             assert_eq!(request, PING);
             socket.write_all(b"-ERR completed\r\n")?;
-            held::pong_once(&socket)
+            socket.pong()
         },
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
@@ -241,12 +235,6 @@ fn timeout_keeps_new_lease() {
                             "completed pooled timeout preserves the new lease"
                         );
                     },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
-                    },
                 );
             reports.events().expect("valid reclaim observations");
             server
@@ -260,8 +248,11 @@ fn timeout_keeps_new_lease() {
 
 #[test]
 fn lease_timeout_reconnects() {
-    let config = config(Positive::from_millis::<10>()).expect("valid redis configuration");
-    AcceptScript::with(recovery_server, |server| {
+    let config = BASE
+        .window(Positive::from_millis::<10>())
+        .build()
+        .expect("valid redis configuration");
+    AcceptScript::with(|peer| peer.recover(), |server| {
         let reports = topology::Prepared::try_from((config, server.addr()))
             .expect("Redis topology")
             .run(
@@ -303,12 +294,6 @@ fn lease_timeout_reconnects() {
                         "dropping the retired lease preserves the replacement lease"
                     );
                 },
-                |native| {
-                    native
-                        .expect("native runtime")
-                        .expect("Redis build")
-                        .expect("Redis session")
-                },
             );
         reports.events().expect("valid reclaim observations");
         server
@@ -332,13 +317,13 @@ fn release_wakes_waiters() {
     .expect("valid redis configuration");
     AcceptScript::with(
         |peer| {
-            let sockets = [accept_within(peer)?, accept_within(peer)?];
-            let mut sockets = sockets.each_ref();
-            let first = first_request(&mut sockets, PING, &mut [0; PING.len()])?;
-            sockets[first].write_all(b"+PONG\r\n")?;
-            for socket in sockets {
+            let timeout = Some(Duration::from_secs(1));
+            let sockets = [peer.accept_in(timeout)?, peer.accept_in(timeout)?];
+            let [first, _] = Request(PING).first(sockets.each_ref(), &mut [0; PING.len()])?;
+            first.write_all(b"+PONG\r\n")?;
+            for socket in &sockets {
                 socket.read_wait(Some(Duration::from_millis(500)))?;
-                wait_closed(socket)?;
+                socket.wait_closed()?;
             }
             Ok::<_, peer::Error>(())
         },
@@ -357,21 +342,17 @@ fn release_wakes_waiters() {
                             .drive(redis.connection())
                             .expect("drive second connection");
                         let second = second.ok().expect("lease second connection");
-                        let joined = Box::pin(Task::new(Join::new(
+                        let joined = Join::new(
                             redis.command::<(), _>(&[b"PING"]),
                             redis.connection(),
-                        )));
-                        let release = release_after_poll(joined, (first, second));
-                        let result = runtime.drive(release);
+                        );
+                        let result = runtime.drive(Release::new(
+                            joined,
+                            (first, second),
+                        ));
                         let (ping, lease) = result.expect("drive released waiters");
                         assert!(ping.is_ok(), "released request must complete");
                         assert!(lease.is_ok(), "released lease must wake its waiter");
-                    },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
                     },
                 );
             reports.events().expect("valid reclaim observations");
@@ -398,11 +379,12 @@ fn idle_lease_remains() {
     .expect("valid redis configuration");
     AcceptScript::with(
         |peer| {
-            for socket in [accept_within(peer)?, accept_within(peer)?] {
+            let timeout = Some(Duration::from_secs(1));
+            for socket in [peer.accept_in(timeout)?, peer.accept_in(timeout)?] {
                 socket.read_wait(Some(Duration::from_millis(500)))?;
                 match socket.read(&mut [0; 128]) {
                     Ok(0) | Err(peer::Error::TimedOut) => {}
-                    Ok(_) => wait_closed(&socket)?,
+                    Ok(_) => socket.wait_closed()?,
                     Err(error) => return Err(error),
                 }
             }
@@ -438,12 +420,6 @@ fn idle_lease_remains() {
                             matches!(runtime.drive(redis.connection()), Ok(Ok(_))),
                             "released connections must return to the pool"
                         );
-                    },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
                     },
                 );
             reports.events().expect("valid reclaim observations");

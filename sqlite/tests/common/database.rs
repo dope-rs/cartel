@@ -16,6 +16,19 @@ cartel_sqlite::sqlite_database! {
         pub(crate) fn by_id(id: i64) -> Self {
             Self::filter(|user| user.id.eq(id)).one()
         }
+
+        pub(crate) fn peer_ids(min_age: i32, min_peer_id: i64) -> Vec<(i64, i64)> {
+            Self::join::<UserQuery>(|left, right| {
+                left.id.lt(right.id).and(left.active.eq(right.active))
+            })
+            .filter(|pair| {
+                pair.1.id.ge(min_peer_id)
+                    .and(pair.0.age.ge(min_age).or(pair.1.age.ge(min_age)))
+                    .and(pair.0.nickname.is_not_null())
+            })
+            .select(|pair| (pair.0.id, pair.1.id))
+            .all()
+        }
     }
     const SET_FIELDS: cartel_sqlite::Entry = cartel_sqlite::Entry {
         sql: r#"UPDATE "users" AS q0_0 SET "name" = ?2, "age" = ?3, "score" = ?4 WHERE q0_0."id" = ?1"#,

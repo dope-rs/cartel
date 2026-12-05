@@ -1,5 +1,5 @@
 use cartel_redis::{protocol, value::reply};
-use common::{command::list::try_config, session::held::PING, topology};
+use common::{session::held::PING, topology};
 use dope_test::{
     fibers,
     harness::{GUARD, peer, peer::AcceptScript},
@@ -26,10 +26,7 @@ fn retains_invalid_facts() {
                 Ok::<_, peer::Error>(())
             },
             |server| {
-                let reports = topology::Prepared::try_from((
-                    try_config(1).expect("Redis configuration"),
-                    server.addr(),
-                ))
+                let reports = topology::Prepared::try_commands(1, server.addr())
                 .expect("Redis topology")
                 .run(
                     |runtime| {
@@ -68,12 +65,6 @@ fn retains_invalid_facts() {
                             }
                             _ => false,
                         });
-                    },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
                     },
                 );
                 assert!(reports.events().expect("reclamation events").is_empty());

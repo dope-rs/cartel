@@ -45,37 +45,38 @@ pub(crate) fn emit_query(
     let input = names.lifetime("__cartel_input_");
     let client = names.fresh("__cartel_client_");
     let caller = names.fresh("__CartelCaller");
-    let args = names.fresh("__cartel_arguments_");
+    let args = &code.params.args;
 
-    if code.captures.len() > i16::MAX as usize {
+    if code.params.captures.len() > i16::MAX as usize {
         return Err(syn::Error::new(
             method.span(),
             format!(
                 "PostgreSQL query has {} parameters; maximum is {}",
-                code.captures.len(),
+                code.params.captures.len(),
                 i16::MAX
             ),
         ));
     }
-    let wire = if code.captures.is_empty() {
+    let wire = if code.params.captures.is_empty() {
         quote::quote!(&#driver [u8])
     } else {
         quote::quote!(::cartel_pg::o3::buffer::pool::Span)
     };
-    let (types, bindings) = code.bindings(&args)?;
-    let project = !code.params.is_empty() || code.binding.is_some();
-    let nominal = code.params.is_empty() && code.binding.is_some();
-    let mut params = code.params;
+    let bindings = code.params.bindings();
+    let project = !code.params.inputs.is_empty();
+    let mut params = code.params.inputs;
     let mode = code.mode;
     let row = code.row;
     let sql = code.sql;
     let single = params.len() == 1;
-    let oids = types
-        .iter()
-        .map(|ty| quote::quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::OID));
-    let formats = types
-        .iter()
-        .map(|ty| quote::quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::FORMAT));
+    let oids =
+        code.params.captures.iter().map(
+            |(ty, _)| quote::quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::OID),
+        );
+    let formats =
+        code.params.captures.iter().map(
+            |(ty, _)| quote::quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::FORMAT),
+        );
     let (ret, run) = match mode {
         Mode::Value | Mode::OptionalValue => {
             return Err(syn::Error::new_spanned(
@@ -85,7 +86,8 @@ pub(crate) fn emit_query(
         }
         Mode::One | Mode::First | Mode::Scalar => {
             let scalar = matches!(mode, Mode::Scalar);
-            let mut ret = quote::quote!(::cartel_pg::api::results::Row<#port, #driver, #row, #scalar>);
+            let mut ret =
+                quote::quote!(::cartel_pg::api::results::Row<#port, #driver, #row, #scalar>);
             if !matches!(mode, Mode::One) {
                 ret = quote::quote!(::core::option::Option<#ret>);
             }
@@ -129,10 +131,7 @@ pub(crate) fn emit_query(
     let bound = param::Param::apply(params.iter_mut().map(|(_, ty)| ty), &input).into_iter();
     let types = params.iter().map(|(_, ty)| ty);
     let mut params = quote::quote!(#(#types),*);
-    if nominal {
-        values = quote::quote!(#query);
-        params = values.clone();
-    } else if !single {
+    if !single {
         values = quote::quote!((#values));
         params = quote::quote!((#params));
     }

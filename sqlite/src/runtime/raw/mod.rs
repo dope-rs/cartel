@@ -5,7 +5,8 @@ use crate::{
     runtime::{self, Error, heap},
     sys,
 };
-use o3::alloc;
+use heap::layout::Layout;
+use o3::alloc::array;
 use std::{mem, ptr};
 
 #[repr(C, align(64))]
@@ -14,7 +15,7 @@ struct Unit {
 }
 
 pub(crate) struct Memory {
-    _memory: alloc::array::raw::Block<mem::MaybeUninit<Unit>, usize>,
+    _memory: array::raw::Block<mem::MaybeUninit<Unit>, usize>,
 }
 
 pub(crate) struct Span {
@@ -69,7 +70,7 @@ impl Permit {
 
 impl Setup {
     fn initialize(self) -> Result<Permit, Error> {
-        use heap::raw;
+        use heap::raw::Origin;
         use vfs::Vfs;
 
         let code =
@@ -79,11 +80,10 @@ impl Setup {
         }
         // SAFETY: MULTITHREAD admitted the uninitialized phase, and Permit excludes
         // concurrent calls. These native cases only copy values, invoke no callbacks,
-        // and return SQLITE_OK without initializing SQLite.
+        // and return SQLITE_OK. Each connection installs lookaside before its first SQL.
         unsafe {
             libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_URI, 0);
             libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MEMSTATUS, 0);
-            // Each connection receives its owned lookaside before its first SQL.
             libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_LOOKASIDE, 0, 0);
             libsqlite3_sys::sqlite3_config(
                 libsqlite3_sys::SQLITE_CONFIG_PAGECACHE,
@@ -112,13 +112,13 @@ impl Setup {
         unsafe {
             libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_PCACHE2, &raw const cache);
         }
-        let hooks = raw::methods();
+        let hooks = Origin::METHODS;
         // SAFETY: the same phase is retained; MALLOC copies this complete table by
         // value and returns SQLITE_OK without invoking its callbacks.
         unsafe {
             libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MALLOC, &raw const hooks);
         }
-        raw::foreign(|| {
+        Origin::foreign(|| {
             let code = unsafe { libsqlite3_sys::sqlite3_initialize() };
             let result = if code == libsqlite3_sys::SQLITE_OK {
                 unsafe { Vfs::install() }
@@ -140,19 +140,18 @@ impl Memory {
     pub(in crate::runtime) fn new<I: catalogs::Catalog>(
         layout: &runtime::Layout<'_, I>,
     ) -> Result<(Self, heap::raw::Span, Span, ptr::NonNull<usize>, Span), runtime::Error> {
-        // Layout's private constructor retains Memory::admit's exact partition proof.
-        let (sqlite, collect_bytes, statement_bytes, lookaside_bytes) = layout.dimensions();
-        let collect = heap::layout::Layout::PREFIX_BYTES + sqlite.bytes();
-        let stmts = collect + collect_bytes.next_multiple_of(Span::ALIGNMENT);
-        let aside = stmts + statement_bytes;
-        let bytes = aside + lookaside_bytes.next_multiple_of(Span::ALIGNMENT);
+        let (sqlite, row_len, stmt_len, look_len) = layout.dimensions();
+        let collect = Layout::PREFIX_BYTES + sqlite.bytes();
+        let stmts = collect + row_len.next_multiple_of(Span::ALIGNMENT);
+        let aside = stmts + stmt_len;
+        let bytes = aside + look_len.next_multiple_of(Span::ALIGNMENT);
         let units = bytes / Span::ALIGNMENT;
         let mut memory =
-            alloc::array::raw::Block::try_new(units, ()).map_err(runtime::Error::Allocation)?;
+            array::raw::Block::try_new(units, ()).map_err(runtime::Error::Allocation)?;
         // SAFETY: a nonempty checked byte total produces at least one allocated Unit.
         let base = unsafe { ptr::NonNull::new_unchecked(memory.as_mut_ptr().cast()) };
-        let collect = Span::new(base, collect, collect_bytes);
-        let stmts = Span::new(base, stmts, aside - stmts).base().cast();
+        let collect = Span::new(base, collect, row_len);
+        let stmts = Span::new(base, stmts, stmt_len).base().cast();
         let aside = Span::new(base, aside, bytes - aside);
         // SAFETY: start and Layout describe the checked SQLite partition in this allocation.
         let sqlite = unsafe { heap::raw::Span::new(base, sqlite) };

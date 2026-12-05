@@ -3,7 +3,7 @@ use crate::{
     port::{self, Instance},
     reply::Error,
 };
-use cartel_core::deadline;
+use cartel_core::deadline::{self, Start as _};
 use dope::core::{
     client::Bound,
     driver::schedule::clock::timer,
@@ -67,7 +67,7 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, D: Copy, const ID: 
         bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
         target: D,
     ) -> Self {
-        match port.deadline.into_parts().0.try_alarm() {
+        match port.deadline.reserve() {
             Ok(alarm) => Self {
                 waiter: wait::Waiter::new(),
                 port,

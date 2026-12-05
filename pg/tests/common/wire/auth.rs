@@ -1,12 +1,9 @@
-use crate::common::{
-    postgres::{self, Frame, accept::Listener, startup, startup::Stream as _},
-    wire::try_mac,
-};
+use crate::common::postgres::{Error, Frame, startup, startup::Stream as _};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dope_test::harness::peer;
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
-use std::{borrow::Cow, str, time::Duration};
-use unicode_normalization::UnicodeNormalization as _;
+use std::{array, str, time::Duration};
 
 pub const CONNECTIONS: usize = 16;
 
@@ -36,157 +33,127 @@ pub const PASSWORDS: [(&str, &[u8], usize); 7] = [
     ),
 ];
 
-pub fn passwords() -> impl Iterator<Item = (String, Cow<'static, [u8]>, &'static [u8], u32, bool)> {
-    PASSWORDS
-        .into_iter()
-        .map(|(password, prepared, salt)| {
-            (
-                password.to_owned(),
-                Cow::Borrowed(prepared),
-                &SALT[..salt],
-                ROUNDS,
-                true,
-            )
-        })
-        .chain(std::iter::once_with(|| {
-            let password = format!("A{}{}", "\u{315}".repeat(512), "\u{300}".repeat(512),);
-            let prepared = password.nfkc().collect::<String>().into_bytes();
-            (password, Cow::Owned(prepared), &SALT[..21], ROUNDS, true)
-        }))
-        .chain(
-            [
-                (0, 51, 4_096, true),
-                (64, 52, 4_096, true),
-                (65, 59, 4_096, true),
-                (119, 60, 4_097, true),
-                (120, 9, 100_000, true),
-                (127, 15, 100_000, true),
-                (1, 21, 4_096, false),
-            ]
-            .into_iter()
-            .map(|(length, salt, rounds, valid)| {
-                let password = "p".repeat(length);
-                (
-                    password.clone(),
-                    Cow::Owned(password.into_bytes()),
-                    &SALT[..salt],
-                    rounds,
-                    valid,
-                )
-            }),
-        )
-}
+pub struct Message<'a>(pub u32, pub &'a str);
 
-fn try_auth(socket: &peer::Stream<'_>, code: u32, body: &[u8]) -> Result<(), peer::Error> {
-    let mut message = Vec::from(code.to_be_bytes());
-    message.extend_from_slice(body);
-    socket.write_all(&Frame::new(b'R', &message).encode())
-}
+impl Message<'_> {
+    const OFFER: Self = Self(10, "SCRAM-SHA-256\0\0");
 
-fn read(socket: &peer::Stream<'_>, tag: Option<u8>) -> Vec<u8> {
-    if let Some(expected) = tag {
-        let mut actual = [0];
-        socket.read_exact(&mut actual).expect("frontend tag");
-        assert_eq!(actual[0], expected);
+    fn write(self, socket: &peer::Stream<'_>) -> Result<(), peer::Error> {
+        let mut body = Vec::from(self.0.to_be_bytes());
+        body.extend_from_slice(self.1.as_bytes());
+        socket.write_all(&Frame::new(b'R', &body).encode())
     }
-    startup::read(socket).expect("frontend frame")
+
+    pub fn reject(self, socket: &peer::Stream<'_>) -> Result<(), Error> {
+        socket.prepare()?;
+        startup::read(socket)?;
+        Self::OFFER.write(socket)?;
+        let frame = socket.tagged(b'p')?;
+        let (_, nonce) = first(&frame)?;
+        Message(self.0, &self.1.replace("{nonce}", nonce)).write(socket)?;
+        socket.read_closed()
+    }
 }
 
-pub fn serve(
-    listener: &mut peer::TcpAcceptor<'_>,
-    password: &[u8],
-    salt: &[u8],
-    rounds: u32,
-    connections: usize,
-    valid: bool,
-) {
-    let mut peers: Vec<_> = (0..connections)
-        .map(|_| {
-            let socket = Listener::accept_within(listener, Duration::from_secs(10))
-                .expect("peer connection");
-            socket.set_nodelay(true).expect("TCP_NODELAY");
-            socket
-                .read_wait(Some(Duration::from_secs(10)))
-                .expect("read timeout");
-            socket
-                .write_wait(Some(Duration::from_secs(10)))
-                .expect("write timeout");
-            let startup = read(&socket, None);
-            assert_eq!(&startup[..4], &196608_u32.to_be_bytes());
-            try_auth(&socket, 10, b"SCRAM-SHA-256\0\0").expect("authentication message");
-            socket
-        })
-        .collect();
-    let messages: Vec<_> = peers
-        .iter_mut()
-        .enumerate()
-        .map(|(index, socket)| {
-            let first = read(socket, Some(b'p'));
-            let end = first
-                .iter()
-                .position(|byte| *byte == 0)
-                .expect("mechanism terminator");
-            assert_eq!(&first[..end], b"SCRAM-SHA-256");
-            let body = str::from_utf8(&first[end + 5..]).expect("client first UTF-8");
-            assert_eq!(&first[end + 1..end + 5], &(body.len() as i32).to_be_bytes());
-            let bare = body.strip_prefix("n,,").expect("GS2 header").to_owned();
-            let nonce = bare.strip_prefix("n=,r=").expect("client nonce");
+fn first(frame: &[u8]) -> Result<(&str, &str), Error> {
+    let (size, body) = frame
+        .strip_prefix(b"SCRAM-SHA-256\0")
+        .and_then(<[u8]>::split_first_chunk::<4>)
+        .ok_or(Error::UnexpectedRequest)?;
+    let size = u32::from_be_bytes(*size);
+    if size as usize != body.len() {
+        return Err(Error::InvalidLength(size));
+    }
+    let body = str::from_utf8(body).map_err(Error::Utf8)?;
+    let bare = body.strip_prefix("n,,").ok_or(Error::UnexpectedRequest)?;
+    let nonce = bare.strip_prefix("n=,r=").ok_or(Error::UnexpectedRequest)?;
+    Ok((bare, nonce))
+}
+
+fn sign(key: &[u8], value: &[u8]) -> Result<[u8; 32], Error> {
+    let mac = Hmac::<Sha256>::new_from_slice(key).map_err(Error::Key)?;
+    Ok(mac.chain_update(value).finalize().into_bytes().into())
+}
+
+pub struct Scram<'a> {
+    pub password: &'a [u8],
+    pub salt: &'a [u8],
+    pub rounds: u32,
+    pub valid: bool,
+}
+
+impl Scram<'_> {
+    pub fn serve(self, listener: &mut peer::TcpAcceptor<'_>, count: usize) -> Result<(), Error> {
+        let Self {
+            password,
+            salt,
+            rounds,
+            valid,
+        } = self;
+        let timeout = Duration::from_secs(10);
+        let mut peers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let socket = listener.accept_in(Some(timeout))?;
+            socket.set_nodelay(true)?;
+            socket.read_wait(Some(timeout))?;
+            socket.write_wait(Some(timeout))?;
+            assert!(startup::read(&socket)?.starts_with(&196608_u32.to_be_bytes()));
+            Message::OFFER.write(&socket)?;
+            peers.push(socket);
+        }
+        let mut messages = Vec::with_capacity(count);
+        for (index, socket) in peers.iter().enumerate() {
+            let frame = socket.tagged(b'p')?;
+            let (bare, nonce) = first(&frame)?;
             let salt = if index < CONNECTIONS / 2 {
                 salt
             } else {
                 &salt[..salt.len() - (index - CONNECTIONS / 2 + 1)]
             };
             let server = format!("r={nonce}server,s={},i={rounds}", STANDARD.encode(salt));
-            (bare, server, salt)
-        })
-        .collect();
-    for (socket, (_, first, _)) in peers.iter_mut().zip(&messages) {
-        socket
-            .write_all(&Frame::new(b'N', b"SNOTICE\0C00000\0Mauth\0\0").encode())
-            .expect("authentication notice");
-        try_auth(socket, 11, first.as_bytes()).expect("authentication message");
-    }
-    let mut peer_iter = peers.iter_mut();
-    for group in messages.chunk_by(|left, right| left.2 == right.2) {
-        let mut salted = [0; 32];
-        pbkdf2::pbkdf2_hmac::<Sha256>(password, group[0].2, rounds, &mut salted);
-        let client = try_mac(&salted, b"Client Key").expect("client key");
-        let stored = Sha256::digest(&client);
-        let server = try_mac(&salted, b"Server Key").expect("server key");
-        for ((first, offer, _), socket) in group.iter().zip(peer_iter.by_ref()) {
-            let body = read(socket, Some(b'p'));
-            let reply = str::from_utf8(&body).expect("client final UTF-8");
-            let (bare, proof) = reply.rsplit_once(",p=").expect("client proof");
-            assert_eq!(bare.strip_prefix("c=biws,"), offer.split(',').next());
-            let message = format!("{first},{offer},{bare}");
-            let mask = try_mac(&stored, message.as_bytes()).expect("client MAC");
-            let expected: Vec<_> = client
-                .iter()
-                .zip(mask)
-                .map(|(left, right)| left ^ right)
-                .collect();
-            assert_eq!(STANDARD.decode(proof).expect("proof base64"), expected);
-            let mut verifier = try_mac(&server, message.as_bytes()).expect("server MAC");
-            if !valid {
-                verifier[0] ^= 1;
-            }
-            let reply = format!("v={}", STANDARD.encode(verifier));
-            try_auth(socket, 12, reply.as_bytes()).expect("authentication message");
-            if !valid {
-                continue;
-            }
-            try_auth(socket, 0, &[]).expect("authentication message");
-            socket
-                .write_all(&Frame::new(b'Z', b"I").encode())
-                .expect("ready");
-            assert!(read(socket, Some(b'S')).is_empty());
-            socket
-                .write_all(&Frame::new(b'Z', b"I").encode())
-                .expect("prepared");
+            messages.push((bare.to_owned(), server, salt));
         }
-    }
-    for peer in peers {
-        peer.read_closed().expect("authenticated connection closed");
+        for (socket, (_, first, _)) in peers.iter().zip(&messages) {
+            socket.write_all(&Frame::new(b'N', b"SNOTICE\0C00000\0Mauth\0\0").encode())?;
+            Message(11, first).write(socket)?;
+        }
+        let mut sockets = peers.iter();
+        for group in messages.chunk_by(|left, right| left.2 == right.2) {
+            let mut salted = [0; 32];
+            pbkdf2::pbkdf2_hmac::<Sha256>(password, group[0].2, rounds, &mut salted);
+            let client = sign(&salted, b"Client Key")?;
+            let stored = Sha256::digest(client.as_slice());
+            let server = sign(&salted, b"Server Key")?;
+            for ((first, offer, _), socket) in group.iter().zip(sockets.by_ref()) {
+                let body = socket.tagged(b'p')?;
+                let reply = str::from_utf8(&body).map_err(Error::Utf8)?;
+                let (bare, proof) = reply.rsplit_once(",p=").ok_or(Error::UnexpectedRequest)?;
+                assert_eq!(bare.strip_prefix("c=biws,"), offer.split(',').next());
+                let message = format!("{first},{offer},{bare}");
+                let mask = sign(&stored, message.as_bytes())?;
+                let expected: [u8; 32] = array::from_fn(|i| client[i] ^ mask[i]);
+                assert_eq!(STANDARD.decode(proof).map_err(Error::Base64)?, expected);
+                let mut verifier = sign(&server, message.as_bytes())?;
+                if !valid {
+                    verifier[0] ^= 1;
+                }
+                let reply = format!("v={}", STANDARD.encode(verifier.as_slice()));
+                Message(12, &reply).write(socket)?;
+                if !valid {
+                    continue;
+                }
+                Message(0, "").write(socket)?;
+                socket.write_all(startup::IDLE)?;
+                if !socket.tagged(b'S')?.is_empty() {
+                    return Err(Error::NonemptyFrame);
+                }
+                socket.write_all(startup::IDLE)?;
+            }
+        }
+        for peer in peers {
+            peer.read_closed()?;
+        }
+        Ok(())
     }
 }
 
@@ -228,27 +195,3 @@ pub const REJECTED: [(u32, &str, &str); 8] = [
     ),
     (12, "e=invalid-proof", "Protocol(FinalState)"),
 ];
-
-pub fn reject(
-    socket: &mut &peer::Stream<'_>,
-    code: u32,
-    message: &str,
-) -> Result<(), postgres::Error> {
-    socket.prepare()?;
-    startup::read(socket)?;
-    try_auth(socket, 10, b"SCRAM-SHA-256\0\0")?;
-    let mut tag = [0];
-    socket.read_exact(&mut tag)?;
-    if tag != *b"p" {
-        return Err(postgres::Error::UnexpectedRequest);
-    }
-    let first = startup::read(socket)?;
-    let nonce = first
-        .strip_prefix(b"SCRAM-SHA-256\0")
-        .and_then(|body| body.get(4..))
-        .and_then(|body| body.strip_prefix(b"n,,n=,r="))
-        .ok_or(postgres::Error::UnexpectedRequest)?;
-    let nonce = str::from_utf8(nonce).map_err(postgres::Error::Utf8)?;
-    try_auth(socket, code, message.replace("{nonce}", nonce).as_bytes())?;
-    socket.read_closed()
-}

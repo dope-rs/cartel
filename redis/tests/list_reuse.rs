@@ -27,10 +27,7 @@ fn pair_survives_reuse() {
         |server| {
             let address = server.addr();
             {
-                let reports = topology::Prepared::try_from((
-                    try_config(2).expect("list configuration"),
-                    address,
-                ))
+                let reports = topology::Prepared::try_commands(2, address)
                 .expect("Redis topology")
                 .run(
                     |runtime| {
@@ -87,12 +84,6 @@ fn pair_survives_reuse() {
                             }
                         }
                     },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
-                    },
                 );
                 reports.events().expect("valid reclaim observations");
             };
@@ -118,10 +109,7 @@ fn drains_before_drop() {
             }
         },
         |server| {
-            let reports = topology::Prepared::try_from((
-                try_config(1).expect("list configuration"),
-                server.addr(),
-            ))
+            let reports = topology::Prepared::try_commands(1, server.addr())
             .expect("Redis topology")
             .run(
                 |runtime| {
@@ -149,12 +137,6 @@ fn drains_before_drop() {
                         ),
                         Ok(Ok(_))
                     ));
-                },
-                |native| {
-                    native
-                        .expect("native runtime")
-                        .expect("Redis build")
-                        .expect("Redis session")
                 },
             );
             reports.events().expect("valid reclaim observations");

@@ -1,10 +1,9 @@
 use cartel_sqlite::{Action, Error, Lookaside, OpenOptions, database, open, runtime};
 use common::{
     catalog::{self, Commands},
-    engine::memory,
     plan,
 };
-use std::path;
+use std::{ffi, mem, path};
 
 pub mod common;
 
@@ -19,6 +18,10 @@ fn validates_lookaside() {
 
 #[test]
 fn native_profile() -> Result<(), plan::Error> {
+    unsafe extern "C" fn reject(_: *mut ffi::c_void) -> ffi::c_int {
+        libsqlite3_sys::SQLITE_ERROR
+    }
+
     let cache =
         unsafe { libsqlite3_sys::sqlite3_compileoption_used(c"ENABLE_MEMORY_MANAGEMENT".as_ptr()) };
     let stats = unsafe {
@@ -31,9 +34,37 @@ fn native_profile() -> Result<(), plan::Error> {
         unsafe { libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_URI, 1) },
         libsqlite3_sys::SQLITE_OK
     );
-    let mut pages = [0; 64];
+    let mut methods = mem::MaybeUninit::<libsqlite3_sys::sqlite3_pcache_methods2>::uninit();
     assert_eq!(
-        unsafe { memory::custom_cache(&mut pages) },
+        unsafe {
+            libsqlite3_sys::sqlite3_config(
+                libsqlite3_sys::SQLITE_CONFIG_GETPCACHE2,
+                methods.as_mut_ptr(),
+            )
+        },
+        libsqlite3_sys::SQLITE_OK
+    );
+    let mut methods = unsafe { methods.assume_init() };
+    methods.xInit = Some(reject);
+    assert_eq!(
+        unsafe {
+            libsqlite3_sys::sqlite3_config(
+                libsqlite3_sys::SQLITE_CONFIG_PCACHE2,
+                &raw const methods,
+            )
+        },
+        libsqlite3_sys::SQLITE_OK
+    );
+    let mut pages = [u64::MAX; 64];
+    assert_eq!(
+        unsafe {
+            libsqlite3_sys::sqlite3_config(
+                libsqlite3_sys::SQLITE_CONFIG_PAGECACHE,
+                pages.as_mut_ptr().cast::<ffi::c_void>(),
+                size_of_val(&pages) as ffi::c_int,
+                1,
+            )
+        },
         libsqlite3_sys::SQLITE_OK
     );
     // SAFETY: this binary initializes alone; prior cache overrides are replaced

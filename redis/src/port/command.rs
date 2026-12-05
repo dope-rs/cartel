@@ -22,7 +22,7 @@ use o3::{
 
 use crate::{
     client::{self, conn::Connection},
-    port::{self, routes::Access},
+    port,
     protocol::parser::frame,
     request,
     request::encode,
@@ -81,7 +81,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
             let Some(conn) = port.routes.next() else {
                 break;
             };
-            let Some((token, Access::Shared)) = conn.access() else {
+            let Some((token, ready)) = conn.target::<false>() else {
                 continue;
             };
             let reps = port.lane(token);
@@ -104,7 +104,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
             let reply = vacant.register([], ());
             slot.push(region, values.take_input().into());
             conn.unlink::<0>(token);
-            conn.wake();
+            ready.wake();
             waiter.unregister();
             values.response = ManuallyDrop::new((token, reply));
             return Ok(());
@@ -133,20 +133,19 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         waiter: pin::Pin<&wait::Waiter<'app, 'd>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), Reject<'d, ID>> {
-        let token = self.target();
         let port = self.port();
-        let Some(conn) = port.routes.exclusive(token) else {
+        let Some((token, ready)) = self.target() else {
             return Err(Reject::Failed(crate::Error::Unavailable));
         };
-        let reps = port.lane(conn.connection());
-        let slot = match port.request_lane(conn.connection()).reserve() {
+        let reps = port.lane(token);
+        let slot = match port.request_lane(token).reserve() {
             Ok(slot) => slot,
             Err(cause) => return Err(Reject::Blocked(crate::Block::Queue(cause))),
         };
         let reply = reply::raw::Receiver::try_new(reps, region, [], ())
             .map_err(|cause| Reject::Failed(crate::Error::Reply(cause)))?;
         slot.push(region, values.take_input().into());
-        conn.wake();
+        ready.wake();
         waiter.unregister();
         values.response = ManuallyDrop::new((token, reply));
         Ok(())
@@ -305,12 +304,10 @@ where
                 return Poll::Ready(Err(crate::Error::Deadline(error).into()));
             }
             Active::Admission => {
-                let expired = deadline::poll(
-                    unsafe { this.alarm.assume_init_ref() },
-                    Some(&port.deadline.window),
-                    cx,
-                )
-                .is_ready();
+                let expired = port
+                    .deadline
+                    .poll(unsafe { this.alarm.assume_init_ref() }, cx)
+                    .is_ready();
                 if expired {
                     unsafe { this.alarm.assume_init_drop() };
                     let frame = this.values.take_input();
@@ -352,12 +349,10 @@ where
                 }
             }
             Active::Response => {
-                if deadline::poll(
-                    unsafe { this.alarm.assume_init_ref() },
-                    Some(&port.deadline.window),
-                    cx,
-                )
-                .is_ready()
+                if port
+                    .deadline
+                    .poll(unsafe { this.alarm.assume_init_ref() }, cx)
+                    .is_ready()
                 {
                     unsafe { this.alarm.assume_init_drop() };
                     let (token, reply) = unsafe { ManuallyDrop::take(&mut this.values.response) };

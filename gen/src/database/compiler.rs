@@ -1,169 +1,35 @@
 use crate::backend::{self, Mode};
+use crate::database::{
+    Dialect,
+    bindings::{self, Bindings},
+    model::{Model, Scope},
+    one,
+    select::Select,
+};
 use proc_macro2::TokenStream;
-use quote::{ToTokens, quote};
-use std::collections::BTreeMap;
-use syn::visit::Visit as _;
-
-pub(super) struct Model {
-    pub name: syn::Ident,
-    pub vis: syn::Visibility,
-    pub table: String,
-    pub fields: Vec<(syn::Ident, syn::Type, String, syn::Visibility)>,
-}
-
-#[derive(Clone)]
-enum Scope {
-    Model(usize, usize),
-    Pair(Box<Self>, Box<Self>),
-}
-
-#[derive(Default)]
-struct Select {
-    fields: Vec<String>,
-    joins: Vec<String>,
-    predicates: Vec<String>,
-    ordering: Vec<String>,
-    limit: Option<String>,
-    offset: Option<String>,
-    change: Option<String>,
-    returning: bool,
-}
+use quote::quote;
 
 pub(super) struct Compiler<'a> {
     models: &'a [Model],
-    params: Vec<(syn::Ident, syn::Type)>,
-    root: syn::Path,
-    captures: Vec<syn::Expr>,
-    values: Vec<TokenStream>,
-    names: backend::Names,
+    bindings: Bindings,
     select: Select,
-    used: Vec<syn::Ident>,
-}
-
-impl Model {
-    pub(super) fn parse(item: &mut syn::ItemStruct) -> syn::Result<Option<Self>> {
-        let syn::Fields::Named(fields) = &mut item.fields else {
-            return Ok(None);
-        };
-        if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
-            return Err(syn::Error::new_spanned(
-                &item.generics,
-                "database models are concrete",
-            ));
-        }
-        let table = attribute(&mut item.attrs, "table")?
-            .map(|name| name.value())
-            .unwrap_or_else(|| table_name(&item.ident.to_string()));
-        let mut columns = Vec::with_capacity(fields.named.len());
-        for field in &mut fields.named {
-            let Some(name) = field.ident.clone() else {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "expected a named model field",
-                ));
-            };
-            let column = attribute(&mut field.attrs, "column")?
-                .map(|name| name.value())
-                .unwrap_or_else(|| crate::ext::name(&name));
-            columns.push((name, field.ty.clone(), column, field.vis.clone()));
-        }
-        Ok(Some(Self {
-            name: item.ident.clone(),
-            vis: item.vis.clone(),
-            table,
-            fields: columns,
-        }))
-    }
-}
-
-pub(super) fn attribute(
-    attrs: &mut Vec<syn::Attribute>,
-    name: &str,
-) -> syn::Result<Option<syn::LitStr>> {
-    let Some(index) = attrs.iter().position(|attr| attr.path().is_ident(name)) else {
-        return Ok(None);
-    };
-    let value = attrs.remove(index).parse_args()?;
-    if let Some(repeated) = attrs.iter().find(|attr| attr.path().is_ident(name)) {
-        return Err(syn::Error::new_spanned(
-            repeated,
-            "duplicate database attribute",
-        ));
-    }
-    Ok(Some(value))
-}
-
-fn table_name(name: &str) -> String {
-    let mut result = String::new();
-    for (index, letter) in name.trim_start_matches("r#").chars().enumerate() {
-        if index != 0 && letter.is_uppercase() {
-            result.push('_');
-        }
-        result.extend(letter.to_lowercase());
-    }
-    if !result.ends_with('s') {
-        result.push('s');
-    }
-    result
-}
-
-fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-impl Scope {
-    fn source(&self, models: &[Model]) -> String {
-        match self {
-            Self::Model(model, alias) => {
-                let table = models[*model]
-                    .table
-                    .split('.')
-                    .map(ident)
-                    .collect::<Vec<_>>()
-                    .join(".");
-                format!("{table} AS q{alias}")
-            }
-            Self::Pair(left, _) => left.source(models),
-        }
-    }
-}
-
-fn one<'a, T: ToTokens>(args: &'a [T], at: &impl ToTokens) -> syn::Result<&'a T> {
-    let [value] = args else {
-        return Err(syn::Error::new_spanned(at, "expected one argument"));
-    };
-    Ok(value)
 }
 
 impl<'a> Compiler<'a> {
     pub(super) fn compile(
         models: &'a [Model],
-        owner: &syn::Type,
-        root: syn::Path,
-        sig: syn::Signature,
+        owner: &syn::Ident,
+        dialect: Dialect,
+        root: &syn::Path,
+        mut sig: syn::Signature,
         attrs: &[syn::Attribute],
-        mut block: syn::Block,
-    ) -> syn::Result<backend::Query> {
-        backend::Query::validate(&sig, attrs)?;
-        if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
-            return Err(syn::Error::new_spanned(
-                &sig.generics,
-                "query parameters are concrete",
-            ));
-        }
-        let params = sig
-            .inputs
-            .clone()
-            .into_iter()
-            .map(backend::Query::fn_arg)
-            .collect::<syn::Result<Vec<_>>>()?;
-        let output: syn::Type = match &sig.output {
+        block: syn::Block,
+    ) -> syn::Result<(backend::Query, TokenStream)> {
+        let (params, names) = backend::Parameters::parse(&mut sig, attrs)?;
+        let output: syn::Type = match sig.output {
             syn::ReturnType::Default => syn::parse_quote!(()),
-            syn::ReturnType::Type(_, ty) => *ty.clone(),
+            syn::ReturnType::Type(_, ty) => *ty,
         };
-        let mut names = backend::Names::default();
-        names.visit_signature(&sig);
-        names.visit_block(&block);
         let [syn::Stmt::Expr(expr, None)] = block.stmts.as_slice() else {
             return Err(syn::Error::new_spanned(
                 &block,
@@ -172,15 +38,14 @@ impl<'a> Compiler<'a> {
         };
         let mut this = Self {
             models,
-            params,
-            root,
-            captures: Vec::new(),
-            values: Vec::new(),
-            names,
+            bindings: Bindings {
+                params,
+                checks: TokenStream::new(),
+                dialect,
+            },
             select: Select::default(),
-            used: Vec::new(),
         };
-        let (scope, pattern, mode) = this.query(expr, owner)?;
+        let (scope, shape, mode) = this.query(expr, owner)?;
         let mode = match mode {
             Some(mode) => mode,
             None if this.select.change.is_some() && !this.select.returning => Mode::Command,
@@ -191,436 +56,89 @@ impl<'a> Compiler<'a> {
                 ));
             }
         };
-        let sql = this.sql(&scope, mode, expr)?;
-        let root = &this.root;
-        let mode_ty = mode.tokens(root);
+        let sql = this.select.sql(&scope, mode, dialect, expr)?;
         let row = backend::Query::row(output, mode, root, owner);
-        let values = this
-            .values
-            .iter()
-            .rev()
-            .fold(quote!(()), |tail, value| quote!((#value, #tail)));
-        let [syn::Stmt::Expr(expr, _)] = block.stmts.as_mut_slice() else {
-            return Err(syn::Error::new_spanned(
-                &block,
-                "expected the query expression",
-            ));
-        };
-        let mut expr = expr;
-        while let syn::Expr::MethodCall(call) = expr {
-            expr = &mut call.receiver;
-        }
-        let syn::Expr::Call(call) = expr else {
-            return Err(syn::Error::new_spanned(
+        let mut checks = this.bindings.checks;
+        if !matches!(mode, Mode::Command | Mode::Required) {
+            let decode = dialect.row();
+            checks.extend(bindings::same(
+                &quote!(<#row as #decode>::Description),
+                &quote!(<#shape as #decode>::Description),
                 expr,
-                "expected the model operation",
             ));
-        };
-        let syn::Expr::Path(path) = call.func.as_ref() else {
-            return Err(syn::Error::new_spanned(
-                &call.func,
-                "expected the model operation",
-            ));
-        };
-        let mut path = path.path.clone();
-        let Some(method) = path.segments.pop() else {
-            return Err(syn::Error::new_spanned(
-                &call.func,
-                "expected the model operation",
-            ));
-        };
-        let _ = path.segments.pop_punct();
-        let model = if path.is_ident("Self") {
-            owner.clone()
-        } else {
-            syn::Type::Path(syn::TypePath {
-                attrs: Vec::new(),
-                qself: None,
-                path,
-            })
-        };
-        call.func = Box::new(syn::parse_quote!(<#model as #root::sql::Table>::#method));
-        let shape = if matches!(mode, Mode::Command | Mode::Required) {
-            quote!(())
-        } else if root
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "cartel_pg")
-        {
-            quote!(<#row as #root::schema::Row>::Description)
-        } else {
-            quote!(<Self::Row as #root::row::raw::Decode>::Description)
-        };
-        let binding = quote! {
-            let query: #root::sql::Query<
-                _, #shape, _, #mode_ty
-            > = #block;
-            let #pattern = query.parameters();
-            #values
-        };
-        Ok(backend::Query {
-            params: this.params,
-            captures: this.captures,
+        }
+        let query = backend::Query {
+            params: this.bindings.params,
             sql: syn::LitStr::new(&sql, sig.ident.span()),
             row,
             mode,
-            names: this.names,
-            binding: Some(binding),
-            models: this.used,
-        })
+            names,
+        };
+        Ok((query, quote!(const _: () = { #checks };)))
     }
 
-    fn model(&self, ty: &syn::Type, owner: &syn::Type) -> syn::Result<usize> {
-        let actual = if matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
-            owner
-        } else {
-            ty
-        };
-        let syn::Type::Path(path) = actual else {
-            return Err(syn::Error::new_spanned(actual, "expected a database model"));
-        };
-        let Some(name) = path.path.get_ident() else {
-            return Err(syn::Error::new_spanned(
-                path,
-                "model is declared in this database module",
-            ));
-        };
-        self.models
+    fn model(&self, name: &syn::Ident, owner: &syn::Ident, alias: usize) -> syn::Result<Scope<'a>> {
+        let name = if name == "Self" { owner } else { name };
+        let model = self
+            .models
             .iter()
-            .position(|model| model.name == *name)
-            .ok_or_else(|| syn::Error::new_spanned(name, "unknown database model"))
-    }
-
-    fn columns(&self, scope: &Scope) -> Vec<String> {
-        match scope {
-            Scope::Model(model, alias) => self.models[*model]
-                .fields
-                .iter()
-                .map(|(_, _, column, _)| format!("q{alias}.{}", ident(column)))
-                .collect(),
-            Scope::Pair(left, right) => {
-                let mut fields = self.columns(left);
-                fields.extend(self.columns(right));
-                fields
-            }
-        }
-    }
-
-    fn closure(
-        &self,
-        expr: &syn::Expr,
-        scopes: &[Scope],
-    ) -> syn::Result<(BTreeMap<String, Scope>, syn::Expr)> {
-        let syn::Expr::Closure(closure) = expr else {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "expected a Rust declaration closure",
-            ));
-        };
-        if !closure.attrs.is_empty()
-            || closure.asyncness.is_some()
-            || !matches!(closure.output, syn::ReturnType::Default)
-            || closure.capture.is_some()
-            || closure.constness.is_some()
-            || closure.inputs.len() != scopes.len()
-        {
-            return Err(syn::Error::new_spanned(
-                closure,
-                "query closure has only its model arguments",
-            ));
-        }
-        let mut fields = BTreeMap::new();
-        for (input, scope) in closure.inputs.iter().zip(scopes) {
-            let syn::Pat::Ident(name) = input else {
-                return Err(syn::Error::new_spanned(
-                    input,
-                    "model argument is an identifier",
-                ));
-            };
-            if name.by_ref.is_some() || name.mutability.is_some() || name.subpat.is_some() {
-                return Err(syn::Error::new_spanned(
-                    name,
-                    "model argument is an identifier",
-                ));
-            }
-            if self.params.iter().any(|(param, _)| *param == name.ident)
-                || fields
-                    .insert(name.ident.to_string(), scope.clone())
-                    .is_some()
-            {
-                return Err(syn::Error::new_spanned(
-                    name,
-                    "query argument shadows a parameter",
-                ));
-            }
-        }
-        let mut body = closure.body.as_ref();
-        loop {
-            body = match body {
-                syn::Expr::Paren(expr) if expr.attrs.is_empty() => &expr.expr,
-                syn::Expr::Group(expr) if expr.attrs.is_empty() => &expr.expr,
-                syn::Expr::Block(expr) if expr.attrs.is_empty() && expr.label.is_none() => {
-                    let [syn::Stmt::Expr(tail, None)] = expr.block.stmts.as_slice() else {
-                        return Err(syn::Error::new_spanned(
-                            expr,
-                            "query closure is one expression",
-                        ));
-                    };
-                    tail
-                }
-                _ => break,
-            };
-        }
-        Ok((fields, body.clone()))
-    }
-
-    fn scope(&self, expr: &syn::Expr, fields: &BTreeMap<String, Scope>) -> syn::Result<Scope> {
-        match expr {
-            syn::Expr::Path(path) if path.qself.is_none() => {
-                let Some(name) = path.path.get_ident() else {
-                    return Err(syn::Error::new_spanned(expr, "expected a model argument"));
-                };
-                fields
-                    .get(&name.to_string())
-                    .cloned()
-                    .ok_or_else(|| syn::Error::new_spanned(name, "unknown model argument"))
-            }
-            syn::Expr::Field(field) => {
-                let scope = self.scope(&field.base, fields)?;
-                match (&field.member, scope) {
-                    (syn::Member::Unnamed(index), Scope::Pair(left, _)) if index.index == 0 => {
-                        Ok(*left)
-                    }
-                    (syn::Member::Unnamed(index), Scope::Pair(_, right)) if index.index == 1 => {
-                        Ok(*right)
-                    }
-                    _ => Err(syn::Error::new_spanned(
-                        field,
-                        "expected a joined model component",
-                    )),
-                }
-            }
-            _ => Err(syn::Error::new_spanned(expr, "expected a model argument")),
-        }
-    }
-
-    fn column(&self, expr: &syn::Expr, fields: &BTreeMap<String, Scope>) -> syn::Result<String> {
-        let syn::Expr::Field(field) = expr else {
-            return Err(syn::Error::new_spanned(expr, "expected a model field"));
-        };
-        let Scope::Model(model, alias) = self.scope(&field.base, fields)? else {
-            return Err(syn::Error::new_spanned(
-                field,
-                "select the joined model first",
-            ));
-        };
-        let syn::Member::Named(name) = &field.member else {
-            return Err(syn::Error::new_spanned(
-                field,
-                "expected a named model field",
-            ));
-        };
-        let Some((_, _, sql, _)) = self.models[model]
-            .fields
-            .iter()
-            .find(|(field, _, _, _)| field == name)
-        else {
-            return Err(syn::Error::new_spanned(name, "unknown model field"));
-        };
-        Ok(format!("q{alias}.{}", ident(sql)))
-    }
-
-    fn parameter(&mut self, expr: &syn::Expr) -> syn::Result<(String, TokenStream)> {
-        let syn::Expr::Path(path) = expr else {
-            return Err(syn::Error::new_spanned(expr, "expected a query parameter"));
-        };
-        let Some(name) = path.path.get_ident().filter(|_| path.qself.is_none()) else {
-            return Err(syn::Error::new_spanned(expr, "expected a query parameter"));
-        };
-        if !self.params.iter().any(|(id, _)| id == name) {
-            return Err(syn::Error::new_spanned(name, "unknown query parameter"));
-        }
-        self.captures.push(expr.clone());
-        let name = self.names.fresh("__cartel_value_");
-        let value = quote!(#name);
-        self.values.push(value.clone());
-        let prefix = if self
-            .root
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "cartel_sqlite")
-        {
-            "?"
-        } else {
-            "$"
-        };
-        Ok((format!("{prefix}{}", self.captures.len()), value))
-    }
-
-    fn operand(
-        &mut self,
-        expr: &syn::Expr,
-        fields: &BTreeMap<String, Scope>,
-    ) -> syn::Result<(String, TokenStream)> {
-        if matches!(expr, syn::Expr::Field(_)) {
-            return Ok((self.column(expr, fields)?, quote!(())));
-        }
-        self.parameter(expr)
-    }
-
-    fn predicate(
-        &mut self,
-        expr: &syn::Expr,
-        fields: &BTreeMap<String, Scope>,
-    ) -> syn::Result<(String, TokenStream)> {
-        let syn::Expr::MethodCall(call) = expr else {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "expected a typed field predicate",
-            ));
-        };
-        let args: Vec<_> = call.args.iter().collect();
-        let name = call.method.to_string();
-        if matches!(name.as_str(), "and" | "or") {
-            let (left, lhs) = self.predicate(&call.receiver, fields)?;
-            let (right, rhs) = self.predicate(one(&args, call)?, fields)?;
-            let operator = if name == "and" { "AND" } else { "OR" };
-            return Ok((format!("({left} {operator} {right})"), quote!((#lhs, #rhs))));
-        }
-        if name == "not" && args.is_empty() {
-            let (sql, pattern) = self.predicate(&call.receiver, fields)?;
-            return Ok((format!("NOT ({sql})"), pattern));
-        }
-        let column = self.column(&call.receiver, fields)?;
-        if matches!(name.as_str(), "is_null" | "is_not_null") && args.is_empty() {
-            return Ok((
-                format!(
-                    "{column} IS {}NULL",
-                    if name == "is_not_null" { "NOT " } else { "" }
-                ),
-                quote!(()),
-            ));
-        }
-        let operator = match name.as_str() {
-            "eq" => "=",
-            "ne" => "<>",
-            "gt" => ">",
-            "ge" => ">=",
-            "lt" => "<",
-            "le" => "<=",
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    &call.method,
-                    "unknown typed field operation",
-                ));
-            }
-        };
-        let (right, pattern) = self.operand(one(&args, call)?, fields)?;
-        Ok((format!("{column} {operator} {right}"), pattern))
-    }
-
-    fn projection(
-        &self,
-        expr: &syn::Expr,
-        fields: &BTreeMap<String, Scope>,
-    ) -> syn::Result<Vec<String>> {
-        match expr {
-            syn::Expr::Tuple(tuple) if tuple.elems.len() == 2 => {
-                let mut columns = Vec::new();
-                for item in &tuple.elems {
-                    columns.extend(self.projection(item, fields)?);
-                }
-                Ok(columns)
-            }
-            syn::Expr::Path(_) => Ok(self.columns(&self.scope(expr, fields)?)),
-            syn::Expr::Field(_) => match self.scope(expr, fields) {
-                Ok(scope) => Ok(self.columns(&scope)),
-                Err(_) => Ok(vec![self.column(expr, fields)?]),
-            },
-            _ => Err(syn::Error::new_spanned(
-                expr,
-                "projection is a model, field, or pair",
-            )),
-        }
-    }
-
-    fn writes(
-        &mut self,
-        expr: &syn::Expr,
-        fields: &BTreeMap<String, Scope>,
-    ) -> syn::Result<(Vec<(String, String)>, TokenStream)> {
-        if let syn::Expr::Tuple(tuple) = expr {
-            if !(2..=5).contains(&tuple.elems.len()) {
-                return Err(syn::Error::new_spanned(
-                    tuple,
-                    "assignments contain two through five items",
-                ));
-            }
-            let mut columns = Vec::new();
-            let mut patterns = Vec::new();
-            for item in &tuple.elems {
-                let (next, pattern) = self.writes(item, fields)?;
-                columns.extend(next);
-                patterns.push(pattern);
-            }
-            return Ok((columns, quote!((#(#patterns),*))));
-        }
-        let syn::Expr::MethodCall(call) = expr else {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "expected field.set(parameter)",
-            ));
-        };
-        if call.method != "set" {
-            return Err(syn::Error::new_spanned(
-                call,
-                "expected field.set(parameter)",
-            ));
-        }
-        let args: Vec<_> = call.args.iter().collect();
-        let column = self.column(&call.receiver, fields)?;
-        let (value, pattern) = self.parameter(one(&args, call)?)?;
-        Ok((vec![(column, value)], pattern))
+            .find(|model| model.name == *name)
+            .ok_or_else(|| syn::Error::new_spanned(name, "unknown database model"))?;
+        Ok(Scope::Model(model, alias))
     }
 
     fn query(
         &mut self,
         expr: &syn::Expr,
-        owner: &syn::Type,
-    ) -> syn::Result<(Scope, TokenStream, Option<Mode>)> {
-        let (scope, pattern, mode, name, args, types) = match expr {
-            syn::Expr::MethodCall(call) => {
-                let (scope, pattern, mode) = self.query(&call.receiver, owner)?;
+        owner: &syn::Ident,
+    ) -> syn::Result<(Scope<'a>, TokenStream, Option<Mode>)> {
+        let (scope, shape, mode, name, args, types) = match expr {
+            syn::Expr::MethodCall(call) if call.attrs.is_empty() => {
+                let (scope, shape, mode) = self.query(&call.receiver, owner)?;
                 (
                     scope,
-                    pattern,
+                    shape,
                     mode,
                     call.method.to_string(),
-                    call.args.iter().collect::<Vec<_>>(),
-                    call.turbofish.clone(),
+                    &call.args,
+                    call.turbofish.as_ref(),
                 )
             }
-            syn::Expr::Call(call) => {
+            syn::Expr::Call(call) if call.attrs.is_empty() => {
                 let syn::Expr::Path(path) = call.func.as_ref() else {
                     return Err(syn::Error::new_spanned(call, "query starts from a model"));
                 };
-                let mut path = path.path.clone();
-                let Some(method) = path.segments.pop() else {
-                    return Err(syn::Error::new_spanned(call, "query starts from a model"));
+                let mut parts = path.path.segments.iter();
+                let (Some(table), Some(method), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(syn::Error::new_spanned(
+                        path,
+                        "query starts from Model::operation",
+                    ));
                 };
-                let _ = path.segments.pop_punct();
-                let ty = syn::Type::Path(syn::TypePath {
-                    attrs: Vec::new(),
-                    qself: None,
-                    path,
-                });
-                let model = self.model(&ty, owner)?;
-                let alias = self.used.len();
-                self.used.push(self.models[model].name.clone());
-                let scope = Scope::Model(model, alias);
-                self.select.fields = self.columns(&scope);
-                let segment = method;
-                let types = match segment.arguments {
+                if path.qself.is_some()
+                    || !path.attrs.is_empty()
+                    || path.path.leading_colon.is_some()
+                    || !table.arguments.is_none()
+                {
+                    return Err(syn::Error::new_spanned(
+                        path,
+                        "model is declared in this database module",
+                    ));
+                }
+                let name = method.ident.to_string();
+                if !matches!(
+                    name.as_str(),
+                    "filter" | "select" | "join" | "all" | "insert"
+                ) {
+                    return Err(syn::Error::new_spanned(
+                        method,
+                        "unsupported initial model operation",
+                    ));
+                }
+                let scope = self.model(&table.ident, owner, 0)?;
+                let shape = scope.columns(&mut self.select.fields);
+                let types = match &method.arguments {
                     syn::PathArguments::None => None,
                     syn::PathArguments::AngleBracketed(types) => Some(types),
                     other => {
@@ -630,14 +148,7 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                 };
-                (
-                    scope,
-                    quote!(()),
-                    None,
-                    segment.ident.to_string(),
-                    call.args.iter().collect(),
-                    types,
-                )
+                (scope, shape, None, name, &call.args, types)
             }
             _ => {
                 return Err(syn::Error::new_spanned(
@@ -655,86 +166,95 @@ impl<'a> Compiler<'a> {
                 "only join names a model type",
             ));
         }
+        let command = self.select.change.is_some() && !self.select.returning;
+        if command != matches!(name.as_str(), "returning" | "required") {
+            return Err(syn::Error::new_spanned(
+                expr,
+                "only a write may be followed by returning or required",
+            ));
+        }
         match name.as_str() {
             "filter" => {
-                let (fields, body) = self.closure(one(&args, expr)?, &[scope.clone()])?;
-                let (sql, next) = self.predicate(&body, &fields)?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let sql = self.bindings.predicate(body, &fields)?;
                 self.select.predicates.push(sql);
-                Ok((scope, quote!((#pattern, #next)), None))
+                Ok((scope, shape, None))
             }
             "select" | "returning" => {
-                let (fields, body) = self.closure(one(&args, expr)?, &[scope.clone()])?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
                 if (name == "returning") != self.select.change.is_some() {
                     return Err(syn::Error::new_spanned(
                         expr,
                         "select reads a table; returning reads a write",
                     ));
                 }
-                self.select.fields = self.projection(&body, &fields)?;
+                self.select.fields.clear();
+                let shape = fields.project(body, &mut self.select.fields)?;
                 self.select.returning = name == "returning";
-                Ok((scope, pattern, None))
+                Ok((scope, shape, None))
             }
             "join" => {
-                let Some(types) = &types else {
+                let Some(types) = types else {
                     return Err(syn::Error::new_spanned(expr, "join names its model type"));
                 };
-                let types_in: Vec<_> = types.args.iter().collect();
-                let syn::GenericArgument::Type(joined) = one(&types_in, expr)? else {
+                let syn::GenericArgument::Type(syn::Type::Path(path)) = one(&types.args, expr)?
+                else {
                     return Err(syn::Error::new_spanned(types, "join names one model type"));
                 };
-                let model = self.model(joined, owner)?;
-                let alias = self.used.len();
-                self.used.push(self.models[model].name.clone());
-                let right = Scope::Model(model, alias);
-                let (fields, body) =
-                    self.closure(one(&args, expr)?, &[scope.clone(), right.clone()])?;
-                let before = self.captures.len();
-                let (on, _) = self.predicate(&body, &fields)?;
-                if self.captures.len() != before {
+                let Some(joined) = path
+                    .path
+                    .get_ident()
+                    .filter(|_| path.qself.is_none() && path.attrs.is_empty())
+                else {
+                    return Err(syn::Error::new_spanned(path, "join names a declared model"));
+                };
+                let right = self.model(joined, owner, self.select.joins.len() + 1)?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope, &right])?;
+                let before = self.bindings.params.captures.len();
+                let on = self.bindings.predicate(body, &fields)?;
+                if self.bindings.params.captures.len() != before {
                     return Err(syn::Error::new_spanned(
-                        &body,
+                        body,
                         "join relates model fields; filter binds parameters",
                     ));
                 }
                 self.select
                     .joins
-                    .push(format!("INNER JOIN {} ON {on}", right.source(self.models)));
-                self.select.fields.extend(self.columns(&right));
-                Ok((Scope::Pair(Box::new(scope), Box::new(right)), pattern, None))
+                    .push(format!("INNER JOIN {} ON {on}", right.source()));
+                let joined = right.columns(&mut self.select.fields);
+                Ok((
+                    Scope::Pair(Box::new(scope), Box::new(right)),
+                    quote!((#shape, #joined)),
+                    None,
+                ))
             }
             "order_by" => {
-                let (fields, body) = self.closure(one(&args, expr)?, &[scope.clone()])?;
-                let syn::Expr::MethodCall(call) = &body else {
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let syn::Expr::MethodCall(call) = body else {
                     return Err(syn::Error::new_spanned(
                         body,
                         "order uses field.asc() or field.desc()",
                     ));
                 };
-                if !call.args.is_empty() || (call.method != "asc" && call.method != "desc") {
+                if !call.attrs.is_empty()
+                    || call.turbofish.is_some()
+                    || !call.args.is_empty()
+                    || (call.method != "asc" && call.method != "desc")
+                {
                     return Err(syn::Error::new_spanned(
                         call,
                         "order uses field.asc() or field.desc()",
                     ));
                 }
-                let field = self.column(&call.receiver, &fields)?;
+                let (field, _) = fields.column(&call.receiver)?;
                 self.select.ordering.push(format!(
                     "{field} {}",
                     call.method.to_string().to_uppercase()
                 ));
-                Ok((scope, pattern, None))
+                Ok((scope, shape, None))
             }
             "limit" | "offset" => {
-                let value = one(&args, expr)?;
-                let (sql, next) = if let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Int(value),
-                    ..
-                }) = value
-                {
-                    let parsed = value.base10_parse::<i64>()?;
-                    (parsed.to_string(), quote!(()))
-                } else {
-                    self.parameter(value)?
-                };
+                let sql = self.bindings.count(one(args, expr)?)?;
                 let bound = if name == "limit" {
                     &mut self.select.limit
                 } else {
@@ -743,37 +263,32 @@ impl<'a> Compiler<'a> {
                 if bound.replace(sql).is_some() {
                     return Err(syn::Error::new_spanned(expr, "duplicate query bound"));
                 }
-                Ok((scope, quote!((#pattern, #next)), None))
+                Ok((scope, shape, None))
             }
             "insert" | "update" => {
-                let (fields, body) = self.closure(one(&args, expr)?, &[scope.clone()])?;
-                let (writes, next) = self.writes(&body, &fields)?;
-                if self.select.change.is_some() || !self.select.joins.is_empty() {
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let mut writes = Vec::new();
+                self.bindings.writes(body, &fields, &mut writes)?;
+                if (name == "insert" && !matches!(expr, syn::Expr::Call(_)))
+                    || self.select.change.is_some()
+                    || !self.select.joins.is_empty()
+                {
                     return Err(syn::Error::new_spanned(expr, "write targets one model"));
                 }
                 self.select.change = Some(if name == "update" {
                     format!(
                         "UPDATE {} SET {}",
-                        scope.source(self.models),
+                        scope.source(),
                         writes
                             .iter()
-                            .map(|(column, value)| format!(
-                                "{} = {value}",
-                                column
-                                    .split_once('.')
-                                    .map_or(column.as_str(), |(_, field)| field)
-                            ))
+                            .map(|(column, value)| format!("{column} = {value}"))
                             .collect::<Vec<_>>()
                             .join(",")
                     )
                 } else {
                     let columns = writes
                         .iter()
-                        .map(|(column, _)| {
-                            column
-                                .split_once('.')
-                                .map_or(column.as_str(), |(_, field)| field)
-                        })
+                        .map(|(column, _)| column.as_str())
                         .collect::<Vec<_>>()
                         .join(",");
                     let values = writes
@@ -783,131 +298,23 @@ impl<'a> Compiler<'a> {
                         .join(",");
                     format!(
                         "INSERT INTO {} ({columns}) VALUES ({values})",
-                        scope.source(self.models)
+                        scope.source()
                     )
                 });
                 self.select.fields.clear();
-                if name == "insert" {
-                    Ok((scope, next, None))
-                } else {
-                    Ok((scope, quote!((#pattern, #next)), None))
-                }
+                Ok((scope, quote!(()), None))
             }
             "delete" if args.is_empty() => {
-                self.select.change = Some(format!("DELETE FROM {}", scope.source(self.models)));
+                self.select.change = Some(format!("DELETE FROM {}", scope.source()));
                 self.select.fields.clear();
-                Ok((scope, pattern, None))
+                Ok((scope, quote!(()), None))
             }
-            "one" | "first" | "all" | "stream" | "value" | "optional_value" | "required"
-                if args.is_empty() =>
-            {
-                let mode = match name.as_str() {
-                    "one" => Mode::One,
-                    "first" => Mode::First,
-                    "all" => Mode::All,
-                    "stream" => Mode::Stream,
-                    "value" => Mode::Value,
-                    "optional_value" => Mode::OptionalValue,
-                    _ => Mode::Required,
-                };
-                Ok((scope, pattern, Some(mode)))
-            }
-            _ => Err(syn::Error::new_spanned(expr, "unsupported query operation")),
+            _ => match Mode::named(&name) {
+                Some(mode) if args.is_empty() && !matches!(mode, Mode::Command | Mode::Scalar) => {
+                    Ok((scope, shape, Some(mode)))
+                }
+                _ => Err(syn::Error::new_spanned(expr, "unsupported query operation")),
+            },
         }
-    }
-
-    fn sql(&mut self, scope: &Scope, mode: Mode, at: &syn::Expr) -> syn::Result<String> {
-        if self.select.change.is_some()
-            && (!self.select.ordering.is_empty()
-                || self.select.limit.is_some()
-                || self.select.offset.is_some())
-        {
-            return Err(syn::Error::new_spanned(
-                at,
-                "write bounds belong in the predicate",
-            ));
-        }
-        let sqlite = self
-            .root
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "cartel_sqlite");
-        if sqlite
-            && self.select.offset.is_some()
-            && self.select.limit.is_none()
-            && !matches!(
-                mode,
-                Mode::One | Mode::First | Mode::Value | Mode::OptionalValue
-            )
-        {
-            return Err(syn::Error::new_spanned(
-                at,
-                "SQLite offset requires a limit",
-            ));
-        }
-        let mut sql = if let Some(change) = &self.select.change {
-            change.clone()
-        } else {
-            format!(
-                "SELECT {} FROM {}",
-                self.select.fields.join(","),
-                scope.source(self.models)
-            )
-        };
-        if !self.select.joins.is_empty() {
-            sql.push(' ');
-            sql.push_str(&self.select.joins.join(" "));
-        }
-        if !self.select.predicates.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&self.select.predicates.join(" AND "));
-        }
-        if !self.select.ordering.is_empty() {
-            sql.push_str(" ORDER BY ");
-            sql.push_str(&self.select.ordering.join(","));
-        }
-        if self.select.change.is_none()
-            && matches!(
-                mode,
-                Mode::One | Mode::First | Mode::Value | Mode::OptionalValue
-            )
-        {
-            if self.select.limit.is_some() {
-                return Err(syn::Error::new_spanned(
-                    at,
-                    "one and first already bound the query to one row",
-                ));
-            }
-            self.select.limit = Some("1".into());
-        }
-        if let Some(limit) = &self.select.limit {
-            sql.push_str(" LIMIT ");
-            sql.push_str(limit);
-        }
-        if let Some(offset) = &self.select.offset {
-            sql.push_str(" OFFSET ");
-            sql.push_str(offset);
-        }
-        if self.select.returning {
-            sql.push_str(" RETURNING ");
-            if sqlite {
-                sql.push_str(
-                    &self
-                        .select
-                        .fields
-                        .iter()
-                        .map(|field| {
-                            field
-                                .split_once('.')
-                                .map_or(field.as_str(), |(_, column)| column)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-            } else {
-                sql.push_str(&self.select.fields.join(","));
-            }
-        }
-        Ok(sql)
     }
 }

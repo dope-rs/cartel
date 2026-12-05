@@ -1,59 +1,92 @@
-use crate::api::{stmt, work};
-use crate::catalogs;
+use crate::api::{
+    exec,
+    stmt::{self, control},
+    work,
+};
+use crate::{catalogs, config, sys};
 use std::{marker, mem, ptr};
 
 pub(crate) struct Storage<I: catalogs::Catalog> {
-    initialized: ptr::NonNull<usize>,
+    count: ptr::NonNull<usize>,
     marker: marker::PhantomData<I>,
 }
 
 impl<I: catalogs::Catalog> Storage<I> {
     /// # Safety
     /// This fresh partition retains the catalog's admitted size and alignment.
-    pub(crate) unsafe fn new(initialized: ptr::NonNull<usize>) -> Self {
-        unsafe { initialized.write(0) };
+    pub(crate) unsafe fn new(count: ptr::NonNull<usize>) -> Self {
+        unsafe { count.write(0) };
         Self {
-            initialized,
+            count,
             marker: marker::PhantomData,
         }
     }
 
-    pub(crate) fn controls(&mut self) -> &mut stmt::Controls<'_> {
-        // SAFETY: catalog completion precedes every native control and published client access.
-        unsafe { &mut *self.entries().cast::<stmt::Controls<'_>>() }
+    pub(crate) fn prepare(
+        &mut self,
+        db: &sys::Connection,
+        work: &work::Work,
+        config: &config::Config,
+        used: &mut usize,
+    ) -> Result<bool, sys::Failure> {
+        let index = self.len();
+        let stmt = if let Some(sql) = control::SQL.get(index) {
+            let _grant = work.meter.grant();
+            stmt::persistent(db, work, sql, 0, 0)?
+        } else {
+            // SAFETY: this sole opening owner retains the next vacant catalog slot.
+            let meta = unsafe { I::STATEMENTS.get_unchecked(index - control::SQL.len()) };
+            stmt::persistent(db, work, meta.sql, meta.parameters, meta.columns)?
+        };
+        let required = *used + stmt.statement.bytes();
+        let limit = config.stmt_bytes();
+        if required > limit {
+            stmt.statement.retire(work);
+            return Err(crate::Error::StatementBytes {
+                required,
+                available: limit,
+            }
+            .into());
+        }
+        // SAFETY: this prefix still owns index and its original admitted capacity.
+        unsafe {
+            self.entries().add(index).write(stmt);
+            self.count.write(index + 1);
+        }
+        *used = required;
+        Ok(index + 1 == control::SQL.len() + I::STATEMENTS.len())
     }
 
-    pub(crate) fn select<C: stmt::control::Program<I>>(&mut self) -> &mut stmt::Prepared<'_> {
+    pub(crate) fn select<C: control::Program<I>>(&mut self) -> &mut stmt::Prepared<'_> {
         // SAFETY: only the completed catalog is published. C is either its admitted
         // Statement value or one of the three private control selections.
         unsafe { &mut *self.entries().add(C::SLOT) }
     }
 
-    pub(super) fn entries(&self) -> *mut stmt::Prepared<'_> {
-        self.initialized.as_ptr().wrapping_add(1).cast()
+    pub(in crate::engine::api) fn rollback(&mut self, work: &work::Work) -> Result<(), sys::Fault> {
+        let _grant = work.meter.grant();
+        let stmt = self.select::<control::Control<2>>();
+        stmt.step::<I, control::Control<2>, 0>(exec::Tx::NONE, work)?;
+        stmt.reset::<I, control::Control<2>, 0>(exec::Tx::NONE, work)
+    }
+
+    fn entries(&self) -> *mut stmt::Prepared<'_> {
+        self.count.as_ptr().wrapping_add(1).cast()
     }
 
     pub(crate) fn len(&self) -> usize {
         // SAFETY: the original partition retains this initialized header.
-        unsafe { self.initialized.read() }
-    }
-
-    /// # Safety
-    /// index is the live prefix's next vacant slot in the admitted partition.
-    pub(crate) unsafe fn insert(&mut self, index: usize, statement: stmt::Temporary<'_>) {
-        let statement = mem::ManuallyDrop::new(statement);
-        unsafe {
-            ptr::copy_nonoverlapping(&statement.prepared, self.entries().add(index), 1);
-            self.initialized.write(index + 1);
-        }
+        unsafe { self.count.read() }
     }
 
     pub(crate) fn retire_one(&mut self, work: &work::Work) -> stmt::Inventory {
         if let Some(last) = self.len().checked_sub(1) {
             // SAFETY: this exclusive owner finalizes before shortening the live prefix.
             unsafe {
-                stmt::retire((*self.entries().add(last)).statement, work);
-                self.initialized.write(last);
+                (&raw const (*self.entries().add(last)).statement)
+                    .read()
+                    .retire(work);
+                self.count.write(last);
             }
             if last != 0 {
                 return stmt::Inventory::Populated;
@@ -71,22 +104,18 @@ impl<I: catalogs::Catalog> Storage<I> {
     }
 
     pub(crate) fn retire_all<const FORWARD: bool>(&mut self, work: &work::Work) {
-        // SAFETY: the original exclusive owner retains this prefix and live database.
-        unsafe { drain::<FORWARD>(self.initialized, work) }
+        let n = self.len();
+        if n == 0 {
+            return;
+        }
+        let entries = self.entries();
+        for i in 0..n {
+            let index = if FORWARD { i } else { n - 1 - i };
+            // SAFETY: this exclusive owner retains all n initialized statements until retirement.
+            unsafe { (&raw const (*entries.add(index)).statement).read() }.retire(work);
+        }
+        unsafe { self.count.write(0) };
     }
-}
-
-unsafe fn drain<const FORWARD: bool>(header: ptr::NonNull<usize>, work: &work::Work) {
-    let n = unsafe { header.read() };
-    if n == 0 {
-        return;
-    }
-    let entries = header.as_ptr().wrapping_add(1).cast::<stmt::Prepared<'_>>();
-    for i in 0..n {
-        let index = if FORWARD { i } else { n - 1 - i };
-        stmt::retire(unsafe { (*entries.add(index)).statement }, work);
-    }
-    unsafe { header.write(0) };
 }
 
 const _: () = assert!(mem::size_of::<Storage<catalogs::Empty>>() == mem::size_of::<usize>());

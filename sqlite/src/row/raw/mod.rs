@@ -8,25 +8,24 @@ pub use reader::Reader;
 #[doc(hidden)]
 pub use retainer::Retainer;
 
-use super::Kind;
-use crate::sys;
-use o3::base::num::bounded::raw::NonZeroU32;
-use std::{ptr, slice};
+use crate::{row::Kind, sys};
+use o3::base::num::bounded;
+use std::{mem, ptr, slice};
 
 unsafe extern "C" {
     fn sqlite3_column_type(
         stmt: *mut libsqlite3_sys::sqlite3_stmt,
         column: i32,
-    ) -> NonZeroU32<1, 5>;
+    ) -> bounded::raw::NonZeroU32<1, 5>;
 }
 
 /// # Safety
 /// The statement retains its current row and the admitted column.
-/// The audited libsqlite3-sys 0.38.1 producer returns only 1..=5 through its native i32 ABI.
+/// The admitted SQLite 3.54.1 returns storage classes 1..=5 through its native i32 ABI.
 pub(crate) unsafe fn kind(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, column: i32) -> Kind {
     let raw = unsafe { sqlite3_column_type(stmt.as_ptr(), column) };
-    // SAFETY: libsqlite3-sys 0.39.1's SQLite 3.54.1 returns exactly Kind's u8 discriminants 1..=5.
-    unsafe { std::mem::transmute::<u8, Kind>(raw.get() as u8) }
+    // SAFETY: the five native storage classes are exactly Kind's discriminants.
+    unsafe { mem::transmute::<u8, Kind>(raw.get() as u8) }
 }
 
 /// # Safety

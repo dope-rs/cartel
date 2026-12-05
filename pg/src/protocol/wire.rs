@@ -48,7 +48,6 @@ impl<'a> Wire<'a> {
         self.0.split_array().map(|(head, tail)| (head, Self(tail)))
     }
 
-    #[inline]
     pub fn split_at(self, mid: usize) -> Option<(Self, Self)> {
         self.0
             .split_at(mid)
@@ -71,12 +70,10 @@ impl<'a> Wire<'a> {
         ))
     }
 
-    #[inline]
     pub fn try_text(self) -> Result<Text<'a>, TextError> {
         match str::from_utf8(self.as_slice()) {
             Ok(text) => Ok(Text(text)),
             Err(error) => {
-                // UTF-8 validation reports a prefix within this u32-bounded source.
                 let valid = Length::from_u32(error.valid_up_to() as u32);
                 Err(TextError {
                     valid,

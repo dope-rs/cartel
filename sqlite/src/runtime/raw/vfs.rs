@@ -1,7 +1,5 @@
 use std::{mem, ptr};
 
-use o3::base::num::bounded::raw::NonZeroU32;
-
 use crate::runtime::{Error, heap};
 
 #[repr(C)]
@@ -61,6 +59,7 @@ impl Vfs {
 
 impl Mapping {
     fn offset(bytes: std::ffi::c_int) -> Result<usize, Error> {
+        use o3::base::num::bounded::raw::NonZeroU32;
         use std::ffi::c_int;
 
         const MAX: u32 = ((c_int::MAX as usize - mem::size_of::<Mapping>())
@@ -105,8 +104,10 @@ unsafe extern "C" fn open(
     flags: std::ffi::c_int,
     output: *mut std::ffi::c_int,
 ) -> std::ffi::c_int {
+    use heap::raw::Origin;
+
     let vfs = unsafe { &*vfs.cast::<Vfs>() };
-    let code = heap::raw::foreign(|| unsafe { (vfs.open)(vfs.source, name, file, flags, output) });
+    let code = Origin::foreign(|| unsafe { (vfs.open)(vfs.source, name, file, flags, output) });
     if code == libsqlite3_sys::SQLITE_OK {
         unsafe { Mapping::install(file, vfs.offset) };
     }
@@ -120,8 +121,10 @@ unsafe extern "C" fn mapping(
     extend: std::ffi::c_int,
     output: *mut *mut std::ffi::c_void,
 ) -> std::ffi::c_int {
+    use heap::raw::Origin;
+
     let mapping = unsafe { &*(*file).pMethods.cast::<Mapping>() };
-    heap::raw::foreign(|| unsafe { (mapping.map)(file, page, bytes, extend, output) })
+    Origin::foreign(|| unsafe { (mapping.map)(file, page, bytes, extend, output) })
 }
 
 const _: () = {

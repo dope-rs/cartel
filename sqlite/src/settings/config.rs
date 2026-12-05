@@ -32,7 +32,7 @@ enum Pager {
     Temporary,
 }
 
-pub(crate) type Capacity = bounded::NonZeroUsize<1, { isize::MAX as usize }>;
+type Capacity = bounded::NonZeroUsize<1, { isize::MAX as usize }>;
 
 pub(crate) const CONTROL_STATEMENT_ITEMS: usize = 3;
 
@@ -201,8 +201,8 @@ impl Config {
         self.query.result_bytes
     }
 
-    pub(crate) const fn stmt_bytes(&self) -> Capacity {
-        self.sqlite.stmt_bytes
+    pub(crate) const fn stmt_bytes(&self) -> usize {
+        self.sqlite.stmt_bytes.get()
     }
 
     pub(crate) const fn main_kib(&self) -> i32 {

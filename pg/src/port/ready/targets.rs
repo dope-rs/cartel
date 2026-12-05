@@ -124,7 +124,6 @@ impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
         port: &'p Port<'d, I, ID>,
     ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
         let core = &port.shared;
-        use ready::raw::Order as _;
         let error = api::Target::new(self);
         let entry = Entry::lookup(core, self.index().into_usize()).ok_or(error)?;
         let slot = entry.slot();
@@ -140,7 +139,7 @@ impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
                 if recv {
                     return Ok(None);
                 }
-                let Some(rank) = (unsafe { core.index.order.rank(entry.index) }) else {
+                let Some(rank) = ready::raw::rank(&entry) else {
                     return Ok(None);
                 };
                 Ok(Some(Listed {

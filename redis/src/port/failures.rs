@@ -3,7 +3,7 @@ use std::{mem, num::NonZero, ptr::NonNull};
 use cartel_core::reply;
 use o3::{
     alloc::{self, array},
-    depot::{capacity::Physical, raw::Proof},
+    depot::{self, capacity::Physical},
 };
 
 use crate::client;
@@ -36,12 +36,12 @@ impl<'d, const ID: u8> Failures<'d, ID> {
             // SAFETY: record derives this pointer from an occupied payload in
             // this fixed allocation. clear invalidates it before moving that
             // payload; the immutable owner borrow excludes every mutation.
-            client::Failure::from(unsafe { first.as_ref() }).into_error()
+            client::Failure::from(unsafe { first.as_ref() }).into()
         })
     }
 
     pub(super) fn clear(
-        physical: Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
+        physical: depot::raw::Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
     ) -> Option<client::Failure<'d>> {
         let (owner, index) = physical.into_inner();
         let base = owner.allocation();
@@ -53,7 +53,6 @@ impl<'d, const ID: u8> Failures<'d, ID> {
         }
         let previous = slot.take();
         if first {
-            // The cached minimum proves every earlier slot is empty.
             owner.first = owner
                 .lanes
                 .iter_mut()
@@ -67,7 +66,7 @@ impl<'d, const ID: u8> Failures<'d, ID> {
     }
 
     pub(super) fn record(
-        physical: Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
+        physical: depot::raw::Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
         failure: client::Failure<'d>,
     ) -> Option<client::Failure<'d>> {
         let (owner, index) = physical.into_inner();

@@ -2,7 +2,7 @@ use crate::{
     client,
     protocol::parser::{
         self,
-        frame::{Array, Bulk, Groups, Stored, bytes, groups::fault::Fault, project, take},
+        frame::{self, Array, Bulk, Groups, ReplyNode, bytes, groups::fault::Fault, project, take},
         storage,
     },
     value::{
@@ -11,26 +11,18 @@ use crate::{
         reply, scalar,
     },
 };
-use cartel_core::reply::{retain, usage};
-use o3::buffer::{resident, storage::Shared};
+use cartel_core::reply::retain;
 use std::{
     marker,
     mem::{self, MaybeUninit},
     ptr,
 };
 
+pub(super) mod raw;
 mod tryfrom;
 
 /// One validated response in its original reply node.
-pub struct Reply<'s, 'arena, 'region, const ID: u8 = 0>(
-    pub(crate)  retain::raw::Node<
-        'arena,
-        'region,
-        Stored<'s, 'region>,
-        usage::Counted,
-        retain::Held<'arena, 'region>,
-    >,
-);
+pub struct Reply<'s, 'arena, 'region, const ID: u8 = 0>(pub(crate) ReplyNode<'s, 'arena, 'region>);
 
 impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
     pub fn value(&self) -> &value::Event<impl AsRef<[u8]>, Array<'s, 'region>> {
@@ -51,56 +43,9 @@ impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
 const _: [(); 4 * mem::size_of::<usize>()] = [(); mem::size_of::<Reply<'_, '_, '_>>()];
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
-    pub(super) fn actual(
-        self,
-        expected: reply::Expectation,
-    ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
-        let actual = match self.0.get() {
-            value::Event::Nil => reply::Actual::Nil,
-            value::Event::Ok => reply::Actual::Ok,
-            value::Event::Integer(value) => reply::Actual::Integer(*value),
-            value::Event::Status(frame) => {
-                // SAFETY: this selected Shared is the entire owning payload.
-                let field = ptr::from_ref(frame);
-                let actual = reply::Actual::Status(unsafe { self.bytes(field) });
-                return reply::Decode::Expected { expected, actual }.into();
-            }
-            value::Event::Bulk(frame) => {
-                // SAFETY: this selected Shared is the entire owning payload.
-                let field = ptr::from_ref(frame);
-                let actual = reply::Actual::Bulk(unsafe { self.bytes(field) });
-                return reply::Decode::Expected { expected, actual }.into();
-            }
-            value::Event::Error(frame) => {
-                // SAFETY: this selected Shared is the entire owning payload.
-                let field = ptr::from_ref(frame);
-                return reply::Failure::Server(unsafe { self.bytes(field) });
-            }
-            value::Event::Array(array) => {
-                // SAFETY: this original Array contains every owning field of the root.
-                let Array { frame, nodes, len } = unsafe { ptr::read(array) };
-                let keep = unsafe { self.0.recycle() };
-                let (credit, _) = keep.into_parts();
-                drop(frame);
-                drop(nodes);
-                let actual = reply::Actual::Array { len: len as usize };
-                let failure = reply::Decode::Expected { expected, actual }.into();
-                drop(credit);
-                return failure;
-            }
-        };
-        // SAFETY: only Nil, Ok, or Integer reach this point; no owning payload remains.
-        let keep = unsafe { self.0.recycle() };
-        let (credit, _) = keep.into_parts();
-        let failure = reply::Decode::Expected { expected, actual }.into();
-        drop(credit);
-        failure
-    }
-
-    fn pair(&self) -> Result<&Array<'s, 'region>, Option<usize>> {
+    fn pair(&self) -> Result<Pair<'_, 's, 'region>, Option<usize>> {
         match self.0.get() {
-            value::Event::Array(array) if array.len == 2 => Ok(array),
-            value::Event::Array(array) => Err(Some(array.len())),
+            value::Event::Array(array) => Pair::new(array).map_err(Some),
             value::Event::Nil => Err(Some(0)),
             _ => Err(None),
         }
@@ -116,28 +61,17 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
                 actual,
             }
             .into(),
-            None => self.actual(reply::Expectation::Array),
+            None => raw::actual(self, reply::Expectation::Array),
         }
-    }
-
-    unsafe fn bytes(
-        self,
-        field: *const Shared<resident::State<'region>>,
-    ) -> value::Bytes<'arena, 'region> {
-        // SAFETY: field must be the current variant's complete, exclusively owned payload.
-        let frame = unsafe { field.read() };
-        let keep = unsafe { self.0.recycle() };
-        value::Bytes::new(frame, keep.into_parts().0)
     }
 
     fn failure(
         self,
-        array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
+        array: *const Array<'s, 'region>,
         error: Fault,
     ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         // SAFETY: each caller selected this same Array before reporting its child.
-        let Array { frame, nodes, .. } = unsafe { array.assume_init().as_ptr().read() };
-        let keep = unsafe { self.0.recycle() };
+        let (Array { frame, nodes, .. }, keep) = unsafe { frame::raw::take(self.0, array) };
         let failure = error.into_reply(frame, keep);
         drop(nodes);
         failure
@@ -149,70 +83,59 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
         error: Fault,
     ) -> reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
         // SAFETY: a positive child cursor produced this fault from the same Array.
-        let Array { frame, nodes, .. } = unsafe { array.assume_init().as_ptr().read() };
-        let keep = unsafe { self.0.recycle() };
+        let (Array { frame, nodes, .. }, keep) =
+            unsafe { frame::raw::take(self.0, array.assume_init().as_ptr()) };
         drop(nodes);
         error.into_reply(frame, keep)
     }
+}
 
-    fn coordinates(
-        self,
-        array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
-        start: storage::Array,
-    ) -> Result<
-        coords::Coordinates<'s, 'arena, 'region>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    > {
-        let mut cursor: storage::Cursor = storage::Cursor {
-            next: start.next,
-            remaining: start.len,
-            state: marker::PhantomData,
-        };
-        while let Some(next) = cursor.pop() {
-            // SAFETY: the original positive array cursor keeps this field live.
-            let stored = unsafe { array.assume_init().as_ref() };
-            let node = stored.nodes.read(*next);
-            *next = node.next();
-            match node.kind() {
-                parser::Kind::Nil => continue,
-                parser::Kind::Array(2) => {}
-                parser::Kind::Array(len) => {
-                    return Err(self.reject(
-                        array,
-                        Fault::ArrayLength {
-                            expected: 2,
-                            actual: len as usize,
-                        },
-                    ));
-                }
-                actual => {
-                    return Err(self.reject(
-                        array,
-                        Fault::expected(reply::Expectation::ArrayOrNil, actual),
-                    ));
-                }
+struct Pair<'a, 's, 'region>(&'a Array<'s, 'region>);
+
+impl<'a, 's, 'region> Pair<'a, 's, 'region> {
+    fn new(array: &'a Array<'s, 'region>) -> Result<Self, usize> {
+        if array.len == 2 {
+            Ok(Self(array))
+        } else {
+            Err(array.len())
+        }
+    }
+
+    fn first(&self) -> parser::Node {
+        // SAFETY: the complete two-child array owns this first key.
+        let first = unsafe { self.0.nodes.cursor().next.assume_init() };
+        self.0.nodes.read(first)
+    }
+}
+
+fn coordinates(array: &Array<'_, '_>) -> Result<storage::Cursor<storage::Coordinate>, Fault> {
+    let start = storage::Cursor {
+        next: array.nodes.cursor().next,
+        remaining: array.len,
+        state: marker::PhantomData,
+    };
+    let mut cursor = start;
+    while let Some(next) = cursor.pop() {
+        let node = array.nodes.read(*next);
+        *next = node.next();
+        match node.kind() {
+            parser::Kind::Nil => continue,
+            parser::Kind::Array(2) => {}
+            parser::Kind::Array(len) => {
+                return Err(Fault::ArrayLength {
+                    expected: 2,
+                    actual: len as usize,
+                });
             }
-            for _ in 0..2 {
-                *next = match stored.number_next(*next) {
-                    Ok(next) => next,
-                    Err(fault) => return Err(self.reject(array, fault)),
-                };
+            actual => {
+                return Err(Fault::expected(reply::Expectation::ArrayOrNil, actual));
             }
         }
-        let proof = storage::Cursor {
-            next: start.next,
-            remaining: start.len,
-            state: marker::PhantomData,
-        };
-        // SAFETY: Nil returns at the caller; this address is the original Array.
-        let Array { frame, nodes, .. } = unsafe { array.assume_init().as_ptr().read() };
-        let keep = unsafe { self.0.recycle() };
-        drop(frame);
-        Ok(coords::Coordinates {
-            coordinates: nodes.region(proof),
-            _values: keep.into_parts().1,
-        })
+        for _ in 0..2 {
+            *next = array.number_next(*next)?;
+        }
     }
+    Ok(start)
 }
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
@@ -221,15 +144,15 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
             value::Event::Error(frame) => {
                 // SAFETY: the selected Shared is this variant's entire owning payload.
                 let field = ptr::from_ref(frame);
-                Err(unsafe { self.bytes(field) })
+                Err(unsafe { raw::bytes(self, field) })
             }
             value::Event::Array(array) => {
                 let mut cursor = array.nodes.cursor();
                 while let Some(value) = array.nodes.event(&mut cursor) {
                     if let parser::Kind::Error(span) = value {
                         // SAFETY: the current error span belongs to this sole Array.
-                        let array = unsafe { ptr::read(array) };
-                        let keep = unsafe { self.0.recycle() };
+                        let field = ptr::from_ref(array);
+                        let (array, keep) = unsafe { frame::raw::take(self.0, field) };
                         return Err(take(array, keep, span));
                     }
                 }
@@ -248,12 +171,12 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
         let frame = match self.0.get() {
             value::Event::Bulk(frame) | value::Event::Status(frame) => frame,
             _ => {
-                return Err(self.actual(reply::Expectation::TypeName));
+                return Err(raw::actual(self, reply::Expectation::TypeName));
             }
         };
         // SAFETY: the selected Shared is this variant's entire owning payload.
         let field = ptr::from_ref(frame);
-        Ok(unsafe { self.bytes(field) })
+        Ok(unsafe { raw::bytes(self, field) })
     }
 }
 
@@ -262,14 +185,8 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
 {
     type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let (array, start) = match wire.0.get() {
-            value::Event::Array(array) => (
-                MaybeUninit::new(ptr::NonNull::from(array)),
-                storage::Array {
-                    next: array.nodes.cursor().next,
-                    len: array.len,
-                },
-            ),
+        let array = match wire.0.get() {
+            value::Event::Array(array) => array,
             value::Event::Nil => {
                 // SAFETY: this selected variant has no owning payload.
                 let keep = unsafe { wire.0.recycle() };
@@ -279,10 +196,26 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
                 });
             }
             _ => {
-                return Err(wire.actual(reply::Expectation::Array));
+                return Err(raw::actual(wire, reply::Expectation::Array));
             }
         };
-        wire.coordinates(array, start)
+        let cursor = coordinates(array);
+        let field = ptr::from_ref(array);
+        // SAFETY: validation borrowed this entire array until the last child.
+        let (Array { frame, nodes, .. }, keep) = unsafe { frame::raw::take(wire.0, field) };
+        match cursor {
+            Ok(cursor) => {
+                drop(frame);
+                Ok(Self {
+                    coordinates: nodes.region(cursor),
+                    _values: keep.into_parts().1,
+                })
+            }
+            Err(fault) => {
+                drop(nodes);
+                Err(fault.into_reply(frame, keep))
+            }
+        }
     }
 }
 
@@ -292,14 +225,13 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
     type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let array = match wire.pair() {
-            Ok(array) => array,
+        let pair = match wire.pair() {
+            Ok(pair) => pair,
             Err(length) => return Err(wire.pair_error(length)),
         };
-        let selected = MaybeUninit::new(ptr::NonNull::from(array));
-        // SAFETY: the original complete array has two children.
-        let first = unsafe { array.nodes.cursor().next.assume_init() };
-        let member = array.nodes.read(first);
+        let member = pair.first();
+        let array = pair.0;
+        let selected = ptr::from_ref(array);
         let first = match member.kind() {
             parser::Kind::Bulk(span) => span,
             value => {
@@ -317,8 +249,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
             }
         };
         // SAFETY: validation selected this Array and all field loans have ended.
-        let Array { frame, nodes, .. } = unsafe { selected.assume_init().as_ptr().read() };
-        let keep = unsafe { wire.0.recycle() };
+        let (Array { frame, nodes, .. }, keep) = unsafe { frame::raw::take(wire.0, selected) };
         let cloned = match frame.try_clone() {
             Ok(frame) => frame,
             Err(error) => {
@@ -354,14 +285,13 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
     type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let array = match wire.pair() {
-            Ok(array) => array,
+        let pair = match wire.pair() {
+            Ok(pair) => pair,
             Err(length) => return Err(wire.pair_error(length)),
         };
-        let selected = MaybeUninit::new(ptr::NonNull::from(array));
-        // SAFETY: the same parsed array's declared positive length includes this key.
-        let first = unsafe { array.nodes.cursor().next.assume_init() };
-        let member = array.nodes.read(first);
+        let member = pair.first();
+        let array = pair.0;
+        let selected = ptr::from_ref(array);
         let first = match array.number(member.kind()) {
             Ok(value) => value,
             Err(error) => {
@@ -398,26 +328,24 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
                 .into());
             }
             _ => {
-                return Err(wire.actual(reply::Expectation::Array));
+                return Err(raw::actual(wire, reply::Expectation::Array));
             }
         };
-        if array.len != 2 {
-            let actual = array.len as usize;
-            // SAFETY: this original Array is the whole owning payload.
-            let array = unsafe { ptr::read(array) };
-            let keep = unsafe { wire.0.recycle() };
-            drop(keep);
-            drop(array);
-            return Err(reply::Decode::ArrayLength {
-                expected: 2,
-                actual,
+        let selected = ptr::from_ref(array);
+        let member = match Pair::new(array) {
+            Ok(pair) => pair.first(),
+            Err(actual) => {
+                // SAFETY: the rejected root still owns this complete array.
+                let (array, keep) = unsafe { frame::raw::take(wire.0, selected) };
+                drop(keep);
+                drop(array);
+                return Err(reply::Decode::ArrayLength {
+                    expected: 2,
+                    actual,
+                }
+                .into());
             }
-            .into());
-        }
-        let selected = MaybeUninit::new(ptr::NonNull::from(array));
-        // SAFETY: the complete root has two children in this original node.
-        let first = unsafe { array.nodes.cursor().next.assume_init() };
-        let member = array.nodes.read(first);
+        };
         let span = match member.kind() {
             parser::Kind::Bulk(span) => span,
             value => {
@@ -452,6 +380,7 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
                 );
             }
         };
+        let selected = MaybeUninit::new(ptr::NonNull::from(array));
         let keys = Groups::<1, Bulk<1>>::read(wire, selected, keys)?;
         Ok(Self { cursor, keys })
     }

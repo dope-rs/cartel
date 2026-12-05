@@ -1,5 +1,5 @@
 use crate::value;
-use std::num::ParseFloatError;
+use std::{convert::Infallible, num::ParseFloatError};
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Expectation {
@@ -26,8 +26,8 @@ pub enum Actual<B> {
     Array { len: usize },
 }
 
-impl<C, B> From<std::convert::Infallible> for Failure<C, B> {
-    fn from(value: std::convert::Infallible) -> Self {
+impl<C, B> From<Infallible> for Failure<C, B> {
+    fn from(value: Infallible) -> Self {
         match value {}
     }
 }

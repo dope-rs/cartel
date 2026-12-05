@@ -1,4 +1,4 @@
-use std::{marker, mem, num, ptr, result};
+use std::{marker, mem, num, ptr, result, str};
 
 use crate::{api::stmt::Prepared, row};
 
@@ -11,11 +11,6 @@ pub struct Reader<'row> {
     known: Option<num::NonZero<u16>>,
     future: row::Kind,
     marker: marker::PhantomData<&'row mut libsqlite3_sys::sqlite3_stmt>,
-}
-
-pub(super) enum Presence {
-    Null,
-    Value,
 }
 
 impl<'row> Reader<'row> {
@@ -45,72 +40,49 @@ impl<'row> Reader<'row> {
         })
     }
 
-    pub(super) fn column(&self) -> i32 {
-        self.column
-    }
-
     /// Rows admits Decode's span against the native u16 result count.
     /// A retained NULL kind carries its prefix to the next non-NULL column.
     /// An endpoint before the span end proves presence; ending at it promotes its kind.
-    pub(super) fn take_nulls(&mut self, columns: usize) -> Presence {
+    pub(super) fn take_nulls(&mut self, columns: usize) -> row::Presence {
         if columns == 0 {
-            return Presence::Null;
+            return row::Presence::Null;
         }
         let cached = self.kind;
         if self.kind() != row::Kind::Null {
-            return Presence::Value;
+            return row::Presence::Value;
         }
         let end = self.column + columns as i32;
         if cached.is_some()
             && let Some(known) = self.known
         {
             if i32::from(known.get()) < end {
-                return Presence::Value;
+                return row::Presence::Value;
             }
             self.skip_nulls(end);
-            return Presence::Null;
+            return row::Presence::Null;
         }
         for column in self.column + 1..end {
             let kind = unsafe { row::raw::kind(self.stmt, column) };
             if kind != row::Kind::Null {
                 self.future = kind;
                 self.known = num::NonZero::new(column as u16);
-                return Presence::Value;
+                return row::Presence::Value;
             }
         }
         self.column = end;
         self.kind = None;
-        Presence::Null
+        row::Presence::Null
     }
 
-    pub(super) fn integer(&mut self) -> result::Result<i64, crate::Error> {
-        let kind = self.kind();
-        if kind != row::Kind::Integer {
-            return Err(self.reject(kind, row::Class::Integer));
-        }
-        let value = self.read_integer();
-        self.advance(mem::size_of::<i64>())?;
-        Ok(value)
-    }
-
-    pub(super) fn number(&mut self) -> result::Result<f64, crate::Error> {
-        let value = match self.kind() {
-            row::Kind::Integer => self.read_integer() as f64,
-            row::Kind::Real => self.read_real(),
-            kind => return Err(self.reject(kind, row::Class::Number)),
-        };
-        self.advance(mem::size_of::<f64>())?;
-        Ok(value)
-    }
-
-    pub(super) fn text(&mut self) -> result::Result<&'row [u8], crate::Error> {
+    pub(super) fn text(&mut self) -> result::Result<&'row str, crate::Error> {
         let kind = self.kind();
         if kind != row::Kind::Text {
             return Err(self.reject(kind, row::Class::Text));
         }
+        let column = self.column;
         let value = self.read_text()?;
         self.advance(value.len())?;
-        Ok(value)
+        str::from_utf8(value).map_err(|error| crate::Error::ColumnUtf8 { column, error })
     }
 
     pub(super) fn blob(&mut self) -> result::Result<&'row [u8], crate::Error> {
@@ -223,3 +195,63 @@ impl<'row> Reader<'row> {
 }
 
 const _: () = Reader::LAYOUT;
+
+// SAFETY: read consumes one admitted column and returns a scalar independent of the row.
+unsafe impl<S: Scalar> row::raw::Decode for S {
+    type Description = Self;
+    const N_COLS: usize = 1;
+    type Borrowed<'row> = Self;
+
+    fn borrow<'row>(row: &mut row::raw::Reader<'row>) -> result::Result<Self, crate::Error> {
+        S::read(row)
+    }
+
+    fn retain<'source, 'arena, T: Copy + 'arena>(
+        value: Self,
+        _state: &mut row::raw::Retainer<'arena, T>,
+    ) -> result::Result<Self, crate::Error> {
+        Ok(value)
+    }
+}
+
+trait Scalar: Copy {
+    fn read(row: &mut Reader<'_>) -> result::Result<Self, crate::Error>;
+}
+
+impl Scalar for i64 {
+    fn read(row: &mut Reader<'_>) -> result::Result<Self, crate::Error> {
+        let kind = row.kind();
+        if kind != row::Kind::Integer {
+            return Err(row.reject(kind, row::Class::Integer));
+        }
+        let value = row.read_integer();
+        row.advance(mem::size_of::<Self>())?;
+        Ok(value)
+    }
+}
+
+impl Scalar for i32 {
+    fn read(row: &mut Reader<'_>) -> result::Result<Self, crate::Error> {
+        let column = row.column;
+        let value = i64::read(row)?;
+        Self::try_from(value).map_err(|_| crate::Error::ColumnI32 { column, value })
+    }
+}
+
+impl Scalar for f64 {
+    fn read(row: &mut Reader<'_>) -> result::Result<Self, crate::Error> {
+        let value = match row.kind() {
+            row::Kind::Integer => row.read_integer() as Self,
+            row::Kind::Real => row.read_real(),
+            kind => return Err(row.reject(kind, row::Class::Number)),
+        };
+        row.advance(mem::size_of::<Self>())?;
+        Ok(value)
+    }
+}
+
+impl Scalar for bool {
+    fn read(row: &mut Reader<'_>) -> result::Result<Self, crate::Error> {
+        Ok(i64::read(row)? != 0)
+    }
+}

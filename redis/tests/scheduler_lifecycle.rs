@@ -19,7 +19,7 @@ use cartel_redis::{
     value::reply,
 };
 use common::{
-    session::{config, held::*},
+    session::{BASE, held::*},
     topology,
 };
 use dope::core::executor::task::{Join, Task};
@@ -58,7 +58,7 @@ fn assert_committed_close<T, B>(result: Result<T, reply::Failure<cartel_redis::E
 
 #[test]
 fn rejects_unsolicited_tail() {
-    let config = config(Positive::from_secs::<1>()).expect("valid redis configuration");
+    let config = BASE.build().expect("valid redis configuration");
     AcceptScript::with(
         |peer| {
             let socket = peer.accept()?;
@@ -104,12 +104,6 @@ fn rejects_unsolicited_tail() {
                             "an unsolicited partial response must not belong to the next request"
                         );
                     },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
-                    },
                 );
             assert!(
                 matches!(reports.events(), Ok(events) if events.is_empty()),
@@ -127,7 +121,7 @@ fn rejects_unsolicited_tail() {
 #[test]
 fn keeps_next_request() {
     const CLIENT_ID: &[u8] = b"*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n";
-    let config = config(Positive::from_secs::<1>()).expect("valid redis configuration");
+    let config = BASE.build().expect("valid redis configuration");
     AcceptScript::with(
         |peer| {
             let socket = peer.accept()?;
@@ -164,12 +158,6 @@ fn keeps_next_request() {
                             Ok(Ok(7))
                         ));
                     },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
-                    },
                 );
             assert!(
                 matches!(reports.events(), Ok(events) if events.is_empty()),
@@ -189,7 +177,7 @@ fn keeps_truncated_reply() {
     use cartel_redis::protocol::{Error, Line, Truncated};
 
     for partial in [b"+PO".as_slice(), b"$3\r\nx".as_slice()] {
-        let config = config(Positive::from_secs::<1>()).expect("valid redis configuration");
+        let config = BASE.build().expect("valid redis configuration");
         AcceptScript::with(
             move |peer| {
                 let socket = peer.accept()?;
@@ -231,12 +219,6 @@ fn keeps_truncated_reply() {
                                 _ => false,
                             });
                         },
-                        |native| {
-                            native
-                                .expect("native runtime")
-                                .expect("Redis build")
-                                .expect("Redis session")
-                        },
                     );
                 assert!(reports.events().expect("reclamation events").is_empty());
                 assert!(
@@ -269,7 +251,7 @@ fn mixed_close_drains() {
             );
             failed.shutdown(Shutdown::Both)?;
             let socket = peer.accept()?;
-            pong_once(&socket)
+            socket.pong()
         },
         |server| {
             let addr = server.addr();
@@ -310,12 +292,6 @@ fn mixed_close_drains() {
                                 rt.drive(redis.command::<(), _>(&[b"PING"])),
                                 Ok(Ok(()))
                             ));
-                        },
-                        |native| {
-                            native
-                                .expect("native runtime")
-                                .expect("Redis build")
-                                .expect("Redis session")
                         },
                     );
                 reports.events().expect("valid reclaim observations");
@@ -391,12 +367,6 @@ fn bulk_admission() {
                                 rt.drive(redis.command::<(), _>(&[b"PING"])),
                                 Ok(Ok(()))
                             ));
-                        },
-                        |native| {
-                            native
-                                .expect("native runtime")
-                                .expect("Redis build")
-                                .expect("Redis session")
                         },
                     );
                 reports.events().expect("valid reclaim observations");
@@ -507,12 +477,8 @@ fn waiter_slot_reclaims() {
                     .expect("peer accept driver")
                     .ok()
                     .expect("peer connection");
-                fibers::TEST
-                    .try_run(
-                        rt,
-                        connect::expect(&mut io, b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n"),
-                    )
-                    .expect("AUTH request");
+                let read = fibers::TEST.try_run(rt, connect::Request(connect::PASSWORD).try_read(&mut io));
+                assert!(matches!(read, Ok(Ok(()))), "AUTH request");
                 let wait = redis.wait_active();
                 let mut held = Box::pin(Task::new(wait));
                 assert!(
@@ -552,7 +518,7 @@ fn waiter_slot_reclaims() {
 
 #[test]
 fn parser_waits_for_replies() {
-    const REQUEST: &[u8] = b"*2\r\n$8\r\nSMEMBERS\r\n$3\r\nset\r\n";
+    use common::command::list::MEMBERS;
     let config = Builder::new(settings::Capacities {
         connections: 2,
         admission_waiters: 2,
@@ -571,26 +537,20 @@ fn parser_waits_for_replies() {
         |peer| {
             let left = peer.accept()?;
             let right = peer.accept()?;
-            let mut sockets = [&left, &right];
-            let first = first_request(&mut sockets, REQUEST, &mut [0; REQUEST.len()])?;
-            let (a, b) = if first == 0 {
-                (&left, &right)
-            } else {
-                (&right, &left)
-            };
+            let [a, b] = connect::Request(MEMBERS).first([&left, &right], &mut [0; MEMBERS.len()])?;
             b.read_wait(Some(GUARD))?;
             a.write_all(b"*2\r\n$3\r\none\r\n$3\r\nuno\r\n")?;
             for (socket, reply) in [
                 (b, b"*2\r\n$3\r\ntwo\r\n$3\r\ndos\r\n".as_slice()),
                 (a, b"*2\r\n$3\r\ntri\r\n$4\r\ntres\r\n".as_slice()),
             ] {
-                let mut request = [0; REQUEST.len()];
+                let mut request = [0; MEMBERS.len()];
                 socket.read_exact(&mut request)?;
-                assert_eq!(request, REQUEST);
+                assert_eq!(request, MEMBERS);
                 socket.write_all(reply)?;
             }
-            pong_once(b)?;
-            pong_once(a)
+            b.pong()?;
+            a.pong()
         },
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
@@ -683,12 +643,6 @@ fn parser_waits_for_replies() {
                             )
                             .expect("reuse both original connections");
                         assert!(a.is_ok() && b.is_ok());
-                    },
-                    |native| {
-                        native
-                            .expect("native runtime")
-                            .expect("Redis build")
-                            .expect("Redis session")
                     },
                 );
             reports.events().expect("valid reclaim observations");

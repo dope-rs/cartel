@@ -16,6 +16,4 @@ pub const CAPACITIES: settings::Capacities = settings::Capacities {
     response_frame_values: 2,
 };
 
-pub fn config(window: Positive) -> Result<settings::Config, settings::Error> {
-    Builder::new(CAPACITIES).window(window).build()
-}
+pub const BASE: Builder = Builder::new(CAPACITIES).window(Positive::from_secs::<1>());

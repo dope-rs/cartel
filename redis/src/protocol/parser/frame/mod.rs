@@ -9,7 +9,7 @@ use crate::value::{
     reply::Expectation,
     scalar,
 };
-use cartel_core::reply::retain;
+use cartel_core::reply::{retain, usage};
 use groups::{Batch, fault::Fault};
 use o3::{
     alloc,
@@ -23,14 +23,13 @@ use std::{marker, mem, num, ops::ControlFlow};
 
 mod groups;
 mod iter;
-mod pending;
 mod plan;
+pub mod raw;
 mod reply;
 pub(super) mod start;
 
 pub use groups::Groups;
 pub use iter::Iter;
-pub use pending::Pending;
 pub use plan::Plan;
 pub use reply::Reply;
 
@@ -105,6 +104,13 @@ pub struct PendingRow<'a, 'p, 's, 'arena, 'region, E> {
 }
 
 type Stored<'s, 'd> = value::Event<Shared<resident::State<'d>>, Array<'s, 'd>>;
+type ReplyNode<'s, 'arena, 'region> = retain::raw::Node<
+    'arena,
+    'region,
+    Stored<'s, 'region>,
+    usage::Counted,
+    retain::Held<'arena, 'region>,
+>;
 
 pub struct Array<'s, 'd> {
     frame: Shared<resident::State<'d>>,

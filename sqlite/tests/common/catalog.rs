@@ -4,7 +4,7 @@ use cartel_sqlite::{Catalog, Entry, Limits, Memory, Results, Scan};
 pub struct Malformed;
 
 impl Catalog for Malformed {
-    const STATEMENTS: &[Entry] = &[Entry {
+    const STATEMENTS: &[Entry<'_>] = &[Entry {
         sql: UNICODE_TAIL_COMMANDS[0],
         parameters: 0,
         columns: 0,
@@ -14,7 +14,7 @@ impl Catalog for Malformed {
 pub struct Unauthorized;
 
 impl Catalog for Unauthorized {
-    const STATEMENTS: &[Entry] = &[Entry {
+    const STATEMENTS: &[Entry<'_>] = &[Entry {
         sql: "SAVEPOINT \"__cartel\"",
         parameters: 0,
         columns: 0,

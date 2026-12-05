@@ -2,11 +2,10 @@
 
 pub mod encode;
 
-use std::num;
+use std::{iter, num};
 
 use dope::net::link::egress::load;
-use o3::buffer::write::consume;
-pub use o3::buffer::segments::Chunks;
+use o3::buffer::{segments::Chunks, write::consume};
 
 /// Exact request representation or pool limit that rejected one frame.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -47,7 +46,7 @@ where
     }
 
     fn chunks(&self) -> Chunks<'_, impl Iterator<Item = &[u8]>> {
-        Chunks::<std::iter::Empty<_>>::One(Some(self.as_ref()))
+        Chunks::<iter::Empty<_>>::One(Some(self.as_ref()))
     }
 }
 

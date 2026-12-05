@@ -28,8 +28,6 @@ impl<'a> Invocation for Verify<'a> {
     }
 }
 
-pub const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
-
 pub const REJECTED: &[u8] = b"-ERR rejected handshake stage\r\n";
 pub const DENIED: &[u8] = b"-ERR invalid credentials\r\n";
 

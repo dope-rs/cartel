@@ -1,21 +1,12 @@
-use crate::common::{env, port::Queries};
-use cartel_pg::{
-    api,
-    port::{self, ready::RoundRobin},
-    reply, schema,
+use crate::common::{Runtime, env, port::Queries};
+use cartel_pg::{api, port::ready::RoundRobin, reply, schema};
+use dope::core::{
+    client::provider,
+    executor::{drive, task::Fiber},
 };
-use dope::{
-    core::{
-        driver::life::creation,
-        executor::{drive, session, task::Fiber},
-    },
-    manifold::{self, app::env::Bundle, network::wire::Identity, timing::Throughput},
-    net::tcp::Tcp,
-};
-use dope_test::reclaim::Reports;
 use runtime::Limits;
 use seed::{ROWS, SCHEMA};
-use std::{convert::Infallible, iter, num::NonZero};
+use std::{iter, num::NonZero};
 mod observer;
 pub use observer::Observer;
 
@@ -37,13 +28,15 @@ impl schema::QuerySet for Db {
             (reports::Aggregate, (row::Copy, (row::AllTypes, ()))),
         ),
     );
-    const PREPARE: schema::Prepare<Self> = schema::Prepare::fixed::<
+    const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
         { schema::Prepare::<Self>::size() },
         { schema::Prepare::<Self>::QUERIES },
     >();
 }
 
 pub mod runtime;
+
+type Failure = provider::Error<(), runtime::Error, (), runtime::Drive>;
 
 impl Db {
     pub fn seed<'app, 'port: 'app, 'd: 'port>(
@@ -65,37 +58,15 @@ impl Db {
         values: [Option<std::ffi::OsString>; 6],
         limits: Limits,
         f: impl for<'app, 'life, 'port, 'd> FnOnce(
-            &mut session::App<
-                'app,
-                'life,
-                'd,
-                crate::common::Connector<'port, 'd, (Db, RoundRobin), 0, Bundle<Tcp, Identity, Throughput>>,
-                Reports<1>,
-            >,
+            &mut Runtime<'app, 'life, 'port, 'd, (Db, RoundRobin)>,
             api::Client<'app, 'port, 'd, (Db, RoundRobin)>,
         ) -> Result<(), drive::Error>,
-        check: impl for<'d> Fn(Result<(), reply::Error<'d>>),
-        mut finish: impl for<'error> FnMut(
-            Result<
-                Result<
-                    Result<
-                        (Result<(), drive::Error>, Result<(), drive::Error>),
-                        session::Error<(Result<(), drive::Error>, Result<(), drive::Error>)>,
-                    >,
-                    manifold::BuildError<port::Build>,
-                >,
-                creation::Cause<'error, &'error Infallible>,
-            >,
-        )
-            -> (Result<(), drive::Error>, Result<(), drive::Error>),
-    ) -> Result<(), runtime::Error> {
-        let input = env::Env::try_load(values).map_err(runtime::Error::Environment)?;
-        let config = input.try_config().map_err(runtime::Error::Environment)?;
-        let boot = input.try_config().map_err(runtime::Error::Environment)?;
-        let name = format!(
-            "cartel_pg_test_{}",
-            runtime::try_suffix().map_err(runtime::Error::Environment)?
-        );
+    ) -> Result<(), Failure> {
+        let failed = |error| Failure::build(runtime::Error::Environment(error));
+        let input = env::Env::try_load(values).map_err(failed)?;
+        let config = input.try_config().map_err(failed)?;
+        let boot = input.try_config().map_err(failed)?;
+        let name = format!("cartel_pg_test_{}", runtime::try_suffix().map_err(failed)?);
         let address = input.address();
         Limits::new(NonZero::<usize>::MIN).try_run::<Queries>(
             address,
@@ -103,31 +74,20 @@ impl Db {
             name.clone(),
             false,
             |rt, client| {
-                check(rt.drive(client.wait_ready())?);
+                rt.drive(client.wait_ready())??;
                 let create = format!("CREATE SCHEMA {name}");
-                let result = rt.drive(dope_fiber::fiber!('_ => async move {
+                rt.drive(dope_fiber::fiber!('_ => async move {
                 for sql in iter::once(create.as_str()).chain(SCHEMA.iter().chain(ROWS).copied()) {
                     client.command(sql).await?;
                 }
                 Ok::<(), reply::Error<'_>>(())
-            }))?;
-                check(result);
+            }))??;
                 Ok(())
             },
-            &check,
-            &mut finish,
         )?;
-        limits.try_run::<Db>(
-            address,
-            config,
-            name,
-            true,
-            |rt, client| {
-                check(rt.drive(client.wait_ready())?);
-                f(rt, client)
-            },
-            &check,
-            finish,
-        )
+        limits.try_run::<Db>(address, config, name, true, |rt, client| {
+            rt.drive(client.wait_ready())??;
+            f(rt, client).map_err(runtime::Operation::Drive)
+        })
     }
 }
