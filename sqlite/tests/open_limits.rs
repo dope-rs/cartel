@@ -4,10 +4,7 @@ use cartel_sqlite::{Access, Action, Command, Error, OpenOptions, Progress, Reque
 use common::catalog::*;
 use dope_core::executor::Build as _;
 use dope_core::{
-    driver::{
-        life::creation,
-        settings::{self, claim, demands::slots::Slots},
-    },
+    driver::settings::{self, claim, demands::slots::Slots},
     platform::thread,
 };
 use dope_manifold::timing::Throughput;
@@ -39,18 +36,17 @@ fn work_limit_releases() -> Result<(), plan::Error> {
             .map_err(plan::Error::Client)?
             .commands(EXPENSIVE_COMMANDS)
             .map_err(plan::Error::Client)?;
-        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
-            .try_install(|native| native.expect("native runtime"));
+        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
         assert!(matches!(result,
-            Err(plan::Cause::Start(plan::Failure::Install(
+            Err(plan::Failure::Install(
                 open::Error::Step(Error::WorkLimit {
                     action: Action::Step, code
                 })
-            ))) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
+            )) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
         ));
         assert_eq!(
             plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
-                .try_count(Bounded::COUNT, |native| native.expect("native runtime"))
+                .try_count(Bounded::COUNT)
                 .expect("SQLite count scope")?,
             0
         );
@@ -72,12 +68,12 @@ fn open_work_is_aggregate(runtime: Runtime) -> Result<(), plan::Error> {
     })
     .expect("temporary path");
     let target = OpenOptions::new()
-        .open(runtime, &one.path().join("catalog.db"))
+        .open(runtime, one.path().join("catalog.db"))
         .map_err(plan::Error::Client)?
         .commands(SINGLE_WORK_COMMANDS)
         .map_err(plan::Error::Client)?;
     plan::Plan::<Commands>::try_new(target, bounded, MEMORY)?
-        .try_install(|native| native.expect("native runtime"))
+        .try_install()
         .expect("one command fits the open work budget");
 
     let sum = Directory::try_with(base, "cartel-sqlite-aggregate-open-work", |removed| {
@@ -90,18 +86,17 @@ fn open_work_is_aggregate(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?
         .commands(AGGREGATE_WORK_COMMANDS)
         .map_err(plan::Error::Client)?;
-    let result = plan::Plan::<Commands>::try_new(target, bounded, MEMORY)?
-        .try_install(|native| native.expect("native runtime"));
+    let result = plan::Plan::<Commands>::try_new(target, bounded, MEMORY)?.try_install();
     assert!(matches!(result,
-        Err(plan::Cause::Start(plan::Failure::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::WorkLimit {
                 action: Action::Step, code
             })
-        ))) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
+        )) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
     ));
     assert_eq!(
         plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
-            .try_count(Aggregate::COUNT, |native| native.expect("native runtime"))
+            .try_count(Aggregate::COUNT)
             .expect("SQLite count scope")?,
         1001
     );
@@ -118,15 +113,14 @@ fn short_commands_limit(runtime: Runtime) -> Result<(), plan::Error> {
             .map_err(plan::Error::Client)?
             .commands(commands)
             .map_err(plan::Error::Client)?;
-        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
-            .try_install(|native| native.expect("native runtime"));
+        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
         if fits {
             result.expect("short command prefix fits the open work budget");
         } else {
             assert!(matches!(
                 result,
-                Err(plan::Cause::Start(plan::Failure::Install(
-                    open::Error::Step(Error::WorkExhausted)
+                Err(plan::Failure::Install(open::Error::Step(
+                    Error::WorkExhausted
                 )))
             ));
         }
@@ -146,18 +140,17 @@ fn use_connection_limits(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?
         .commands(OVERSIZED_COMMANDS)
         .map_err(plan::Error::Client)?;
-    let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?
-        .try_install(|native| native.expect("native runtime"));
+    let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
     assert!(matches!(result,
-        Err(plan::Cause::Start(plan::Failure::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::Sqlite {
                 action: Action::Step, code
             })
-        ))) if code.primary() == libsqlite3_sys::SQLITE_TOOBIG
+        )) if code.primary() == libsqlite3_sys::SQLITE_TOOBIG
     ));
     assert_eq!(
         plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
-            .try_count(Compact::COUNT, |native| native.expect("native runtime"))
+            .try_count(Compact::COUNT)
             .expect("SQLite count scope")?,
         0
     );
@@ -182,9 +175,7 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
             LIMITS,
             MEMORY
         )
-        .and_then(|plan| plan
-            .try_count(Stable::COUNT, |native| native.expect("native runtime"))
-            .expect("SQLite count scope"))?,
+        .and_then(|plan| plan.try_count(Stable::COUNT).expect("SQLite count scope"))?,
         1
     );
     let held = OpenOptions::new()
@@ -225,7 +216,7 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                             })
                             .expect("yielding contention resources");
                         let mut reports = Shutdown;
-                        let result = ().try_run(
+                        ().run(
                             config,
                             layout,
                             expected,
@@ -245,11 +236,7 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                                 assert!(expected.contains(&polls), "startup polls: {polls}");
                                 assert!(cleanup.take().is_ok(), "yielded startup cleanup");
                             },
-                        );
-                        assert!(
-                            result.is_ok(),
-                            "yielding SQLite scope: {:?}",
-                            result.as_ref().err().map(creation::Error::cause),
+                            |result| result.expect("yielding SQLite scope"),
                         );
                     }
                     let mut limits = LIMITS;
@@ -257,15 +244,15 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                     let plan = plan::Plan::<Commands>::try_with(rival, limits, MEMORY, Slots::ZERO);
                     assert!(plan.is_ok(), "contention plan construction failed");
                     let plan = plan.expect("contention plan construction failed");
-                    let result = plan.try_install(|native| native.expect("native runtime"));
+                    let result = plan.try_install();
                     assert!(
-                        matches!(result, Err(plan::Cause::Start(plan::Failure::Install(
+                        matches!(result, Err(plan::Failure::Install(
                         open::Error::Step(Error::RequestTimeout {
                             elapsed,
                             action: Action::Step,
                             code,
                         })
-                    ))) if elapsed.phase() == RequestPhase::Contention && code.primary() == 5),
+                    )) if elapsed.phase() == RequestPhase::Contention && code.primary() == 5),
                         "contention must exhaust the startup deadline"
                     );
                 },
@@ -277,7 +264,6 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                 Ok::<(), Error>(())
             }))
         },
-        |native| native.expect("native runtime"),
     )
         .expect("command contention scope")?;
 
@@ -292,7 +278,7 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
             MEMORY
         )
         .expect("SQLite runtime succeeds")
-        .try_install(|native| native.expect("native runtime"))
+        .try_install()
         .is_ok(),
         "SQLite installation succeeds"
     );
@@ -312,7 +298,7 @@ fn readonly_reuses_schema(runtime: Runtime) -> Result<(), plan::Error> {
         .commands(STABLE_COMMANDS)
         .map_err(plan::Error::Client)?;
     plan::Plan::<Stable>::try_new(target, LIMITS, MEMORY)?
-        .try_install(|native| native.expect("native runtime"))
+        .try_install()
         .expect("fresh schema installation succeeds");
     assert_eq!(
         plan::Plan::try_new(
@@ -323,7 +309,7 @@ fn readonly_reuses_schema(runtime: Runtime) -> Result<(), plan::Error> {
             LIMITS,
             MEMORY,
         )?
-        .try_count(Stable::COUNT, |native| native.expect("native runtime"))
+        .try_count(Stable::COUNT)
         .expect("SQLite count scope")?,
         1
     );

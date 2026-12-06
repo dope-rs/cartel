@@ -1,15 +1,13 @@
-use crate::port::{ready::targets::Route, replies::groups::Collector};
+use crate::port::{ready::targets::Route, replies::groups};
 mod acquire;
 mod ending;
 mod fiber;
 mod storage;
-pub(in crate::api::task) use storage::{Active, Storage};
 use crate::{
     api::{self, results::group::Failure, task::lease},
     port::{self, Instance},
 };
 pub(in crate::api) use acquire::Acquire;
-pub(in crate::api) use ending::Ending;
 use cartel_core::{deadline, reply::order};
 use dope::{
     core::{
@@ -18,6 +16,7 @@ use dope::{
     },
     manifold::network::conn::egress::NonEmpty,
 };
+pub(in crate::api) use ending::Ending;
 use std::{
     marker::PhantomData,
     mem::{self, ManuallyDrop, MaybeUninit},
@@ -25,6 +24,7 @@ use std::{
     ptr,
     task::{Poll, ready},
 };
+pub(in crate::api::task) use storage::{Active, Storage};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -35,8 +35,8 @@ pub(crate) enum Phase {
     Failed,
 }
 
-pub(crate) union Values<F, R> {
-    pub(crate) active: ManuallyDrop<port::raw::Transfer<F, R>>,
+pub(crate) union Values<'p, 'd: 'p, D, B, M: port::raw::Mode<'p, 'd, N>, G, const N: usize> {
+    pub(crate) active: ManuallyDrop<port::raw::RegistrationStorage<'p, 'd, D, B, M, G, N>>,
     pub(crate) failed: crate::Error,
 }
 
@@ -57,8 +57,7 @@ pub(in crate::api) struct Operation<
 > {
     pub(in crate::api) port: &'port port::Port<'d, I, ID>,
     pub(in crate::api) phase: Phase,
-    pub(in crate::api) value:
-        Values<(D, NonEmpty<B>, M), port::raw::Receiving<'port, 'd, G, M::Observer, N>>,
+    pub(in crate::api) value: Values<'port, 'd, D, B, M, G, N>,
     pub(in crate::api) alarm: MaybeUninit<timer::Alarm<'d>>,
     output: K,
     #[pin]
@@ -223,7 +222,7 @@ impl<
         let received = unsafe { &mut *this.value.active.receiving };
         let target = received.target;
         for owner in unsafe { ptr::read(&received.observer) } {
-            Collector::release(owner, received.terminal.lane());
+            unsafe { groups::raw::Collector::release(owner, received.terminal.lane()) };
         }
         let entry = unsafe { ptr::read(&received.terminal) };
         let restart = if RECOVER {
@@ -256,7 +255,7 @@ pub(in crate::api) unsafe fn cancel<
     const N: usize,
 >(
     phase: Phase,
-    value: &mut Values<(D, NonEmpty<B>, M), port::raw::Receiving<'port, 'd, G, M::Observer, N>>,
+    value: &mut Values<'port, 'd, D, B, M, G, N>,
     port: &port::Port<'d, I, ID>,
 ) where
     I: Instance,
@@ -274,7 +273,7 @@ pub(in crate::api) unsafe fn cancel<
             }
             let lane = received.terminal.lane();
             for owner in unsafe { ptr::read(&received.observer) } {
-                Collector::release(owner, lane);
+                unsafe { groups::raw::Collector::release(owner, lane) };
             }
             let (terminal, commands) = unsafe { port::raw::split(&mut received.terminal) };
             for command in commands {
@@ -323,13 +322,7 @@ use dope::{
     core::{client::Bound, driver::route::KeyTag},
     manifold::client::conn,
 };
-use o3::{
-    base::cell::region,
-    buffer::pool::Span,
-    depot::arena::pool::{self, shared},
-};
-
-type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
+use o3::buffer::pool::Span;
 
 type Group<'out, 'app, 'port, 'd, I, T, D, const ID: u8, const N: usize> = Operation<
     'app,
@@ -338,7 +331,7 @@ type Group<'out, 'app, 'port, 'd, I, T, D, const ID: u8, const N: usize> = Opera
     I,
     D,
     Span,
-    pool::raw::Unique<'port, shared::Resident<State<'d>>, (), shared::Initialized>,
+    groups::raw::Writer<'port, 'd>,
     conn::Id<'d, KeyTag<ID>>,
     false,
     ID,

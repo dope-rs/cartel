@@ -12,7 +12,6 @@ use crate::{
     schema::{self, groups, result},
 };
 use cartel_core::{deadline, reply::recv};
-use results::group::Failure;
 use dope::{
     core::{
         client,
@@ -26,6 +25,7 @@ use o3::{
     buffer::pool,
     mem::{self, slot::Occupied},
 };
+use results::group::Failure;
 use std::{borrow::Borrow, marker, mem::MaybeUninit, task::Poll};
 
 type Group<'out, 'port, 'd, T, const N: usize, const ID: u8> = Result<

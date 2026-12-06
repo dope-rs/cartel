@@ -15,8 +15,11 @@ fn authenticates_peers() {
     let ascii = "p".repeat(127);
     let unicode = auth::PASSWORDS
         .into_iter()
-        .chain(iter::once((marks.as_str(), nfkc.as_bytes(), 21)))
-        .map(|(password, prepared, salt)| (password, prepared, salt, auth::ROUNDS, true));
+        .chain(iter::once((marks.as_str(), Some(nfkc.as_str()), 21)))
+        .map(|(password, value, salt)| {
+            let bytes = value.unwrap_or(password).as_bytes();
+            (password, bytes, salt, auth::ROUNDS, true)
+        });
     let lengths = [
         (0, 51, 4_096, true),
         (64, 52, 4_096, true),
@@ -66,7 +69,7 @@ fn authenticates_peers() {
                         .expect("valid PostgreSQL credentials");
                 {
                     let plan = port::Port::<Queries>::plan(login, limits);
-                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                         let result = runtime.drive(client.wait_ready()).expect("SCRAM driver");
@@ -75,9 +78,7 @@ fn authenticates_peers() {
                             (true, Ok(())) | (false, Err(Driver(ServerFinal(SignatureMismatch))))
                         ));
                         assert!(valid || client.live_count() == 0);
-                    })
-                    .map_err(topology::diagnostic)
-                    .expect("PostgreSQL topology");
+                    });
                 }
                 server
                     .finish()

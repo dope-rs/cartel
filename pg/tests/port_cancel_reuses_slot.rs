@@ -54,7 +54,7 @@ fn cancel_reuses_slot() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(
@@ -90,9 +90,7 @@ fn cancel_reuses_slot() {
                         matches!(runtime.drive(tx.rollback()), Ok(Ok(()))),
                         "rollback"
                     );
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
+                });
             }
             server
                 .finish()

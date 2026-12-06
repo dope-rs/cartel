@@ -1,5 +1,5 @@
 use crate::common::{
-    postgres::{Error, Frame, read_empty},
+    postgres::{Error, Frame, Notification, read_empty},
     wire::queries::DIAGNOSTIC,
 };
 use dope::{
@@ -91,8 +91,8 @@ pub trait Stream {
     fn recover(&self) -> Result<(), Error>;
     fn read_closed(&self) -> Result<(), Error>;
     fn reject(&self) -> Result<(), Error>;
-    fn notify(&self, cases: &[(u32, &str, &str)]) -> Result<(), peer::Error>;
-    fn notify_batch(&self, cases: &[(u32, &str, &str)]) -> Result<(), Error>;
+    fn notify(&self, cases: &[Notification<'_>]) -> Result<(), peer::Error>;
+    fn notify_batch(&self, cases: &[Notification<'_>]) -> Result<(), Error>;
 }
 
 impl Stream for peer::Stream<'_> {
@@ -153,7 +153,7 @@ impl Stream for peer::Stream<'_> {
         }
     }
 
-    fn notify(&self, cases: &[(u32, &str, &str)]) -> Result<(), peer::Error> {
+    fn notify(&self, cases: &[Notification<'_>]) -> Result<(), peer::Error> {
         let mut packet = Vec::new();
         for &(pid, channel, payload) in cases {
             let length = 6 + channel.len() + payload.len();
@@ -170,7 +170,7 @@ impl Stream for peer::Stream<'_> {
         Ok(())
     }
 
-    fn notify_batch(&self, cases: &[(u32, &str, &str)]) -> Result<(), Error> {
+    fn notify_batch(&self, cases: &[Notification<'_>]) -> Result<(), Error> {
         read_empty(self, b'S')?;
         self.write_all(b"1\0\0\0\x04")?;
         self.write_all(b"2\0\0\0\x04")?;

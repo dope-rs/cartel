@@ -3,7 +3,6 @@ use crate::{
     common::external::own, common::external::own::Convert as _, common::external::row::AllTypes,
 };
 use common::env;
-use common::topology::diagnostic;
 use std::env::var_os;
 
 use cartel_pg::{Date, Timestamp, Uuid};
@@ -13,7 +12,7 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn type_roundtrips_full() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             client
                 .command("DELETE FROM cartel_pg_types")
@@ -104,15 +103,13 @@ fn type_roundtrips_full() {
             })
         );
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn type_param_binding_each() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             client
                 .command("DELETE FROM cartel_pg_types")
@@ -170,7 +167,5 @@ fn type_param_binding_each() {
             })
         );
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }

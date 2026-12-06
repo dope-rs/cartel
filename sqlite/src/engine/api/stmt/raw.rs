@@ -11,6 +11,12 @@ pub(crate) struct Storage<I: catalogs::Catalog> {
     marker: marker::PhantomData<I>,
 }
 
+pub(crate) struct Last<'a> {
+    count: ptr::NonNull<usize>,
+    index: usize,
+    loan: marker::PhantomData<&'a mut usize>,
+}
+
 impl<I: catalogs::Catalog> Storage<I> {
     /// # Safety
     /// This fresh partition retains the catalog's admitted size and alignment.
@@ -50,7 +56,7 @@ impl<I: catalogs::Catalog> Storage<I> {
         }
         // SAFETY: this prefix still owns index and its original admitted capacity.
         unsafe {
-            self.entries().add(index).write(stmt);
+            entries(&self.count).add(index).write(stmt);
             self.count.write(index + 1);
         }
         *used = required;
@@ -60,7 +66,7 @@ impl<I: catalogs::Catalog> Storage<I> {
     pub(crate) fn select<C: control::Program<I>>(&mut self) -> &mut stmt::Prepared<'_> {
         // SAFETY: only the completed catalog is published. C is either its admitted
         // Statement value or one of the three private control selections.
-        unsafe { &mut *self.entries().add(C::SLOT) }
+        unsafe { &mut *entries(&self.count).add(C::SLOT) }
     }
 
     pub(in crate::engine::api) fn rollback(&mut self, work: &work::Work) -> Result<(), sys::Fault> {
@@ -70,37 +76,22 @@ impl<I: catalogs::Catalog> Storage<I> {
         stmt.reset::<I, control::Control<2>, 0>(exec::Tx::NONE, work)
     }
 
-    fn entries(&self) -> *mut stmt::Prepared<'_> {
-        self.count.as_ptr().wrapping_add(1).cast()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        // SAFETY: the original partition retains this initialized header.
+    fn len(&self) -> usize {
+        // SAFETY: this partition's header is initialized until its owner releases the allocation.
         unsafe { self.count.read() }
     }
 
-    pub(crate) fn retire_one(&mut self, work: &work::Work) -> stmt::Inventory {
-        if let Some(last) = self.len().checked_sub(1) {
-            // SAFETY: this exclusive owner finalizes before shortening the live prefix.
-            unsafe {
-                (&raw const (*self.entries().add(last)).statement)
-                    .read()
-                    .retire(work);
-                self.count.write(last);
-            }
-            if last != 0 {
-                return stmt::Inventory::Populated;
-            }
-        }
-        stmt::Inventory::Empty
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    pub(crate) fn inventory(&self) -> stmt::Inventory {
-        if self.len() == 0 {
-            stmt::Inventory::Empty
-        } else {
-            stmt::Inventory::Populated
-        }
+    pub(crate) fn last(&mut self) -> Option<Last<'_>> {
+        let index = self.len().checked_sub(1)?;
+        Some(Last {
+            count: self.count,
+            index,
+            loan: marker::PhantomData,
+        })
     }
 
     pub(crate) fn retire_all<const FORWARD: bool>(&mut self, work: &work::Work) {
@@ -108,14 +99,34 @@ impl<I: catalogs::Catalog> Storage<I> {
         if n == 0 {
             return;
         }
-        let entries = self.entries();
+        let entries = entries(&self.count);
         for i in 0..n {
             let index = if FORWARD { i } else { n - 1 - i };
             // SAFETY: this exclusive owner retains all n initialized statements until retirement.
-            unsafe { (&raw const (*entries.add(index)).statement).read() }.retire(work);
+            unsafe { retire(entries.add(index), work) };
         }
         unsafe { self.count.write(0) };
     }
+}
+
+impl Last<'_> {
+    pub(crate) fn retire(self, work: &work::Work) -> usize {
+        // SAFETY: this exclusive loan retains the last initialized slot and its header.
+        unsafe {
+            retire(entries(&self.count).add(self.index), work);
+            self.count.write(self.index);
+        }
+        self.index
+    }
+}
+
+fn entries(count: &ptr::NonNull<usize>) -> *mut stmt::Prepared<'_> {
+    count.as_ptr().wrapping_add(1).cast()
+}
+
+unsafe fn retire(slot: *mut stmt::Prepared<'_>, work: &work::Work) {
+    // SAFETY: the caller transfers the initialized slot's native statement exactly once.
+    unsafe { (&raw const (*slot).statement).read() }.retire(work);
 }
 
 const _: () = assert!(mem::size_of::<Storage<catalogs::Empty>>() == mem::size_of::<usize>());

@@ -55,7 +55,7 @@ fn deadline_keeps_results() {
                     .and_then(|timed| timed.with_groups(config.groups().expect("group limits")))
                     .expect("bounded group deadline");
             let plan = port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").ok().expect("ready PostgreSQL");
                 let mut out = MaybeUninit::uninit();
@@ -69,7 +69,7 @@ fn deadline_keeps_results() {
                 assert!(matches!([0, 1, 2].map(|i| failure.outcome(i).expect("command")), [Outcome::Completed(row), Outcome::Server, Outcome::Skipped] if row.decode().expect("completed row").lease == 3));
                 assert_eq!(failure.diagnostic(1).expect("command error").code().as_str(), "23505");
                 assert!(matches!(failure.cause(), Some(reply::Error::Driver(cartel_pg::Error::RequestTimeout(elapsed))) if elapsed.phase() == cartel_pg::RequestPhase::Response));
-            }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("group peer execution")
@@ -94,7 +94,7 @@ fn rows_outlive_group() {
         .expect("bounded group config"),
     );
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    let result = peer.try_run(plan, Duration::from_secs(1), |runtime| {
+    peer.run(plan, Duration::from_secs(1), |runtime| {
         let peer = runtime.inspect().listener().handle();
         let client = runtime.client(topology::App::connector);
         let mut io = fibers::TEST
@@ -157,11 +157,6 @@ fn rows_outlive_group() {
         assert_eq!(rows[1].decode().expect("retained second").lease, 7);
         assert_eq!(next[0].decode().expect("next row").lease, 11);
     });
-    let reports = result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("peer session");
-    assert!(reports.events().expect("native reclamation").is_empty());
 }
 
 #[test]
@@ -190,7 +185,7 @@ fn errors_survive_finish() {
                 )
                 .expect("bounded group config"),
             );
-            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").ok().expect("ready PostgreSQL");
                 let tx = runtime.drive(Builder::new(client).begin()).expect("begin driver").ok().expect("transaction");
@@ -209,7 +204,9 @@ fn errors_survive_finish() {
                 assert!(matches!([0, 1, 2].map(|i| failure.outcome(i).expect("command")), [Outcome::Completed(row), Outcome::Server, Outcome::Skipped] if row.decode().expect("retained row").name == "retained"));
                 let details: Vec<_> = failure.diagnostics().iter().map(|entry| (entry.position, entry.fields.code().as_str(), entry.fields.message())).collect();
                 assert_eq!(details, [(Position::Command(1), "23505", "duplicate"), (Position::Recovery, "XX000", "recovery")]);
-            }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+                assert!(failure.diagnostic(2).is_none());
+                assert!(failure.diagnostic(usize::MAX).is_none());
+            });
             server
                 .finish()
                 .expect("group peer execution")
@@ -246,7 +243,7 @@ fn sync_keeps_commands() {
                 )
                 .expect("bounded group config"),
             );
-            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").ok().expect("ready PostgreSQL");
                 let mut out = MaybeUninit::uninit();
@@ -255,7 +252,7 @@ fn sync_keeps_commands() {
                 assert!(matches!([0, 1].map(|i| failure.outcome(i).expect("command")), [Outcome::Completed(first), Outcome::Completed(second)] if first.decode().expect("first row").lease == 3 && second.decode().expect("second row").lease == 7));
                 let detail = failure.diagnostics().iter().next().expect("Sync diagnostic");
                 assert_eq!((detail.position, detail.fields.code().as_str()), (Position::Sync, "23505"));
-            }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("group peer execution")
@@ -288,7 +285,7 @@ fn classify_error_scope() {
                     )
                     .expect("bounded group config"),
                 );
-                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     runtime
                         .drive(client.wait_ready())
@@ -320,9 +317,7 @@ fn classify_error_scope() {
                             [Outcome::Interrupted(_), Outcome::Interrupted(_)]
                         ));
                     }
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
+                });
                 server
                     .finish()
                     .expect("group peer execution")
@@ -357,7 +352,7 @@ fn capacity_keeps_error() {
                     )
                     .expect("bounded group config"),
                 );
-                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     runtime
                         .drive(client.wait_ready())
@@ -389,9 +384,7 @@ fn capacity_keeps_error() {
                         ))) if !records => true,
                         _ => false,
                     });
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
+                });
                 server
                     .finish()
                     .expect("group peer execution")

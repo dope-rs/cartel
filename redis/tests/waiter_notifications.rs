@@ -47,12 +47,12 @@ fn wakes_waiters() {
                 |node, _, core| {
                     let client::Node { config, set, plan, init } = node;
                     let mut parser = storage::Storage::default();
-                    let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
+                    let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
                         .map_err(manifold::BuildError::Factory)?;
                     let root = pin!(root);
                     let root = root.as_ref().get_ref();
                     let host = root
-                        .try_bind::<Bundle<Tcp, Identity, Throughput>, _, _, _>(&config, init, plan, set, &mut core.driver())
+                        .try_bind::<Bundle<Tcp, Identity, Throughput>, _, _, _>(&config, init, plan, set, core.driver())
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<plan::Error>>({
                         let timer = core.driver().driver_ref().timer();
@@ -90,7 +90,7 @@ fn wakes_waiters() {
                         .expect("Redis session")
                 },
             );
-            assert!(reports.events().expect("reclamation events").is_empty());
+            reports.assert_empty();
             server.finish().expect("Redis peer").expect("Redis PING exchange");
         },
     ).expect("Redis peer");

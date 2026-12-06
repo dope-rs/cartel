@@ -2,11 +2,30 @@ use crate::{
     api::{exec, stmt},
     config, row,
 };
-use std::{mem, num, ptr};
+use std::{mem, ptr};
 
-pub struct Command;
+pub trait Output: Sized {
+    const COLUMNS: Option<usize>;
+    type Row;
+    type Input;
+    type Result;
 
-impl exec::raw::Output for Command {
+    fn start(input: Self::Input, config: &config::Config) -> Result<Self, crate::Error>;
+
+    /// # Safety
+    /// The statement is positioned on its admitted row. On error, the state may only be dropped.
+    unsafe fn row(
+        stmt: &mut stmt::Prepared<'_>,
+        state: &mut Self,
+        config: &config::Config,
+    ) -> Result<(), crate::Error>;
+
+    /// # Safety
+    /// Every preceding row succeeded and the result state remains initialized.
+    unsafe fn finish(self) -> Result<Self::Result, crate::Error>;
+}
+
+impl Output for exec::Command {
     const COLUMNS: Option<usize> = None;
     type Row = ();
     type Input = ();
@@ -53,13 +72,7 @@ impl<T> Cardinality<T> for Required<false> {
     }
 }
 
-pub struct Value<R, const REQUIRED: bool = true> {
-    first: Option<R>,
-    rows: usize,
-    bytes: num::NonZero<u32>,
-}
-
-impl<R, const REQUIRED: bool> exec::raw::Output for Value<R, REQUIRED>
+impl<R, const REQUIRED: bool> Output for exec::Value<R, REQUIRED>
 where
     R: Copy + for<'row> row::raw::Decode<Borrowed<'row> = R>,
     Required<REQUIRED>: Cardinality<R>,
@@ -73,7 +86,6 @@ where
         Ok(Self {
             first: None,
             rows: config.scan_rows(),
-            bytes: config.row_bytes().cast_unsigned(),
         })
     }
 
@@ -82,8 +94,7 @@ where
         state: &mut Self,
         config: &config::Config,
     ) -> Result<(), crate::Error> {
-        let mut reader = reader::<R>(stmt, config, &mut state.rows, state.bytes)?;
-        let value = R::borrow(&mut reader)?;
+        let value = borrow::<R>(stmt, config, &mut state.rows)?;
         if state.first.is_none() {
             state.first = Some(value);
         }
@@ -95,19 +106,7 @@ where
     }
 }
 
-enum One<'rows, T: Copy> {
-    Unread(row::Arena<'rows>),
-    Value(T),
-}
-
-pub struct First<'rows, R: row::raw::Decode, const REQUIRED: bool = true> {
-    first: mem::MaybeUninit<One<'rows, R::Borrowed<'rows>>>,
-    rows: usize,
-    bytes: num::NonZero<u32>,
-}
-
-impl<'rows, R: row::raw::Decode, const REQUIRED: bool> exec::raw::Output
-    for First<'rows, R, REQUIRED>
+impl<'rows, R: row::raw::Decode, const REQUIRED: bool> Output for exec::First<'rows, R, REQUIRED>
 where
     Required<REQUIRED>: Cardinality<R::Borrowed<'rows>>,
 {
@@ -118,9 +117,8 @@ where
 
     fn start(arena: Self::Input, config: &config::Config) -> Result<Self, crate::Error> {
         Ok(Self {
-            first: mem::MaybeUninit::new(One::Unread(arena)),
+            first: mem::MaybeUninit::new(exec::One::Unread(arena)),
             rows: config.scan_rows(),
-            bytes: config.row_bytes().cast_unsigned(),
         })
     }
 
@@ -129,16 +127,15 @@ where
         state: &mut Self,
         config: &config::Config,
     ) -> Result<(), crate::Error> {
-        let mut reader = reader::<R>(stmt, config, &mut state.rows, state.bytes)?;
-        let value = R::borrow(&mut reader)?;
+        let value = borrow::<R>(stmt, config, &mut state.rows)?;
         // SAFETY: start or the preceding successful row initialized One. Errors never reenter it.
         let first = unsafe { state.first.assume_init_mut() };
-        if let One::Unread(arena) = first {
+        if let exec::One::Unread(arena) = first {
             // SAFETY: this is the sole original arena grant; no inner value is read after its move.
             let arena = unsafe { ptr::read(arena) };
             let mut retained = row::raw::Retainer::<()>::new(arena, 1)?;
             let value = R::retain(value, &mut retained)?;
-            state.first.write(One::Value(value));
+            state.first.write(exec::One::Value(value));
         }
         Ok(())
     }
@@ -146,20 +143,14 @@ where
     unsafe fn finish(self) -> Result<Self::Result, crate::Error> {
         // SAFETY: the native owner calls finish only after successful rows or an empty result.
         let first = match unsafe { self.first.assume_init() } {
-            One::Unread(_) => None,
-            One::Value(value) => Some(value),
+            exec::One::Unread(_) => None,
+            exec::One::Value(value) => Some(value),
         };
         Required::<REQUIRED>::finish(first)
     }
 }
 
-pub struct Collect<'rows, R: row::raw::Decode> {
-    retained: row::raw::Retainer<'rows, R::Borrowed<'rows>>,
-    rows: usize,
-    bytes: num::NonZero<u32>,
-}
-
-impl<'rows, R: row::raw::Decode> exec::raw::Output for Collect<'rows, R>
+impl<'rows, R: row::raw::Decode> Output for exec::Collect<'rows, R>
 where
     R::Borrowed<'rows>: 'rows,
 {
@@ -172,7 +163,6 @@ where
         Ok(Self {
             retained: row::raw::Retainer::new(arena, config.result_rows())?,
             rows: config.scan_rows(),
-            bytes: config.row_bytes().cast_unsigned(),
         })
     }
 
@@ -181,8 +171,7 @@ where
         state: &mut Self,
         config: &config::Config,
     ) -> Result<(), crate::Error> {
-        let mut reader = reader::<R>(stmt, config, &mut state.rows, state.bytes)?;
-        let value = R::borrow(&mut reader)?;
+        let value = borrow::<R>(stmt, config, &mut state.rows)?;
         let retained = R::retain(value, &mut state.retained)?;
         state.retained.push(retained)
     }
@@ -192,17 +181,20 @@ where
     }
 }
 
-fn reader<'row, R: row::raw::Decode>(
+fn borrow<'row, R: row::raw::Decode>(
     stmt: &'row mut stmt::Prepared<'_>,
     config: &config::Config,
     rows: &mut usize,
-    bytes: num::NonZero<u32>,
-) -> Result<row::raw::Reader<'row>, crate::Error> {
+) -> Result<R::Borrowed<'row>, crate::Error> {
     let Some(left) = rows.checked_sub(1) else {
         return Err(crate::Error::ScanRows {
             capacity: config.scan_rows(),
         });
     };
     *rows = left;
-    row::raw::Reader::new(stmt, bytes, mem::size_of::<R::Borrowed<'_>>())
+    R::borrow(&mut row::raw::Reader::new(
+        stmt,
+        config.row_bytes().cast_unsigned(),
+        mem::size_of::<R::Borrowed<'_>>(),
+    )?)
 }

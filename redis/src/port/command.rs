@@ -1,9 +1,4 @@
-use std::{
-    marker,
-    mem::{ManuallyDrop, MaybeUninit},
-    pin, ptr,
-    task::Poll,
-};
+use std::{marker, pin, task::Poll};
 
 use cartel_core::{
     deadline,
@@ -18,6 +13,7 @@ use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared},
     depot::arena::slab,
+    mem,
 };
 
 use crate::{
@@ -41,20 +37,31 @@ type Admitted<'app, 's, 'd> = reply::raw::Receiver<
     >,
 >;
 
-enum Reject<'d, const ID: u8> {
-    Blocked(crate::Block),
-    Failed(crate::Error<'d, ID>),
+struct Response<'app, 's, 'd, const ID: u8> {
+    token: conn::Id<'d, route::KeyTag<ID>>,
+    reply: Admitted<'app, 's, 'd>,
+    alarm: timer::Alarm<'d>,
+}
+
+enum Reject<'input, 'd, const ID: u8> {
+    Blocked(
+        mem::raw::Occupied<'input, (encode::Complete, timer::Alarm<'d>)>,
+        crate::Block,
+    ),
+    Failed(
+        mem::raw::Occupied<'input, (encode::Complete, timer::Alarm<'d>)>,
+        crate::Error<'d, ID>,
+    ),
 }
 
 trait Target<'app, 's: 'app, 'd: 's, const ID: u8>: Sized + AsRef<crate::Port<'s, 'd, ID>> {
     fn port(&self) -> &'app crate::Port<'s, 'd, ID>;
 
-    fn try_admit(
+    fn try_admit<'input>(
         &self,
-        values: &mut Values<'app, 's, 'd, ID>,
-        waiter: pin::Pin<&wait::Waiter<'app, 'd>>,
+        input: mem::raw::Occupied<'input, (encode::Complete, timer::Alarm<'d>)>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), Reject<'d, ID>>;
+    ) -> Result<Response<'app, 's, 'd, ID>, Reject<'input, 'd, ID>>;
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
@@ -64,17 +71,17 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         *self.port
     }
 
-    fn try_admit(
+    fn try_admit<'input>(
         &self,
-        values: &mut Values<'app, 's, 'd, ID>,
-        waiter: pin::Pin<&wait::Waiter<'app, 'd>>,
+        input: mem::raw::Occupied<'input, (encode::Complete, timer::Alarm<'d>)>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), Reject<'d, ID>> {
+    ) -> Result<Response<'app, 's, 'd, ID>, Reject<'input, 'd, ID>> {
         let port = self.port();
         if port.responses.is_exhausted() {
-            return Err(Reject::Failed(crate::Error::Reply(
-                attach::Error::IdentityExhausted,
-            )));
+            return Err(Reject::Failed(
+                input,
+                crate::Error::Reply(attach::Error::IdentityExhausted),
+            ));
         }
         let mut blocked = crate::Block::Pool;
         for _ in 0..port.routes.len() {
@@ -89,9 +96,10 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                 Ok(vacant) => vacant,
                 Err(slab::Vacancy::Full) => continue,
                 Err(slab::Vacancy::IdentityExhausted) => {
-                    return Err(Reject::Failed(crate::Error::Reply(
-                        attach::Error::IdentityExhausted,
-                    )));
+                    return Err(Reject::Failed(
+                        input,
+                        crate::Error::Reply(attach::Error::IdentityExhausted),
+                    ));
                 }
             };
             let slot = match port.request_lane(token).reserve() {
@@ -102,21 +110,24 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
                 }
             };
             let reply = vacant.register([], ());
-            slot.push(region, values.take_input().into());
+            let ((frame, alarm), _) = input.take();
+            slot.push(region, frame.into());
             conn.unlink::<0>(token);
             ready.wake();
-            waiter.unregister();
-            values.response = ManuallyDrop::new((token, reply));
-            return Ok(());
+            return Ok(Response {
+                token,
+                reply,
+                alarm,
+            });
         }
-        if port.routes.is_active() {
-            Err(Reject::Blocked(blocked))
+        Err(if port.routes.is_active() {
+            Reject::Blocked(input, blocked)
         } else {
             match port.activity.fatal_cause(region) {
-                Some(cause) => Err(Reject::Failed(cause)),
-                None => Err(Reject::Blocked(crate::Block::Inactive)),
+                Some(cause) => Reject::Failed(input, cause),
+                None => Reject::Blocked(input, crate::Block::Inactive),
             }
-        }
+        })
     }
 }
 
@@ -127,60 +138,40 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         *Connection::redis(self).port
     }
 
-    fn try_admit(
+    fn try_admit<'input>(
         &self,
-        values: &mut Values<'app, 's, 'd, ID>,
-        waiter: pin::Pin<&wait::Waiter<'app, 'd>>,
+        input: mem::raw::Occupied<'input, (encode::Complete, timer::Alarm<'d>)>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), Reject<'d, ID>> {
+    ) -> Result<Response<'app, 's, 'd, ID>, Reject<'input, 'd, ID>> {
         let port = self.port();
         let Some((token, ready)) = self.target() else {
-            return Err(Reject::Failed(crate::Error::Unavailable));
+            return Err(Reject::Failed(input, crate::Error::Unavailable));
         };
         let reps = port.lane(token);
         let slot = match port.request_lane(token).reserve() {
             Ok(slot) => slot,
-            Err(cause) => return Err(Reject::Blocked(crate::Block::Queue(cause))),
+            Err(cause) => return Err(Reject::Blocked(input, crate::Block::Queue(cause))),
         };
-        let reply = reply::raw::Receiver::try_new(reps, region, [], ())
-            .map_err(|cause| Reject::Failed(crate::Error::Reply(cause)))?;
-        slot.push(region, values.take_input().into());
+        let reply = match reply::raw::Receiver::try_new(reps, region, [], ()) {
+            Ok(reply) => reply,
+            Err(cause) => return Err(Reject::Failed(input, crate::Error::Reply(cause))),
+        };
+        let ((frame, alarm), _) = input.take();
+        slot.push(region, frame.into());
         ready.wake();
-        waiter.unregister();
-        values.response = ManuallyDrop::new((token, reply));
-        Ok(())
+        Ok(Response {
+            token,
+            reply,
+            alarm,
+        })
     }
 }
 
-#[repr(u8)]
-enum Phase {
-    Empty = 0,
-    Admission = Active::Admission as u8,
-    Response = Active::Response as u8,
-    Request = Active::Request as u8,
-    Deadline = Active::Deadline as u8,
-}
-
-#[repr(u8)]
-enum Active {
-    Admission = 1,
-    Response = 2,
-    Request = 3,
-    Deadline = 4,
-}
-
-union Values<'app, 's, 'd, const ID: u8> {
-    admission: ManuallyDrop<encode::Complete>,
-    response: ManuallyDrop<(conn::Id<'d, route::KeyTag<ID>>, Admitted<'app, 's, 'd>)>,
-    request: request::Error,
-    deadline: timer::Exhausted,
-}
-
-impl<const ID: u8> Values<'_, '_, '_, ID> {
-    fn take_input(&mut self) -> encode::Complete {
-        // SAFETY: callers own the live admission; success consumes it once before installing response.
-        unsafe { ManuallyDrop::take(&mut self.admission) }
-    }
+enum Phase<'app, 's, 'd, const ID: u8> {
+    Admission(mem::raw::Storage<(encode::Complete, timer::Alarm<'d>)>),
+    Response(mem::raw::Storage<Response<'app, 's, 'd, ID>>),
+    Request(request::Error),
+    Deadline(timer::Exhausted),
 }
 
 #[pin_project::pin_project(PinnedDrop)]
@@ -190,9 +181,7 @@ where
     T: AsRef<crate::Port<'s, 'd, ID>>,
 {
     target: T,
-    phase: Phase,
-    values: Values<'app, 's, 'd, ID>,
-    alarm: MaybeUninit<timer::Alarm<'d>>,
+    phase: Phase<'app, 's, 'd, ID>,
     output: marker::PhantomData<fn(R) -> R>,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
@@ -203,14 +192,7 @@ where
     T: AsRef<crate::Port<'s, 'd, ID>>,
 {
     pub(crate) fn rejected(target: T, error: request::Error) -> Self {
-        Self {
-            target,
-            phase: Phase::Request,
-            values: Values { request: error },
-            alarm: MaybeUninit::uninit(),
-            output: marker::PhantomData,
-            waiter: wait::Waiter::new(),
-        }
+        Self::from_phase(target, Phase::Request(error))
     }
 
     pub(crate) fn new(
@@ -218,34 +200,28 @@ where
         frame: Result<encode::Complete, request::Error>,
         clock: impl deadline::Start<'d>,
     ) -> Self {
-        match frame {
+        let phase = match frame {
             Err(error) => {
                 target.as_ref().activity.wake_send();
-                Self::rejected(target, error)
+                Phase::Request(error)
             }
             Ok(frame) => match clock.reserve() {
-                Ok(alarm) => Self {
-                    target,
-                    phase: Phase::Admission,
-                    values: Values {
-                        admission: ManuallyDrop::new(frame),
-                    },
-                    alarm: MaybeUninit::new(alarm),
-                    output: marker::PhantomData,
-                    waiter: wait::Waiter::new(),
-                },
+                Ok(alarm) => Phase::Admission(mem::raw::Storage::filled((frame, alarm), ())),
                 Err(error) => {
                     target.as_ref().discard(frame);
-                    Self {
-                        target,
-                        phase: Phase::Deadline,
-                        values: Values { deadline: error },
-                        alarm: MaybeUninit::uninit(),
-                        output: marker::PhantomData,
-                        waiter: wait::Waiter::new(),
-                    }
+                    Phase::Deadline(error)
                 }
             },
+        };
+        Self::from_phase(target, phase)
+    }
+
+    fn from_phase(target: T, phase: Phase<'app, 's, 'd, ID>) -> Self {
+        Self {
+            target,
+            phase,
+            output: marker::PhantomData,
+            waiter: wait::Waiter::new(),
         }
     }
 }
@@ -258,19 +234,19 @@ where
     fn drop(self: pin::Pin<&mut Self>) {
         let this = self.project();
         match this.phase {
-            Phase::Admission => {
-                // SAFETY: this phase owns the frame and initialized Alarm exactly once.
-                let frame = this.values.take_input();
-                this.target.as_ref().discard(frame);
-                unsafe { this.alarm.assume_init_drop() };
+            Phase::Admission(storage) => {
+                if let Some(input) = storage.occupied() {
+                    let ((frame, _alarm), _) = input.take();
+                    this.target.as_ref().discard(frame);
+                }
             }
-            Phase::Response => {
-                // SAFETY: this phase owns the registration and initialized Alarm.
-                let (_, reply) = unsafe { ManuallyDrop::take(&mut this.values.response) };
-                reply.retire();
-                unsafe { this.alarm.assume_init_drop() };
+            Phase::Response(storage) => {
+                if let Some(response) = storage.occupied() {
+                    let (response, _) = response.take();
+                    response.reply.retire();
+                }
             }
-            Phase::Empty | Phase::Request | Phase::Deadline => {}
+            Phase::Request(_) | Phase::Deadline(_) => {}
         }
     }
 }
@@ -290,45 +266,31 @@ where
         let this = this.project();
         let port = this.target.port();
         let waiter = this.waiter.as_ref();
-        // SAFETY: PollCall belongs to the unfinished Task; Ready ends polling authority.
-        let active = unsafe { ptr::read(ptr::from_ref(&*this.phase).cast::<Active>()) };
-        match active {
-            Active::Request => {
-                let error = unsafe { this.values.request };
-                *this.phase = Phase::Empty;
-                return Poll::Ready(Err(crate::Error::Request(error).into()));
+        let response = match this.phase {
+            Phase::Request(error) => return Poll::Ready(Err(crate::Error::Request(*error).into())),
+            Phase::Deadline(error) => {
+                return Poll::Ready(Err(crate::Error::Deadline(*error).into()));
             }
-            Active::Deadline => {
-                let error = unsafe { this.values.deadline };
-                *this.phase = Phase::Empty;
-                return Poll::Ready(Err(crate::Error::Deadline(error).into()));
-            }
-            Active::Admission => {
-                let expired = port
-                    .deadline
-                    .poll(unsafe { this.alarm.assume_init_ref() }, cx)
-                    .is_ready();
-                if expired {
-                    unsafe { this.alarm.assume_init_drop() };
-                    let frame = this.values.take_input();
-                    *this.phase = Phase::Empty;
+            Phase::Admission(storage) => {
+                let Some(input) = storage.occupied() else {
+                    return Poll::Pending;
+                };
+                if port.deadline.poll(&input.get().1, cx).is_ready() {
+                    let ((frame, alarm), _) = input.take();
+                    drop(alarm);
                     waiter.unregister();
                     port.discard(frame);
                     let due = deadline::Elapsed::new(deadline::RequestPhase::Admission);
                     return Poll::Ready(Err(crate::Error::from(due).into()));
                 }
-                match this
-                    .target
-                    .try_admit(this.values, waiter, cx.region_token())
-                {
-                    Ok(()) => *this.phase = Phase::Response,
-                    Err(Reject::Blocked(cause)) => {
+                let accepted = match this.target.try_admit(input, cx.region_token()) {
+                    Ok(response) => response,
+                    Err(Reject::Blocked(input, cause)) => {
                         if let Err(error) = port.activity.try_dispatch(waiter, cx) {
+                            let ((frame, alarm), _) = input.take();
                             waiter.unregister();
-                            let frame = this.values.take_input();
-                            *this.phase = Phase::Empty;
                             port.discard(frame);
-                            unsafe { this.alarm.assume_init_drop() };
+                            drop(alarm);
                             return Poll::Ready(Err(crate::Error::Dispatch {
                                 blocked: cause,
                                 wait: error,
@@ -337,45 +299,51 @@ where
                         }
                         return Poll::Pending;
                     }
-                    Err(Reject::Failed(error)) => {
-                        let frame = this.values.take_input();
-                        *this.phase = Phase::Empty;
+                    Err(Reject::Failed(input, error)) => {
+                        let ((frame, alarm), _) = input.take();
                         drop(frame);
                         waiter.unregister();
                         port.activity.wake_send();
-                        unsafe { this.alarm.assume_init_drop() };
+                        drop(alarm);
                         return Poll::Ready(Err(error.into()));
                     }
-                }
+                };
+                waiter.unregister();
+                *this.phase = Phase::Response(mem::raw::Storage::new(()));
+                let Phase::Response(storage) = this.phase else {
+                    return Poll::Pending;
+                };
+                storage.insert(accepted)
             }
-            Active::Response => {
-                if port
-                    .deadline
-                    .poll(unsafe { this.alarm.assume_init_ref() }, cx)
-                    .is_ready()
-                {
-                    unsafe { this.alarm.assume_init_drop() };
-                    let (token, reply) = unsafe { ManuallyDrop::take(&mut this.values.response) };
-                    *this.phase = Phase::Empty;
-                    if matches!(reply.retire_order(cx.region_token()), order::State::Linked,) {
-                        port.reconnect(token, cx.region_token());
+            Phase::Response(storage) => {
+                let Some(response) = storage.occupied() else {
+                    return Poll::Pending;
+                };
+                if port.deadline.poll(&response.get().alarm, cx).is_ready() {
+                    let (response, _) = response.take();
+                    drop(response.alarm);
+                    if matches!(
+                        response.reply.retire_order(cx.region_token()),
+                        order::State::Linked
+                    ) {
+                        port.reconnect(response.token, cx.region_token());
                     }
                     return Poll::Ready(Err(crate::Error::from(port::RESPONSE_TIMEOUT).into()));
                 }
+                response
             }
-        }
-        // SAFETY: both live arms installed this response using the same poll clock sample.
-        let reply = unsafe { &mut this.values.response.1 };
+        };
         let wake = cx.completion();
-        let Poll::Ready(result) =
-            reply.poll_held::<crate::Error<'d, ID>>(cx.region_token(), Some(wake), ())
-        else {
+        let Poll::Ready(result) = response.get().reply.poll_held::<crate::Error<'d, ID>>(
+            cx.region_token(),
+            Some(wake),
+            (),
+        ) else {
             return Poll::Pending;
         };
-        let (_, reply) = unsafe { ManuallyDrop::take(&mut this.values.response) };
-        *this.phase = Phase::Empty;
-        reply.retire();
-        unsafe { this.alarm.assume_init_drop() };
+        let (response, _) = response.take();
+        response.reply.retire();
+        drop(response.alarm);
         Poll::Ready(match result {
             Ok(Some(retained)) => R::try_from(frame::Reply(retained)).map_err(Into::into),
             Ok(None) => Err(crate::Error::ReplySlotEmpty.into()),

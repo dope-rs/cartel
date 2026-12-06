@@ -1,5 +1,5 @@
 mod limits;
-use crate::common::{env, port::Reply, topology};
+use crate::common::{env, port::Reply};
 use cartel_pg::{port::config, reply};
 use dope::core::{driver::Seed, executor::drive};
 pub use limits::Limits;
@@ -9,20 +9,18 @@ pub enum Error {
     Frames(NonZero<usize>),
     Config(config::Error),
     Identifier(cartel_pg::ParseError),
-    Topology(topology::Error),
-    Environment(env::Error),
-}
-
-impl From<topology::Error> for Error {
-    fn from(error: topology::Error) -> Self {
-        Self::Topology(error)
-    }
 }
 
 #[derive(Debug)]
 pub struct Drive {
     pub body: Result<(), Operation>,
     pub cleanup: Result<(), Operation>,
+}
+
+impl Drive {
+    pub fn assert_ok(&self) {
+        assert!(self.body.is_ok() && self.cleanup.is_ok(), "{self:?}");
+    }
 }
 
 #[derive(Debug)]

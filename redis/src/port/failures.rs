@@ -40,6 +40,14 @@ impl<'d, const ID: u8> Failures<'d, ID> {
         })
     }
 
+    pub(super) fn for_replies(&self, index: reply::raw::LaneIndex) -> Option<client::Failure<'d>> {
+        let cause = self.lanes.get(index.get())?.as_ref()?;
+        match cause {
+            client::Failure::Handshake(_) => None,
+            cause => Some(client::Failure::from(cause)),
+        }
+    }
+
     pub(super) fn clear(
         physical: depot::raw::Proof<(&mut Self, reply::raw::LaneIndex), Physical>,
     ) -> Option<client::Failure<'d>> {

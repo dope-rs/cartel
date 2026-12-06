@@ -7,8 +7,8 @@ use cartel_sqlite::{
     Command, First, Value, open,
     runtime::{self, Runtime},
 };
-use dope_core::driver::{Driver, life::domain};
 use dope_core::executor::{
+    Build as _,
     drive::{self, clock},
     session::{Completed, Session},
     task::Task,
@@ -48,7 +48,6 @@ fn transaction_queries(runtime: Runtime) -> Result<(), plan::Error> {
             Ok::<(), cartel_sqlite::Error>(())
         }))
     },
-        |native| native.expect("native runtime"),
     ).expect("SQLite integration scope")
 }
 
@@ -65,7 +64,6 @@ fn unpolled_restore(runtime: Runtime) -> Result<(), plan::Error> {
             Ok::<(), cartel_sqlite::Error>(())
         }))
     },
-        |native| native.expect("native runtime"),
     ).expect("SQLite integration scope")
 }
 
@@ -84,7 +82,6 @@ fn shutdown_drains_scope(runtime: Runtime) -> Result<(), plan::Error> {
                     }),
                 )
             },
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite integration scope")
 }
@@ -113,13 +110,12 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
             Ok::<(), cartel_sqlite::Error>(())
         }))
             },
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite terminal cleanup installation")
 }
 
 fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
-    let result = plan::Plan::try_schema(runtime)?.try_app(
+    let result = plan::Plan::try_schema(runtime)?.run_observed(
         |driver| {
             let mut conn = driver.root_client().map_err(plan::Error::Client)?;
             fibers::TEST
@@ -134,7 +130,6 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
                         assert!(fibers::TEST.poll_once(pin::Pin::new(&mut task)).await.is_none());
                         mem::forget(task);
                         drop(tx);
-                        drop(native);
                         mem::forget(conn);
                         Ok::<(), cartel_sqlite::Error>(())
                     }),
@@ -143,16 +138,14 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
                 .map_err(plan::Error::Call)
         },
         &mut Shutdown,
-        |native| native.expect("native runtime"),
     );
     assert!(
         matches!(
             result,
-            Err(plan::Cause::Cleanup {
-                output: Ok(Ok(Ok(()))),
-                first: cartel_sqlite::Error::ReentrantQuery,
-                second: None,
-            })
+            (
+                Ok(Ok(Ok(()))),
+                Err((cartel_sqlite::Error::ReentrantQuery, None))
+            )
         ),
         "forgotten connection cleanup: {result:?}"
     );
@@ -162,14 +155,12 @@ fn forgotten_client_drains(runtime: Runtime) -> Result<(), plan::Error> {
 fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
     let (layout, config) = plan::Plan::try_schema(runtime)?.into_parts();
     let entered = cell::Cell::new(false);
-    let driver = match Driver::try_new(config) {
-        Ok(driver) => driver,
-        Err(error) => panic!("tail driver creation: {:?}", error.kind()),
-    };
     let mut report = Shutdown;
-    let result = domain::Generation::new(driver).try_run(
+    ().run(
+        config,
         layout,
         &entered,
+        &mut report,
         |entered, storage, core| {
             let mut cleanup = open::Completion::new();
             let live = core.drive(storage.pinned().install(&mut cleanup))
@@ -217,8 +208,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
             assert!(entered.get());
             assert!(matches!(cleanup.take(), Err((cartel_sqlite::Error::ReentrantQuery, None))));
         },
-        &mut report,
+        |result| result.expect("tail driver scope"),
     );
-    assert!(result.is_ok(), "tail driver scope");
     Ok(())
 }

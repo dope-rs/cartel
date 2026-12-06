@@ -23,7 +23,7 @@ fn reopen_utf16_journal() -> Result<(), plan::Error> {
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
     let count = plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
-        .try_count(Stable::COUNT, |native| native.expect("native runtime"))
+        .try_count(Stable::COUNT)
         .expect("UTF-16 database opens")?;
     assert_eq!(count, 1);
     Ok(())

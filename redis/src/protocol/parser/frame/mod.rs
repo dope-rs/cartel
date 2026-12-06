@@ -10,16 +10,16 @@ use crate::value::{
     scalar,
 };
 use cartel_core::reply::{retain, usage};
-use groups::{Batch, fault::Fault};
+use groups::fault::Fault;
 use o3::{
     alloc,
     buffer::{
-        self, resident,
+        resident,
         storage::{AllocError, Shared},
     },
     mem::{Rejected, slot},
 };
-use std::{marker, mem, num, ops::ControlFlow};
+use std::{marker, mem, num, ops::ControlFlow, ptr::NonNull};
 
 mod groups;
 mod iter;
@@ -63,7 +63,7 @@ pub(crate) struct Selected<'d, const N: usize> {
 
 /// One retained bulk batch carrying its exact cardinality.
 pub struct Exact<'s, 'arena, 'region, const N: usize> {
-    batch: Batch<'s, 'arena, 'region>,
+    batch: ArrayNode<'s, 'arena, 'region>,
     first: Key<Occupied>,
 }
 
@@ -91,9 +91,7 @@ pub struct Tail<'a, 's, 'd, R> {
 
 /// A prior pair retained only after an actual application failure.
 pub struct Remembered<'p, 's, 'arena, 'region, E> {
-    owner: slot::Occupied<'p, Groups<'s, 'arena, 'region, 2>>,
-    cursor: storage::Cursor<Bulk<2>>,
-    spans: [Span; 2],
+    row: Row<'p, 's, 'arena, 'region, 2>,
     index: usize,
     error: E,
 }
@@ -103,7 +101,13 @@ pub struct PendingRow<'a, 'p, 's, 'arena, 'region, E> {
     spans: [Span; 2],
 }
 
-type Stored<'s, 'd> = value::Event<Shared<resident::State<'d>>, Array<'s, 'd>>;
+pub(crate) type Stored<'s, 'd> = value::Event<Shared<resident::State<'d>>, Array<'s, 'd>>;
+type ArrayNode<'s, 'arena, 'd> = raw::Batch<'s, 'arena, 'd, NonNull<Array<'s, 'd>>>;
+enum Aggregate<'s, 'arena, 'd, const ID: u8> {
+    Array(ArrayNode<'s, 'arena, 'd>),
+    Nil(raw::Batch<'s, 'arena, 'd, ()>),
+    Other(Reply<'s, 'arena, 'd, ID>),
+}
 type ReplyNode<'s, 'arena, 'region> = retain::raw::Node<
     'arena,
     'region,
@@ -132,19 +136,6 @@ impl Array<'_, '_> {
 }
 
 const _: [(); 2 * mem::size_of::<usize>()] = [(); mem::size_of::<Reader<'_, '_, '_>>()];
-
-fn bytes(frame: &[u8], span: Span) -> &[u8] {
-    // SAFETY: each private caller uses its original immutable frame and span.
-    unsafe { frame.get_unchecked(span.range()) }
-}
-
-fn project<'d>(mut frame: Shared<resident::State<'d>>, span: Span) -> Shared<resident::State<'d>> {
-    // SAFETY: each private caller consumes the frame which admitted this span.
-    buffer::raw::Store::project(unsafe {
-        buffer::raw::Input::from_parts(&mut frame, span.range())
-    });
-    frame
-}
 
 /// A borrowed cursor over the validated children of one array.
 pub struct Reader<'a, 's, 'd> {
@@ -187,7 +178,7 @@ fn values<'a, const W: usize>(
     frame: &'a Shared<resident::State<'_>>,
     spans: [Span; W],
 ) -> [&'a [u8]; W] {
-    spans.map(|span| bytes(frame.as_ref(), span))
+    spans.map(|span| raw::bytes(frame.as_ref(), span))
 }
 
 fn take<'arena, 'region>(
@@ -196,7 +187,7 @@ fn take<'arena, 'region>(
     span: Span,
 ) -> value::Bytes<'arena, 'region> {
     let Array { frame, nodes, .. } = stored;
-    let frame = project(frame, span);
+    let frame = raw::project(frame, span);
     let value = value::Bytes::new(frame, keep.into_parts().0);
     drop(nodes);
     value
@@ -204,7 +195,7 @@ fn take<'arena, 'region>(
 
 impl<'s, 'region> Array<'s, 'region> {
     fn slice(&self, span: Span) -> &[u8] {
-        bytes(self.frame.as_ref(), span)
+        raw::bytes(self.frame.as_ref(), span)
     }
 
     fn number(&self, value: Kind) -> Result<f64, Fault> {
@@ -232,38 +223,15 @@ impl<const N: usize> Selected<'_, N> {
 
 impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
     pub fn as_array(&self) -> [&[u8]; N] {
-        // SAFETY: exact positive cardinality admits this original Array field.
-        let stored = unsafe { self.batch.array.assume_init().as_ref() };
+        let stored = self.batch.get();
         let mut next = self.first;
         values(&stored.frame, stored.nodes.bulks::<N>(&mut next))
     }
 }
 
 impl<'p, 's, 'arena, 'region, const W: usize> Row<'p, 's, 'arena, 'region, W> {
-    fn next(
-        owner: slot::Occupied<'p, Groups<'s, 'arena, 'region, W>>,
-        mut cursor: storage::Cursor<Bulk<W>>,
-    ) -> ControlFlow<slot::Occupied<'p, Groups<'s, 'arena, 'region, W>>, Self> {
-        match cursor.pop() {
-            Some(next) => {
-                // SAFETY: this positive cursor was validated for the owned Node's Array.
-                let stored = unsafe { owner.batch.array.assume_init().as_ref() };
-                let spans = stored.nodes.bulks::<W>(next);
-                ControlFlow::Continue(Self {
-                    owner,
-                    cursor,
-                    spans,
-                })
-            }
-            None => ControlFlow::Break(owner),
-        }
-    }
-
     pub fn values(&self) -> [&[u8]; W] {
-        values(
-            &unsafe { self.owner.batch.array.assume_init().as_ref() }.frame,
-            self.spans,
-        )
+        values(&raw::row(self).frame, self.spans)
     }
 
     pub fn index(&self) -> usize {
@@ -271,24 +239,23 @@ impl<'p, 's, 'arena, 'region, const W: usize> Row<'p, 's, 'arena, 'region, W> {
     }
 
     pub fn advance(self) -> ControlFlow<slot::Occupied<'p, Groups<'s, 'arena, 'region, W>>, Self> {
-        Self::next(self.owner, self.cursor)
+        raw::next_row(self.owner, self.cursor)
     }
 
     pub fn fail<E, D>(
         self,
         error: bulks::Select<E, D, W>,
     ) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
-        let owner = self.owner.into_inner();
-        // SAFETY: this row carries the sole live Array field and ends all loans.
-        let (stored, keep) = unsafe { owner.batch.into_parts() };
-        failure(stored, keep, self.spans, error)
+        let spans = self.spans;
+        let (stored, keep) = raw::take_row(self);
+        failure(stored, keep, spans, error)
     }
 }
 
 impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
     pub fn into_bulks(self) -> Groups<'s, 'arena, 'region, 1> {
         Groups {
-            batch: self.batch,
+            batch: self.batch.retained(),
             cursor: storage::Cursor {
                 next: mem::MaybeUninit::new(self.first),
                 remaining: N as u32,
@@ -304,10 +271,7 @@ impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
             assert!(N > 0 && ((W == N && NEXT == 0) || (W == 1 && NEXT == 1)));
         };
         let mut next = self.first;
-        // SAFETY: the exact width admits these fields of this same live Array.
-        let spans = unsafe { self.batch.array.assume_init().as_ref() }
-            .nodes
-            .bulks::<W>(&mut next);
+        let spans = self.batch.get().nodes.bulks::<W>(&mut next);
         ExactRow {
             owner: self,
             spans,
@@ -320,10 +284,7 @@ impl<'s, 'arena, 'region, const N: usize, const W: usize, const NEXT: usize>
     ExactRow<'s, 'arena, 'region, N, W, NEXT>
 {
     pub fn values(&self) -> [&[u8]; W] {
-        values(
-            &unsafe { self.owner.batch.array.assume_init().as_ref() }.frame,
-            self.spans,
-        )
+        values(&self.owner.batch.get().frame, self.spans)
     }
 
     pub fn into_inner(self) -> Exact<'s, 'arena, 'region, N> {
@@ -334,9 +295,7 @@ impl<'s, 'arena, 'region, const N: usize, const W: usize, const NEXT: usize>
         self,
         error: bulks::Select<E, D, W>,
     ) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
-        let owner = self.owner;
-        // SAFETY: this row owns the selected Array and ends all field loans.
-        let (stored, keep) = unsafe { owner.batch.into_parts() };
+        let (stored, keep) = self.owner.batch.into_parts();
         failure(stored, keep, self.spans, error)
     }
 }
@@ -356,9 +315,7 @@ impl<R: Count> Count for (R,) {
 impl<'s, 'arena, 'region, const N: usize> ExactRow<'s, 'arena, 'region, N, 1, 1> {
     pub fn take<E>(self, error: E) -> Rejected<value::Bytes<'arena, 'region>, E> {
         let [span] = self.spans;
-        let owner = self.owner;
-        // SAFETY: this row owns the selected Array and ends all field loans.
-        let (stored, keep) = unsafe { owner.batch.into_parts() };
+        let (stored, keep) = self.owner.batch.into_parts();
         Rejected::new(take(stored, keep, span), error)
     }
 }
@@ -371,8 +328,7 @@ impl<'a, 's, 'arena, 'region, const N: usize, R: Count>
         const { assert!(N > 0 && R::LEN == N - 1) };
         let [next] = row.after;
         let [selected] = &mut row.spans;
-        // SAFETY: the owner keeps this original Array alive throughout both loans.
-        let source = unsafe { row.owner.batch.array.assume_init().as_ref() };
+        let source = row.owner.batch.get();
         Self {
             source,
             selected,
@@ -429,28 +385,36 @@ fn failure<'arena, 'region, E, D, const W: usize>(
 impl<'p, 's, 'arena, 'region> Row<'p, 's, 'arena, 'region, 2> {
     pub fn reject<E>(self, error: E) -> pair::Rejected<'arena, 'region, E> {
         let index = self.index();
-        rejected(self.owner, self.spans, index, error)
+        self.rejected(index, error)
     }
 
     pub fn remember<E>(self, error: E) -> Remembered<'p, 's, 'arena, 'region, E> {
         let index = self.index();
         Remembered {
-            owner: self.owner,
-            cursor: self.cursor,
-            spans: self.spans,
+            row: self,
             index,
             error,
         }
+    }
+
+    fn rejected<E>(self, index: usize, error: E) -> pair::Rejected<'arena, 'region, E> {
+        let spans = self.spans;
+        let (Array { frame, nodes, .. }, keep) = raw::take_row(self);
+        let rejected = pair::Rejected {
+            frame: (Selected { frame, spans }, keep.into_parts().0),
+            index,
+            error,
+        };
+        drop(nodes);
+        rejected
     }
 }
 
 impl<'p, 's, 'arena, 'region, E> Remembered<'p, 's, 'arena, 'region, E> {
     pub fn following(&mut self) -> Option<PendingRow<'_, 'p, 's, 'arena, 'region, E>> {
-        let next = self.cursor.pop()?;
-        // SAFETY: this following row still borrows the same original Node.
-        let spans = unsafe { self.owner.batch.array.assume_init().as_ref() }
-            .nodes
-            .bulks::<2>(next);
+        let mut next = *self.row.cursor.pop()?;
+        let spans = raw::row(&self.row).nodes.bulks::<2>(&mut next);
+        self.row.cursor.next = mem::MaybeUninit::new(next);
         Some(PendingRow {
             pending: self,
             spans,
@@ -458,40 +422,18 @@ impl<'p, 's, 'arena, 'region, E> Remembered<'p, 's, 'arena, 'region, E> {
     }
 
     pub fn reject(self) -> pair::Rejected<'arena, 'region, E> {
-        rejected(self.owner, self.spans, self.index, self.error)
+        self.row.rejected(self.index, self.error)
     }
 }
 
 impl<E> PendingRow<'_, '_, '_, '_, '_, E> {
     pub fn values(&self) -> [&[u8]; 2] {
-        values(
-            &unsafe { self.pending.owner.batch.array.assume_init().as_ref() }.frame,
-            self.spans,
-        )
+        values(&raw::row(&self.pending.row).frame, self.spans)
     }
 
     pub fn select(self, error: E) {
-        self.pending.spans = self.spans;
-        self.pending.index =
-            self.pending.owner.len() - self.pending.cursor.remaining() as usize - 1;
+        self.pending.row.spans = self.spans;
+        self.pending.index = self.pending.row.index();
         self.pending.error = error;
     }
-}
-
-fn rejected<'arena, 'region, E>(
-    owner: slot::Occupied<'_, Groups<'_, 'arena, 'region, 2>>,
-    spans: [parser::Span; 2],
-    index: usize,
-    error: E,
-) -> pair::Rejected<'arena, 'region, E> {
-    let owner = owner.into_inner();
-    // SAFETY: both selected spans belong to this sole initialized Array field.
-    let (Array { frame, nodes, .. }, keep) = unsafe { owner.batch.into_parts() };
-    let rejected = pair::Rejected {
-        frame: (Selected { frame, spans }, keep.into_parts().0),
-        index,
-        error,
-    };
-    drop(nodes);
-    rejected
 }

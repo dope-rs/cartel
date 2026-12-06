@@ -31,12 +31,13 @@ pub(crate) const fn build<const N: usize>(
 ) -> Result<[u8; N], Error> {
     let mut wire = [0; N];
     let mut tail = wire.as_mut_slice();
-    const fn codes(tail: &mut &mut [u8], mut values: &[u16]) {
-        put(tail, &(values.len() as u16).to_be_bytes());
+    const fn codes<'a>(mut tail: &'a mut [u8], mut values: &[u16]) -> &'a mut [u8] {
+        tail = put(tail, &(values.len() as u16).to_be_bytes());
         while let Some((&code, rest)) = values.split_first() {
-            put(tail, &code.to_be_bytes());
+            tail = put(tail, &code.to_be_bytes());
             values = rest;
         }
+        tail
     }
     let expected = size(name, formats, results);
     if expected != N {
@@ -49,16 +50,16 @@ pub(crate) const fn build<const N: usize>(
         Ok(length) => length,
         Err(error) => return Err(error),
     };
-    put(&mut tail, &[messages::Fe::BIND]);
-    put(&mut tail, &length.to_be_bytes());
-    put(&mut tail, &[0]);
-    put(&mut tail, name.as_bytes());
-    put(&mut tail, &[0]);
-    codes(&mut tail, formats);
-    put(&mut tail, &params.to_be_bytes());
-    codes(&mut tail, results);
-    put(&mut tail, EXECUTE);
-    put(&mut tail, SYNC);
+    tail = put(tail, &[messages::Fe::BIND]);
+    tail = put(tail, &length.to_be_bytes());
+    tail = put(tail, &[0]);
+    tail = put(tail, name.as_bytes());
+    tail = put(tail, &[0]);
+    tail = codes(tail, formats);
+    tail = put(tail, &params.to_be_bytes());
+    tail = codes(tail, results);
+    tail = put(tail, EXECUTE);
+    tail.copy_from_slice(SYNC);
     Ok(wire)
 }
 

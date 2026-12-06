@@ -38,16 +38,12 @@ fn startup_closes_live() {
                     .expect("database configuration"),
                 Queries::try_reply().expect("port configuration"),
             );
-            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+            topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                 let client = runtime.root_client();
-                let first = runtime
-                    .drive(client.wait_ready())
-                    .expect("startup driver")
-                    .err()
-                    .expect("startup rejection");
+                let first = runtime.drive(client.wait_ready()).expect("startup driver");
                 assert!(matches!(
                     &first,
-                    reply::Error::Server(error)
+                    Err(reply::Error::Server(error))
                         if error.fields().code().as_str() == "23505"
                             && error.fields().message() == "duplicate key"
                 ));
@@ -73,9 +69,7 @@ fn startup_closes_live() {
                         if error.fields().code().as_str() == "23505"
                             && error.fields().message() == "duplicate key"
                 ));
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("startup peer execution")
@@ -101,21 +95,24 @@ fn request_errors() {
                     Queries::try_reply().expect("test configuration"),
                 );
                 let result =
-                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client = runtime.root_client();
                         assert!(
                             matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
                             "PostgreSQL connection ready for {expected:?}"
                         );
-                        let error = runtime
+                        let rejected = runtime
                             .drive(client.command("SELECT 1"))
                             .expect("runtime")
-                            .err()
-                            .expect("query must be rejected");
-                        Tracker::count(|| error.try_own().ok().expect("escape server reply"))
-                    })
-                    .map_err(topology::diagnostic)
-                    .expect("PostgreSQL topology");
+                            .err();
+                        Tracker::count(|| {
+                            rejected
+                                .expect("query must be rejected")
+                                .try_own()
+                                .ok()
+                                .expect("escape server reply")
+                        })
+                    });
                 server
                     .finish()
                     .expect("reply server")
@@ -236,7 +233,7 @@ fn pending_diagnostic(detail: &[u8], buffered: bool, severity: &str, detached: b
                 Queries::try_config().expect("database configuration"),
                 <config::Config>::new(caps).expect("one retained value"),
             );
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 runtime
                     .drive(client.wait_ready())
@@ -298,9 +295,7 @@ fn pending_diagnostic(detail: &[u8], buffered: bool, severity: &str, detached: b
                     "unexpected fatal diagnostic {kind:?}"
                 );
                 assert!(client.live_count() == 0);
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("fatal peer")

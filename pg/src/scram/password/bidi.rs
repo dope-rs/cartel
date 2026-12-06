@@ -1,20 +1,9 @@
 //! PostgreSQL uses the Unicode 3.2 bidi tables in [RFC 3454, Appendix D](https://www.rfc-editor.org/rfc/rfc3454.html#appendix-D).
 
-use std::cmp::Ordering;
-
 pub(super) fn contains(ranges: &[(u32, u32)], ch: char) -> bool {
     let ch = u32::from(ch);
-    ranges
-        .binary_search_by(|&(start, end)| {
-            if end < ch {
-                Ordering::Less
-            } else if start > ch {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        })
-        .is_ok()
+    let index = ranges.partition_point(|range| range.1 < ch);
+    ranges.get(index).is_some_and(|range| range.0 <= ch)
 }
 
 pub(super) const RIGHT: &[(u32, u32)] = &[

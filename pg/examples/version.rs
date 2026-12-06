@@ -15,6 +15,7 @@ use cartel_pg::{
 };
 use dope::{
     core::{
+        client::provider,
         dope_sys::{io::reactor::event::Report, table::token::host},
         driver::retained::flight::Arena,
     },
@@ -42,6 +43,8 @@ struct Input {
     address: SocketAddr,
     credentials: cartel_pg::Config,
 }
+
+const SETTING: &str = "server_version";
 
 impl Input {
     fn from_env<'a>() -> Result<Self, InputError<'a>> {
@@ -71,7 +74,7 @@ impl Input {
         })
     }
 
-    fn run(self, cfg: config::Config, report: &mut Diagnostic) -> Result<Setting, ExitCode> {
+    fn run(self, cfg: config::Config) -> ExitCode {
         let Self {
             address,
             credentials: auth,
@@ -80,15 +83,20 @@ impl Input {
             service::Revision::new(1),
             service::Endpoint::new(address, address),
         );
-        let assembly = port::Port::<Schema>::plan(auth, cfg)
+        let assembly = match port::Port::<Schema>::plan(auth, cfg)
             .assemble::<Bundle<Tcp, Identity, Throughput>>(
                 snapshot,
                 Duration::from_millis(500),
                 Duration::from_secs(512),
-            )
-            .map_err(|cause| fail(format_args!("PostgreSQL topology: {cause:?}")))?;
-        let outcome = dope_fiber::fiber!((assembly, report) => async |db| {
-                    let mut rows = Setting::by_name(&db, "server_version");
+            ) {
+            Ok(assembly) => assembly,
+            Err(cause) => return fail(format_args!("PostgreSQL topology: {cause:?}")),
+        };
+        let mut report = Diagnostic(ExitCode::SUCCESS);
+        dope_fiber::fiber!((assembly, &mut report, Diagnostic::finish) => |app| {
+                let db = app.root_client();
+                let read = dope_fiber::fiber!('_ => async move {
+                    let mut rows = Setting::by_name(&db, SETTING);
                     let result = match rows.next().await {
                         Ok(Some(row)) => match rows.next().await {
                             Ok(None) => row.into_owned().map_err(ReadError::Decode),
@@ -107,22 +115,10 @@ impl Input {
                             ReadError::Read(cause) => fail(format_args!("read PostgreSQL setting: {:?}", cause.kind())),
                         }),
                     }
-                }
-        );
-        match outcome {
-            Ok(result) => result,
-            Err(error) => {
-                let code = fail(format_args!(
-                    "PostgreSQL: {:?}; output={:?}",
-                    error.cause(),
-                    error.output()
-                ));
-                Err(match error.output() {
-                    Some(Ok(Err(previous))) if code != ExitCode::from(2) => *previous,
-                    _ => code,
-                })
+                });
+                app.drive(read)
             }
-        }
+        )
     }
 }
 
@@ -144,8 +140,10 @@ cartel_pg::pg_database! {
     }
 
     impl Setting {
-        pub fn by_name(name: &str) -> cartel_pg::Rows<Setting> {
-            Self::filter(|setting| setting.name.eq(name)).stream()
+        pub fn by_name(name: &str) -> cartel_pg::Rows<String> {
+            Self::filter(|setting| setting.name.eq(name))
+                .select(|setting| setting.setting)
+                .stream()
         }
     }
 }
@@ -162,6 +160,36 @@ const NOTIFICATIONS: usize = 1024;
 const NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
 
 struct Diagnostic(ExitCode);
+
+impl Diagnostic {
+    fn finish(
+        &mut self,
+        result: provider::Finished<'_, impl fmt::Debug, Result<String, ExitCode>>,
+    ) -> ExitCode {
+        let code = match result {
+            Ok(Ok(version)) => match writeln!(io::stdout().lock(), "{SETTING}={version}") {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(format_args!("write PostgreSQL setting: {error}")),
+            },
+            Ok(Err(code)) => code,
+            Err(error) => {
+                let code = fail(format_args!(
+                    "PostgreSQL: {:?}; output={:?}",
+                    error.cause, error.output
+                ));
+                match error.output {
+                    Some(Ok(Err(previous))) if code != ExitCode::from(2) => *previous,
+                    _ => code,
+                }
+            }
+        };
+        if self.0 == ExitCode::SUCCESS {
+            code
+        } else {
+            self.0
+        }
+    }
+}
 
 impl Report for Diagnostic {
     type Event = <Arena as host::raw::Drain>::Reported;
@@ -229,18 +257,5 @@ fn main() -> ExitCode {
             ));
         }
     };
-    let mut report = Diagnostic(ExitCode::SUCCESS);
-    let code = match input.run(cfg, &mut report) {
-        Ok(version) => {
-            match writeln!(io::stdout().lock(), "{}={}", version.name, version.setting) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => fail(format_args!("write PostgreSQL setting: {error}")),
-            }
-        }
-        Err(failed) => failed,
-    };
-    if report.0 == ExitCode::SUCCESS {
-        report.0 = code;
-    }
-    report.0
+    input.run(cfg)
 }

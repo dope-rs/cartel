@@ -1,5 +1,5 @@
 use crate::{
-    protocol::parser::{self, frame::project},
+    protocol::parser::{self, frame},
     value::{self, reply},
 };
 use cartel_core::reply::retain;
@@ -49,28 +49,30 @@ impl Fault {
                     parser::Kind::Nil => reply::Actual::Nil,
                     parser::Kind::Ok => reply::Actual::Ok,
                     parser::Kind::Integer(value) => reply::Actual::Integer(value),
-                    parser::Kind::Status(span) => {
-                        reply::Actual::Status(value::Bytes::new(project(frame, span), credit))
-                    }
-                    parser::Kind::Bulk(span) => {
-                        reply::Actual::Bulk(value::Bytes::new(project(frame, span), credit))
-                    }
+                    parser::Kind::Status(span) => reply::Actual::Status(value::Bytes::new(
+                        frame::raw::project(frame, span),
+                        credit,
+                    )),
+                    parser::Kind::Bulk(span) => reply::Actual::Bulk(value::Bytes::new(
+                        frame::raw::project(frame, span),
+                        credit,
+                    )),
                     parser::Kind::Array(len) => reply::Actual::Array { len: len as usize },
                     parser::Kind::Error(span) => {
                         return reply::Failure::Server(value::Bytes::new(
-                            project(frame, span),
+                            frame::raw::project(frame, span),
                             credit,
                         ));
                     }
                 };
-                reply::Decode::Expected { expected, actual }.into()
+                actual.expected(expected)
             }
             Self::Float { span, reason } => reply::Failure::Number(reply::Number::Float {
-                value: value::Bytes::new(project(frame, span), credit),
+                value: value::Bytes::new(frame::raw::project(frame, span), credit),
                 cause: reason,
             }),
             Self::Integer { span, reason } => reply::Failure::Number(reply::Number::Integer {
-                value: value::Bytes::new(project(frame, span), credit),
+                value: value::Bytes::new(frame::raw::project(frame, span), credit),
                 cause: reason,
             }),
         }

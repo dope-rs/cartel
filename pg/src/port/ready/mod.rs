@@ -1,4 +1,3 @@
-pub mod entries;
 pub mod targets;
 use crate::{api::traits::Sealed, port::sessions::peers::Slot};
 use cartel_core::reply::layout::Layout;

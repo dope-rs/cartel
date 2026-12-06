@@ -2,12 +2,9 @@ use crate::common::topology::{self, Error};
 use cartel_pg::port::{self, ready::RoundRobin};
 use cartel_pg::{port::config, reply, schema};
 use dope::core::executor::task::wait;
-use dope::{
-    core::{client::provider, executor::drive},
-    manifold::timing::Throughput,
-};
+use dope::{core::executor::drive, manifold::timing::Throughput};
+use std::net::SocketAddr;
 use std::num::NonZero;
-use std::{convert::Infallible, net::SocketAddr};
 
 #[derive(Debug)]
 pub struct Reply<'a, 'd> {
@@ -34,6 +31,8 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
 }
 
 pub struct Queries;
+
+type Startup = Result<Option<cartel_pg::Error>, drive::Error>;
 
 impl schema::QuerySet for Queries {
     type Groups = ();
@@ -129,20 +128,17 @@ impl Queries {
 }
 
 impl Queries {
-    pub fn startup(
-        address: SocketAddr,
-        capacity: config::Capacities,
-    ) -> Result<
-        Result<Option<cartel_pg::Error>, drive::Error>,
-        provider::Error<(), Error, Result<Option<cartel_pg::Error>, drive::Error>, Infallible>,
-    > {
+    #[track_caller]
+    pub fn startup(address: SocketAddr, capacity: config::Capacities) -> Startup {
         let plan = port::Port::<Queries>::plan(
             Queries::try_config()
-                .map_err(|error| provider::Error::build(Error::Credentials(error)))?,
+                .map_err(Error::Credentials)
+                .expect("PostgreSQL topology"),
             config::Config::<RoundRobin>::new(capacity)
-                .map_err(|error| provider::Error::build(Error::Config(error)))?,
+                .map_err(Error::Config)
+                .expect("PostgreSQL topology"),
         );
-        topology::try_run(plan, address, (1, 1_000), Throughput, |runtime| {
+        topology::run(plan, address, (1, 1_000), Throughput, |runtime| {
             let client = runtime.root_client();
             match runtime.drive(client.wait_ready())? {
                 Err(reply::Error::Driver(reason)) => Ok(Some(reason)),

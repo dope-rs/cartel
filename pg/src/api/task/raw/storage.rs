@@ -1,6 +1,6 @@
 use crate::{
     api::{self, task::Mode},
-    port::{self, Instance, ready::targets::Route, replies::groups::Collector},
+    port::{self, Instance, ready::targets::Route, replies::groups},
     reply::Error,
 };
 use dope::{
@@ -10,7 +10,6 @@ use dope::{
     },
     manifold::{client::conn, network::conn::egress::NonEmpty},
 };
-use o3::{base::cell::region, depot::arena::pool};
 use std::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -18,13 +17,9 @@ use std::{
     task::{Poll, ready},
 };
 
-type Entry<'p, 'd, const ID: u8> = port::raw::Receiving<
-    'p,
-    'd,
-    conn::Id<'d, KeyTag<ID>>,
-    [pool::raw::Shared<'p, region::Value<region::Identity<'d, 1>, Collector>>; 0],
-    0,
->;
+type Entry<'p, 'd, const ID: u8> =
+    port::raw::Receiving<'p, 'd, conn::Id<'d, KeyTag<ID>>, [groups::raw::Owner<'p, 'd>; 0], 0>;
+type RequestMode<const COPY: bool, const OPEN: bool> = PhantomData<fn() -> Mode<COPY, OPEN>>;
 
 pub(in crate::api::task) struct Storage<
     'p,
@@ -36,8 +31,7 @@ pub(in crate::api::task) struct Storage<
     const OPEN: bool,
 > {
     phase: super::Phase,
-    value:
-        super::Values<(D, NonEmpty<B>, PhantomData<fn() -> Mode<COPY, OPEN>>), Entry<'p, 'd, ID>>,
+    value: super::Values<'p, 'd, D, B, RequestMode<COPY, OPEN>, conn::Id<'d, KeyTag<ID>>, 0>,
 }
 
 pub(in crate::api::task) struct Active<'s, S>(&'s mut S);
@@ -123,7 +117,7 @@ impl<'p, 'd, D, B, const ID: u8, const COPY: bool, const OPEN: bool>
                         I,
                         D,
                         B,
-                        PhantomData<fn() -> Mode<COPY, OPEN>>,
+                        RequestMode<COPY, OPEN>,
                         conn::Id<'d, KeyTag<ID>>,
                         ID,
                         0,

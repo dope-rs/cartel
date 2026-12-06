@@ -36,12 +36,12 @@ fn nested_heaps(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
     })
     .expect("database directory");
     let business = OpenOptions::new()
-        .open(runtime, &dir.path().join("business.db"))
+        .open(runtime, dir.path().join("business.db"))
         .map_err(plan::Error::Client)?
         .commands(STABLE_COMMANDS)
         .map_err(plan::Error::Client)?;
     let ledger = OpenOptions::new()
-        .open(runtime, &dir.path().join("ledger.db"))
+        .open(runtime, dir.path().join("ledger.db"))
         .map_err(plan::Error::Client)?
         .commands(STABLE_COMMANDS)
         .map_err(plan::Error::Client)?;
@@ -51,31 +51,25 @@ fn nested_heaps(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
     };
     let ledger = plan::Plan::<Stable>::try_new(ledger, LIMITS, memory)?;
     plan::Plan::<Stable>::try_new(business, LIMITS, large)?
-        .try_run(
-            |driver, mut business| {
-                ledger
-                    .try_run(
-                        |driver, mut conn| {
-                            let (mut native, _) = conn.split();
-                            fibers::TEST.try_run(
-                                driver,
-                                Stable::INSERT.run::<Command, _>(&mut native, (), (2_i64, ())),
-                            )
-                        },
-                        |native| native.expect("native runtime"),
+        .try_run(|driver, mut business| {
+            ledger
+                .try_run(|driver, mut conn| {
+                    let (mut native, _) = conn.split();
+                    fibers::TEST.try_run(
+                        driver,
+                        Stable::INSERT.run::<Command, _>(&mut native, (), (2_i64, ())),
                     )
-                    .expect("ledger cleanup")
-                    .expect("ledger insert");
-                let (mut native, _) = business.split();
-                let rows = fibers::TEST.try_run(
-                    driver,
-                    Stable::COUNT.run::<Value<i64>, _>(&mut native, (), ()),
-                )?;
-                assert_eq!(rows.expect("business count"), 1);
-                Ok(Ok(()))
-            },
-            |native| native.expect("native runtime"),
-        )
+                })
+                .expect("ledger cleanup")
+                .expect("ledger insert");
+            let (mut native, _) = business.split();
+            let rows = fibers::TEST.try_run(
+                driver,
+                Stable::COUNT.run::<Value<i64>, _>(&mut native, (), ()),
+            )?;
+            assert_eq!(rows.expect("business count"), 1);
+            Ok(Ok(()))
+        })
         .expect("business cleanup")
 }
 
@@ -104,7 +98,6 @@ fn realloc_recovers(runtime: Runtime, memory: Memory) -> Result<(), plan::Error>
                 }),
             )
         },
-        |native| native.expect("native runtime"),
     );
     result.expect("growing allocation cleanup scope")
 }
@@ -147,14 +140,13 @@ fn column_reset_recovery(runtime: Runtime, memory: Memory) -> Result<(), plan::E
                 }),
             )
         },
-        |native| native.expect("native runtime"),
     );
     result.expect("column failure cleanup scope")
 }
 
 fn failed_query_keeps_reset(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
     let limits = LIMITS;
-    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_app(
+    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.run_observed(
         |driver| {
             let mut database = driver.root_client().map_err(plan::Error::Client)?;
             fibers::TEST
@@ -172,16 +164,14 @@ fn failed_query_keeps_reset(runtime: Runtime, memory: Memory) -> Result<(), plan
                 .map_err(plan::Error::Call)
         },
         &mut Shutdown,
-        |native| native.expect("native runtime"),
     );
     assert!(
-        matches!(&result, Err(plan::Cause::Cleanup {
-            output: Ok(Ok(Err(plan::Error::Call(Error::Sqlite {
+        matches!(&result, (
+            Ok(Ok(Err(plan::Error::Call(Error::Sqlite {
                 action: Action::ColumnBlob, code: primary,
             })))),
-            first: Error::Sqlite { action: Action::Reset, code: reset },
-            second: None,
-        }) if primary.primary() == 7 && reset.primary() == 7),
+            Err((Error::Sqlite { action: Action::Reset, code: reset }, None)),
+        ) if primary.primary() == 7 && reset.primary() == 7),
         "query and reset failures: {result:?}"
     );
     Ok(())
@@ -217,7 +207,6 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                                 "local materialization: {result:?}"
                             );
                             drop(txn);
-                            drop(native);
                             drop(conn);
                             Ok::<(), Error>(())
                         }),
@@ -261,7 +250,6 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
             Ok(())
         },
         &mut Shutdown,
-        |native| native.expect("native runtime"),
     );
     result.expect("reset and cleanup scope")
 }
@@ -271,90 +259,83 @@ fn heaps_are_isolated(runtime: Runtime, memory: Memory) -> Result<(), plan::Erro
     let healthy = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?;
     let layout = healthy.layout();
     healthy
-        .try_run(
-            |driver, mut conn| {
-                let (mut native, _) = conn.split();
-                let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
-                let ((observed, stopped), ()) = thread::Join::scope(
-                    move || {
-                        let outcome = worker.run(|source| {
-                            let storage = OpenOptions::new()
-                                .open_memory(runtime)
-                                .map_err(plan::Error::Client)?
-                                .commands(COMMANDS)
-                                .map_err(plan::Error::Client)?
-                                .plan::<Db>(limits, memory)
-                                .map_err(plan::Error::Plan)?;
-                            let mut report = Shutdown;
-                            let result = source.try_build(layout).map(|session| {
-                                session.try_run(
-                                    storage,
-                                    (),
-                                    |(), storage, core| {
-                                        let mut cleanup = open::Completion::new();
-                                        let live = core
-                                            .drive(storage.pinned().install(&mut cleanup))
-                                            .expect("worker installation driver")
-                                            .expect("worker database");
-                                        let (spent, stopped) = Session::run(core, live, |app| {
-                                            let mut conn =
-                                                app.root_client().expect("worker client");
-                                            let (mut native, _) = conn.split();
-                                            let spent = fibers::TEST.try_run(
-                                                app,
-                                                Db::GROW.run::<Value<i64>, _>(
-                                                    &mut native,
-                                                    (),
-                                                    (256_i64, ()),
-                                                ),
-                                            );
-                                            let stopped =
-                                                app.run(Duration::from_secs(5)).map(|_| ());
-                                            (spent, stopped)
-                                        })
-                                        .expect("worker session");
-                                        assert!(matches!(spent, Ok(Err(Error::Sqlite {
+        .try_run(|driver, mut conn| {
+            let (mut native, _) = conn.split();
+            let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
+            let ((observed, stopped), ()) = thread::Join::scope(
+                move || {
+                    let outcome = worker.run(|source| {
+                        let storage = OpenOptions::new()
+                            .open_memory(runtime)
+                            .map_err(plan::Error::Client)?
+                            .commands(COMMANDS)
+                            .map_err(plan::Error::Client)?
+                            .plan::<Db>(limits, memory)
+                            .map_err(plan::Error::Plan)?;
+                        source.run(
+                            layout,
+                            storage,
+                            (),
+                            &mut Shutdown,
+                            |(), storage, core| {
+                                let mut cleanup = open::Completion::new();
+                                let live = core
+                                    .drive(storage.pinned().install(&mut cleanup))
+                                    .expect("worker installation driver")
+                                    .expect("worker database");
+                                let (spent, stopped) = Session::run(core, live, |app| {
+                                    let mut conn = app.root_client().expect("worker client");
+                                    let (mut native, _) = conn.split();
+                                    let spent = fibers::TEST.try_run(
+                                        app,
+                                        Db::GROW.run::<Value<i64>, _>(
+                                            &mut native,
+                                            (),
+                                            (256_i64, ()),
+                                        ),
+                                    );
+                                    let stopped = app.run(Duration::from_secs(5)).map(|_| ());
+                                    (spent, stopped)
+                                })
+                                .expect("worker session");
+                                assert!(matches!(spent, Ok(Err(Error::Sqlite {
                                 action: Action::Step, code,
                             })) if code.primary() == libsqlite3_sys::SQLITE_NOMEM));
-                                        stopped.expect("worker shutdown");
-                                        cleanup.take().expect("worker database cleanup");
-                                    },
-                                    &mut report,
-                                )
-                            });
-                            assert!(matches!(result, Ok(Ok(()))), "SQLite worker scope");
-                            Ok::<(), plan::Error>(())
-                        });
-                        assert!(
-                            matches!(outcome, control::Outcome::Done(())),
-                            "SQLite worker terminal"
+                                stopped.expect("worker shutdown");
+                                cleanup.take().expect("worker database cleanup");
+                            },
+                            |result| result.expect("SQLite worker scope"),
                         );
-                    },
-                    process::STACK,
-                    |join| {
-                        let result = main.run(Duration::from_secs(5), || {
-                            fibers::TEST.try_run(
-                                driver,
-                                Db::GROW.run::<Value<i64>, _>(&mut native, (), (1_i64, ())),
-                            )
-                        });
-                        (result, join.finish())
-                    },
-                )
-                .expect("SQLite worker start and join");
-                stopped.expect("SQLite worker stop");
-                let rows = observed
-                    .expect("worker readiness")
-                    .expect("healthy driver")
-                    .expect("healthy query");
-                assert_eq!(rows, 1024);
-                Ok(Ok(()))
-            },
-            |native| native.expect("native runtime"),
-        )
+                        Ok::<(), plan::Error>(())
+                    });
+                    assert!(
+                        matches!(outcome, control::Outcome::Done(())),
+                        "SQLite worker terminal"
+                    );
+                },
+                process::STACK,
+                |join| {
+                    let result = main.run(Duration::from_secs(5), || {
+                        fibers::TEST.try_run(
+                            driver,
+                            Db::GROW.run::<Value<i64>, _>(&mut native, (), (1_i64, ())),
+                        )
+                    });
+                    (result, join.finish())
+                },
+            )
+            .expect("SQLite worker start and join");
+            stopped.expect("SQLite worker stop");
+            let rows = observed
+                .expect("worker readiness")
+                .expect("healthy driver")
+                .expect("healthy query");
+            assert_eq!(rows, 1024);
+            Ok(Ok(()))
+        })
         .expect("healthy SQLite scope")?;
-    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
-        .try_count(Db::CHECK, |native| native.expect("native runtime"));
+    let result =
+        plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_count(Db::CHECK);
     assert_eq!(result.expect("subsequent SQLite scope")?, 1);
     Ok(())
 }

@@ -44,7 +44,6 @@ fn collect_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
                 Ok::<(), Error>(())
             }))
             },
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite row capacity")
 }
@@ -76,7 +75,6 @@ fn collect_text_storage(runtime: Runtime) -> Result<(), plan::Error> {
                     }),
                 )
             },
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite retained capacity")
 }
@@ -99,7 +97,6 @@ fn scan_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
                 Ok::<(), Error>(())
             }))
             },
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite scan capacity")
 }
@@ -141,7 +138,6 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                 Ok::<(), Error>(())
             }))
         },
-        |native| native.expect("native runtime"),
     ).expect("SQLite parameters")?;
     let target = OpenOptions::new()
         .open_memory(runtime)
@@ -176,7 +172,6 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
                 Ok::<(), Error>(())
             }))
             },
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite native parameters")
 }
@@ -189,43 +184,37 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
     let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.rows = 1;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
-        .try_run(
-            |driver, mut conn| {
-                fibers::TEST.try_run(
-                    driver,
-                    dope_fiber::fiber!('_ => async move {
-                        let (mut native, mut arena) = conn.split();
-                        let row = Db::EXACT_ROW.run::<First<(i64, String)>, _>(
-                            &mut native, arena.reborrow(), (),
-                        ).await?;
-                        assert_eq!(row, (7, "abc"));
-                        Ok::<(), Error>(())
-                    }),
-                )
-            },
-            |native| native.expect("native runtime"),
-        )
+        .try_run(|driver, mut conn| {
+            fibers::TEST.try_run(
+                driver,
+                dope_fiber::fiber!('_ => async move {
+                    let (mut native, mut arena) = conn.split();
+                    let row = Db::EXACT_ROW.run::<First<(i64, String)>, _>(
+                        &mut native, arena.reborrow(), (),
+                    ).await?;
+                    assert_eq!(row, (7, "abc"));
+                    Ok::<(), Error>(())
+                }),
+            )
+        })
         .expect("SQLite exact row")?;
     limits.scan.row_bytes = exact - 1;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
-        .try_run(
-            |driver, mut conn| {
-                fibers::TEST.try_run(
-                    driver,
-                    dope_fiber::fiber!('_ => async move {
-                        let (mut native, mut arena) = conn.split();
-                        assert!(matches!(
-                            Db::EXACT_ROW.run::<First<(i64, String)>, _>(
-                                &mut native, arena.reborrow(), (),
-                            ).await,
-                            Err(Error::RowBytes { required: 3, available: 2 })
-                        ));
-                        Ok::<(), Error>(())
-                    }),
-                )
-            },
-            |native| native.expect("native runtime"),
-        )
+        .try_run(|driver, mut conn| {
+            fibers::TEST.try_run(
+                driver,
+                dope_fiber::fiber!('_ => async move {
+                    let (mut native, mut arena) = conn.split();
+                    assert!(matches!(
+                        Db::EXACT_ROW.run::<First<(i64, String)>, _>(
+                            &mut native, arena.reborrow(), (),
+                        ).await,
+                        Err(Error::RowBytes { required: 3, available: 2 })
+                    ));
+                    Ok::<(), Error>(())
+                }),
+            )
+        })
         .expect("SQLite short row")
 }
 
@@ -237,29 +226,26 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
     let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.rows = 1;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
-        .try_run(
-            |driver, mut conn| {
-                fibers::TEST.try_run(
-                    driver,
-                    dope_fiber::fiber!('_ => async move {
-                        let (mut native, mut arena) = conn.split();
-                        assert!(matches!(
-                            Db::RECURSIVE_SUM.run::<Value<(i64, i64)>, _>(&mut native, (), ()).await,
-                            Err(Error::ColumnCount { expected: 2, actual: 1 })
-                        ));
-                        Db::ADD_COLUMN.run::<Command, _>(&mut native, (), ()).await?;
-                        assert!(matches!(
-                            Db::ALL_COLUMNS.run::<First<(i64, String), false>, _>(
-                                &mut native, arena.reborrow(), (),
-                            ).await,
-                            Err(Error::ColumnCount { expected: 2, actual: 3 })
-                        ));
-                        Ok::<(), Error>(())
-                    }),
-                )
-            },
-            |native| native.expect("native runtime"),
-        )
+        .try_run(|driver, mut conn| {
+            fibers::TEST.try_run(
+                driver,
+                dope_fiber::fiber!('_ => async move {
+                    let (mut native, mut arena) = conn.split();
+                    assert!(matches!(
+                        Db::RECURSIVE_SUM.run::<Value<(i64, i64)>, _>(&mut native, (), ()).await,
+                        Err(Error::ColumnCount { expected: 2, actual: 1 })
+                    ));
+                    Db::ADD_COLUMN.run::<Command, _>(&mut native, (), ()).await?;
+                    assert!(matches!(
+                        Db::ALL_COLUMNS.run::<First<(i64, String), false>, _>(
+                            &mut native, arena.reborrow(), (),
+                        ).await,
+                        Err(Error::ColumnCount { expected: 2, actual: 3 })
+                    ));
+                    Ok::<(), Error>(())
+                }),
+            )
+        })
         .expect("SQLite column shape")
 }
 
@@ -268,23 +254,20 @@ fn vm_work_is_interrupted(runtime: Runtime) -> Result<(), plan::Error> {
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
     limits.work.cleanup = limits.work.call.progress;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, MEMORY)?
-        .try_run(
-            |driver, mut conn| {
-                fibers::TEST.try_run(
-                    driver,
-                    dope_fiber::fiber!('_ => async move {
-                        let (mut native, _) = conn.split();
-                        assert!(matches!(
-                            Db::RECURSIVE_SUM.run::<Value<i64>, _>(&mut native, (), ()).await,
-                            Err(Error::WorkLimit { action: Action::Step, code })
-                                if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
-                        ));
-                        Ok::<(), Error>(())
-                    }),
-                )
-            },
-            |native| native.expect("native runtime"),
-        )
+        .try_run(|driver, mut conn| {
+            fibers::TEST.try_run(
+                driver,
+                dope_fiber::fiber!('_ => async move {
+                    let (mut native, _) = conn.split();
+                    assert!(matches!(
+                        Db::RECURSIVE_SUM.run::<Value<i64>, _>(&mut native, (), ()).await,
+                        Err(Error::WorkLimit { action: Action::Step, code })
+                            if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
+                    ));
+                    Ok::<(), Error>(())
+                }),
+            )
+        })
         .expect("SQLite work capacity")
 }
 
@@ -298,12 +281,11 @@ fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
     let mut memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     memory.results.bytes = 512;
     memory.statement_bytes = 4 << 10;
-    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
-        .try_install(|native| native.expect("native runtime"));
+    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_install();
     assert!(
-        matches!(result, Err(plan::Cause::Start(plan::Failure::Install(open::Error::Step(
+        matches!(result, Err(plan::Failure::Install(open::Error::Step(
         Error::StatementBytes { required, available },
-    )))) if required > available && available == 4 << 10)
+    ))) if required > available && available == 4 << 10)
     );
     Ok(())
 }

@@ -9,7 +9,6 @@ use cartel_pg::port;
 use common::env::{self, Env};
 use common::external::runtime::Limits;
 use common::external::{Observer, own};
-use common::topology::diagnostic;
 use dope::core::executor::drive;
 use dope::core::executor::task::Join;
 use dope::core::executor::{Build as _, session::Session};
@@ -31,7 +30,7 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn quarantines_transaction() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let mut tx = rt
             .drive(Builder::new(client).begin())?
             .ok()
@@ -65,9 +64,7 @@ fn quarantines_transaction() {
             "alice"
         );
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
@@ -244,6 +241,6 @@ fn bounded_cancel_slots() {
         .expect("paired install")
         .expect("paired session")
         .expect("application driver");
-        assert!(reports.events().expect("native reclamation").is_empty());
+        reports.assert_empty();
     }
 }

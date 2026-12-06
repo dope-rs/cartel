@@ -63,10 +63,10 @@ fn keeps_first_refusal() {
                 layout,
             } = plan;
             let mut parser = Storage::default();
-            let first = connect::Endpoint::try_new(&config, &mut parser, &mut core.driver())
+            let first = connect::Endpoint::try_new(&config, &mut parser, core.driver())
                 .expect("first endpoint");
             let first = first
-                .try_bind(&config, init, layout, &mut core.driver())
+                .try_bind(&config, init, layout, core.driver())
                 .expect("first connector");
             let connect::Plan {
                 config,
@@ -74,10 +74,10 @@ fn keeps_first_refusal() {
                 layout,
             } = second;
             let mut parser = Storage::default();
-            let second = connect::Endpoint::try_new(&config, &mut parser, &mut core.driver())
+            let second = connect::Endpoint::try_new(&config, &mut parser, core.driver())
                 .expect("second endpoint");
             let second = second
-                .try_bind(&config, init, layout, &mut core.driver())
+                .try_bind(&config, init, layout, core.driver())
                 .expect("second connector");
             assert!(
                 Session::run_for(core, Pair::new(first, second), GUARD, |runtime| {
@@ -110,12 +110,12 @@ fn keeps_first_refusal() {
                     let counts = measured.finish();
                     assert_eq!((counts.allocations, counts.allocated_bytes), (0, 0));
                 },)
-                    .is_ok()
+                .is_ok()
             );
         },
         |entry| entry.expect("executor completion"),
     );
-    assert!(reports.events().expect("native reclamation").is_empty());
+    reports.assert_empty();
 }
 
 #[test]
@@ -153,13 +153,13 @@ fn initialization_lifetime() {
                     layout,
                 } = plan;
                 let mut parser = Storage::default();
-                let endpoint = connect::Endpoint::try_new(&config, &mut parser, &mut core.driver())
+                let endpoint = connect::Endpoint::try_new(&config, &mut parser, core.driver())
                     .expect("endpoint");
                 let host = endpoint
-                    .try_bind(&config, init, layout, &mut core.driver())
+                    .try_bind(&config, init, layout, core.driver())
                     .expect("connector");
                 let hash = HashState::new(
-                    &mut core.driver(),
+                    core.driver(),
                     listener::Domain::DEFAULT,
                 );
                 let port = peer
@@ -181,7 +181,7 @@ fn initialization_lifetime() {
                     |cause| cause.eliminate(),
                     hash,
                     &watch,
-                    &mut core.driver(),
+                    core.driver(),
                 )
                 .expect("install peer");
                 let peer = listener.handle();
@@ -235,6 +235,6 @@ fn initialization_lifetime() {
             },
             |entry| entry.expect("executor completion"),
         );
-        assert!(reports.events().expect("native reclamation").is_empty());
+        reports.assert_empty();
     }
 }

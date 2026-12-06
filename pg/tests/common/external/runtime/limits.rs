@@ -11,11 +11,8 @@ use std::num::NonZero;
 use cartel_pg::port::config;
 use o3::base::time::Positive;
 
-use crate::common::external::{
-    Failure,
-    runtime::{Drive, Error, Operation},
-};
-use std::convert::identity;
+use crate::common::external::runtime::{Drive, Error, Operation};
+use std::convert::{Infallible, identity};
 
 pub struct Limits {
     pub connections: NonZero<usize>,
@@ -76,8 +73,10 @@ impl Limits {
 }
 
 impl Limits {
-    pub fn try_run<I: schema::QuerySet>(
+    #[track_caller]
+    pub fn run<I: schema::QuerySet>(
         self,
+        context: &str,
         address: SocketAddr,
         config: cartel_pg::Config,
         schema: String,
@@ -86,11 +85,12 @@ impl Limits {
             &mut Runtime<'app, 'life, 'port, 'd, (I, RoundRobin)>,
             api::Client<'app, 'port, 'd, (I, RoundRobin)>,
         ) -> Result<(), Operation>,
-    ) -> Result<(), Failure> {
-        let settings = self.try_config().map_err(Failure::build)?;
+    ) -> Drive {
+        let settings = self.try_config().expect(context);
         let name = cartel_pg::Identifier::try_from(&mut schema.clone())
-            .map_err(|error| Failure::build(Error::Identifier(error)))?;
-        topology::try_session::<false, _, _, _, _, _>(
+            .map_err(Error::Identifier)
+            .expect(context);
+        topology::session::<false, _, _, _, Infallible, _>(
             port::Port::<I>::plan(config.search_path(name), settings),
             address,
             (500, 512_000),
@@ -99,7 +99,7 @@ impl Limits {
                 let client = runtime.root_client();
                 let body = runtime
                     .drive(Ready::new(()))
-                    .map_err(Operation::Drive)
+                    .map_err(Operation::from)
                     .and_then(|()| f(runtime, client));
                 let cleanup = if cleanup && !client.is_failed() {
                     let sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
@@ -107,16 +107,15 @@ impl Limits {
                         .drive(dope_fiber::fiber!('_ => async move {
                             client.command(&sql).await.map_err(Operation::from)
                         }))
-                        .map_err(Operation::Drive)
+                        .map_err(Operation::from)
                         .and_then(identity)
                 } else {
                     Ok(())
                 };
-                match (body, cleanup) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (body, cleanup) => Err(Drive { body, cleanup }),
-                }
+                Ok(Drive { body, cleanup })
             },
+            |result| topology::reported(context, result),
         )
+        .expect(context)
     }
 }

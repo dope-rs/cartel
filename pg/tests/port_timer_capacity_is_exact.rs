@@ -177,10 +177,7 @@ fn timer_capacity_is_exact() {
         let result = scoped.expect("application installation completed");
         (result.expect("application session completed"), reports)
     };
-    assert!(
-        events.events().expect("native reclamation").is_empty(),
-        "unexpected events PostgreSQL operations: {events:?}"
-    );
+    events.assert_empty();
 }
 
 #[test]
@@ -369,10 +366,7 @@ fn typed_queries_free_timer() {
             )
             .expect("scoped PostgreSQL")
             .expect("application scope");
-            assert!(
-                reports.events().expect("native reclamation").is_empty(),
-                "unexpected native recovery"
-            );
+            reports.assert_empty();
             server
                 .finish()
                 .expect("script execution")

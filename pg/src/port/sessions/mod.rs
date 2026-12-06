@@ -4,12 +4,10 @@ use crate::{
         Disposition, config, notify,
         ready::{
             self, Policy,
-            entries::{Entry, Index, Listed},
             targets::{Generation, Table, Transaction},
         },
-        sessions::peers::{Lifecycle, Ready, Settlement, Slot, State},
+        sessions::peers::{Lifecycle, Settlement, Slot, State},
     },
-    protocol,
     reply::server,
 };
 use dope::{
@@ -26,16 +24,12 @@ use dope::{
         conn::{self, open},
     },
 };
-use o3::{
-    alloc,
-    base::{cell::region, num::bounded},
-    depot,
-};
-use std::{cell, marker, mem::forget, pin, task::Poll};
+use o3::{alloc, base::cell::region, depot};
+use std::{cell, mem::forget, pin, task::Poll};
 
-pub(crate) struct Shared<'d, const ID: u8, P: ready::Policy> {
+pub struct Shared<'d, const ID: u8, P: ready::Policy> {
     pub(crate) database: crate::Config,
-    pub(crate) index: Index<'d, ID, P>,
+    pub(crate) index: ready::raw::Index<'d, ID, P>,
     pub(super) next: cell::Cell<Step>,
     pub(super) transactions: Table<'d, ID>,
     pub(crate) notifications: notify::Queue<'d>,
@@ -56,7 +50,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         let layouts = config.layouts();
         Ok(Self {
             database: db,
-            index: Index::try_new(layouts.ready)?,
+            index: ready::raw::Index::try_new(layouts.ready)?,
             next: cell::Cell::new(Step::Retire),
             transactions: Table::try_new(driver, cap)?,
             notifications: notify::Queue::try_new(
@@ -100,7 +94,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         cause: &mut crate::Error,
         mode: Disposition,
     ) -> Option<Target<'d>> {
-        Entry::lookup(self, conn.index().into_usize())?.close(conn, cause, mode)
+        ready::raw::Entry::lookup(self, conn.index().into())?.close(conn, cause, mode)
     }
 
     pub(crate) fn reconnect(&self, conn: conn::Id<'d, route::KeyTag<ID>>, mut cause: crate::Error) {
@@ -125,7 +119,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         epoch: Generation,
         cause: &crate::Error,
     ) {
-        if let Some(entry) = Entry::lookup(self, conn.index().into_usize()) {
+        if let Some(entry) = ready::raw::Entry::lookup(self, conn.index().into()) {
             entry.abort::<FINAL>(conn, epoch, cause);
         }
     }
@@ -160,9 +154,10 @@ impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
 }
 
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
-    pub(crate) fn held(&self, id: Transaction<'d, ID>) -> Option<Entry<'_, 'd, ID, P>> {
-        let entry = Entry::lookup(self, id.conn.index().into_usize())?;
-        (entry.slot().access(id.conn) == Some(State::Held(id.generation))).then_some(entry)
+    pub(crate) fn held(&self, id: Transaction<'d, ID>) -> Option<ready::raw::Entry<'_, 'd, ID, P>> {
+        let entry = ready::raw::Entry::lookup(self, id.conn.index().into())?;
+        entry.slot().held(id)?;
+        Some(entry)
     }
 
     pub(crate) fn poll_settled<'target>(
@@ -171,16 +166,17 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         ctx: &Context<'_, 'd>,
     ) -> Poll<Result<Settlement, wait::Error<'d>>> {
-        if let Some(entry) = Entry::lookup(self, target.conn.index().into_usize()) {
-            match entry.slot().access(target.conn) {
-                Some(
-                    State::Reserved(current) | State::Held(current) | State::Finalizing(current),
-                ) if current == target.generation => {
+        if let Some(entry) = ready::raw::Entry::lookup(self, target.conn.index().into()) {
+            let slot = entry.slot();
+            if let Some((kind, _)) = slot.access(target.conn) {
+                if matches!(slot.access_value(kind),
+                    State::Reserved(current) | State::Held(current) | State::Finalizing(current)
+                        if current == target.generation)
+                {
                     entry.try_register(target, waiter, ctx)?;
                     return Poll::Pending;
                 }
-                Some(_) => return Poll::Ready(Ok(Settlement::Reusable)),
-                None => {}
+                return Poll::Ready(Ok(Settlement::Reusable));
             }
         }
         Poll::Ready(Ok(Settlement::Lost))
@@ -278,41 +274,5 @@ impl<'d, const ID: u8> Signals<'d, ID> {
         cause: attempt::ConnectFault,
     ) {
         self.record_cause(Failure::Open(crate::reply::Open::Transport { key, cause }));
-    }
-}
-
-impl<'d, const ID: u8, P: Policy> Shared<'d, ID, P> {
-    pub(crate) fn pick(&self) -> Option<Listed<'_, 'd, ID, P>> {
-        use ready::raw::Order as _;
-        let (index, rank) = self.index.order.pick()?;
-        let slot = unsafe { self.index.values().get_unchecked(index.get()) };
-        Some(Listed {
-            ready: Ready {
-                slot,
-                proof: marker::PhantomData,
-            },
-            index,
-            rank,
-        })
-    }
-
-    pub(crate) fn try_ready(
-        &self,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-    ) -> Result<Entry<'_, 'd, ID, P>, protocol::Reason> {
-        let entry =
-            Entry::lookup(self, id.index().into_usize()).ok_or(protocol::Reason::PrepareReady)?;
-        entry.slot().try_ready(id)?;
-        entry.insert(0);
-        // SAFETY: only Handshaking -> Ready succeeds above. That uncounted
-        // resident makes live strictly smaller than this fixed connection domain.
-        self.index
-            .live
-            .set(unsafe { bounded::raw::U32::from_proven(self.index.live.get().get() + 1) });
-        self.wake_ready();
-        if self.index.all_ready() {
-            self.signals.clear_open();
-        }
-        Ok(entry)
     }
 }

@@ -9,10 +9,7 @@ use o3::{
     mem::rc,
 };
 use protocol::{Length, Offset, Wire};
-use std::{
-    mem::{self, MaybeUninit},
-    str,
-};
+use std::mem;
 
 pub struct Diagnostic<'d> {
     pub(crate) payload: Shared<resident::State<'d>>,
@@ -25,9 +22,13 @@ impl<'d> Diagnostic<'d> {
         })
     }
 
+    pub(crate) fn kind<const ID: u8>(&self) -> reply::Kind<'_, 'd, ID> {
+        // SAFETY: the diagnostic owns the unchanged, admitted payload.
+        reply::Kind::Server(unsafe { reply::raw::primary(self.payload.as_ref(), None) })
+    }
+
     pub fn fields(&self) -> Fields<'_> {
-        // SAFETY: Diagnostic is constructed only from the parsed original bytes.
-        unsafe { Fields::from_valid(self.payload.as_ref()) }
+        reply::raw::diagnostic(self)
     }
 
     pub fn try_own(self) -> Result<owned::Server, (Self, storage::AllocError)> {
@@ -46,73 +47,16 @@ const _: () =
     assert!(mem::size_of::<Diagnostic<'_>>() == mem::size_of::<Shared<resident::State<'_>>>());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Fields<'a> {
-    severity: &'a str,
-    code: reply::Code<'a>,
-    message: &'a str,
-    context: reply::Context<'a>,
-}
-
-/// A numeric field selected from an unchanged, admitted diagnostic.
-pub(super) struct Number<'a>(&'a str);
-
-impl<'a> Number<'a> {
-    pub(super) fn bytes(self) -> str::Bytes<'a> {
-        self.0.bytes()
-    }
+pub struct Fields<'a, C = reply::Context<'a>> {
+    pub(super) severity: &'a str,
+    pub(super) code: reply::Code<'a>,
+    pub(super) message: &'a str,
+    pub(super) context: C,
 }
 
 impl<'a> Fields<'a> {
     pub fn from_owned(server: &'a owned::Server) -> Self {
-        // SAFETY: ownership transfer preserves the original parsed diagnostic.
-        unsafe { Self::from_valid(server.payload.as_ref()) }
-    }
-
-    /// The complete source must retain a successfully parsed diagnostic.
-    pub(super) unsafe fn from_valid(payload: &'a [u8]) -> Self {
-        let mut build = Build {
-            severity: MaybeUninit::uninit(),
-            severity_nonlocalized: None,
-            code: MaybeUninit::uninit(),
-            message: MaybeUninit::uninit(),
-            context: reply::Context::default(),
-        };
-        let mut cursor = payload;
-        loop {
-            let kind = unsafe { *cursor.as_ptr() };
-            if kind == 0 {
-                break;
-            }
-            let tail = unsafe { cursor.get_unchecked(1..) };
-            let mut end = 0;
-            while unsafe { *tail.as_ptr().add(end) } != 0 {
-                end += 1;
-            }
-            let value = unsafe { str::from_utf8_unchecked(tail.get_unchecked(..end)) };
-            if let Some(field) = Field::new(kind) {
-                if field == Field::Severity {
-                    build.severity.write(value);
-                } else if field == Field::NonlocalizedSeverity {
-                    build.severity_nonlocalized = Some(value);
-                } else if field == Field::Code {
-                    build.code.write(value);
-                } else if field == Field::Message {
-                    build.message.write(value);
-                } else if let Some(number) = build.context.field(field, value) {
-                    *number = Some(reply::raw::number(Number(value)));
-                }
-            }
-            cursor = unsafe { tail.get_unchecked(end + 1..) };
-        }
-        Self {
-            severity: match build.severity_nonlocalized {
-                Some(value) => value,
-                None => unsafe { build.severity.assume_init() },
-            },
-            code: reply::Code::from_valid(unsafe { build.code.assume_init() }),
-            message: unsafe { build.message.assume_init() },
-            context: build.context,
-        }
+        reply::raw::owned(server)
     }
 
     pub(crate) fn try_classify(
@@ -198,6 +142,12 @@ impl<'a> Fields<'a> {
         Ok((scope, code.disposition()))
     }
 
+    pub const fn context(self) -> reply::Context<'a> {
+        self.context
+    }
+}
+
+impl<'a, C: Copy> Fields<'a, C> {
     pub const fn severity(self) -> &'a str {
         self.severity
     }
@@ -209,18 +159,6 @@ impl<'a> Fields<'a> {
     pub const fn message(self) -> &'a str {
         self.message
     }
-
-    pub const fn context(self) -> reply::Context<'a> {
-        self.context
-    }
-}
-
-struct Build<'a> {
-    severity: MaybeUninit<&'a str>,
-    severity_nonlocalized: Option<&'a str>,
-    code: MaybeUninit<&'a str>,
-    message: MaybeUninit<&'a str>,
-    context: reply::Context<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,7 +184,7 @@ pub(super) enum Field {
 }
 
 impl Field {
-    fn new(kind: u8) -> Option<Self> {
+    pub(super) fn new(kind: u8) -> Option<Self> {
         Some(match kind {
             b'S' => Self::Severity,
             b'V' => Self::NonlocalizedSeverity,

@@ -37,7 +37,7 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
         );
     }
     let count = plan::Plan::<Db>::try_memory(runtime, COMMANDS, LIMITS, memory)?
-        .try_count(Db::CHECK, |native| native.expect("native runtime"))
+        .try_count(Db::CHECK)
         .expect("subsequent SQLite installation")?;
     assert_eq!(count, 1);
     Ok(())

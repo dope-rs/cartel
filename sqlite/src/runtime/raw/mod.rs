@@ -1,6 +1,7 @@
 mod vfs;
 
 use crate::{
+    api::stmt,
     catalogs,
     runtime::{self, Error, heap},
     sys,
@@ -139,7 +140,7 @@ impl Setup {
 impl Memory {
     pub(in crate::runtime) fn new<I: catalogs::Catalog>(
         layout: &runtime::Layout<'_, I>,
-    ) -> Result<(Self, heap::raw::Span, Span, ptr::NonNull<usize>, Span), runtime::Error> {
+    ) -> Result<(Self, heap::raw::Span, Span, stmt::raw::Storage<I>, Span), runtime::Error> {
         let (sqlite, row_len, stmt_len, look_len) = layout.dimensions();
         let collect = Layout::PREFIX_BYTES + sqlite.bytes();
         let stmts = collect + row_len.next_multiple_of(Span::ALIGNMENT);
@@ -151,7 +152,8 @@ impl Memory {
         // SAFETY: a nonempty checked byte total produces at least one allocated Unit.
         let base = unsafe { ptr::NonNull::new_unchecked(memory.as_mut_ptr().cast()) };
         let collect = Span::new(base, collect, row_len);
-        let stmts = Span::new(base, stmts, stmt_len).base().cast();
+        // SAFETY: Layout<I> reserves the aligned header followed by every catalog and control slot.
+        let stmts = unsafe { stmt::raw::Storage::new(base.add(stmts).cast()) };
         let aside = Span::new(base, aside, bytes - aside);
         // SAFETY: start and Layout describe the checked SQLite partition in this allocation.
         let sqlite = unsafe { heap::raw::Span::new(base, sqlite) };
@@ -166,10 +168,6 @@ impl Span {
         // SAFETY: Memory bounds every partition start by its checked total allocation size.
         let base = unsafe { ptr::NonNull::new_unchecked(base.as_ptr().add(start)) };
         Self { base, bytes }
-    }
-
-    pub(crate) const fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.base.as_ptr()
     }
 
     pub(crate) const fn len(&self) -> usize {

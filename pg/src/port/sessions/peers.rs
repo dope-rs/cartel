@@ -1,15 +1,12 @@
-use crate::{
-    port::{
-        Disposition, Retirement,
-        ready::{
-            self,
-            targets::{Generation, Sequence, Transaction},
-        },
-        replies,
-        requests::{self, cancel::Key},
-        sessions::Shared,
+use crate::port::{
+    Disposition, Retirement,
+    ready::{
+        self,
+        targets::{Generation, Sequence, Transaction},
     },
-    protocol,
+    replies,
+    requests::{self, cancel::Key},
+    sessions::Shared,
 };
 use dope::{
     core::driver::{route::KeyTag, schedule::ready::Target},
@@ -111,8 +108,8 @@ pub struct Ready<'a, 'd, const ID: u8, S = ()> {
 }
 
 #[must_use = "a PostgreSQL reply sync transition must be committed or discarded"]
-pub(crate) struct Permit<'a, 'd, const ID: u8> {
-    pub(in crate::port) ready: Ready<'a, 'd, ID>,
+pub(crate) struct Permit<'a, 'd, const ID: u8, S = ()> {
+    pub(in crate::port) ready: Ready<'a, 'd, ID, S>,
     /// None closes a batch on an already synced connection.
     pub(in crate::port) change: Option<Sync>,
     pub(in crate::port) current: replies::Batch,
@@ -166,8 +163,10 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
         }
         Ok(self.permit(Some(Sync::Synced)))
     }
+}
 
-    pub(in crate::port) fn permit(self, change: Option<Sync>) -> Permit<'a, 'd, ID> {
+impl<'a, 'd, const ID: u8, S> Ready<'a, 'd, ID, S> {
+    pub(in crate::port) fn permit(self, change: Option<Sync>) -> Permit<'a, 'd, ID, S> {
         Permit {
             current: self.slot.batch.get(),
             change,
@@ -206,7 +205,10 @@ impl<'d, const ID: u8> Slot<'d, ID> {
     }
 
     pub(in crate::port) fn set_access(&self, access: Kind, recv: bool) {
-        self.phase.set(Some(Lifecycle::Ready { access, receiving: recv }));
+        self.phase.set(Some(Lifecycle::Ready {
+            access,
+            receiving: recv,
+        }));
     }
 
     pub(in crate::port) fn access_value(&self, kind: Kind) -> State {
@@ -280,19 +282,6 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         Ok(())
     }
 
-    pub(crate) fn try_ready(
-        &self,
-        token: conn::Id<'d, KeyTag<ID>>,
-    ) -> Result<(), protocol::Reason> {
-        if !matches!(self.current(token), Some((_, Lifecycle::Handshaking))) {
-            return Err(protocol::Reason::PrepareReady);
-        }
-        // SAFETY: Handshaking has no value borrower; initialize before Ready publication.
-        unsafe { (*self.value.get()).sequence = Sequence::INITIAL };
-        self.set_access(Kind::Shared, false);
-        Ok(())
-    }
-
     pub(in crate::port) fn current(
         &self,
         token: conn::Id<'d, KeyTag<ID>>,
@@ -327,11 +316,11 @@ const _: () = {
     assert!(size_of::<Permit<'static, 'static, 0>>() <= 7 * size_of::<usize>());
     assert!(size_of::<Ready<'static, 'static, 0>>() == size_of::<&()>());
 };
-impl<'a, 'd, const ID: u8> Permit<'a, 'd, ID> {
+impl<'a, 'd, const ID: u8, S> Permit<'a, 'd, ID, S> {
     pub(in crate::port) fn commit<P: ready::Policy>(
         self,
         core: &Shared<'d, ID, P>,
-    ) -> Ready<'a, 'd, ID> {
+    ) -> Ready<'a, 'd, ID, S> {
         self.ready.commit_sync(core, self.change, self.current);
         self.ready
     }
@@ -344,7 +333,7 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
     ) -> Result<Self, crate::Error> {
         let slot = core.slot(token.lane()).ok_or(crate::Error::Closed)?;
         match slot.access(token) {
-            Some(State::Draining) | None => Err(crate::Error::Closed),
+            Some((Kind::Draining, _)) | None => Err(crate::Error::Closed),
             Some(_) => Ok(Ready {
                 slot,
                 proof: PhantomData,
@@ -354,11 +343,23 @@ impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
 }
 
 impl<'d, const ID: u8> Slot<'d, ID> {
-    pub(crate) fn access(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<State> {
-        match self.current(token)?.1 {
-            Lifecycle::Ready { access, .. } => Some(self.access_value(access)),
-            _ => None,
-        }
+    pub(crate) fn access(&self, token: conn::Id<'d, KeyTag<ID>>) -> Option<(Kind, bool)> {
+        let (bound, phase) = self.snapshot()?;
+        let Lifecycle::Ready {
+            access,
+            receiving: recv,
+        } = phase
+        else {
+            return None;
+        };
+        (bound.token == token).then_some((access, recv))
+    }
+
+    pub(in crate::port) fn held(&self, target: Transaction<'d, ID>) -> Option<bool> {
+        let (Kind::Held, recv) = self.access(target.conn)? else {
+            return None;
+        };
+        (self.access_value(Kind::Held) == State::Held(target.generation)).then_some(recv)
     }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]

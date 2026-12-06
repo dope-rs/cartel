@@ -48,7 +48,7 @@ fn retains_fields_and_pid() {
             let login = Queries::try_config().expect("valid PostgreSQL credentials");
             {
                 let plan = port::Port::<Queries>::plan(login, limits);
-                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(
@@ -112,9 +112,7 @@ fn retains_fields_and_pid() {
                         (notice.pid(), notice.channel(), notice.payload()),
                         notice::BUDGET[0]
                     );
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
+                });
             }
             server.finish().expect("notification server");
         },

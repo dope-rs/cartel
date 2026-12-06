@@ -94,7 +94,7 @@ fn finishes_each_wake() {
                 },
                 |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
             );
-            assert!(reports.events().expect("reclamation events").is_empty());
+            reports.assert_empty();
             assert!(matches!(server.finish(), Ok(Ok(()))));
         },
     ).expect("PG peer");

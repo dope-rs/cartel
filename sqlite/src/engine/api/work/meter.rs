@@ -1,5 +1,5 @@
 use crate::limits;
-use std::{cell, mem};
+use std::{cell, mem, ops::ControlFlow};
 
 pub(in crate::engine) struct Meter {
     primary: cell::Cell<u64>,
@@ -15,11 +15,6 @@ enum Mode {
     Idle = 0,
     Primary = 2,
     Cleanup = 3,
-}
-
-pub(super) enum Tick {
-    Continue,
-    Stop,
 }
 
 impl Meter {
@@ -48,20 +43,21 @@ impl Meter {
         }
     }
 
-    pub(super) fn tick(&self) -> Tick {
+    pub(in crate::engine) fn tick(&self) -> ControlFlow<()> {
         match self.mode.get() {
-            Mode::Idle => return Tick::Continue,
+            Mode::Idle => return ControlFlow::Continue(()),
             Mode::Primary | Mode::Cleanup => {}
         }
         let left = self.primary.get();
         if left == 0 {
-            return Tick::Stop;
+            return ControlFlow::Break(());
         }
         let left = left - 1;
         self.primary.set(left);
-        match left {
-            0 => Tick::Stop,
-            _ => Tick::Continue,
+        if left == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 
@@ -74,7 +70,7 @@ impl Meter {
         Grant(&self.permission)
     }
 
-    pub(super) fn is_denied(&self) -> bool {
+    pub(in crate::engine) fn is_denied(&self) -> bool {
         !self.permission.get()
     }
 

@@ -27,12 +27,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         protocol: crate::protocol::Codec,
         ingress: ingress::Plan<ingress::Local>,
         plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
-        set: service::Snapshot<
-            service::Endpoint<
-                <E::Transport as net::Transport>::Addr,
-                <E::Transport as net::Transport>::Addr,
-            >,
-        >,
+        set: config::setup::Snapshot<E>,
         driver: &mut driver::Local<'d>,
     ) -> Result<<Self as provider::Bind<'d, Prepared<ID, E>>>::Root<'port>, creation::Error>
     where
@@ -370,7 +365,7 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     inflight_limit: layout::Entries,
     pub(crate) requests: requests::Storage<'d>,
     responses: Responses<'d>,
-    pub(crate) diagnostics: Option<groups::Access<'d>>,
+    pub(crate) diagnostics: Option<groups::raw::Access<'d>>,
 }
 
 impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
@@ -402,18 +397,15 @@ impl<I: Instance, const ID: u8> Drop for Port<'_, I, ID> {
         for index in 0..self.responses.capacity().get() {
             // SAFETY: the loop enumerates this original reply owner's admitted lanes.
             let index = unsafe { depot::raw::Compact::from_raw(index) };
-            loop {
-                // SAFETY: no client or native view survives this exclusive Port destruction.
-                let Some(tag) = reply::raw::Arena::pop_tag(unsafe {
-                    depot::raw::Proof::new((&mut self.responses, index))
-                }) else {
-                    break;
-                };
+            // SAFETY: no client or native view survives this exclusive Port destruction.
+            while let Some(tag) = reply::raw::Arena::pop_tag(unsafe {
+                depot::raw::Proof::new((&mut self.responses, index))
+            }) {
                 if let Some(tag) = tag {
                     let lane = reply::raw::Arena::lane(unsafe {
                         depot::raw::Proof::new((&self.responses, index))
                     });
-                    tag.release(lane);
+                    groups::raw::Collector::release_tag(tag, lane);
                 }
             }
         }

@@ -47,9 +47,8 @@ fn array() {
         },
         |server| {
             let reports = topology::Prepared::try_commands(1, server.addr())
-            .expect("Redis topology")
-            .run(
-                |runtime| {
+                .expect("Redis topology")
+                .run(|runtime| {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
 
@@ -104,7 +103,7 @@ fn array() {
                         assert_eq!(iter.size_hint(), (0, Some(0)));
                         assert_eq!(iter.next(), None);
                         assert_eq!(iter.next(), None);
-                        drop(iter);
+
                         let exact = values.try_exact::<3>().ok().expect("one triple");
                         let row = exact.select::<3, 0>();
                         let [a, b, c] = row.values();
@@ -218,8 +217,7 @@ fn array() {
                         ),
                         "an odd array was accepted as key/value pairs"
                     );
-                },
-            );
+                });
             reports.events().expect("valid reclaim observations");
             server.finish().expect("finish Redis peer");
         },

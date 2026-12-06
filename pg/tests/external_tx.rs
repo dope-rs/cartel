@@ -13,7 +13,6 @@ use cartel_pg::{
     reply,
 };
 use common::env;
-use common::topology::diagnostic;
 use dope_test::fibers;
 use std::convert::Infallible;
 use std::env::var_os;
@@ -26,7 +25,7 @@ pub mod common;
 fn groups_survive_finish() {
     use std::num::NonZero;
 
-    Db::try_run(
+    Db::run(
         env::NAMES.map(var_os),
         Limits {
             groups: Some(config::Groups {
@@ -88,15 +87,13 @@ fn groups_survive_finish() {
             );
             Ok(())
         },
-    )
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    );
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn commit_reports_rollback() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = Builder::new(client).begin().await.map_err(own::Error::Query)?;
             let pid = tx.cancel_token().expect("backend key").pid();
@@ -126,15 +123,13 @@ fn commit_reports_rollback() {
             "rolled-back commit must preserve connection reuse"
         );
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn explicit_end() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = Builder::new(client)
                 .begin()
@@ -183,15 +178,13 @@ fn explicit_end() {
         }))?;
         assert!(result.is_ok(), "explicit tx ends must preserve values");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn ends() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             {
                 let tx = Builder::new(client)
@@ -239,15 +232,13 @@ fn ends() {
         }))?;
         assert!(result.is_ok(), "tx ends must preserve values");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn routes_pin() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = Builder::new(client)
                 .begin()
@@ -278,15 +269,13 @@ fn routes_pin() {
         }))?;
         assert!(result.is_ok(), "tx routing must preserve pinning");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_tx() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             ::core::assert!(
                 fibers::TEST
@@ -321,16 +310,14 @@ fn cancels_tx() {
         }))?;
         assert!(result.is_ok(), "cancelled transactions must roll back");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_open() {
-    Db::try_run(env::NAMES.map(var_os),Default::default(),|rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = Builder::new(client)
                     .begin()
                     .await
@@ -351,10 +338,10 @@ fn cancels_open() {
                 drop(tx);
                 Ok::<(), own::Error<'_>>(())
             }))?;
-            assert!(
-                result.is_ok(),
-                "cancelled save opens must release the route"
-            );
-            Ok(())
-        }).map_err(diagnostic).expect("PostgreSQL fixture");
+        assert!(
+            result.is_ok(),
+            "cancelled save opens must release the route"
+        );
+        Ok(())
+    });
 }

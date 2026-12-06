@@ -41,7 +41,6 @@ fn control_budget_keeps_tx() -> Result<(), plan::Error> {
                 }),
             )
             },
-            |native| native.expect("native runtime"),
         )
         .expect("transaction control installation")
 }

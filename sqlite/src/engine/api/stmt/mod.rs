@@ -7,13 +7,7 @@ use std::{mem, ptr, result};
 use stmt::control::Program;
 
 pub(crate) mod control;
-mod storage;
-pub(crate) use storage::Storage;
-
-pub(crate) enum Inventory {
-    Empty,
-    Populated,
-}
+pub(crate) mod raw;
 
 fn persistent<'connection>(
     db: &'connection sys::Connection,

@@ -12,7 +12,7 @@ use dope::{
         driver::{
             self,
             route::KeyTag,
-            schedule::{self, app::Work, clock, ready},
+            schedule::{self, app::Work, clock},
         },
         topology::lending,
     },
@@ -48,14 +48,15 @@ pub struct Session<'port, 'd: 'port, I: Instance, const ID: u8> {
 }
 
 impl<'port, 'd: 'port, I: Instance, const ID: u8>
-    session::Observation<'d, Self, State<I>, KeyTag<ID>> for Session<'port, 'd, I, ID>
+    session::Observation<'d, Self, State<'port, 'd, I, ID>, KeyTag<ID>>
+    for Session<'port, 'd, I, ID>
 {
     type Receipt = ();
 
     fn inbound(
         app: &Self,
         id: conn::Id<'d, KeyTag<ID>>,
-        state: &State<I>,
+        state: &State<'port, 'd, I, ID>,
         idle: Positive,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> app::Inbound {
@@ -80,10 +81,14 @@ impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> lending::Root<'d>
     }
 }
 
-impl<'d, I: Instance, const ID: u8> app::Prepare<'d, State<I>, requests::Frame<'d>, KeyTag<ID>>
-    for &Session<'_, 'd, I, ID>
+impl<'port, 'd, I: Instance, const ID: u8>
+    app::Prepare<'d, State<'port, 'd, I, ID>, requests::Frame<'d>, KeyTag<ID>>
+    for &Session<'port, 'd, I, ID>
 {
-    fn prepare(self, out: app::Output<'_, 'd, State<I>, requests::Frame<'d>, KeyTag<ID>>) {
+    fn prepare(
+        self,
+        out: app::Output<'_, 'd, State<'port, 'd, I, ID>, requests::Frame<'d>, KeyTag<ID>>,
+    ) {
         if let Err(error) = out
             .state
             .try_flush(self.port, out.id, out.queue, out.driver, out.input)
@@ -99,7 +104,7 @@ impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8>
 where
     W: wire::Spec + 'd,
 {
-    type ConnState = State<I>;
+    type ConnState = State<'port, 'd, I, ID>;
     type Continuation = resume::Retained;
     type Connect = Full;
     type Failure = Observed;
@@ -135,10 +140,8 @@ where
         &mut self,
         error: Errno,
         id: conn::Id<'d, KeyTag<ID>>,
-        _: &mut State<I>,
+        _: &mut State<'port, 'd, I, ID>,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.port.shared.reconnect(id, crate::Error::Receive(error));
@@ -157,7 +160,7 @@ where
     fn fence(
         &self,
         id: conn::Id<'d, KeyTag<ID>>,
-        _: &State<I>,
+        _: &State<'port, 'd, I, ID>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> app::Fence {
         if self.port.is_idle::<false>(id, token) {
@@ -230,7 +233,7 @@ where
     fn connect(
         &mut self,
         entry: conn::Activation<'_, 'd, KeyTag<ID>>,
-        state: &mut State<I>,
+        state: &mut State<'port, 'd, I, ID>,
         _: &conn::Closing,
         sink: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,

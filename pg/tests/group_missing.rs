@@ -37,7 +37,7 @@ fn missing_keeps_rows() {
                 .expect("group config");
             let plan =
                 port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-            topology::try_run(
+            topology::run(
                 plan,
                 server.addr(),
                 (1, 1_000),
@@ -82,8 +82,7 @@ fn missing_keeps_rows() {
                     && first.decode().expect("first row").lease == 3
                     && last.decode().expect("last row").lease == 7));
                 },
-            ).map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            );
             server
                 .finish()
                 .expect("peer execution")

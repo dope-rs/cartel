@@ -6,132 +6,96 @@ use crate::port::{
     },
     sessions::{
         Shared,
-        peers::{Kind, Lifecycle, Readiness, Ready, Slot, State, Status},
+        peers::{Kind, Lifecycle, Readiness, Slot, State, Status},
     },
 };
+use crate::protocol::Reason;
 use cartel_core::reply::order::Depth;
 use dope::{
     core::{
-        driver::{
-            route::{self, KeyTag, table::conn::Capacity},
-            schedule::ready::Target,
-        },
+        driver::{route::KeyTag, schedule::ready::Target},
         executor::task::{context::Context, wait},
     },
     manifold::client::conn,
 };
 use o3::{
-    alloc,
-    base::{cell::region, marker::ThreadBound, num::bounded},
+    base::{cell::region, num::bounded},
     depot::{
-        self, capacity,
+        self,
         queue::{indexed::fifo::store, links},
     },
 };
-use std::{
-    alloc::Layout,
-    cell,
-    marker,
-    mem::{needs_drop, size_of},
-    num::NonZero,
-    pin,
-    ptr::{self, NonNull},
-    slice,
-};
+use std::pin;
 
-pub(crate) struct Index<'d, const ID: u8, P: Policy> {
-    pub(in crate::port) slots: NonNull<Slot<'d, ID>>,
-    layout: Layout,
-    pub(in crate::port) capacity: Capacity,
-    pub(in crate::port) order: P::Order,
-    pub(in crate::port) live: cell::Cell<bounded::raw::U32<0, { route::SLOT_MASK as u32 }>>,
-    pub(in crate::port) blockers: cell::Cell<bounded::raw::U32<0, { route::SLOT_MASK as u32 }>>,
-    thread: marker::PhantomData<ThreadBound>,
-}
-
-pub(crate) struct Remaining<'a, 'd, const ID: u8, P: Policy> {
-    pub(in crate::port) core: &'a Shared<'d, ID, P>,
-    pub(in crate::port) next: Option<(links::Index, <P::Order as ready::raw::Order>::Rank)>,
-    pub(in crate::port) end: <P::Order as ready::raw::Order>::End,
-}
-
-impl<'a, 'd, const ID: u8, P: Policy> Iterator for Remaining<'a, 'd, ID, P> {
-    type Item = Listed<'a, 'd, ID, P>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (index, rank) = self.next?;
-        // SAFETY: this cursor is consumed within the same exclusive admission turn.
-        use ready::raw::Order as _;
-        self.next = unsafe { self.core.index.order.following(index, rank, &self.end) };
-        let slot = unsafe { self.core.index.values().get_unchecked(index.get()) };
-        Some(Listed {
-            ready: Ready {
-                slot,
-                proof: marker::PhantomData,
-            },
-            index,
-            rank,
-        })
-    }
-}
-
-impl<'d, const ID: u8, P: Policy> Index<'d, ID, P> {
-    pub(in crate::port) fn try_new(plan: ready::Plan<P>) -> Result<Self, alloc::Error> {
-        use o3::alloc::raw::LayoutExt as _;
-        use ready::raw::Order as _;
-        let ptr = plan.allocation.try_allocate::<u8>()?;
-        let count = plan.capacity.entries().get();
-        let slots = ptr.cast::<Slot<'d, ID>>();
-        // SAFETY: values start at offset zero, followed by this policy's admitted arrays.
-        // Slot and schedule initialization do not exit early or re-enter the owner.
-        for index in 0..count {
-            unsafe { slots.add(index).write(Slot::new()) };
-        }
-        let order = unsafe { P::Order::install(ptr, count, plan.offsets) };
-        Ok(Self {
-            slots,
-            layout: plan.allocation,
-            capacity: plan.capacity,
-            order,
-            live: cell::Cell::new(bounded::raw::U32::exact::<0>()),
-            blockers: cell::Cell::new(bounded::raw::U32::exact::<0>()),
-            thread: marker::PhantomData,
-        })
-    }
-
-    pub(in crate::port) fn values(&self) -> &[Slot<'d, ID>] {
-        unsafe { slice::from_raw_parts(self.slots.as_ptr(), self.capacity.entries().get()) }
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        self.live.get().into_usize()
-    }
-
-    pub(crate) fn all_ready(&self) -> bool {
-        self.count() == self.capacity.entries().get()
-    }
-
-    pub(crate) fn blocking(&self) -> Option<NonZero<usize>> {
-        NonZero::new(self.blockers.get().into_usize())
-    }
-}
-
-impl<const ID: u8, P: Policy> Drop for Index<'_, ID, P> {
-    fn drop(&mut self) {
-        use o3::alloc::raw::LayoutExt as _;
-        if needs_drop::<Slot<'_, ID>>() {
-            let values =
-                ptr::slice_from_raw_parts_mut(self.slots.as_ptr(), self.capacity.entries().get());
-            unsafe { values.drop_in_place() };
-        }
-        // SAFETY: the sealed order contains only pointer/bitmap/hook metadata with no drop effect.
-        unsafe { self.layout.deallocate(self.slots) };
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct Entry<'a, 'd, const ID: u8, P: Policy> {
+    pub(super) core: &'a Shared<'d, ID, P>,
+    pub(super) index: links::Index,
 }
 
 impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
-    pub(crate) fn index(&self) -> links::Index {
-        self.index
+    pub(crate) fn lookup(core: &'a Shared<'d, ID, P>, index: links::Index) -> Option<Self> {
+        core.index.values().get(index.get())?;
+        Some(Self { core, index })
+    }
+
+    pub(crate) fn try_ready(
+        core: &'a Shared<'d, ID, P>,
+        id: conn::Id<'d, KeyTag<ID>>,
+    ) -> Result<Self, Reason> {
+        let entry = Self::lookup(core, id.index().into()).ok_or(Reason::PrepareReady)?;
+        let slot = entry.slot();
+        if !matches!(slot.current(id), Some((_, Lifecycle::Handshaking))) {
+            return Err(Reason::PrepareReady);
+        }
+        // SAFETY: Handshaking has no value borrower. Initialize the shared sequence before Ready.
+        unsafe { (*slot.value.get()).sequence = Sequence::INITIAL };
+        slot.set_access(Kind::Shared, false);
+        entry.insert(0);
+        // SAFETY: this fixed-capacity slot has just become live for the first time in this generation.
+        let live = &core.index.live;
+        live.set(unsafe { bounded::raw::U32::from_proven(live.get().get() + 1) });
+        core.wake_ready();
+        if core.index.all_ready() {
+            core.signals.clear_open();
+        }
+        Ok(entry)
+    }
+
+    pub(crate) fn slot(&self) -> &'a Slot<'d, ID> {
+        // SAFETY: lookup admits this index in exactly this retained shared owner.
+        unsafe { self.core.index.values().get_unchecked(self.index.get()) }
+    }
+
+    fn insert(self, depth: usize) {
+        use ready::raw::Order as _;
+        // SAFETY: only a previously unlisted member is inserted with no prior rank.
+        unsafe { self.core.index.order.insert(self.index, None, depth) };
+    }
+
+    fn unlist(self) {
+        use ready::raw::Order as _;
+        let order = &self.core.index.order;
+        // SAFETY: this admitted member retains its current table through removal.
+        if let Some(rank) = unsafe { order.rank(self.index) } {
+            unsafe { order.remove(self.index, rank) };
+        }
+    }
+
+    fn reweight(self, slot: &Slot<'d, ID>, depth: Depth) {
+        use ready::raw::Order as _;
+        let order = &self.core.index.order;
+        if P::Order::RANKED
+            && let Some(rank) = unsafe { order.rank(self.index) }
+        {
+            // SAFETY: reindex this same member with the rank just read from its own table.
+            unsafe { order.insert(self.index, Some(rank), depth.get() + slot.barriers()) };
+        }
+    }
+
+    fn tx_slot(self) -> store::Entry<'a, Transaction<'d, ID>, Registration<'d, ID>, 1, ()> {
+        // SAFETY: both planes have this same fixed primary capacity for the entire borrow.
+        unsafe { depot::raw::Proof::new((&self.core.transactions.slots, self.index.get())) }.into()
     }
 
     pub(in crate::port) fn abort<const FINAL: bool>(
@@ -141,7 +105,14 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         cause: &crate::Error,
     ) {
         let slot = self.slot();
-        let Some((bound, Lifecycle::Ready { access, receiving: recv })) = slot.current(conn) else {
+        let Some((
+            bound,
+            Lifecycle::Ready {
+                access,
+                receiving: recv,
+            },
+        )) = slot.current(conn)
+        else {
             return;
         };
         let access = slot.access_value(access);
@@ -178,14 +149,13 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
                 State::Reserved(epoch) | State::Held(epoch) => {
                     // SAFETY: these transaction roles retain one counted blocker.
                     let blockers = &self.core.index.blockers;
-                    blockers.set(unsafe {
-                        bounded::raw::U32::from_proven(blockers.get().get() - 1)
-                    });
+                    blockers
+                        .set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
                     Some(epoch)
                 }
                 State::Finalizing(epoch) => Some(epoch),
                 State::Shared if !recv => {
-                    ready::raw::unlist(&self);
+                    self.unlist();
                     None
                 }
                 State::Shared | State::Draining => None,
@@ -197,55 +167,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         }
         self.core.wake_ready();
     }
-}
 
-#[derive(Clone, Copy)]
-pub(crate) struct Entry<'a, 'd, const ID: u8, P: Policy> {
-    pub(in crate::port) core: &'a Shared<'d, ID, P>,
-    pub(in crate::port) index: links::Index,
-}
-
-pub struct Listed<'a, 'd, const ID: u8, P: Policy> {
-    pub(in crate::port) ready: Ready<'a, 'd, ID, Sequence>,
-    pub(in crate::port) index: links::Index,
-    pub(in crate::port) rank: <P::Order as ready::raw::Order>::Rank,
-}
-impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
-    pub(crate) fn from_source(
-        source: depot::raw::Proof<(&'a Shared<'d, ID, P>, links::Index), capacity::Physical>,
-    ) -> Self {
-        let (core, index) = source.into_inner();
-        Self { core, index }
-    }
-
-    pub(crate) fn slot(&self) -> &'a Slot<'d, ID> {
-        // SAFETY: all entries come from checked lookup or this exact order's live cursor.
-        unsafe { self.core.index.values().get_unchecked(self.index.get()) }
-    }
-
-    pub(in crate::port) fn insert(self, depth: usize) {
-        use ready::raw::Order as _;
-        // SAFETY: the successful slot transition admits this previously unlisted member.
-        unsafe { self.core.index.order.insert(self.index, None, depth) };
-    }
-}
-
-const _: () = {
-    use crate::port::ready::{LeastLoad, RoundRobin};
-    assert!(size_of::<Entry<'static, 'static, 0, RoundRobin>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Listed<'static, 'static, 0, RoundRobin>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Listed<'static, 'static, 0, LeastLoad>>() == 2 * size_of::<usize>());
-};
-
-impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
-    pub(crate) fn lookup(core: &'a Shared<'d, ID, P>, index: usize) -> Option<Self> {
-        core.index.values().get(index)?;
-        // SAFETY: the route slot capacity excludes the compact sentinel.
-        let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
-        Some(Self { core, index })
-    }
-}
-impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
     pub(crate) fn set_receive(
         &mut self,
         recv: bool,
@@ -267,7 +189,7 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         slot.set_access(access, recv);
         if recv {
             if matches!(access, Kind::Shared) {
-                ready::raw::unlist(self);
+                self.unlist();
             }
             return;
         }
@@ -283,14 +205,18 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
 
     pub(crate) fn reindex(&mut self, depth: Depth) {
         let slot = self.slot();
-        if let Some(Lifecycle::Ready { access, receiving: recv }) = slot.phase.get() {
+        if let Some(Lifecycle::Ready {
+            access,
+            receiving: recv,
+        }) = slot.phase.get()
+        {
             self.update_depth(slot, access, recv, depth);
         }
     }
 
     fn update_depth(&self, slot: &Slot<'d, ID>, access: Kind, recv: bool, depth: Depth) {
         match access {
-            Kind::Shared if !recv => ready::raw::reweight(self, slot, depth),
+            Kind::Shared if !recv => self.reweight(slot, depth),
             Kind::Draining if depth.get() == 0 && slot.is_settled() => {
                 // SAFETY: this unchanged Ready/Draining slot owns the initialized binding.
                 let bound = unsafe { slot.bound.get().assume_init() };
@@ -352,9 +278,7 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
         self.wake_tx(conn, epoch);
         Some(Readiness::Ready)
     }
-}
 
-impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
     pub(in crate::port) fn close(
         self,
         id: conn::Id<'d, KeyTag<ID>>,
@@ -376,20 +300,13 @@ impl<'d, const ID: u8, P: ready::Policy> Entry<'_, 'd, ID, P> {
                 return Some(bound.ready);
             }
             Lifecycle::Handshaking => None,
-            Lifecycle::Ready { access, receiving: recv } => Some((slot.access_value(access), recv)),
+            Lifecycle::Ready {
+                access,
+                receiving: recv,
+            } => Some((slot.access_value(access), recv)),
         };
         self.close_bound(slot, id, access, cause, fate);
         Some(bound.ready)
-    }
-}
-
-impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
-    fn tx_slot(self) -> store::Entry<'a, Transaction<'d, ID>, Registration<'d, ID>, 1, ()> {
-        let core = self.core;
-        let index = self.index.get();
-        // SAFETY: this entry comes from core's ready index. Its FIFO initializes every
-        // lane of the same fixed primary capacity and stays borrowed for the entry's lifetime.
-        unsafe { depot::raw::Proof::new((&core.transactions.slots, index)) }.into()
     }
 
     pub(in crate::port) fn try_register(

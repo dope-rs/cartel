@@ -30,7 +30,6 @@ use dope::{
 };
 use o3::{
     base::cell::region,
-    buffer::{resident, storage::Shared},
     depot::{self, capacity::Physical, queue::indexed::shared},
 };
 use parser::{frame, storage};
@@ -39,7 +38,6 @@ use crate::{
     client,
     client::conn::Connection,
     protocol::{self, parser},
-    value::Event,
 };
 
 mod activity;
@@ -51,7 +49,26 @@ pub(crate) mod routes;
 
 pub(crate) use activity::Activity;
 use requests::Pools;
-use routes::{Bind, Routes, slot};
+use routes::{Bind, Closing, Routes, slot};
+
+pub(crate) type Pool<'port, 'd, const ID: u8, App, E> = Machine<
+    'port,
+    'd,
+    route::KeyTag<ID>,
+    App,
+    service::Pool<
+        'd,
+        route::KeyTag<ID>,
+        <E as env::Spec>::Transport,
+        sync::Replace,
+        <<E as env::Spec>::Transport as net::Transport>::Addr,
+        16,
+        discover::Silent<{ client::CONNECTOR_CONNECTION_LIMIT }>,
+    >,
+    E,
+>;
+type Lane<'a, 's, 'd> =
+    reply::raw::Lane<'a, 'd, frame::Stored<'s, 'd>, Counted, client::Failure<'d>, (), true, 0>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Stop<'d, const ID: u8> {
@@ -75,15 +92,8 @@ pub struct Port<'s, 'd, const ID: u8 = 0> {
     pub(super) deadline: deadline::Source<'d>,
     pub(super) codec: protocol::Codec<'s, 'd>,
     pub(super) requests: Pools,
-    pub(super) responses: reply::raw::Arena<
-        'd,
-        Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
-        Counted,
-        client::Failure<'d>,
-        (),
-        true,
-        0,
-    >,
+    pub(super) responses:
+        reply::raw::Arena<'d, frame::Stored<'s, 'd>, Counted, client::Failure<'d>, (), true, 0>,
 }
 
 impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
@@ -131,7 +141,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         err: client::Failure<'d>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        if let Some(conn) = self.withdraw(token, client::Failure::from(&err), region) {
+        if let Some(conn) = self.withdraw(token, Closing::Failure(&err), region) {
             let owner = region.borrow_mut(&self.activity.failures);
             // SAFETY: this Port's routes returned the admitted id before this projection.
             let physical = unsafe {
@@ -161,32 +171,9 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         config: &settings::Config,
         init: frame::Plan<I, EXPECTED, COUNT>,
         plan: plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>,
-        set: service::Snapshot<
-            service::Endpoint<
-                <E::Transport as net::Transport>::Addr,
-                <E::Transport as net::Transport>::Addr,
-            >,
-        >,
+        set: client::Snapshot<E>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'port,
-            'd,
-            route::KeyTag<ID>,
-            frame::Plan<I, EXPECTED, COUNT, &'port Self>,
-            service::Pool<
-                'd,
-                route::KeyTag<ID>,
-                E::Transport,
-                sync::Replace,
-                <E::Transport as net::Transport>::Addr,
-                16,
-                discover::Silent<{ client::CONNECTOR_CONNECTION_LIMIT }>,
-            >,
-            E,
-        >,
-        creation::Error,
-    >
+    ) -> Result<Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>, creation::Error>
     where
         E: env::Spec<Wire = Identity> + 'd,
         <E::Transport as net::Transport>::Addr: Eq,
@@ -249,21 +236,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         Ready::Committed
     }
 
-    pub(crate) fn responses(
-        &self,
-        token: Id<'d, route::KeyTag<ID>>,
-    ) -> Option<
-        reply::raw::Lane<
-            '_,
-            'd,
-            Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
-            Counted,
-            client::Failure<'d>,
-            (),
-            true,
-            0,
-        >,
-    > {
+    pub(crate) fn responses(&self, token: Id<'d, route::KeyTag<ID>>) -> Option<Lane<'_, 's, 'd>> {
         let conn = self.routes.bound(token)?.0;
         Some(self.lane(conn.connection()))
     }
@@ -271,10 +244,10 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     pub(crate) fn withdraw(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-        err: client::Failure<'d>,
+        cause: Closing<&client::Failure<'d>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Option<Id<'d, route::KeyTag<ID>>> {
-        let conn = self.routes.fail(token, err)?;
+        let conn = self.routes.close(token, cause)?;
         let id = conn.connection();
         conn.withdraw(self.lane(id), region);
         Some(id)
@@ -285,11 +258,9 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         token: Id<'d, route::KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        let Some(conn) = self.routes.reconnect(token) else {
-            return;
-        };
-        conn.withdraw(self.lane(conn.connection()), region);
-        self.activity.wake_all();
+        if self.withdraw(token, Closing::Timeout, region).is_some() {
+            self.activity.wake_all();
+        }
     }
 
     pub(crate) fn try_lease<'app, B: ?Sized>(
@@ -316,19 +287,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         }
     }
 
-    pub(crate) fn lane(
-        &self,
-        id: Id<'d, route::KeyTag<ID>>,
-    ) -> reply::raw::Lane<
-        '_,
-        'd,
-        Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
-        Counted,
-        client::Failure<'d>,
-        (),
-        true,
-        0,
-    > {
+    pub(crate) fn lane(&self, id: Id<'d, route::KeyTag<ID>>) -> Lane<'_, 's, 'd> {
         // SAFETY: this Port's routes yield only IDs admitted by activate into these responses.
         let physical = unsafe {
             depot::raw::Proof::<_, Physical>::new((

@@ -1,7 +1,7 @@
 //! One TCP attempt whose connection remains owned by the returned client.
 
-use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::core::executor::task::Fiber;
+use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::{
     core::client::{Bound, Context, Provider},
     core::driver::{
@@ -37,6 +37,15 @@ use crate::{
 };
 
 type Mailbox<'d, const ID: u8> = mailbox::Domain<'d, Tcp, (), Result<(), ConnectFault>, KeyTag<ID>>;
+type Machine<'r, 'd, const ID: u8, App> = engine::Machine<
+    'r,
+    'd,
+    KeyTag<ID>,
+    App,
+    &'r Mailbox<'d, ID>,
+    env::Bundle<Tcp, Identity, Balanced>,
+>;
+
 pub struct Plan<const ID: u8 = 0, Init = frame::Plan> {
     pub config: Config,
     pub init: Init,
@@ -112,17 +121,8 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
         init: frame::Plan<I, EXPECTED, COUNT>,
         layout: Layout<KeyTag<ID>, 1>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        engine::Machine<
-            'r,
-            'd,
-            KeyTag<ID>,
-            frame::Plan<I, EXPECTED, COUNT, &'r Self>,
-            &'r Mailbox<'d, ID>,
-            env::Bundle<Tcp, Identity, Balanced>,
-        >,
-        creation::Error,
-    > {
+    ) -> Result<Machine<'r, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'r Self>>, creation::Error>
+    {
         let memory = config.memory_bound().ingress;
         let input =
             ingress::Plan::local(ingress::Bytes::from_limit(memory.retained), memory.owners);
@@ -131,14 +131,14 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
             staging::Storage::try_new(&self.port.codec, input, layout.connections(), driver)?;
         engine::Machine::prepare(
             Identity,
-            ingress,
-            failures::Root,
-            app,
+            (ingress, failures::Root, app),
             &self.pending,
             side::Disabled,
-            side::Capacities::standard(layout.connections()),
-            config.egress(),
-            None,
+            (
+                side::Capacities::standard(layout.connections()),
+                config.egress(),
+                None,
+            ),
             driver,
         )
     }

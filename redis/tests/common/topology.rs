@@ -11,7 +11,9 @@ use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     client,
     client::plan,
-    client::settings::{Builder, Capacities, Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, Error},
+    client::settings::{
+        Builder, Capacities, Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, Error,
+    },
 };
 use dope::{
     core::{
@@ -132,13 +134,12 @@ impl Prepared {
                     init,
                 } = node;
                 let mut parser = storage::Storage::default();
-                let root =
-                    cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
-                        .map_err(manifold::BuildError::Factory)?;
+                let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
+                    .map_err(manifold::BuildError::Factory)?;
                 let root = pin!(root);
                 let root = root.as_ref().get_ref();
                 let host = root
-                    .try_bind::<Env, _, _, _>(&config, init, plan, set, &mut core.driver())
+                    .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
                     .map_err(manifold::BuildError::Create)?;
                 Ok::<_, manifold::BuildError<plan::Error>>(Session::run_for(
                     core, host, GUARD, test,

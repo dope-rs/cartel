@@ -3,7 +3,7 @@ use crate::{
     port::{
         self, Instance,
         ready::targets::{Finalizing, Transaction},
-        replies::groups::Collector,
+        replies::groups,
         requests::Boundary,
     },
     reply::Error,
@@ -15,7 +15,7 @@ use dope::{
     },
     manifold::network::conn::egress::NonEmpty,
 };
-use o3::{base::cell::region, buffer::pool::Span, depot::arena::pool};
+use o3::buffer::pool::Span;
 use std::{
     mem::ManuallyDrop,
     pin::Pin,
@@ -23,13 +23,8 @@ use std::{
     task::{Poll, ready},
 };
 
-type Receiving<'port, 'd, const ID: u8> = port::raw::Receiving<
-    'port,
-    'd,
-    Finalizing<'d, ID>,
-    [pool::raw::Shared<'port, region::Value<region::Identity<'d, 1>, Collector>>; 0],
-    0,
->;
+type Receiving<'port, 'd, const ID: u8> =
+    port::raw::Receiving<'port, 'd, Finalizing<'d, ID>, [groups::raw::Owner<'port, 'd>; 0], 0>;
 
 #[repr(transparent)]
 pub(in crate::api) struct Encoded<'port, 'd: 'port, const ID: u8>(

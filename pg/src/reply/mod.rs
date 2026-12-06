@@ -17,7 +17,6 @@ pub(crate) use plan::{Plan, Scope};
 
 mod code;
 mod context;
-pub mod group;
 mod notice;
 pub mod owned;
 mod plan;
@@ -74,7 +73,7 @@ pub enum Kind<'a, 'd, const ID: u8 = 0> {
     },
     Open(&'a Open<'d, ID>),
     Pinned(&'a api::Target<'d, ID>),
-    Server(server::Fields<'a>),
+    Server(server::Fields<'a, ()>),
 }
 
 impl<'d, const ID: u8> Error<'d, ID> {
@@ -89,7 +88,7 @@ impl<'d, const ID: u8> Error<'d, ID> {
             },
             Self::Open(error) => Kind::Open(error),
             Self::Pinned(target) => Kind::Pinned(target),
-            Self::Server(error) => Kind::Server(error.fields()),
+            Self::Server(error) => error.kind(),
         }
     }
 

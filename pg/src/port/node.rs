@@ -1,6 +1,6 @@
 use crate::port::{
     Build, CONNECTOR_CONNECTION_LIMIT, Instance, Port,
-    config::setup::{Plan, Prepared},
+    config::setup::{Plan, Prepared, Snapshot},
 };
 use dope::{
     core::{
@@ -14,7 +14,6 @@ use dope::{
     manifold::{
         app::{creation, env},
         network::{client::topology::plan, wire::Identity},
-        service,
         timing::Throughput,
     },
     net::{self, tcp::Tcp},
@@ -26,12 +25,7 @@ pub struct Node<
     E: env::Spec = env::Bundle<Tcp, Identity, Throughput>,
 > {
     pub settings: Plan<I, ID>,
-    pub set: service::Snapshot<
-        service::Endpoint<
-            <E::Transport as net::Transport>::Addr,
-            <E::Transport as net::Transport>::Addr,
-        >,
-    >,
+    pub set: Snapshot<E>,
     pub plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
 }
 

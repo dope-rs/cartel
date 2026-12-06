@@ -92,9 +92,7 @@ impl Fault {
     /// Finalization reports the last step error again after destroying its statement.
     pub(super) fn is_repeated(&self, error: &Failure) -> bool {
         match error {
-            Failure::Native(fault) => {
-                fault.action == sys::Action::Step && fault.code == self.code
-            }
+            Failure::Native(fault) => fault.action == sys::Action::Step && fault.code == self.code,
             _ => false,
         }
     }

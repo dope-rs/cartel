@@ -21,8 +21,8 @@ pub mod groups;
 mod prepare;
 
 pub use bind::Bind;
-pub use prepare::Prepare;
 pub(crate) use prepare::Cursor;
+pub use prepare::Prepare;
 
 const LTREE_PROBE_NAME: &str = "__cartel_type_ltree";
 
@@ -348,7 +348,7 @@ impl Field for String {
         Ok(column.text()?.as_str())
     }
 
-    fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
+    fn into_owned(value: &str) -> Result<Self, crate::Error> {
         crate::Error::try_string(value)
     }
 }
@@ -361,7 +361,7 @@ impl Field for crate::Text {
         Ok(column.text()?.as_str())
     }
 
-    fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
+    fn into_owned(value: &str) -> Result<Self, crate::Error> {
         Ok(Self((crate::Error::try_string(value)?, ThreadBound::NEW)))
     }
 }
@@ -374,7 +374,7 @@ impl Field for crate::Jsonb {
         Ok(column.json()?.as_str())
     }
 
-    fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
+    fn into_owned(value: &str) -> Result<Self, crate::Error> {
         Ok(Self((crate::Error::try_string(value)?, ThreadBound::NEW)))
     }
 }
@@ -389,7 +389,7 @@ impl Field for crate::Ltree {
         Ok(column.text()?.as_str())
     }
 
-    fn into_owned<'row>(value: &'row str) -> Result<Self, crate::Error> {
+    fn into_owned(value: &str) -> Result<Self, crate::Error> {
         Ok(Self((crate::Error::try_string(value)?, ThreadBound::NEW)))
     }
 }
@@ -402,7 +402,7 @@ impl Field for Vec<u8> {
         Ok(column.bytes())
     }
 
-    fn into_owned<'row>(value: &'row [u8]) -> Result<Self, crate::Error> {
+    fn into_owned(value: &[u8]) -> Result<Self, crate::Error> {
         crate::Error::try_copy(value)
     }
 }

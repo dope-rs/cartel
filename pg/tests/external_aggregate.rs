@@ -1,6 +1,5 @@
 use crate::common::external::Db;
 use cartel_pg::{protocol::Reason, schema::TypedQuery as _};
-use common::topology::diagnostic;
 use std::env::var_os;
 
 use crate::common::{
@@ -16,7 +15,7 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn scalar_results() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             for (min, limit, offset, expected) in [
                 (0, 1, 0, Some(Some(292))),
@@ -55,7 +54,5 @@ fn scalar_results() {
         }))?;
         assert!(result.is_ok(), "scalar result modes must remain distinct");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }

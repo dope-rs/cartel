@@ -1,12 +1,11 @@
 use crate::{
     api::{self, task::lease, traits::Sealed},
     port::{
-        Instance, Port,
-        ready::{
-            self,
-            entries::{Entry, Listed, Remaining},
+        ready,
+        sessions::{
+            Shared,
+            peers::{Kind, Ready},
         },
-        sessions::peers::{Kind, Lifecycle, Ready},
     },
 };
 use cartel_core::reply::order;
@@ -26,12 +25,11 @@ use std::{cell, iter, marker::PhantomData, num};
 
 pub trait Candidate<'p, 'd: 'p, const ID: u8, P: ready::Policy>: Sized {
     type State;
-    fn ready(&self) -> &Ready<'p, 'd, ID, Self::State>;
-    fn remaining<I: Instance<Policy = P>>(
-        self,
-        port: &'p Port<'d, I, ID>,
-    ) -> impl Iterator<Item = Self>;
-    fn publish<I: Instance<Policy = P>>(self, port: &Port<'d, I, ID>, depth: order::Depth);
+    fn ready(&self) -> Ready<'p, 'd, ID, Self::State>;
+    fn remaining(self) -> impl Iterator<Item = Self> {
+        iter::empty()
+    }
+    fn publish(self, ready: Ready<'p, 'd, ID, Self::State>, depth: order::Depth);
 }
 
 pub trait Route<'d, const ID: u8>: Sealed + Copy {
@@ -40,72 +38,40 @@ pub trait Route<'d, const ID: u8>: Sealed + Copy {
         'd: 'p;
     type Pinned: Route<'d, ID> + lease::Target<'d, ID>;
     const POOLED: bool;
-    fn select<'p, I: Instance>(
+    fn select<'p, P: ready::Policy>(
         self,
-        port: &'p Port<'d, I, ID>,
-    ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>>;
+        core: &'p Shared<'d, ID, P>,
+    ) -> Result<Option<Self::Selected<'p, P>>, api::Target<'d, ID>>;
     fn pin(self, selected: conn::Id<'d, KeyTag<ID>>) -> Self::Pinned;
-}
-impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Candidate<'p, 'd, ID, P>
-    for Listed<'p, 'd, ID, P>
-{
-    type State = Sequence;
-    fn ready(&self) -> &Ready<'p, 'd, ID, Sequence> {
-        &self.ready
-    }
-
-    fn remaining<I: Instance<Policy = P>>(
-        self,
-        port: &'p Port<'d, I, ID>,
-    ) -> impl Iterator<Item = Self> {
-        use ready::raw::Order as _;
-        let core = &port.shared;
-        // SAFETY: this consuming first rejection retains the same original membership and rank.
-        let (next, end) = unsafe { core.index.order.remaining(self.index, self.rank) };
-        Remaining { core, next, end }
-    }
-
-    fn publish<I: Instance<Policy = P>>(self, port: &Port<'d, I, ID>, depth: order::Depth) {
-        use ready::raw::Order as _;
-        let Listed { ready, index, rank } = self;
-        if P::Order::RANKED {
-            let load = depth.get() + ready.slot.barriers();
-            unsafe { port.shared.index.order.insert(index, Some(rank), load) };
-        }
-        ready.wake();
-    }
 }
 
 impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
     for Ready<'p, 'd, ID, Generation>
 {
     type State = Generation;
-    fn ready(&self) -> &Self {
-        self
+    fn ready(&self) -> Self {
+        Ready {
+            slot: self.slot,
+            proof: PhantomData,
+        }
     }
-    fn remaining<I: Instance<Policy = P>>(
-        self,
-        _: &'p Port<'d, I, ID>,
-    ) -> impl Iterator<Item = Self> {
-        iter::empty()
-    }
-    fn publish<I: Instance<Policy = P>>(self, _: &Port<'d, I, ID>, _: order::Depth) {
+    fn publish(self, _: Self, _: order::Depth) {
         self.wake();
     }
 }
 
 impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
     type Selected<'p, P: ready::Policy + 'p>
-        = Listed<'p, 'd, ID, P>
+        = ready::raw::Listed<'p, 'd, ID, P>
     where
         'd: 'p;
     type Pinned = conn::Id<'d, KeyTag<ID>>;
     const POOLED: bool = true;
-    fn select<'p, I: Instance>(
+    fn select<'p, P: ready::Policy>(
         self,
-        port: &'p Port<'d, I, ID>,
-    ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
-        Ok(port.shared.pick())
+        core: &'p Shared<'d, ID, P>,
+    ) -> Result<Option<Self::Selected<'p, P>>, api::Target<'d, ID>> {
+        Ok(ready::raw::Listed::first(&core.index))
     }
     fn pin(self, selected: Self::Pinned) -> Self::Pinned {
         selected
@@ -114,45 +80,25 @@ impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
 
 impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
     type Selected<'p, P: ready::Policy + 'p>
-        = Listed<'p, 'd, ID, P>
+        = ready::raw::Listed<'p, 'd, ID, P>
     where
         'd: 'p;
     type Pinned = Self;
     const POOLED: bool = false;
-    fn select<'p, I: Instance>(
+    fn select<'p, P: ready::Policy>(
         self,
-        port: &'p Port<'d, I, ID>,
-    ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
-        let core = &port.shared;
+        core: &'p Shared<'d, ID, P>,
+    ) -> Result<Option<Self::Selected<'p, P>>, api::Target<'d, ID>> {
         let error = api::Target::new(self);
-        let entry = Entry::lookup(core, self.index().into_usize()).ok_or(error)?;
-        let slot = entry.slot();
-        let (bound, phase) = slot.snapshot().ok_or(error)?;
-        if bound.token != self {
+        let entry = ready::raw::Entry::lookup(core, self.index().into()).ok_or(error)?;
+        let Some((Kind::Shared, recv)) = entry.slot().access(self) else {
             return Err(error);
-        }
-        match phase {
-            Lifecycle::Ready {
-                access: Kind::Shared,
-                receiving: recv,
-            } => {
-                if recv {
-                    return Ok(None);
-                }
-                let Some(rank) = ready::raw::rank(&entry) else {
-                    return Ok(None);
-                };
-                Ok(Some(Listed {
-                    ready: Ready {
-                        slot,
-                        proof: PhantomData,
-                    },
-                    index: entry.index,
-                    rank,
-                }))
-            }
-            _ => Err(error),
-        }
+        };
+        Ok(if recv {
+            None
+        } else {
+            ready::raw::Listed::current(entry)
+        })
     }
     fn pin(self, _: Self) -> Self {
         self
@@ -166,42 +112,23 @@ impl<'d, const ID: u8> Route<'d, ID> for Transaction<'d, ID> {
         'd: 'p;
     type Pinned = Self;
     const POOLED: bool = false;
-    fn select<'p, I: Instance>(
+    fn select<'p, P: ready::Policy>(
         self,
-        port: &'p Port<'d, I, ID>,
-    ) -> Result<Option<Self::Selected<'p, I::Policy>>, api::Target<'d, ID>> {
-        let core = &port.shared;
+        core: &'p Shared<'d, ID, P>,
+    ) -> Result<Option<Self::Selected<'p, P>>, api::Target<'d, ID>> {
         let error = api::Target::from(self);
-        let entry = Entry::lookup(core, self.conn.index().into_usize()).ok_or(error)?;
-        let slot = entry.slot();
-        let (bound, phase) = slot.snapshot().ok_or(error)?;
-        if bound.token != self.conn {
-            return Err(error);
-        }
-        match phase {
-            Lifecycle::Ready {
-                access: Kind::Held,
-                receiving: recv,
-            } => {
-                let current = unsafe { (*slot.value.get()).generation };
-                if current != self.generation {
-                    return Err(error);
-                }
-                if recv {
-                    return Ok(None);
-                }
-                Ok(Some(Ready {
-                    slot,
-                    proof: PhantomData,
-                }))
-            }
-            _ => Err(error),
-        }
+        let slot = core.slot(self.conn.lane()).ok_or(error)?;
+        let recv = slot.held(self).ok_or(error)?;
+        Ok((!recv).then_some(Ready {
+            slot,
+            proof: PhantomData,
+        }))
     }
     fn pin(self, _: conn::Id<'d, KeyTag<ID>>) -> Self {
         self
     }
 }
+
 pub(in crate::port) struct Table<'d, const ID: u8> {
     pub(in crate::port) slots: store::Store<Transaction<'d, ID>, Registration<'d, ID>, 1, ()>,
     pub(in crate::port) driver: driver::Reference<'d>,
@@ -252,6 +179,7 @@ impl<'d, const ID: u8> Table<'d, ID> {
         !self.slots.queue::<0>().is_empty()
     }
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Sequence(pub(in crate::port) u64);

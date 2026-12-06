@@ -54,8 +54,8 @@ impl<'a, const B: usize, const N: usize> Wire<'a, B, N> {
                 Ok(value) => value,
                 Err(error) => return Err(error),
             };
-            write_statement(
-                &mut tail,
+            tail = write_statement(
+                tail,
                 schema::LTREE_PROBE_NAME,
                 LTREE_PROBE_SQL,
                 &[],
@@ -68,14 +68,14 @@ impl<'a, const B: usize, const N: usize> Wire<'a, B, N> {
                 Ok(value) => value,
                 Err(error) => return Err(error),
             };
-            write_statement(&mut tail, query.name, query.sql, query.param_oids, lengths);
+            tail = write_statement(tail, query.name, query.sql, query.param_oids, lengths);
             wire.replies[at] = Reply {
                 param_oids: query.param_oids,
                 result: query.result,
             };
             at += 1;
         }
-        encode::put(&mut tail, encode::SYNC);
+        tail.copy_from_slice(encode::SYNC);
         Ok(wire)
     }
 }
@@ -114,31 +114,31 @@ impl<'a, I: schema::QuerySet> Prepare<'a, I> {
     }
 }
 
-const fn write_statement(
-    out: &mut &mut [u8],
+const fn write_statement<'a>(
+    mut out: &'a mut [u8],
     name: &str,
     sql: &str,
     mut oids: &[u32],
     lengths: Lengths,
-) {
+) -> &'a mut [u8] {
     use encode::put;
 
-    put(out, b"P");
-    put(out, &lengths.parse.to_be_bytes());
-    put(out, name.as_bytes());
-    put(out, &[0]);
-    put(out, sql.as_bytes());
-    put(out, &[0]);
-    put(out, &(oids.len() as i16).to_be_bytes());
+    out = put(out, b"P");
+    out = put(out, &lengths.parse.to_be_bytes());
+    out = put(out, name.as_bytes());
+    out = put(out, &[0]);
+    out = put(out, sql.as_bytes());
+    out = put(out, &[0]);
+    out = put(out, &(oids.len() as i16).to_be_bytes());
     while let Some((&oid, rest)) = oids.split_first() {
-        put(out, &oid.to_be_bytes());
+        out = put(out, &oid.to_be_bytes());
         oids = rest;
     }
-    put(out, b"D");
-    put(out, &lengths.describe.to_be_bytes());
-    put(out, b"S");
-    put(out, name.as_bytes());
-    put(out, &[0]);
+    out = put(out, b"D");
+    out = put(out, &lengths.describe.to_be_bytes());
+    out = put(out, b"S");
+    out = put(out, name.as_bytes());
+    put(out, &[0])
 }
 
 pub(crate) struct Cursor<I> {
@@ -177,11 +177,7 @@ impl<I: schema::QuerySet> Cursor<I> {
         desc::Types::parameters(payload, expected)
     }
 
-    pub(crate) fn advance(
-        &mut self,
-        payload: &[u8],
-        has_rows: bool,
-    ) -> Result<bool, crate::Error> {
+    pub(crate) fn advance(&mut self, payload: &[u8], has_rows: bool) -> Result<bool, crate::Error> {
         let Some(registry) = self.query_types() else {
             if !has_rows {
                 return Err(crate::Error::Protocol(Reason::LtreeMissing));

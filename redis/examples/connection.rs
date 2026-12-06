@@ -16,6 +16,7 @@ use cartel_redis::{
 };
 use dope::{
     core::{
+        client::provider,
         dope_sys::{io::reactor::event::Report, table::token::host},
         driver::retained::flight::Arena,
     },
@@ -23,6 +24,33 @@ use dope::{
 };
 
 struct Diagnostic(ExitCode);
+
+impl Diagnostic {
+    fn finish(&mut self, result: provider::Finished<'_, impl fmt::Debug, ExitCode>) -> ExitCode {
+        let code = match result {
+            Ok(code) => code,
+            Err(error) => {
+                let code = fail(format_args!(
+                    "Redis: {:?}; output={:?}",
+                    error.cause, error.output
+                ));
+                match error.output {
+                    Some(Ok(previous))
+                        if *previous != ExitCode::SUCCESS && code != ExitCode::from(2) =>
+                    {
+                        *previous
+                    }
+                    _ => code,
+                }
+            }
+        };
+        if self.0 == ExitCode::SUCCESS {
+            code
+        } else {
+            self.0
+        }
+    }
+}
 
 impl Report for Diagnostic {
     type Event = <Arena as host::raw::Drain>::Reported;
@@ -80,7 +108,7 @@ fn main() -> ExitCode {
         Err(cause) => return fail(format_args!("Redis topology: {cause:?}")),
     };
     let mut report = Diagnostic(ExitCode::SUCCESS);
-    let outcome = dope_fiber::fiber!((plan, &mut report) => |app| {
+    dope_fiber::fiber!((plan, &mut report, Diagnostic::finish) => |app| {
             let redis = app.root_client();
             let probe = dope_fiber::fiber!('_ => async move {
                 redis.wait_active().await.map_err(Error::Ready)?;
@@ -109,29 +137,7 @@ fn main() -> ExitCode {
                 Err(error) => fail(format_args!("Redis probe: {:?}", error.diagnostic())),
             })
         }
-    );
-    let code = match outcome {
-        Ok(code) => code,
-        Err(error) => {
-            let code = fail(format_args!(
-                "Redis: {:?}; output={:?}",
-                error.cause(),
-                error.output()
-            ));
-            match error.output() {
-                Some(Ok(previous))
-                    if *previous != ExitCode::SUCCESS && code != ExitCode::from(2) =>
-                {
-                    *previous
-                }
-                _ => code,
-            }
-        }
-    };
-    if report.0 == ExitCode::SUCCESS {
-        report.0 = code;
-    }
-    report.0
+    )
 }
 
 #[derive(Debug)]

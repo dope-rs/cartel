@@ -1,19 +1,16 @@
 use crate::{
     Port,
     client::{self, ops::scripts::Invocation},
-    port::app::Root,
+    port::{app::Root, routes},
     protocol::{
         self, Phase,
         parser::frame::{
             Error, Step,
-            start::{Auth, Command, begin, fail, ready, try_secret},
+            start::{Auth, Command, begin, fail, try_secret},
         },
     },
 };
-use cartel_core::{
-    frame::Buffer,
-    reply::{Progress, order::Cutoff},
-};
+use cartel_core::{frame::Buffer, reply::order::Cutoff};
 use dope::manifold::app::Maintain;
 use dope::{
     core::{
@@ -21,7 +18,7 @@ use dope::{
         client::{Context, Provider},
         driver::{
             self, route,
-            schedule::{self, app::Work, clock, ready},
+            schedule::{self, app::Work, clock},
         },
     },
     manifold::{
@@ -38,7 +35,7 @@ use dope::{
 };
 use o3::{
     alloc,
-    base::{cell::region, time::Positive},
+    base::{Either, cell::region, time::Positive},
     buffer::storage::{AllocError, Shared},
     mem::slot,
 };
@@ -131,22 +128,26 @@ impl<I: Unpin, const EXPECTED: i64, const COUNT: usize, P> Plan<I, EXPECTED, COU
         self.client_name.as_ref().map(AsRef::as_ref)
     }
 
-    fn first(&self) -> Option<Command<'_>> {
+    fn first(&self) -> Option<Either<Command<'_>, &I>> {
         self.auth
             .as_ref()
-            .map(Command::Authenticate)
+            .map(|auth| Either::Left(Command::Authenticate(auth)))
             .or_else(|| self.next(Step::Authenticate))
     }
 
-    fn next(&self, step: Step) -> Option<Command<'_>> {
-        match step {
+    fn next(&self, step: Step) -> Option<Either<Command<'_>, &I>> {
+        let command = match step {
             Step::Authenticate => match self.database {
                 Some(database) => Some(Command::Select(database)),
                 None => self.client_name().map(Command::Name),
             },
             Step::Select => self.client_name().map(Command::Name),
-            Step::SetClientName | Step::Eval => None,
-        }
+            Step::SetClientName => None,
+            Step::Eval => return None,
+        };
+        command
+            .map(Either::Left)
+            .or_else(|| self.eval.first().map(Either::Right))
     }
 }
 
@@ -163,16 +164,7 @@ impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize, P>
         driver: &mut driver::Local<'d>,
     ) {
         state.reset();
-        begin(
-            port,
-            self.first(),
-            self.eval.first(),
-            id,
-            state,
-            close,
-            queue,
-            driver,
-        );
+        begin(port, self.first(), id, state, close, queue, driver);
     }
 }
 
@@ -284,19 +276,9 @@ where
                     return;
                 }
                 match input {
-                    session::Input::Empty if COUNT != 0 && step == Step::Eval => {
-                        ready(port, id, state, close, driver)
+                    session::Input::Empty => {
+                        begin(port, self.next(step), id, state, close, queue, driver)
                     }
-                    session::Input::Empty => begin(
-                        port,
-                        self.next(step),
-                        self.eval.first(),
-                        id,
-                        state,
-                        close,
-                        queue,
-                        driver,
-                    ),
                     session::Input::Partial => {
                         fail(port, client::Failure::UnexpectedResponse, id, close, driver);
                     }
@@ -388,8 +370,6 @@ where
         id: conn::Id<'d, route::KeyTag<ID>>,
         _: &mut Self::ConnState,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
         self.root
@@ -412,21 +392,11 @@ where
     fn clear_recv(
         &self,
         id: conn::Id<'d, route::KeyTag<ID>>,
-        _: close::Reason,
+        reason: close::Reason,
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        let port = self.root.port();
-        let Some((conn, cause)) = port.routes.failure(id) else {
-            return egress::Cleared::Done;
-        };
-        match port
-            .lane(conn.connection())
-            .fail(work, driver.region_token(), &cause)
-        {
-            Progress::Pending(_) => egress::Cleared::Retry,
-            Progress::Complete(_) => egress::Cleared::Done,
-        }
+        routes::clear(self.root.port(), id, reason, work, driver.region_token())
     }
 
     fn fence(

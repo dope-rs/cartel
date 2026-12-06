@@ -21,7 +21,7 @@ use dope::{
 use o3::buffer::pool;
 use std::time;
 
-type Snapshot<E> = service::Snapshot<
+pub(in crate::port) type Snapshot<E> = service::Snapshot<
     service::Endpoint<
         <<E as env::Spec>::Transport as net::Transport>::Addr,
         <<E as env::Spec>::Transport as net::Transport>::Addr,
@@ -98,7 +98,7 @@ impl<I: Instance, const ID: u8> Plan<I, ID> {
         let storage =
             reply::raw::Storage::try_new(layouts.response_arena, proof).map_err(Build::Replies)?;
         let reports = match layouts.groups {
-            Some(layout) => Some(groups::Access::try_new(
+            Some(layout) => Some(groups::raw::Access::try_new(
                 layout,
                 driver.state_token().proof(),
             )?),

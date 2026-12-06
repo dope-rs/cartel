@@ -27,9 +27,8 @@ fn retains_invalid_facts() {
             },
             |server| {
                 let reports = topology::Prepared::try_commands(1, server.addr())
-                .expect("Redis topology")
-                .run(
-                    |runtime| {
+                    .expect("Redis topology")
+                    .run(|runtime| {
                         let redis = runtime.root_client();
                         let result = fibers::TEST
                             .try_run(runtime, redis.command::<(), _>(&[b"PING"]))
@@ -65,9 +64,8 @@ fn retains_invalid_facts() {
                             }
                             _ => false,
                         });
-                    },
-                );
-                assert!(reports.events().expect("reclamation events").is_empty());
+                    });
+                reports.assert_empty();
                 assert!(
                     matches!(server.finish(), Ok(Ok(()))),
                     "Redis peer completion"

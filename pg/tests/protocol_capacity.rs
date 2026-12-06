@@ -18,13 +18,13 @@ use std::{cell::Cell, num::NonZero};
 
 pub mod common;
 
-fn assert_capacity(failure: &reply::Error<'_>, expected: (usize, usize)) {
+fn assert_capacity(failure: Option<&reply::Error<'_>>, expected: (usize, usize)) {
     assert!(
-        matches!(failure.as_driver(),
+        matches!(failure.and_then(reply::Error::as_driver),
             Some(cartel_pg::Error::Request(encode::Error::Capacity { required, capacity }))
                 if (required.get(), *capacity) == expected),
         "expected {expected:?}, got {:?}",
-        failure.kind()
+        failure.map(reply::Error::kind)
     );
 }
 
@@ -72,7 +72,7 @@ fn reports_prefix_capacity() {
             Queries::try_config().expect("database credentials"),
             config::Config::<RoundRobin>::new(capacity).expect("prefix capacity"),
         );
-        topology::try_run(
+        topology::run(
             plan,
             ([127, 0, 0, 1], 0).into(),
             (1, 1_000),
@@ -97,14 +97,11 @@ fn reports_prefix_capacity() {
                             .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
                             .expect("prefix driver")
                             .err()
-                    }
-                    .expect("undersized request frame");
-                    assert_capacity(&failure, expected);
+                    };
+                    assert_capacity(failure.as_ref(), expected);
                 }
             },
-        )
-        .map_err(topology::diagnostic)
-        .expect("PostgreSQL topology");
+        );
     }
 }
 
@@ -122,7 +119,7 @@ fn bind_failures_recover() {
             .expect("one request frame and group");
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database credentials"), config);
-        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
             let client = runtime.root_client();
             runtime
                 .drive(client.wait_ready())
@@ -178,8 +175,7 @@ fn bind_failures_recover() {
                 .expect("group driver")
                 .err()
                 .expect("thirteen requests exceed the 512-byte frame");
-            let cause = failure.cause().expect("group cause");
-            assert_capacity(cause, (564, 512));
+            assert_capacity(failure.cause(), (564, 512));
             assert_eq!(
                 order.map(Cell::into_inner),
                 [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]
@@ -189,12 +185,10 @@ fn bind_failures_recover() {
                 ("ok", &["kept", OVERSIZED][..], (512, 445)),
                 (&OVERSIZED[..456], &[][..], (4, 3)),
             ] {
-                let failure = runtime
+                let result = runtime
                     .drive(client.run_command::<Bind, _, _, false>((7, text, array)))
-                    .expect("bind driver")
-                    .err()
-                    .expect("short request frame");
-                assert_capacity(&failure, expected);
+                    .expect("bind driver");
+                assert_capacity(result.as_ref().err(), expected);
             }
             runtime
                 .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
@@ -202,9 +196,7 @@ fn bind_failures_recover() {
                 .as_ref()
                 .map_err(reply::Error::kind)
                 .expect("reused request frame");
-        })
-        .map_err(topology::diagnostic)
-        .expect("PostgreSQL topology");
+        });
         let wire = server
             .finish()
             .expect("script execution")

@@ -31,52 +31,50 @@ fn waits_expire() {
         .expect("valid redis configuration");
     let reports = topology::Prepared::try_from((config, SocketAddr::from(([127, 0, 0, 1], 0))))
         .expect("Redis topology")
-        .run(
-            |runtime| {
-                let redis = runtime.root_client();
+        .run(|runtime| {
+            let redis = runtime.root_client();
 
-                assert!(matches!(
-                    runtime.drive(redis.command::<(), _>(&[b"PING"])),
-                    Ok(Err(reply::Failure::Control(
-                        cartel_redis::Error::RequestTimeout(timeout)
-                    )))
-                        if timeout.phase() == cartel_redis::RequestPhase::Admission
-                ));
-                let acquired = runtime
-                    .drive(redis.acquire())
-                    .expect("frame drive")
-                    .ok()
-                    .expect("request frame");
-                fibers::TEST
-                    .try_pause(runtime, Duration::from_millis(10))
-                    .expect("original deadline fires");
-                let mut command = pin!(Task::new(acquired.command::<(), _>(&[b"PING"])));
-                assert!(matches!(
-                    runtime.drive(fibers::TEST.poll_once(command.as_mut())),
-                    Ok(Some(Err(reply::Failure::Control(
-                        cartel_redis::Error::RequestTimeout(timeout)
-                    )))) if timeout.phase() == cartel_redis::RequestPhase::Admission
-                ));
-                let mut acquire = pin!(Task::new(redis.connection()));
-                let mut alarms = Vec::new();
-                let result = runtime.drive(PollFn::new(|context| {
-                    let timer = context.driver().driver_ref().timer();
-                    while let Ok(alarm) = timer.try_alarm() {
-                        alarms.push(alarm);
-                    }
-                    let poll = context.poll(acquire.as_mut());
-                    if poll.is_ready() {
-                        assert!(timer.try_alarm().is_ok(), "completed lease timer");
-                    }
-                    poll
-                }));
-                assert!(matches!(
-                    result,
-                    Ok(Err(cartel_redis::Error::RequestTimeout(timeout)))
-                        if timeout.phase() == cartel_redis::RequestPhase::Lease
-                ));
-            },
-        );
+            assert!(matches!(
+                runtime.drive(redis.command::<(), _>(&[b"PING"])),
+                Ok(Err(reply::Failure::Control(
+                    cartel_redis::Error::RequestTimeout(timeout)
+                )))
+                    if timeout.phase() == cartel_redis::RequestPhase::Admission
+            ));
+            let acquired = runtime
+                .drive(redis.acquire())
+                .expect("frame drive")
+                .ok()
+                .expect("request frame");
+            fibers::TEST
+                .try_pause(runtime, Duration::from_millis(10))
+                .expect("original deadline fires");
+            let mut command = pin!(Task::new(acquired.command::<(), _>(&[b"PING"])));
+            assert!(matches!(
+                runtime.drive(fibers::TEST.poll_once(command.as_mut())),
+                Ok(Some(Err(reply::Failure::Control(
+                    cartel_redis::Error::RequestTimeout(timeout)
+                )))) if timeout.phase() == cartel_redis::RequestPhase::Admission
+            ));
+            let mut acquire = pin!(Task::new(redis.connection()));
+            let mut alarms = Vec::new();
+            let result = runtime.drive(PollFn::new(|context| {
+                let timer = context.driver().driver_ref().timer();
+                while let Ok(alarm) = timer.try_alarm() {
+                    alarms.push(alarm);
+                }
+                let poll = context.poll(acquire.as_mut());
+                if poll.is_ready() {
+                    assert!(timer.try_alarm().is_ok(), "completed lease timer");
+                }
+                poll
+            }));
+            assert!(matches!(
+                result,
+                Ok(Err(cartel_redis::Error::RequestTimeout(timeout)))
+                    if timeout.phase() == cartel_redis::RequestPhase::Lease
+            ));
+        });
     reports.events().expect("valid reclaim observations");
 }
 
@@ -96,27 +94,24 @@ fn detached_blocks_lease() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |runtime| {
-                        let redis = runtime.root_client();
+                .run(|runtime| {
+                    let redis = runtime.root_client();
 
-                        assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
-                        assert!(
-                            matches!(
-                                runtime.drive(
-                                    fibers::TEST.poll_once(redis.command::<(), _>(&[b"PING"]))
-                                ),
-                                Ok(None)
-                            ),
-                            "command completed before it could be detached"
-                        );
-                        assert!(matches!(
-                            runtime.drive(redis.connection()),
-                            Ok(Err(cartel_redis::Error::RequestTimeout(timeout)))
-                                if timeout.phase() == cartel_redis::RequestPhase::Lease
-                        ));
-                    },
-                );
+                    assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
+                    assert!(
+                        matches!(
+                            runtime
+                                .drive(fibers::TEST.poll_once(redis.command::<(), _>(&[b"PING"]))),
+                            Ok(None)
+                        ),
+                        "command completed before it could be detached"
+                    );
+                    assert!(matches!(
+                        runtime.drive(redis.connection()),
+                        Ok(Err(cartel_redis::Error::RequestTimeout(timeout)))
+                            if timeout.phase() == cartel_redis::RequestPhase::Lease
+                    ));
+                });
             reports.events().expect("valid reclaim observations");
             server
                 .finish()
@@ -133,11 +128,12 @@ fn pool_timeout_reconnects() {
         .window(Positive::from_millis::<10>())
         .build()
         .expect("valid redis configuration");
-    AcceptScript::with(|peer| peer.recover(), |server| {
-        let reports = topology::Prepared::try_from((config, server.addr()))
-            .expect("Redis topology")
-            .run(
-                |runtime| {
+    AcceptScript::with(
+        |peer| peer.recover(),
+        |server| {
+            let reports = topology::Prepared::try_from((config, server.addr()))
+                .expect("Redis topology")
+                .run(|runtime| {
                     let redis = runtime.root_client();
 
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
@@ -172,14 +168,14 @@ fn pool_timeout_reconnects() {
                         matches!(result, Ok(Ok(()))),
                         "replacement connection serves the command"
                     );
-                },
-            );
-        reports.events().expect("valid reclaim observations");
-        server
-            .finish()
-            .expect("Redis lifecycle")
-            .expect("Redis server");
-    })
+                });
+            reports.events().expect("valid reclaim observations");
+            server
+                .finish()
+                .expect("Redis lifecycle")
+                .expect("Redis server");
+        },
+    )
     .expect("start Redis server");
 }
 
@@ -202,40 +198,38 @@ fn timeout_keeps_new_lease() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |runtime| {
-                        let redis = runtime.root_client();
-                        assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
-                        let mut old = Box::pin(Task::new(redis.command::<(), _>(&[b"PING"])));
-                        assert!(
-                            runtime
-                                .drive(fibers::TEST.poll_once(old.as_mut()))
-                                .expect("submit pooled command")
-                                .is_none()
-                        );
-                        let mut lease = fibers::TEST
-                            .try_run(runtime, redis.connection())
-                            .expect("drive replacement lease")
-                            .ok()
-                            .expect("completed reply releases connection order");
-                        fibers::TEST
-                            .try_pause(runtime, Duration::from_millis(200))
-                            .expect("expire completed command");
-                        assert!(matches!(
-                            fibers::TEST.try_run(runtime, old.as_mut()),
-                            Ok(Err(reply::Failure::Control(
-                                cartel_redis::Error::RequestTimeout(timeout)
-                            ))) if timeout.phase() == cartel_redis::RequestPhase::Response
-                        ));
-                        assert!(
-                            matches!(
-                                fibers::TEST.try_run(runtime, lease.command::<(), _>(&[b"PING"])),
-                                Ok(Ok(()))
-                            ),
-                            "completed pooled timeout preserves the new lease"
-                        );
-                    },
-                );
+                .run(|runtime| {
+                    let redis = runtime.root_client();
+                    assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
+                    let mut old = Box::pin(Task::new(redis.command::<(), _>(&[b"PING"])));
+                    assert!(
+                        runtime
+                            .drive(fibers::TEST.poll_once(old.as_mut()))
+                            .expect("submit pooled command")
+                            .is_none()
+                    );
+                    let mut lease = fibers::TEST
+                        .try_run(runtime, redis.connection())
+                        .expect("drive replacement lease")
+                        .ok()
+                        .expect("completed reply releases connection order");
+                    fibers::TEST
+                        .try_pause(runtime, Duration::from_millis(200))
+                        .expect("expire completed command");
+                    assert!(matches!(
+                        fibers::TEST.try_run(runtime, old.as_mut()),
+                        Ok(Err(reply::Failure::Control(
+                            cartel_redis::Error::RequestTimeout(timeout)
+                        ))) if timeout.phase() == cartel_redis::RequestPhase::Response
+                    ));
+                    assert!(
+                        matches!(
+                            fibers::TEST.try_run(runtime, lease.command::<(), _>(&[b"PING"])),
+                            Ok(Ok(()))
+                        ),
+                        "completed pooled timeout preserves the new lease"
+                    );
+                });
             reports.events().expect("valid reclaim observations");
             server
                 .finish()
@@ -252,11 +246,12 @@ fn lease_timeout_reconnects() {
         .window(Positive::from_millis::<10>())
         .build()
         .expect("valid redis configuration");
-    AcceptScript::with(|peer| peer.recover(), |server| {
-        let reports = topology::Prepared::try_from((config, server.addr()))
-            .expect("Redis topology")
-            .run(
-                |runtime| {
+    AcceptScript::with(
+        |peer| peer.recover(),
+        |server| {
+            let reports = topology::Prepared::try_from((config, server.addr()))
+                .expect("Redis topology")
+                .run(|runtime| {
                     let redis = runtime.root_client();
 
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
@@ -293,14 +288,14 @@ fn lease_timeout_reconnects() {
                         matches!(runtime.drive(next.command::<(), _>(&[b"PING"])), Ok(Ok(()))),
                         "dropping the retired lease preserves the replacement lease"
                     );
-                },
-            );
-        reports.events().expect("valid reclaim observations");
-        server
-            .finish()
-            .expect("Redis lifecycle")
-            .expect("Redis server");
-    })
+                });
+            reports.events().expect("valid reclaim observations");
+            server
+                .finish()
+                .expect("Redis lifecycle")
+                .expect("Redis server");
+        },
+    )
     .expect("start Redis server");
 }
 
@@ -330,31 +325,23 @@ fn release_wakes_waiters() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |runtime| {
-                        let redis = runtime.root_client();
+                .run(|runtime| {
+                    let redis = runtime.root_client();
 
-                        let first = runtime
-                            .drive(redis.connection())
-                            .expect("drive first connection");
-                        let first = first.ok().expect("lease first connection");
-                        let second = runtime
-                            .drive(redis.connection())
-                            .expect("drive second connection");
-                        let second = second.ok().expect("lease second connection");
-                        let joined = Join::new(
-                            redis.command::<(), _>(&[b"PING"]),
-                            redis.connection(),
-                        );
-                        let result = runtime.drive(Release::new(
-                            joined,
-                            (first, second),
-                        ));
-                        let (ping, lease) = result.expect("drive released waiters");
-                        assert!(ping.is_ok(), "released request must complete");
-                        assert!(lease.is_ok(), "released lease must wake its waiter");
-                    },
-                );
+                    let first = runtime
+                        .drive(redis.connection())
+                        .expect("drive first connection");
+                    let first = first.ok().expect("lease first connection");
+                    let second = runtime
+                        .drive(redis.connection())
+                        .expect("drive second connection");
+                    let second = second.ok().expect("lease second connection");
+                    let joined = Join::new(redis.command::<(), _>(&[b"PING"]), redis.connection());
+                    let result = runtime.drive(Release::new(joined, (first, second)));
+                    let (ping, lease) = result.expect("drive released waiters");
+                    assert!(ping.is_ok(), "released request must complete");
+                    assert!(lease.is_ok(), "released lease must wake its waiter");
+                });
             reports.events().expect("valid reclaim observations");
             server
                 .finish()
@@ -393,35 +380,33 @@ fn idle_lease_remains() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |runtime| {
-                        let redis = runtime.root_client();
+                .run(|runtime| {
+                    let redis = runtime.root_client();
 
-                        let blocked = runtime
-                            .drive(redis.connection())
-                            .expect("drive blocked connection");
-                        let mut blocked = blocked.ok().expect("lease blocked connection");
-                        let idle = runtime
-                            .drive(redis.connection())
-                            .expect("drive idle connection");
-                        let idle = idle.ok().expect("lease idle connection");
-                        assert!(
-                            matches!(
-                                runtime.drive(
-                                    fibers::TEST.poll_once(blocked.command::<(), _>(&[b"PING"]))
-                                ),
-                                Ok(None)
+                    let blocked = runtime
+                        .drive(redis.connection())
+                        .expect("drive blocked connection");
+                    let mut blocked = blocked.ok().expect("lease blocked connection");
+                    let idle = runtime
+                        .drive(redis.connection())
+                        .expect("drive idle connection");
+                    let idle = idle.ok().expect("lease idle connection");
+                    assert!(
+                        matches!(
+                            runtime.drive(
+                                fibers::TEST.poll_once(blocked.command::<(), _>(&[b"PING"]))
                             ),
-                            "leased command completed before detachment"
-                        );
-                        drop(blocked);
-                        drop(idle);
-                        assert!(
-                            matches!(runtime.drive(redis.connection()), Ok(Ok(_))),
-                            "released connections must return to the pool"
-                        );
-                    },
-                );
+                            Ok(None)
+                        ),
+                        "leased command completed before detachment"
+                    );
+                    drop(blocked);
+                    drop(idle);
+                    assert!(
+                        matches!(runtime.drive(redis.connection()), Ok(Ok(_))),
+                        "released connections must return to the pool"
+                    );
+                });
             reports.events().expect("valid reclaim observations");
             server
                 .finish()

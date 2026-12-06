@@ -41,12 +41,16 @@ impl<'a> Number<'a> {
 
     pub(super) fn signed(self) -> Result<i64, protocol::Number> {
         let Some((&first, tail)) = self.bytes.split_first() else {
-            return Err(protocol::Number::Empty { offset: self.offset(0) });
+            return Err(protocol::Number::Empty {
+                offset: self.offset(0),
+            });
         };
         let negative = first == b'-';
         let (digits, start) = if negative || first == b'+' {
             if tail.is_empty() {
-                return Err(protocol::Number::Missing { offset: self.offset(1) });
+                return Err(protocol::Number::Missing {
+                    offset: self.offset(1),
+                });
             }
             (tail, 1usize)
         } else {

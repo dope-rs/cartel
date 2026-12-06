@@ -1,13 +1,15 @@
 use crate::backend::{self, Mode};
 use crate::database::{
     Dialect,
-    bindings::{self, Bindings},
+    bindings::Bindings,
     model::{Model, Scope},
     one,
     select::Select,
 };
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{quote, quote_spanned};
+use std::mem;
+use syn::spanned::Spanned;
 
 pub(super) struct Compiler<'a> {
     models: &'a [Model],
@@ -21,18 +23,17 @@ impl<'a> Compiler<'a> {
         owner: &syn::Ident,
         dialect: Dialect,
         root: &syn::Path,
-        mut sig: syn::Signature,
-        attrs: &[syn::Attribute],
-        block: syn::Block,
+        fun: &mut syn::ImplItemFn,
     ) -> syn::Result<(backend::Query, TokenStream)> {
-        let (params, names) = backend::Parameters::parse(&mut sig, attrs)?;
-        let output: syn::Type = match sig.output {
+        let sig = &mut fun.sig;
+        let (params, names) = backend::Parameters::parse(sig, &fun.attrs)?;
+        let output: syn::Type = match mem::replace(&mut sig.output, syn::ReturnType::Default) {
             syn::ReturnType::Default => syn::parse_quote!(()),
             syn::ReturnType::Type(_, ty) => *ty,
         };
-        let [syn::Stmt::Expr(expr, None)] = block.stmts.as_slice() else {
+        let [syn::Stmt::Expr(expr, None)] = fun.block.stmts.as_slice() else {
             return Err(syn::Error::new_spanned(
-                &block,
+                &fun.block,
                 "a query is one typed expression",
             ));
         };
@@ -61,10 +62,9 @@ impl<'a> Compiler<'a> {
         let mut checks = this.bindings.checks;
         if !matches!(mode, Mode::Command | Mode::Required) {
             let decode = dialect.row();
-            checks.extend(bindings::same(
-                &quote!(<#row as #decode>::Description),
-                &quote!(<#shape as #decode>::Description),
-                expr,
+            checks.extend(quote_spanned!(expr.span()=>
+                fn projection<L: #decode, R: #decode<Description = L::Description>>() {}
+                let _ = projection::<#row, #shape>;
             ));
         }
         let query = backend::Query {
@@ -175,13 +175,13 @@ impl<'a> Compiler<'a> {
         }
         match name.as_str() {
             "filter" => {
-                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &scope, None)?;
                 let sql = self.bindings.predicate(body, &fields)?;
                 self.select.predicates.push(sql);
                 Ok((scope, shape, None))
             }
             "select" | "returning" => {
-                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &scope, None)?;
                 if (name == "returning") != self.select.change.is_some() {
                     return Err(syn::Error::new_spanned(
                         expr,
@@ -209,7 +209,9 @@ impl<'a> Compiler<'a> {
                     return Err(syn::Error::new_spanned(path, "join names a declared model"));
                 };
                 let right = self.model(joined, owner, self.select.joins.len() + 1)?;
-                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope, &right])?;
+                let (fields, body) =
+                    self.bindings
+                        .closure(one(args, expr)?, &scope, Some(&right))?;
                 let before = self.bindings.params.captures.len();
                 let on = self.bindings.predicate(body, &fields)?;
                 if self.bindings.params.captures.len() != before {
@@ -223,13 +225,13 @@ impl<'a> Compiler<'a> {
                     .push(format!("INNER JOIN {} ON {on}", right.source()));
                 let joined = right.columns(&mut self.select.fields);
                 Ok((
-                    Scope::Pair(Box::new(scope), Box::new(right)),
+                    Scope::Pair(Box::new([scope, right])),
                     quote!((#shape, #joined)),
                     None,
                 ))
             }
             "order_by" => {
-                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &scope, None)?;
                 let syn::Expr::MethodCall(call) = body else {
                     return Err(syn::Error::new_spanned(
                         body,
@@ -266,7 +268,7 @@ impl<'a> Compiler<'a> {
                 Ok((scope, shape, None))
             }
             "insert" | "update" => {
-                let (fields, body) = self.bindings.closure(one(args, expr)?, &[&scope])?;
+                let (fields, body) = self.bindings.closure(one(args, expr)?, &scope, None)?;
                 let mut writes = Vec::new();
                 self.bindings.writes(body, &fields, &mut writes)?;
                 if (name == "insert" && !matches!(expr, syn::Expr::Call(_)))

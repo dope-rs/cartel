@@ -1,8 +1,6 @@
-use dope::manifold::network::conn::egress::metadata::Queue;
 use crate::{
     port::{
         Instance, config,
-        ready::entries::Entry,
         replies::{self, Kind, Tag},
     },
     protocol::{
@@ -12,9 +10,14 @@ use crate::{
     },
 };
 use cartel_core::reply::{self, input::Target, order::Front, usage};
+use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::{
     core::{
-        driver::{self, route::KeyTag, schedule::{app::Work, ready}},
+        driver::{
+            self,
+            route::KeyTag,
+            schedule::{app::Work, ready},
+        },
         io::transfer,
     },
     manifold::{
@@ -27,16 +30,12 @@ use dope::{
                 response::{self, work},
             },
         },
-        network::{
-            conn::egress,
-            wire,
-        },
+        network::{conn::egress, wire},
     },
 };
 use o3::{
     base::cell::region,
     buffer::{self, resident},
-    depot,
 };
 use std::num;
 
@@ -48,7 +47,7 @@ where
     fn clear_send(
         &mut self,
         id: conn::Id<'d, KeyTag<ID>>,
-        _: &State<I>,
+        _: &State<'port, 'd, I, ID>,
         _: close::Reason,
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
@@ -69,7 +68,7 @@ where
     fn quarantine(
         &self,
         id: conn::Id<'d, KeyTag<ID>>,
-        _: &mut State<I>,
+        _: &mut State<'port, 'd, I, ID>,
         reason: close::Reason,
         _: &mut (
             region::Token<region::Identity<'d>>,
@@ -92,12 +91,14 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
-        id: conn::Id<'d, KeyTag<ID>>,
+        (id, _, sink): (
+            conn::Id<'d, KeyTag<ID>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !conn.next(work, false)? {
@@ -156,9 +157,7 @@ where
                 | (Be::COPY_DATA, Phase::CopyOutActive(entry))
                     if matches!(state.progress, state::Progress::Running) =>
                 'row: {
-                    let entry = Entry::from_source(unsafe {
-                        depot::raw::Proof::new((&port.shared, *entry))
-                    });
+                    let entry = *entry;
                     let batch = state.batch;
                     let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
                     let mut current = queue.ordered();
@@ -236,7 +235,6 @@ where
                                     },
                                     Err(usage::Acquire::Backpressure(_)) => {
                                         drop(reserved);
-                                        drop(queue);
                                         match Pending::try_retain(
                                             pending.clear(),
                                             payload,
@@ -288,9 +286,7 @@ where
                             | Phase::CopyInActive(entry)
                             | Phase::CopyOutActive(entry),
                         ) => {
-                            let entry = Entry::from_source(unsafe {
-                                depot::raw::Proof::new((&port.shared, *entry))
-                            });
+                            let entry = *entry;
                             let status = state.ready_status(
                                 port,
                                 id,
@@ -320,8 +316,7 @@ where
                             }
                             return Ok(true);
                         }
-                        (Be::ERROR_RESPONSE, _) => startup::server_error(
-                            state,
+                        (Be::ERROR_RESPONSE, _) => state.server_error(
                             port,
                             id,
                             driver,
@@ -366,12 +361,14 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
-        id: conn::Id<'d, KeyTag<ID>>,
+        (id, _, _): (
+            conn::Id<'d, KeyTag<ID>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if conn.admit(work).is_pending() {

@@ -3,10 +3,7 @@ use cartel_redis::{
     value,
     value::reply,
 };
-use common::{
-    command::scored::*,
-    topology,
-};
+use common::{command::scored::*, topology};
 use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
 
@@ -66,7 +63,7 @@ fn scored_reply_contracts() {
                                         assert_eq!(iter.size_hint(), (0, Some(0)));
                                         assert_eq!(iter.next(), None);
                                         assert_eq!(iter.size_hint(), (0, Some(0)));
-                                        drop(iter);
+
                                         let text = values
                                             .try_text()
                                             .map_err(|error| error.into_parts().1)
@@ -111,7 +108,7 @@ fn scored_reply_contracts() {
                                                         }),
                                                     },
                                                 }) if bytes.as_ref() == b"x.y"
-                                                    && *error == "x.y".parse::<f64>().err().expect("invalid float")
+                                                    && *error == "x.y".parse::<f64>().expect_err("invalid float")
                                             ),
                                             "wrong score failure"
                                         );

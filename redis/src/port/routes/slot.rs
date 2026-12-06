@@ -10,7 +10,10 @@ use crate::{
     value::Event,
 };
 use cartel_core::reply::{self, usage::Counted};
-use o3::{base::cell::region, buffer::{resident, storage::Shared}};
+use o3::{
+    base::cell::region,
+    buffer::{resident, storage::Shared},
+};
 
 pub(crate) struct Slot<'a, 'd, const ID: u8>(
     pub(super) store::Entry<'a, conn::Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2, ()>,

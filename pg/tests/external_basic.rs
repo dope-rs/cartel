@@ -2,7 +2,6 @@ use crate::common::external::Db;
 use crate::common::external::runtime::Limits;
 use cartel_pg::api::traits::Stream as _;
 use common::env;
-use common::topology::diagnostic;
 use std::env::var_os;
 use std::{thread, time::Duration};
 
@@ -16,7 +15,7 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn dispatch_kinds() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let u = Lookup::by_id(client, 1)
                 .await
@@ -88,15 +87,13 @@ fn dispatch_kinds() {
         ::core::assert_eq!(streamed.len(), 5);
         ::core::assert_eq!(streamed[0].id, 1);
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn row_stream_deadline() {
-    Db::try_run(
+    Db::run(
         env::NAMES.map(var_os),
         Limits {
             window: Some(Positive::from_millis::<100>()),
@@ -117,7 +114,5 @@ fn row_stream_deadline() {
             );
             Ok(())
         },
-    )
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    );
 }

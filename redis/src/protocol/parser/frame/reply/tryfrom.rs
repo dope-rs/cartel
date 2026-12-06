@@ -3,10 +3,11 @@ use crate::{
     value::{self, reply, scalar},
 };
 use std::ptr;
+
 impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>> for () {
     type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        wire.discard().map_err(reply::Failure::Server)
+        super::raw::discard(wire).map_err(reply::Failure::Server)
     }
 }
 
@@ -179,14 +180,6 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
 {
     type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let frame = match wire.0.get() {
-            value::Event::Bulk(frame) => frame,
-            _ => {
-                return Err(super::raw::actual(wire, reply::Expectation::Bulk));
-            }
-        };
-        // SAFETY: the selected Shared is this variant's entire owning payload.
-        let field = ptr::from_ref(frame);
-        Ok(unsafe { super::raw::bytes(wire, field) })
+        super::raw::text::<false, ID>(wire)
     }
 }

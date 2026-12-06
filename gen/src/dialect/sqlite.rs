@@ -1,8 +1,6 @@
 use crate::{backend, dialect::param};
 use proc_macro2::TokenStream;
 use quote::quote;
-use std::mem;
-use syn::visit::Visit as _;
 
 pub(crate) struct Entry {
     pub(crate) path: TokenStream,
@@ -31,16 +29,15 @@ pub(crate) fn emit_query(
     mut code: backend::Query,
     owner: &syn::Type,
     query: &syn::Ident,
-    method: &syn::Ident,
-    vis: &syn::Visibility,
+    fun: &syn::ImplItemFn,
     access: &syn::Visibility,
-    attrs: &[syn::Attribute],
     schema: &TokenStream,
     slot: usize,
 ) -> syn::Result<TokenStream> {
-    let mut names = mem::take(&mut code.names);
-    names.visit_type(owner);
-    names.visit_ident(query);
+    let method = &fun.sig.ident;
+    let vis = &fun.vis;
+    let attrs = &fun.attrs;
+    let names = &mut code.names;
     let input = names.lifetime("__cartel_input_");
     let call = names.lifetime("__cartel_call_");
     let rows = names.lifetime("__cartel_rows_");
@@ -110,16 +107,9 @@ pub(crate) fn emit_query(
     } else {
         quote!(<#row as ::cartel_sqlite::row::raw::Decode>::N_COLS)
     };
-    let ids = params.iter().map(|(id, _)| id);
-    let mut values = quote!(#(#ids),*);
-    let bound = param::Param::apply(params.iter_mut().map(|(_, ty)| ty), &input).into_iter();
+    let (shape, mut values, bound) = param::inputs(&mut params, &input);
+    let bound = bound.into_iter();
     let decls = params.iter().map(|(id, ty)| quote!(#id: #ty));
-    let types = params.iter().map(|(_, ty)| ty);
-    let mut shape = quote!(#(#types),*);
-    if params.len() != 1 {
-        values = quote!((#values));
-        shape = quote!((#shape));
-    }
     let decl = if params.is_empty() {
         quote!(#access struct #query;)
     } else {

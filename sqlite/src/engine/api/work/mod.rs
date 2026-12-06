@@ -1,6 +1,6 @@
-use crate::{api::stmt::Storage, catalogs, config, limits, runtime::heap, sys};
-use meter::{Meter, Tick};
-use std::{cell, mem, ptr};
+use crate::{api::stmt, catalogs, limits, retry, runtime::heap, sys};
+use meter::Meter;
+use std::{cell, mem};
 
 mod health;
 mod meter;
@@ -30,6 +30,11 @@ impl Work {
         }
     }
 
+    pub(in crate::engine) fn finish(&self, retry: &mut retry::Slot<'_>) {
+        self.meter.finish();
+        retry.finish();
+    }
+
     pub(crate) fn rollback(&self) {
         if !matches!(self.debt.get(), Debt::Failed) {
             self.debt.set(Debt::Rollback);
@@ -42,7 +47,7 @@ impl Work {
 
     pub(crate) fn cleanup<I: catalogs::Catalog>(
         &self,
-        slots: &mut Storage<I>,
+        slots: &mut stmt::raw::Storage<I>,
         progress: limits::Progress,
     ) -> Result<(), crate::Error> {
         if !self.has_rollback() {
@@ -84,7 +89,7 @@ impl Work {
     }
 
     pub(crate) fn charge(&self) -> &Self {
-        self.meter.tick();
+        let _ = self.meter.tick();
         self
     }
 
@@ -92,78 +97,6 @@ impl Work {
         self.health.check()?;
         self.meter.begin_call(primary)
     }
-
-    pub(crate) fn progress(&self, db: &sys::Connection, interval: i32) {
-        unsafe {
-            libsqlite3_sys::sqlite3_progress_handler(
-                db.as_ptr(),
-                interval,
-                Some(progress),
-                ptr::from_ref(self).cast_mut().cast(),
-            );
-        }
-    }
-
-    /// The admitted connection remains open until its exclusive owner drops.
-    /// The native setter only rejects an invalid handle; registration and
-    /// advisory statement expiration cannot allocate or invoke callbacks.
-    pub(crate) fn authorizer(&self, db: &sys::Connection) {
-        unsafe {
-            libsqlite3_sys::sqlite3_set_authorizer(
-                db.as_ptr(),
-                Some(authorize),
-                ptr::from_ref(self).cast_mut().cast(),
-            );
-        }
-    }
-
-    /// Refreshes callbacks before a forgotten borrow is reclaimed by its pinned owner.
-    pub(crate) fn refresh(&self, db: &sys::Connection) {
-        self.progress(db, config::Budget::PROGRESS_INTERVAL);
-        self.authorizer(db);
-    }
 }
 
 const _: () = assert!(mem::size_of::<Work>() <= 12 * mem::size_of::<usize>());
-
-unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> std::ffi::c_int {
-    let work = unsafe { &*context.cast::<Work>() };
-    match work.meter.tick() {
-        Tick::Continue => 0,
-        Tick::Stop => 1,
-    }
-}
-
-unsafe extern "C" fn authorize(
-    context: *mut std::ffi::c_void,
-    action: std::ffi::c_int,
-    _: *const std::ffi::c_char,
-    second: *const std::ffi::c_char,
-    _: *const std::ffi::c_char,
-    _: *const std::ffi::c_char,
-) -> std::ffi::c_int {
-    let work = unsafe { &*context.cast::<Work>() };
-    let denied = match action {
-        libsqlite3_sys::SQLITE_PRAGMA
-        | libsqlite3_sys::SQLITE_ATTACH
-        | libsqlite3_sys::SQLITE_DETACH
-        | libsqlite3_sys::SQLITE_CREATE_VTABLE
-        | libsqlite3_sys::SQLITE_DROP_VTABLE => true,
-        libsqlite3_sys::SQLITE_FUNCTION => {
-            second.is_null()
-                || unsafe { std::ffi::CStr::from_ptr(second) }
-                    .to_bytes()
-                    .eq_ignore_ascii_case(b"load_extension")
-        }
-        libsqlite3_sys::SQLITE_TRANSACTION | libsqlite3_sys::SQLITE_SAVEPOINT => {
-            work.meter.is_denied()
-        }
-        action => !(libsqlite3_sys::SQLITE_CREATE_INDEX..=libsqlite3_sys::SQLITE_RECURSIVE)
-            .contains(&action),
-    };
-    if denied {
-        libsqlite3_sys::SQLITE_DENY
-    } else {
-        libsqlite3_sys::SQLITE_OK
-    }
-}

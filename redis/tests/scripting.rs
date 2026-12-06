@@ -1,16 +1,13 @@
+use crate::common::session::held::Socket as _;
 use cartel_redis::client::settings::Bulk;
 use cartel_redis::protocol::parser::frame::Reply;
-use crate::common::session::held::Socket as _;
 use cartel_redis::value::{Bytes, reply};
 use dope_test::fibers;
 use std::mem;
 use std::{iter, num::NonZero, time::Duration};
 
 use cartel_redis::{
-    client::{
-        GeoCoord,
-        ops::scripts::Invocation,
-    },
+    client::{GeoCoord, ops::scripts::Invocation},
     request::{self, encode::Length},
     value,
 };
@@ -50,9 +47,8 @@ fn eval_owned() {
 
             {
                 let reports = topology::Prepared::try_commands(2, addr)
-                .expect("Redis topology")
-                .run(
-                    |runtime| {
+                    .expect("Redis topology")
+                    .run(|runtime| {
                         let redis = runtime.root_client();
 
                         assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
@@ -64,11 +60,7 @@ fn eval_owned() {
                             Ok(Ok(17))
                         ));
                         let reply = runtime
-                            .drive(redis.eval::<Reply<'_, '_, '_>>(&(
-                                RETURN_17,
-                                &keys,
-                                &args,
-                            )))
+                            .drive(redis.eval::<Reply<'_, '_, '_>>(&(RETURN_17, &keys, &args)))
                             .expect("custom decoder completed")
                             .ok()
                             .expect("custom decoder retained the error");
@@ -77,15 +69,14 @@ fn eval_owned() {
                             value::Event::Error(bytes) if bytes.as_ref() == b"ERR retained"
                         ));
                         drop(reply);
-                        let (first, second) = runtime
-                            .drive(redis.eval::<(value::Bytes<'_, '_>, value::Bytes<'_, '_>)>(&(
-                                RETURN_17,
-                                &keys,
-                                &args,
-                            )))
-                            .expect("pair decoder completed")
-                            .ok()
-                            .expect("two retained bulk owners");
+                        let (first, second) =
+                            runtime
+                                .drive(redis.eval::<(value::Bytes<'_, '_>, value::Bytes<'_, '_>)>(
+                                    &(RETURN_17, &keys, &args),
+                                ))
+                                .expect("pair decoder completed")
+                                .ok()
+                                .expect("two retained bulk owners");
                         assert!(matches!(
                             runtime.drive(redis.eval::<GeoCoord>(&(
                                 RETURN_17, &keys, &args
@@ -95,9 +86,7 @@ fn eval_owned() {
                         assert!(matches!(
                             runtime.drive(
                                 redis.eval::<(value::Bytes<'_, '_>, value::Bytes<'_, '_>,)>(&(
-                                    RETURN_17,
-                                    &keys,
-                                    &args
+                                    RETURN_17, &keys, &args
                                 ))
                             ),
                             Ok(Err(reply::Failure::Decode(
@@ -119,8 +108,7 @@ fn eval_owned() {
                             )))
                         ));
                         assert_eq!(&*second, b"second");
-                    },
-                );
+                    });
                 reports.events().expect("valid reclaim observations");
             };
             server.finish().expect("finish Redis peer");
@@ -180,137 +168,128 @@ fn request_failure_recycles() {
             let addr = server.addr();
 
             {
-                let reports =
-                    topology::Prepared::try_from((SINGLE.build().expect("test configuration"), addr))
-                        .expect("Redis topology")
-                        .run(
-                            |runtime| {
-                                let redis = runtime.root_client();
+                let reports = topology::Prepared::try_from((
+                    SINGLE.build().expect("test configuration"),
+                    addr,
+                ))
+                .expect("Redis topology")
+                .run(|runtime| {
+                    let redis = runtime.root_client();
 
-                                assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
-                                let invalid = [Segmented {
-                                    len: 1,
-                                    chunks: [b"xx".as_slice()],
-                                }];
-                                assert!(
-                                    matches!(
-                                        runtime.drive(redis.eval::<i64>(&(
-                                            RETURN_17,
-                                            NO_KEYS,
-                                            &invalid,
-                                        ))),
-                                        Ok(Err(reply::Failure::Control(
-                                            cartel_redis::Error::Request(
-                                                request::Error::BulkLength {
-                                                    declared: 1,
-                                                    actual: 2
-                                                }
-                                            )
-                                        )))
-                                    ),
-                                    "invalid bulk must fail before submission"
-                                );
+                    assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
+                    let invalid = [Segmented {
+                        len: 1,
+                        chunks: [b"xx".as_slice()],
+                    }];
+                    assert!(
+                        matches!(
+                            runtime.drive(redis.eval::<i64>(&(RETURN_17, NO_KEYS, &invalid,))),
+                            Ok(Err(reply::Failure::Control(cartel_redis::Error::Request(
+                                request::Error::BulkLength {
+                                    declared: 1,
+                                    actual: 2
+                                }
+                            ))))
+                        ),
+                        "invalid bulk must fail before submission"
+                    );
 
-                                let fields = [[b"a".as_slice(), b"b".as_slice()]];
-                                assert!(matches!(
-                                    runtime.drive(redis.sequence::<u64, _, 2>(
-                                        &[b"HSET", b"key"],
-                                        2,
-                                        fields.into_iter(),
-                                    )),
-                                    Ok(Err(reply::Failure::Control(cartel_redis::Error::Request(
-                                        request::Error::Items {
-                                            declared: 2,
-                                            actual: 1,
-                                        }
-                                    ))))
-                                ));
-                                assert!(matches!(
-                                    runtime.drive(redis.sequence::<u64, _, 2>(
-                                        &[b"HSET", b"key"],
-                                        1,
-                                        Changed {
-                                            measured: &[[b"abcdefgh", b"abcdefgh"]],
-                                            emitted: &[[b"a", b"b"], [b"a", b"b"]],
-                                        },
-                                    )),
-                                    Ok(Err(reply::Failure::Control(cartel_redis::Error::Request(
-                                        request::Error::Items {
-                                            declared: 1,
-                                            actual: 2,
-                                        }
-                                    ))))
-                                ));
-                                let hash = {
-                                    let field = String::from("field");
-                                    let value = String::from("value");
-                                    redis.sequence::<u64, _, 2>(
-                                        &[b"HSET", b"key"],
-                                        1,
-                                        [[field.as_bytes(), value.as_bytes()]].into_iter(),
-                                    )
-                                };
-                                assert!(matches!(runtime.drive(hash), Ok(Ok(1))));
-                                assert!(matches!(
-                                    runtime.drive(
-                                        redis.command::<i64, _>(&[
-                                            b"HSET", b"key", b"field", b"value"
-                                        ])
-                                    ),
-                                    Ok(Ok(0))
-                                ));
-                                let delete = {
-                                    let keys = [String::from("one"), String::from("two")];
-                                    redis.sequence::<u64, _, 1>(
-                                        &[b"DEL"],
-                                        keys.len(),
-                                        keys.iter().map(|key| [key.as_bytes()]),
-                                    )
-                                };
-                                assert!(matches!(runtime.drive(delete), Ok(Ok(2))));
-                                let add = {
-                                    let key = String::from("set");
-                                    let members = [String::from("one"), String::from("two")];
-                                    redis.sequence::<u64, _, 1>(
-                                        &[b"SADD", key.as_bytes()],
-                                        members.len(),
-                                        members.iter().map(|member| [member.as_bytes()]),
-                                    )
-                                };
-                                assert!(matches!(runtime.drive(add), Ok(Ok(2))));
-
-                                let ack = {
-                                    let key = String::from("key");
-                                    let group = String::from("group");
-                                    let ids = [String::from("1-0"), String::from("2-0")];
-                                    redis.sequence::<u64, _, 1>(
-                                        &[b"XACK", key.as_bytes(), group.as_bytes()],
-                                        ids.len(),
-                                        ids.iter().map(|id| [id]),
-                                    )
-                                };
-                                assert!(matches!(runtime.drive(ack), Ok(Ok(2))));
-                                let empty = runtime
-                                    .drive(redis.eval::<value::Bytes<'_, '_>>(&(
-                                        RETURN_17,
-                                        NO_KEYS,
-                                        &[b"ok".as_slice()],
-                                    )))
-                                    .expect("empty response completed")
-                                    .ok()
-                                    .expect("empty bulk");
-                                let clone = empty.try_clone().expect("empty clone");
-                                assert!(matches!(
-                                    runtime.drive(redis.eval::<i64>(&(
-                                        RETURN_17,
-                                        NO_KEYS,
-                                        &[b"ok".as_slice()],
-                                    ))),
-                                    Ok(Ok(17))
-                                ));
-                                assert!(empty.is_empty() && clone.is_empty());
+                    let fields = [[b"a".as_slice(), b"b".as_slice()]];
+                    assert!(matches!(
+                        runtime.drive(redis.sequence::<u64, _, 2>(
+                            &[b"HSET", b"key"],
+                            2,
+                            fields.into_iter(),
+                        )),
+                        Ok(Err(reply::Failure::Control(cartel_redis::Error::Request(
+                            request::Error::Items {
+                                declared: 2,
+                                actual: 1,
+                            }
+                        ))))
+                    ));
+                    assert!(matches!(
+                        runtime.drive(redis.sequence::<u64, _, 2>(
+                            &[b"HSET", b"key"],
+                            1,
+                            Changed {
+                                measured: &[[b"abcdefgh", b"abcdefgh"]],
+                                emitted: &[[b"a", b"b"], [b"a", b"b"]],
                             },
-                        );
+                        )),
+                        Ok(Err(reply::Failure::Control(cartel_redis::Error::Request(
+                            request::Error::Items {
+                                declared: 1,
+                                actual: 2,
+                            }
+                        ))))
+                    ));
+                    let hash = {
+                        let field = String::from("field");
+                        let value = String::from("value");
+                        redis.sequence::<u64, _, 2>(
+                            &[b"HSET", b"key"],
+                            1,
+                            [[field.as_bytes(), value.as_bytes()]].into_iter(),
+                        )
+                    };
+                    assert!(matches!(runtime.drive(hash), Ok(Ok(1))));
+                    assert!(matches!(
+                        runtime
+                            .drive(redis.command::<i64, _>(&[b"HSET", b"key", b"field", b"value"])),
+                        Ok(Ok(0))
+                    ));
+                    let delete = {
+                        let keys = [String::from("one"), String::from("two")];
+                        redis.sequence::<u64, _, 1>(
+                            &[b"DEL"],
+                            keys.len(),
+                            keys.iter().map(|key| [key.as_bytes()]),
+                        )
+                    };
+                    assert!(matches!(runtime.drive(delete), Ok(Ok(2))));
+                    let add = {
+                        let key = String::from("set");
+                        let members = [String::from("one"), String::from("two")];
+                        redis.sequence::<u64, _, 1>(
+                            &[b"SADD", key.as_bytes()],
+                            members.len(),
+                            members.iter().map(|member| [member.as_bytes()]),
+                        )
+                    };
+                    assert!(matches!(runtime.drive(add), Ok(Ok(2))));
+
+                    let ack = {
+                        let key = String::from("key");
+                        let group = String::from("group");
+                        let ids = [String::from("1-0"), String::from("2-0")];
+                        redis.sequence::<u64, _, 1>(
+                            &[b"XACK", key.as_bytes(), group.as_bytes()],
+                            ids.len(),
+                            ids.iter().map(|id| [id]),
+                        )
+                    };
+                    assert!(matches!(runtime.drive(ack), Ok(Ok(2))));
+                    let empty = runtime
+                        .drive(redis.eval::<value::Bytes<'_, '_>>(&(
+                            RETURN_17,
+                            NO_KEYS,
+                            &[b"ok".as_slice()],
+                        )))
+                        .expect("empty response completed")
+                        .ok()
+                        .expect("empty bulk");
+                    let clone = empty.try_clone().expect("empty clone");
+                    assert!(matches!(
+                        runtime.drive(redis.eval::<i64>(&(
+                            RETURN_17,
+                            NO_KEYS,
+                            &[b"ok".as_slice()],
+                        ))),
+                        Ok(Ok(17))
+                    ));
+                    assert!(empty.is_empty() && clone.is_empty());
+                });
                 reports.events().expect("valid reclaim observations");
             };
             server.finish().expect("finish Redis peer");
@@ -347,57 +326,65 @@ fn bulk_boundary() {
                 let addr = server.addr();
                 {
                     let reports = topology::Prepared::try_from((
-                        BULK.bulk(Bulk::new(1, capacity)).build().expect("bulk configuration"),
+                        BULK.bulk(Bulk::new(1, capacity))
+                            .build()
+                            .expect("bulk configuration"),
                         addr,
                     ))
                     .expect("Redis topology")
-                    .run(
-                        |runtime| {
-                            let redis = runtime.root_client();
-                            assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
-                            let request = if capacity == need {
-                                use common::session::deadline::Release;
-                                let prepared = call.prepare().expect("prepared EVAL");
-                                let held = redis.eval_sized::<Result<i64, reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>>>>(
-                                    call.prepare().expect("held EVAL"),
-                                );
-                                let waiting = redis.try_bulk(prepared.wire_len()).expect("bulk capacity");
-                                let reserved = runtime
-                                    .drive(Release::new(waiting, held))
-                                    .expect("reservation drive")
-                                    .ok()
-                                    .expect("command return wakes reservation");
-                                let waiting = redis.try_bulk(prepared.wire_len()).expect("bulk capacity");
-                                let reserved = runtime
-                                    .drive(Release::new(waiting, reserved))
-                                    .expect("reservation drive")
-                                    .ok()
-                                    .expect("reservation return wakes reservation");
-                                reserved.eval_sized::<Result<i64, reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>>>>(prepared)
-                            } else {
-                                redis.eval::<i64>(&call)
-                            };
-                            let result = runtime.drive(request);
-                            if capacity == need {
-                                assert!(matches!(result, Ok(Ok(17))));
-                            } else {
-                                assert!(
-                                    matches!(
-                                        result,
-                                        Ok(Err(reply::Failure::Control(
-                                            cartel_redis::Error::Request(
-                                                request::Error::Capacity(cause)
-                                            )
-                                        ))) if {
-                                            let (actual, cap) = cause.into_parts();
-                                            actual.get() == need && cap == need - 1
-                                        }
-                                    ),
-                                    "oversized EVAL must fail before submission"
-                                );
-                            }
-                        },
-                    );
+                    .run(|runtime| {
+                        let redis = runtime.root_client();
+                        assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
+                        let request = if capacity == need {
+                            use common::session::deadline::Release;
+                            let prepared = call.prepare().expect("prepared EVAL");
+                            let held = redis.eval_sized::<Result<
+                                i64,
+                                reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>>,
+                            >>(
+                                call.prepare().expect("held EVAL")
+                            );
+                            let waiting =
+                                redis.try_bulk(prepared.wire_len()).expect("bulk capacity");
+                            let reserved = runtime
+                                .drive(Release::new(waiting, held))
+                                .expect("reservation drive")
+                                .ok()
+                                .expect("command return wakes reservation");
+                            let waiting =
+                                redis.try_bulk(prepared.wire_len()).expect("bulk capacity");
+                            let reserved = runtime
+                                .drive(Release::new(waiting, reserved))
+                                .expect("reservation drive")
+                                .ok()
+                                .expect("reservation return wakes reservation");
+                            reserved.eval_sized::<Result<
+                                    i64,
+                                    reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>>,
+                                >>(prepared)
+                        } else {
+                            redis.eval::<i64>(&call)
+                        };
+                        let result = runtime.drive(request);
+                        if capacity == need {
+                            assert!(matches!(result, Ok(Ok(17))));
+                        } else {
+                            assert!(
+                                matches!(
+                                    result,
+                                    Ok(Err(reply::Failure::Control(
+                                        cartel_redis::Error::Request(
+                                            request::Error::Capacity(cause)
+                                        )
+                                    ))) if {
+                                        let (actual, cap) = cause.into_parts();
+                                        actual.get() == need && cap == need - 1
+                                    }
+                                ),
+                                "oversized EVAL must fail before submission"
+                            );
+                        }
+                    });
                     reports.events().expect("valid reclaim observations");
                 };
                 server.finish().expect("finish Redis peer");
@@ -537,7 +524,7 @@ fn bulk_retains_reply() {
                             assert_eq!(next.as_ref(), &[b'y'; 25]);
                             drop(next);
                             let error = runtime.drive(send.as_mut())
-                                .expect("queued EVAL drive").err().expect("old suffix rejected");
+                                .expect("queued EVAL drive").expect_err("old suffix rejected");
                             assert!(
                                 matches!(&error, reply::Failure::Control(cartel_redis::Error::ResponseFront(cartel_core::reply::order::Front::Empty)) if complete)
                                 || matches!(&error, reply::Failure::Control(cartel_redis::Error::UnexpectedResponse) if !complete),
@@ -579,9 +566,8 @@ fn keeps_published_cohort() {
         },
         |server| {
             let reports = topology::Prepared::try_commands(3, server.addr())
-            .expect("Redis topology")
-            .run(
-                |runtime| {
+                .expect("Redis topology")
+                .run(|runtime| {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     let mut first =
@@ -619,8 +605,7 @@ fn keeps_published_cohort() {
                             )
                         )))
                     ));
-                },
-            );
+                });
             reports.events().expect("reclaim observations");
             server
                 .finish()

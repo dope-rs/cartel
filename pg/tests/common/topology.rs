@@ -1,16 +1,18 @@
-use crate::common::{Runtime, postgres};
+use crate::common::Runtime;
 use cartel_pg::port::{self, config};
 use cartel_pg::port::{Node, config::setup::Plan};
 use dope::{
     core::{
         client::provider::{self, Bind as _, Setup as _},
+        dope_sys::io::reactor::event::Report,
         driver::{
+            life::domain,
             route::{Id, KeyTag, table::conn::Capacity},
             settings::{self, claim, errors::Claim},
         },
         executor::{
             Build as _,
-            session::{self, Session},
+            session::{self, Observed},
         },
         io::socket,
         topology::lending::Error::{Build, Run},
@@ -34,14 +36,15 @@ use dope::{
 };
 use dope_fiber::net::server;
 use dope_test::{
-    harness::{GUARD, peer},
-    reclaim::Reports,
+    harness::GUARD,
+    reclaim::{self, Reports},
 };
 use listener::topology::Layout;
 use o3::alloc;
 use std::{
     convert::Infallible,
     fmt::Debug,
+    io::{self, Write as _},
     marker::PhantomData,
     net::SocketAddr,
     pin::{Pin, pin},
@@ -73,16 +76,13 @@ impl<'d, C, L> App<'d, C, L> {
 }
 
 #[derive(Debug)]
-pub enum Error {
+pub enum Error<'a> {
     Health(health::Error),
     Claim(Claim),
     Credentials(cartel_pg::ConfigError),
     Config(config::Error),
     Install(manifold::BuildError<port::Build>),
-    Peer(peer::Spawn),
-    Reclaim(Reports<1>),
-    Finish(peer::Finish),
-    Script(postgres::Error),
+    Reclaim(Result<&'a [<Reports<1> as Report>::Event], &'a reclaim::Error>),
 }
 
 fn snapshot<T: Clone>(address: T) -> service::Snapshot<service::Endpoint<T, T>> {
@@ -97,7 +97,7 @@ pub(crate) fn try_new<I: port::Instance, E>(
     address: <E::Transport as Transport>::Addr,
     base: Duration,
     maximum: Duration,
-) -> Result<(settings::Config, Node<I, 0, E>), Error>
+) -> Result<(settings::Config, Node<I, 0, E>), Error<'static>>
 where
     E: env::Spec<Wire = Identity>,
     E::Transport: Transport<Addr: Clone>,
@@ -119,8 +119,6 @@ pub struct Peer<F> {
 
 #[derive(Debug)]
 pub enum Setup {
-    Health(health::Error),
-    Claim(Claim),
     Port(port::Build),
     Bind(creation::Error),
     Storage(alloc::Error),
@@ -140,7 +138,7 @@ impl Peer<()> {
 }
 
 impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
-    pub fn try_run<I: port::Instance>(
+    pub fn run<I: port::Instance>(
         self,
         plan: Plan<I>,
         maximum: Duration,
@@ -157,7 +155,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                 Reports<2>,
             >,
         ),
-    ) -> Result<Reports<2>, provider::Error<(), Setup, (), Infallible>> {
+    ) {
         let address = self.bound.local_addr();
         let node = plan
             .assemble::<Bundle<Tcp, Identity, Throughput>>(
@@ -165,71 +163,91 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                 Duration::from_millis(1),
                 maximum,
             )
-            .map_err(|error| provider::Error::build(Setup::Health(error)))?;
+            .expect("peer endpoints");
         let peer = server::Plan::<Identity, KeyTag<1>>::new(self.capacity, Identity);
         let routes = Layout::<KeyTag<1>, receive::Owned>::new(self.capacity);
         let layout = claim::Needs::from_tree(&(&node, routes))
             .and_then(|needs| needs.resolve::<Throughput>())
-            .map_err(|error| provider::Error::build(Setup::Claim(error)))?;
+            .expect("peer capacity");
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        let native =
-            ().try_build(layout)
-                .map_err(|cause| provider::Error::Create {
-                    operation: (),
-                    cause,
-                })?;
-        let result = native.run(
-            (),
-            (),
-            |(), _, stage| {
-                let (port, pending) = node
-                    .prepare(&mut (), stage.driver())
-                    .map_err(|error| Build(Setup::Port(error)))?;
-                let host = port
-                    .bind(pending, stage.driver())
-                    .map_err(|error| Build(Setup::Bind(error)))?;
-                let hash = HashState::new(stage.driver(), listener::Domain::DEFAULT);
-                let port = peer
-                    .try_build(stage.driver().storage())
-                    .map_err(|error| Build(Setup::Storage(error)))?;
-                let watch = listener::Watch::new();
-                let listener = server::Listener::adopt(
-                    &port,
-                    server::Config {
-                        direct_flights: 0.into(),
-                        bind: address,
-                        backlog: socket::Backlog::fixed::<1>(),
-                        stream: Default::default(),
-                        transport: Default::default(),
-                        egress: Default::default(),
-                        bound: self.bound,
-                        wire: Identity,
-                    },
-                    self.failed,
-                    hash,
-                    &watch,
-                    stage.driver(),
-                )
-                .map_err(|error| Build(Setup::Adopt(error)))?;
-                let app = App {
-                    connector: host,
-                    listener,
-                    scope: PhantomData,
-                };
-                Session::run_for(stage, app, GUARD, |runtime| Ok(scenario(runtime))).map_err(Run)
-            },
-            &mut reports,
-        );
-        provider::Error::completed(result)?;
-        Ok(reports)
+        let mut place = domain::Place::default();
+        let success = match ().try_build(layout, &mut place) {
+            Err(error) => reported::<Setup, (), Infallible>(
+                "peer driver",
+                Err(provider::Diagnostic::create(&error)),
+            ),
+            Ok(native) => native.observe(
+                (),
+                (),
+                |(), _, stage| {
+                    let (port, pending) = node
+                        .prepare(&mut (), stage.driver())
+                        .map_err(|error| Build(Setup::Port(error)))?;
+                    let host = port
+                        .bind(pending, stage.driver())
+                        .map_err(|error| Build(Setup::Bind(error)))?;
+                    let hash = HashState::new(stage.driver(), listener::Domain::DEFAULT);
+                    let port = peer
+                        .try_build(stage.driver().storage())
+                        .map_err(|error| Build(Setup::Storage(error)))?;
+                    let watch = listener::Watch::new();
+                    let listener = server::Listener::adopt(
+                        &port,
+                        server::Config {
+                            direct_flights: 0.into(),
+                            bind: address,
+                            backlog: socket::Backlog::fixed::<1>(),
+                            stream: Default::default(),
+                            transport: Default::default(),
+                            egress: Default::default(),
+                            bound: self.bound,
+                            wire: Identity,
+                        },
+                        self.failed,
+                        hash,
+                        &watch,
+                        stage.driver(),
+                    )
+                    .map_err(|error| Build(Setup::Adopt(error)))?;
+                    let app = App {
+                        connector: host,
+                        listener,
+                        scope: PhantomData,
+                    };
+                    Observed::run_for(stage, app, GUARD, |runtime| {
+                        scenario(runtime);
+                        Ok::<_, Infallible>(())
+                    })
+                    .map_err(Run)
+                },
+                &mut reports,
+                |reports, result| {
+                    provider::finish(reports, result, |_, result| {
+                        reported("peer session", result)
+                    })
+                },
+            ),
+        };
+        success.expect("peer session");
+        reports.assert_empty();
     }
 }
 
-pub(crate) fn diagnostic<B: Debug, R, E: Debug>(error: provider::Error<(), B, R, E>) -> String {
-    format!("{:?}", error.cause())
+pub(crate) fn reported<B: Debug, R, E: Debug>(
+    context: &str,
+    result: provider::Finished<'_, B, R, E>,
+) -> Option<R> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "{context}: {:?}", error.cause);
+            None
+        }
+    }
 }
 
-pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R>(
+#[track_caller]
+pub(crate) fn run<I: port::Instance, Timing: timing::Policy, R>(
     plan: Plan<I>,
     address: SocketAddr,
     backoff: (u64, u64),
@@ -237,19 +255,25 @@ pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R>(
     scenario: impl for<'app, 'life, 'port, 'd> FnOnce(
         &mut Runtime<'app, 'life, 'port, 'd, I, Timing>,
     ) -> R,
-) -> Result<R, provider::Error<(), Error, R, Infallible>> {
-    try_session::<false, _, _, _, _, _>(plan, address, backoff, timing, |runtime| {
-        Ok(scenario(runtime))
-    })
+) -> R {
+    session::<false, _, _, _, Infallible, _>(
+        plan,
+        address,
+        backoff,
+        timing,
+        |runtime| Ok(scenario(runtime)),
+        |result| reported("PostgreSQL topology", result),
+    )
+    .expect("PostgreSQL topology")
 }
 
-pub(crate) fn try_session<
+pub(crate) fn session<
     const RECLAIM_FIRST: bool,
     I: port::Instance,
     Timing: timing::Policy,
-    B: From<Error>,
     R,
     E,
+    T,
 >(
     plan: Plan<I>,
     address: SocketAddr,
@@ -258,22 +282,24 @@ pub(crate) fn try_session<
     scenario: impl for<'app, 'life, 'port, 'd> FnOnce(
         &mut Runtime<'app, 'life, 'port, 'd, I, Timing>,
     ) -> Result<R, E>,
-) -> Result<R, provider::Error<(), B, R, E>> {
-    let prepared = try_new::<_, Bundle<Tcp, Identity, Throughput, Timing>>(
+    finish: impl for<'a> FnOnce(provider::Finished<'a, Error<'a>, R, E>) -> T,
+) -> T {
+    let prepared = match try_new::<_, Bundle<Tcp, Identity, Throughput, Timing>>(
         plan,
         address,
         Duration::from_millis(base_ms),
         Duration::from_millis(max_ms),
-    )
-    .map_err(|error| provider::Error::build(error.into()))?;
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => return finish(Err(provider::Diagnostic::build(&error))),
+    };
     let mut reports = Reports::new(prepared.0, [Id::fixed::<0>()]);
-    let native =
-        ().try_build(prepared.0)
-            .map_err(|cause| provider::Error::Create {
-                operation: (),
-                cause,
-            })?;
-    let result = native.run(
+    let mut place = domain::Place::default();
+    let native = match ().try_build(prepared.0, &mut place) {
+        Ok(native) => native,
+        Err(error) => return finish(Err(provider::Diagnostic::create(&error))),
+    };
+    native.observe(
         (),
         (),
         |(), _, stage| {
@@ -282,11 +308,9 @@ pub(crate) fn try_session<
                 set,
                 plan,
             } = prepared.1;
-            let (port, logic, ingress) = settings.prepare(stage.driver()).map_err(|error| {
-                Build(B::from(Error::Install(manifold::BuildError::Factory(
-                    error,
-                ))))
-            })?;
+            let (port, logic, ingress) = settings
+                .prepare(stage.driver())
+                .map_err(|error| Build(Error::Install(manifold::BuildError::Factory(error))))?;
             let port = pin!(port);
             let port = port.as_ref().get_ref();
             let host = port
@@ -297,15 +321,20 @@ pub(crate) fn try_session<
                     set,
                     stage.driver(),
                 )
-                .map_err(|error| {
-                    Build(B::from(Error::Install(manifold::BuildError::Create(error))))
-                })?;
-            Session::run_for(stage, host, GUARD, scenario).map_err(Run)
+                .map_err(|error| Build(Error::Install(manifold::BuildError::Create(error))))?;
+            Observed::run_for(stage, host, GUARD, scenario).map_err(Run)
         },
         &mut reports,
-    );
-    if (RECLAIM_FIRST || matches!(result, Ok(Ok(_)))) && !matches!(reports.events(), Ok([])) {
-        return Err(provider::Error::build(Error::Reclaim(reports).into()));
-    }
-    provider::Error::completed(result)
+        |reports, result| {
+            if RECLAIM_FIRST || matches!(&result, Ok(Ok((_, None)))) {
+                match reports.events() {
+                    Ok([]) => {}
+                    failure => {
+                        return finish(Err(provider::Diagnostic::build(&Error::Reclaim(failure))));
+                    }
+                }
+            }
+            provider::finish(reports, result, |_, result| finish(result))
+        },
+    )
 }

@@ -1,10 +1,7 @@
 use cartel_redis::value::list::Scan;
 
 use cartel_redis::value::reply;
-use common::{
-    command::unsigned,
-    topology,
-};
+use common::{command::unsigned, topology};
 use dope_test::harness::peer::TcpScript;
 
 pub mod common;

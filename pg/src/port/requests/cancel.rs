@@ -140,9 +140,8 @@ impl Key {
         core: &'a Shared<'d, ID, P>,
         target: conn::Id<'d, KeyTag<ID>>,
     ) -> Option<(Bound<'a, 'd, ID>, i32)> {
-        let slot = core
-            .connection(target)
-            .filter(|slot| matches!(slot.phase.get(), Some(Lifecycle::Ready { .. })))?;
+        let slot = core.slot(target.lane())?;
+        slot.access(target)?;
         // SAFETY: only the copied PID leaves this synchronous lookup.
         let key = unsafe { &*slot.key.get() }.get()?;
         let [a, b, c, d, ..] = key.0;

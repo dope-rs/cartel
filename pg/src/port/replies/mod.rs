@@ -1,8 +1,6 @@
 use crate::{
-    api::results::group::Position,
     port::{
-        self, Orders,
-        ready::{self, entries::Entry},
+        self, Orders, ready,
         requests::{self, Boundary},
         sessions::peers::{Readiness, Status},
     },
@@ -15,10 +13,7 @@ use cartel_core::{
 };
 use dope::{
     core::driver::route::KeyTag,
-    manifold::{
-        client::conn,
-        network::conn::egress::metadata,
-    },
+    manifold::{client::conn, network::conn::egress::metadata},
 };
 use o3::{
     base::cell::region,
@@ -28,7 +23,7 @@ use o3::{
 use std::{cmp::Ordering, mem::MaybeUninit, num::NonZero, ptr::NonNull};
 
 mod batch;
-pub(crate) mod groups;
+pub mod groups;
 
 pub(crate) use batch::Batch;
 
@@ -45,16 +40,16 @@ pub(crate) enum Kind<'d> {
     Commit,
     Group(
         u32,
-        NonNull<region::Value<region::Identity<'d, 1>, groups::Collector>>,
+        NonNull<region::Value<region::Identity<'d, 1>, groups::raw::Collector>>,
     ),
     Last(
         u32,
-        NonNull<region::Value<region::Identity<'d, 1>, groups::Collector>>,
+        NonNull<region::Value<region::Identity<'d, 1>, groups::raw::Collector>>,
     ),
     Sync(
         NonNull<
             pool::raw::Entry<
-                shared::Resident<region::Value<region::Identity<'d, 1>, groups::Collector>>,
+                shared::Resident<region::Value<region::Identity<'d, 1>, groups::raw::Collector>>,
             >,
         >,
     ),
@@ -92,48 +87,12 @@ impl<'d> Tag<'d> {
 }
 
 impl<'d> Tag<'d> {
-    pub(crate) fn diagnostic(
-        &self,
-    ) -> Option<(
-        &region::Value<region::Identity<'d, 1>, groups::Collector>,
-        Position,
-    )> {
-        match &self.kind {
-            Kind::Group(index, group) | Kind::Last(index, group) => {
-                // SAFETY: this ordered command precedes its same collector's live Sync edge.
-                Some((
-                    unsafe { group.as_ref() },
-                    Position::Command(*index as usize),
-                ))
-            }
-            Kind::Sync(edge) => {
-                // SAFETY: this Tag owns the same initialized collector edge throughout the borrow.
-                Some((
-                    unsafe { pool::raw::Shared::value_ptr(*edge).as_ref() },
-                    Position::Sync,
-                ))
-            }
-            Kind::Command | Kind::Ready | Kind::Required | Kind::Begin | Kind::Commit => None,
-        }
-    }
-}
-
-impl<'d> Tag<'d> {
-    pub(crate) fn release<'a>(self, lane: Orders<'a, 'd>) {
-        if let Kind::Sync(edge) = self.kind {
-            // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
-            let owner = unsafe { pool::raw::Shared::from_raw(edge) };
-            groups::Collector::release(owner, lane);
-        }
-    }
-}
-impl<'d> Tag<'d> {
     pub(crate) fn settle<'s>(
         mut removed: order::raw::Removed<'_, 's, 'd, Self>,
         lane: Orders<'s, 'd>,
     ) -> order::Depth {
         if let Some(tag) = removed.take_tag() {
-            tag.release(lane);
+            groups::raw::Collector::release_tag(tag, lane);
         }
         removed.into()
     }
@@ -229,9 +188,7 @@ pub(crate) struct GroupServer;
 pub struct Payload<'port, 'd>(crate::Node<'port, 'd>);
 
 impl<'port, 'd> Payload<'port, 'd> {
-    pub(crate) const fn from_node(
-        node: crate::Node<'port, 'd>,
-    ) -> Self {
+    pub(crate) const fn from_node(node: crate::Node<'port, 'd>) -> Self {
         Self(node)
     }
 }
@@ -251,7 +208,7 @@ impl AsRef<[u8]> for Payload<'_, '_> {
 impl<'d> ReplyFailure<'d> {
     pub fn kind(&self) -> crate::reply::Kind<'_, 'd> {
         match self {
-            Self::Server(error) => crate::reply::Kind::Server(error.fields()),
+            Self::Server(error) => error.kind(),
             Self::GroupServer => {
                 crate::reply::Kind::Driver(&crate::Error::Protocol(Reason::GroupReply))
             }
@@ -302,7 +259,7 @@ impl From<&GroupServer> for ReplyFailure<'_> {
 }
 
 pub(crate) struct Lane<'life, 'd: 'life, const ID: u8, P: ready::Policy> {
-    entry: Entry<'life, 'd, ID, P>,
+    entry: ready::raw::Entry<'life, 'd, ID, P>,
     pub(crate) lane: Orders<'life, 'd>,
     region: &'life mut region::Token<region::Identity<'d>>,
 }
@@ -311,7 +268,7 @@ impl<'life, 'd: 'life, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn new<I: port::Instance<Policy = P>>(
         port: &'life port::Port<'d, I, ID>,
         conn: conn::Id<'d, KeyTag<ID>>,
-        entry: Entry<'life, 'd, ID, P>,
+        entry: ready::raw::Entry<'life, 'd, ID, P>,
         region: &'life mut region::Token<region::Identity<'d>>,
     ) -> Self {
         Self {

@@ -101,7 +101,7 @@ fn rotates_shared_admission() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(
@@ -141,9 +141,7 @@ fn rotates_shared_admission() {
                         }))
                         .expect("saturated driver")
                         .expect("independent query wakes");
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
+                });
             }
             server.finish().expect("server");
         },

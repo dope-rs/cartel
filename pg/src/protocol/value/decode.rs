@@ -21,9 +21,10 @@ pub(crate) enum ArrayElement {
 }
 
 fn width<const N: usize>() -> Result<Length, Reason> {
-    u32::try_from(N)
-        .map(Length::from_u32)
-        .map_err(|_| Reason::RequiredLength { required: N })
+    match u32::try_from(N) {
+        Ok(width) => Ok(Length::from_u32(width)),
+        Err(_) => Err(Reason::RequiredLength { required: N }),
+    }
 }
 
 impl<'a> RowReader<'a> {
@@ -116,28 +117,27 @@ impl<'a> RowReader<'a> {
                 actual: self.buf.length(),
             });
         };
-        self.buf = tail;
         self.columns.start += 1;
         let length = i32::from_be_bytes(*head);
-        let Ok(n) = u32::try_from(length) else {
-            return if length == -1 {
-                T::null(index)
-            } else {
-                Err(Reason::NegativeColumnLength {
-                    column: index,
-                    actual: length,
-                })
-            };
-        };
-        let Some((buf, rest)) = tail.split_at(n as usize) else {
-            return Err(Reason::ColumnBytes {
+        if length >= 0
+            && let Some((buf, rest)) = tail.split_at(length as usize)
+        {
+            self.buf = rest;
+            return T::read(Column { buf, index });
+        }
+        self.buf = tail;
+        match length {
+            -1 => T::null(index),
+            ..0 => Err(Reason::NegativeColumnLength {
+                column: index,
+                actual: length,
+            }),
+            _ => Err(Reason::ColumnBytes {
                 column: index,
                 actual: tail.length(),
-                required: Length::from_u32(n),
-            });
-        };
-        self.buf = rest;
-        T::read(Column { buf, index })
+                required: Length::from_u32(length.cast_unsigned()),
+            }),
+        }
     }
 }
 

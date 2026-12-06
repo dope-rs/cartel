@@ -19,7 +19,7 @@ use cartel_core::frame;
 use o3::buffer::write::{self, Sink as _, SpareExt as _, edit::Edit};
 
 use crate::protocol::{messages, scram};
-use std::{fmt::NumBuffer, mem, num::NonZero};
+use std::{fmt::NumBuffer, num::NonZero};
 
 pub(crate) const SYNC: &[u8; 5] = &[messages::Fe::SYNC, 0, 0, 0, 4];
 const EXECUTE: &[u8; 10] = &[messages::Fe::EXECUTE, 0, 0, 0, 9, 0, 0, 0, 0, 0];
@@ -36,10 +36,10 @@ pub(crate) const COPY_DONE_SYNC: &[u8; 10] = &[
     SYNC[4],
 ];
 
-pub(crate) const fn put(out: &mut &mut [u8], bytes: &[u8]) {
-    let (dest, rest) = mem::replace(out, &mut []).split_at_mut(bytes.len());
+pub(crate) const fn put<'a>(tail: &'a mut [u8], bytes: &[u8]) -> &'a mut [u8] {
+    let (dest, rest) = tail.split_at_mut(bytes.len());
     dest.copy_from_slice(bytes);
-    *out = rest;
+    rest
 }
 
 pub(crate) const fn wire_length(value: usize) -> Result<i32, Error> {

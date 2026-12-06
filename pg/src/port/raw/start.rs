@@ -4,11 +4,9 @@ use crate::{
         Instance, Port,
         ready::{
             self,
-            entries::Listed,
-            targets::{Candidate, Finalizing, Generation, Route, Transaction},
+            targets::{Candidate, Finalizing, Generation, Route, Sequence, Transaction},
         },
-        replies,
-        sessions::peers::{Kind, Ready, Sync},
+        sessions::peers::{Kind, Permit, Ready},
     },
 };
 use cartel_core::reply::order;
@@ -16,28 +14,31 @@ use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use o3::base::{cell::region, num::bounded};
 use std::{convert::Infallible, mem::MaybeUninit};
 
+type Selected<'p, 'd, const ID: u8, P, R> =
+    <<R as Route<'d, ID>>::Selected<'p, P> as Candidate<'p, 'd, ID, P>>::State;
+
 pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>>:
     lease::Target<'d, ID>
 {
-    type Step;
     type Rejected;
     const BEGIN: bool;
-    fn prepare(selected: &R::Selected<'p, P>) -> Result<Self::Step, Self::Rejected>;
+    fn prepare(
+        origin: R,
+        ready: &Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
+    ) -> Result<Self, Self::Rejected>;
     fn discard<I: Instance<Policy = P>>(
         error: Self::Rejected,
         selected: R::Selected<'p, P>,
+        ready: Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
         port: &'p Port<'d, I, ID>,
         rest: &mut Option<impl Iterator<Item = R::Selected<'p, P>>>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<R::Selected<'p, P>>;
     fn commit<I: Instance<Policy = P>>(
-        origin: R,
+        self,
         selected: R::Selected<'p, P>,
-        step: Self::Step,
+        permit: Permit<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
         port: &Port<'d, I, ID>,
-        id: conn::Id<'d, KeyTag<ID>>,
-        change: Option<Sync>,
-        batch: replies::Batch,
         depth: order::Depth,
         output: &mut MaybeUninit<Self>,
     );
@@ -46,15 +47,18 @@ pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route
 impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>> Start<'p, 'd, ID, P, R>
     for conn::Id<'d, KeyTag<ID>>
 {
-    type Step = ();
     type Rejected = Infallible;
     const BEGIN: bool = false;
-    fn prepare(_: &R::Selected<'p, P>) -> Result<(), Infallible> {
-        Ok(())
+    fn prepare(
+        _: R,
+        ready: &Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
+    ) -> Result<Self, Infallible> {
+        Ok(ready.connection())
     }
     fn discard<I: Instance<Policy = P>>(
         error: Infallible,
         _: R::Selected<'p, P>,
+        _: Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
         _: &'p Port<'d, I, ID>,
         _: &mut Option<impl Iterator<Item = R::Selected<'p, P>>>,
         _: &mut region::Token<region::Identity<'d>>,
@@ -62,93 +66,85 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>> Start<'p
         match error {}
     }
     fn commit<I: Instance<Policy = P>>(
-        _: R,
+        self,
         selected: R::Selected<'p, P>,
-        (): (),
+        permit: Permit<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
         port: &Port<'d, I, ID>,
-        id: Self,
-        change: Option<Sync>,
-        batch: replies::Batch,
         depth: order::Depth,
         output: &mut MaybeUninit<Self>,
     ) {
-        output.write(id);
-        selected.ready().commit_sync(&port.shared, change, batch);
-        selected.publish(port, depth);
+        output.write(self);
+        selected.publish(permit.commit(&port.shared), depth);
     }
 }
 
 impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::Pooled>
     for Transaction<'d, ID>
 {
-    type Step = Generation;
     type Rejected = ();
     const BEGIN: bool = true;
-    fn prepare(selected: &Listed<'p, 'd, ID, P>) -> Result<Self::Step, ()> {
+    fn prepare(_: api::Pooled, ready: &Ready<'p, 'd, ID, Sequence>) -> Result<Self, ()> {
         // SAFETY: Listed retains this exact Shared slot until the synchronous commit.
-        unsafe { (*selected.ready.slot.value.get()).sequence }
+        let generation = unsafe { (*ready.slot.value.get()).sequence }
             .next()
-            .ok_or(())
+            .ok_or(())?;
+        Ok(Self {
+            conn: ready.connection(),
+            generation,
+        })
     }
     fn discard<I: Instance<Policy = P>>(
         (): (),
-        selected: Listed<'p, 'd, ID, P>,
+        selected: ready::raw::Listed<'p, 'd, ID, P>,
+        ready: Ready<'p, 'd, ID, Sequence>,
         port: &'p Port<'d, I, ID>,
-        rest: &mut Option<impl Iterator<Item = Listed<'p, 'd, ID, P>>>,
+        rest: &mut Option<impl Iterator<Item = ready::raw::Listed<'p, 'd, ID, P>>>,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Listed<'p, 'd, ID, P>> {
-        use ready::raw::Order as _;
-        let Listed { ready, index, rank } = selected;
+    ) -> Option<ready::raw::Listed<'p, 'd, ID, P>> {
         let id = ready.connection();
         ready.slot.set_access(Kind::Draining, false);
-        unsafe { port.shared.index.order.remove(index, rank) };
+        selected.detach();
         if ready.slot.is_settled() && port.lane(id.lane()).depth(token).get() == 0 {
             port.shared.reconnect(id, crate::Error::Closed);
         }
         match rest {
             Some(cursor) => cursor.next(),
-            None => port.shared.pick(),
+            None => ready::raw::Listed::first(&port.shared.index),
         }
     }
     fn commit<I: Instance<Policy = P>>(
-        _: api::Pooled,
-        selected: Listed<'p, 'd, ID, P>,
-        epoch: Generation,
+        self,
+        selected: ready::raw::Listed<'p, 'd, ID, P>,
+        permit: Permit<'p, 'd, ID, Sequence>,
         port: &Port<'d, I, ID>,
-        conn: conn::Id<'d, KeyTag<ID>>,
-        change: Option<Sync>,
-        batch: replies::Batch,
         _: order::Depth,
         output: &mut MaybeUninit<Self>,
     ) {
         let core = &port.shared;
-        use ready::raw::Order as _;
-        let Listed { ready, index, rank } = selected;
-        unsafe { (*ready.slot.value.get()).generation = epoch };
-        ready.slot.set_access(Kind::Reserved, false);
-        unsafe { core.index.order.remove(index, rank) };
+        unsafe { (*permit.ready.slot.value.get()).generation = self.generation };
+        permit.ready.slot.set_access(Kind::Reserved, false);
+        selected.detach();
         let blockers = &core.index.blockers;
         blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() + 1) });
-        output.write(Self {
-            conn,
-            generation: epoch,
-        });
-        ready.commit_sync(core, change, batch);
-        ready.wake();
+        output.write(self);
+        permit.commit(core).wake();
     }
 }
 
 impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, Transaction<'d, ID>>
     for Finalizing<'d, ID>
 {
-    type Step = ();
     type Rejected = Infallible;
     const BEGIN: bool = false;
-    fn prepare(_: &Ready<'p, 'd, ID, Generation>) -> Result<(), Infallible> {
-        Ok(())
+    fn prepare(
+        origin: Transaction<'d, ID>,
+        _: &Ready<'p, 'd, ID, Generation>,
+    ) -> Result<Self, Infallible> {
+        Ok(Finalizing(origin))
     }
     fn discard<I: Instance<Policy = P>>(
         error: Infallible,
+        _: Ready<'p, 'd, ID, Generation>,
         _: Ready<'p, 'd, ID, Generation>,
         _: &'p Port<'d, I, ID>,
         _: &mut Option<impl Iterator<Item = Ready<'p, 'd, ID, Generation>>>,
@@ -157,22 +153,18 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, Trans
         match error {}
     }
     fn commit<I: Instance<Policy = P>>(
-        origin: Transaction<'d, ID>,
-        ready: Ready<'p, 'd, ID, Generation>,
-        (): (),
+        self,
+        _: Ready<'p, 'd, ID, Generation>,
+        permit: Permit<'p, 'd, ID, Generation>,
         port: &Port<'d, I, ID>,
-        _: conn::Id<'d, KeyTag<ID>>,
-        change: Option<Sync>,
-        batch: replies::Batch,
         _: order::Depth,
         output: &mut MaybeUninit<Self>,
     ) {
         let core = &port.shared;
-        ready.slot.set_access(Kind::Finalizing, false);
+        permit.ready.slot.set_access(Kind::Finalizing, false);
         let blockers = &core.index.blockers;
         blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
-        output.write(Finalizing(origin));
-        ready.commit_sync(core, change, batch);
-        ready.wake();
+        output.write(self);
+        permit.commit(core).wake();
     }
 }

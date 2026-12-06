@@ -1,7 +1,10 @@
 use crate::client;
 use crate::port::{Stop, failures};
 use dope::{
-    core::{driver::schedule::app::Work, executor::task::{context, wait}},
+    core::{
+        driver::schedule::app::Work,
+        executor::task::{context, wait},
+    },
     manifold::client::app,
 };
 use o3::base::cell::region;

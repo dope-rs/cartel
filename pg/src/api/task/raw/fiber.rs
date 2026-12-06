@@ -1,7 +1,7 @@
 use crate::{
     api::{
         self,
-        results::{self, group::Collected},
+        results::{self, group},
         task,
     },
     port::{
@@ -9,7 +9,7 @@ use crate::{
         ready::targets::Route,
         replies::{self, groups},
     },
-    reply::{Error, group::Ledger},
+    reply::Error,
     schema,
 };
 use dope::core::executor::task::{Fiber, context::PollCall};
@@ -39,12 +39,9 @@ impl<
             Ok(elapsed) => elapsed,
             Err(error) => {
                 // SAFETY: admission consumed the failed phase. The output loan transfers exactly once.
-                let place = unsafe { this.project().output.assume_init_read() };
-                return Poll::Ready(Collected::empty(place).finish(
-                    Ledger::empty(),
-                    None,
-                    Some(error),
-                ));
+                return Poll::Ready(Err(unsafe {
+                    group::raw::Collected::reject(this.project().output, error)
+                }));
             }
         };
         let this = this.project();
@@ -82,9 +79,10 @@ impl<
             Some(terminal)
         };
         // SAFETY: no further poll can observe this output loan.
-        let built = Collected::collect(unsafe { this.output.assume_init_read() }, commands, token);
+        let built = unsafe { group::raw::Collected::collect(this.output, commands, token) };
         waiter.unregister();
-        let notes = groups::Collector::snapshot(state, observer, lane);
+        // SAFETY: the terminal and observer come from the same received registration.
+        let notes = unsafe { groups::raw::Collector::snapshot(state, observer, lane) };
         if let Some(terminal) = pending {
             terminal.retire();
         }
@@ -96,12 +94,12 @@ impl<
             Some(error) => {
                 // SAFETY: timeout retains the initialized alarm until this original release point.
                 unsafe { this.alarm.assume_init_drop() };
-                groups::Collector::release(observer, lane);
+                unsafe { groups::raw::Collector::release(observer, lane) };
                 port.shared.reconnect(id, error);
                 Some(Error::from(error))
             }
             None => {
-                groups::Collector::release(observer, lane);
+                unsafe { groups::raw::Collector::release(observer, lane) };
                 // SAFETY: ordinary completion drops the alarm after its observer.
                 unsafe { this.alarm.assume_init_drop() };
                 None

@@ -1,5 +1,6 @@
 use crate::common::postgres::{
-    Error, Frame, SELECT_ONE_IDLE, SettleError, read_empty, startup::{self, Stream as _},
+    Error, Frame, SELECT_ONE_IDLE, SettleError, read_empty,
+    startup::{self, Stream as _},
 };
 use crate::common::wire::{
     checked::Database,

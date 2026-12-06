@@ -38,7 +38,7 @@ pub use node::Node;
 
 pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
 
-type Snapshot<E> = service::Snapshot<
+pub(crate) type Snapshot<E> = service::Snapshot<
     service::Endpoint<
         <<E as env::Spec>::Transport as net::Transport>::Addr,
         <<E as env::Spec>::Transport as net::Transport>::Addr,

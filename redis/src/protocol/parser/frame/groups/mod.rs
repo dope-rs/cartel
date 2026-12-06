@@ -1,7 +1,7 @@
 use crate::{
     protocol::parser::{
         self,
-        frame::{self, Array, Bulk, Exact, Iter, Maybe, Reply, ReplyNode, Row, Scored, reply},
+        frame::{self, Aggregate, Array, Bulk, Exact, Iter, Maybe, Reply, Row, Scored, reply},
         storage,
     },
     value::{
@@ -9,14 +9,8 @@ use crate::{
         reply::{Decode, Expectation, Failure},
     },
 };
-use cartel_core::reply::retain;
 use o3::mem::{Rejected, slot};
-use std::{
-    marker,
-    mem::{self, MaybeUninit},
-    ops::ControlFlow,
-    ptr, str,
-};
+use std::{marker, mem, ops::ControlFlow, str};
 
 pub(in crate::protocol::parser::frame) mod fault;
 mod shape;
@@ -24,21 +18,9 @@ mod shape;
 use fault::Fault;
 use shape::Shape;
 
-pub(super) struct Batch<'s, 'arena, 'region> {
-    node: ReplyNode<'s, 'arena, 'region>,
-    pub(super) array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
-}
-
-impl<'s, 'arena, 'region> Batch<'s, 'arena, 'region> {
-    pub(super) unsafe fn into_parts(self) -> (Array<'s, 'region>, retain::Held<'arena, 'region>) {
-        // SAFETY: a positive selection holds the sole live Array field, with all its loans ended.
-        unsafe { frame::raw::take(self.node, self.array.assume_init().as_ptr()) }
-    }
-}
-
 /// A retained child array carrying its validated row form.
 pub struct Groups<'s, 'arena, 'region, const W: usize, K = Bulk<W>> {
-    pub(super) batch: Batch<'s, 'arena, 'region>,
+    pub(super) batch: frame::raw::Batch<'s, 'arena, 'region>,
     pub(super) cursor: storage::Cursor<K>,
 }
 
@@ -56,7 +38,7 @@ impl<'s, 'arena, 'region, const W: usize, K> Groups<'s, 'arena, 'region, W, K> {
         K: Copy,
     {
         Iter {
-            source: &self.batch.array,
+            source: self.batch.source(),
             cursor: self.cursor,
         }
     }
@@ -77,6 +59,13 @@ where
 }
 
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
+    pub fn try_exact<const N: usize>(
+        self,
+    ) -> Result<Exact<'s, 'arena, 'region, N>, Rejected<Self, storage::Length>> {
+        let (batch, first) = frame::raw::take_exact::<N>(self)?;
+        Ok(Exact { batch, first })
+    }
+
     pub fn try_chunks<const N: usize>(
         self,
     ) -> Result<Groups<'s, 'arena, 'region, N>, Rejected<Self, storage::Length>> {
@@ -134,25 +123,7 @@ impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
         place: &'p mut mem::MaybeUninit<Self>,
     ) -> ControlFlow<slot::Occupied<'p, Self>, Row<'p, 's, 'arena, 'region, W>> {
         let cursor = self.cursor;
-        Row::next(slot::raw::Vacant::new(place).insert(self), cursor)
-    }
-}
-
-impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
-    pub fn try_exact<const N: usize>(
-        self,
-    ) -> Result<Exact<'s, 'arena, 'region, N>, Rejected<Self, storage::Length>> {
-        const { assert!(N != 0 && N <= u32::MAX as usize) };
-        let actual = self.len();
-        if actual != N {
-            return Err(Rejected::new(self, storage::Length { width: N, actual }));
-        }
-        // SAFETY: N is positive and equals the validated remaining bulk count.
-        let first = unsafe { self.cursor.next.assume_init() };
-        Ok(Exact {
-            first,
-            batch: self.batch,
-        })
+        frame::raw::next_row(slot::raw::Vacant::new(place).insert(self), cursor)
     }
 }
 
@@ -160,17 +131,11 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1, Maybe> {
     pub fn try_array<const N: usize>(
         &self,
     ) -> Result<[Option<&[u8]>; N], Decode<value::Bytes<'arena, 'region>>> {
-        const { assert!(N != 0 && N <= u32::MAX as usize) };
-        let actual = self.len();
-        if actual != N {
-            return Err(Decode::ArrayLength {
-                expected: N,
-                actual,
-            });
-        }
-        // SAFETY: the positive exact length keeps the original first key initialized.
-        let mut next = unsafe { self.cursor.next.assume_init() };
-        let stored = unsafe { self.batch.array.assume_init().as_ref() };
+        let (stored, mut next) =
+            frame::raw::exact::<N, _>(self).map_err(|length| Decode::ArrayLength {
+                expected: length.width,
+                actual: length.actual,
+            })?;
         let spans = stored.nodes.optionals::<N>(&mut next);
         Ok(spans.map(|span| span.map(|span| stored.slice(span))))
     }
@@ -182,87 +147,71 @@ impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Shape<W>>
     type Error = Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let (array, start) = match wire.0.get() {
-            value::Event::Array(array) => (
-                MaybeUninit::new(ptr::NonNull::from(array)),
-                storage::Array {
-                    next: array.nodes.cursor().next,
-                    len: array.len,
-                },
-            ),
-            value::Event::Nil => (
-                MaybeUninit::uninit(),
-                storage::Array {
-                    next: MaybeUninit::uninit(),
-                    len: 0,
-                },
-            ),
-            _ => {
-                return Err(reply::raw::actual(wire, Expectation::Array));
+        let array = match frame::raw::aggregate(wire) {
+            Aggregate::Array(array) => array,
+            Aggregate::Nil(nil) => {
+                return Ok(Self {
+                    batch: nil.retained(),
+                    cursor: storage::Cursor::empty(),
+                });
             }
+            Aggregate::Other(wire) => return Err(reply::raw::actual(wire, Expectation::Array)),
         };
-        Self::read(wire, array, start)
-    }
-}
-
-impl<'s, 'arena, 'region: 'arena, const W: usize, K> Groups<'s, 'arena, 'region, W, K> {
-    pub(in crate::protocol::parser::frame) fn read<const ID: u8>(
-        wire: Reply<'s, 'arena, 'region, ID>,
-        array: MaybeUninit<ptr::NonNull<Array<'s, 'region>>>,
-        start: storage::Array,
-    ) -> Result<
-        Groups<'s, 'arena, 'region, W, K>,
-        Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    >
-    where
-        K: Shape<W>,
-    {
-        const { assert!(W != 0 && W <= u32::MAX as usize) };
-        let actual = start.len as usize;
+        let stored = array.get();
+        let actual = stored.len();
         if !actual.is_multiple_of(W) {
-            // SAFETY: a nonmultiple width has positive length and a live Array.
-            let (Array { frame, nodes, .. }, keep) =
-                unsafe { frame::raw::take(wire.0, array.assume_init().as_ptr()) };
+            let (Array { frame, nodes, .. }, keep) = array.into_parts();
             drop(nodes);
             drop(frame);
             drop(keep);
             return Err(Decode::ArrayMultiple { width: W, actual }.into());
         }
-        let left = (actual / W) as u32;
+        let start = storage::Array {
+            next: stored.nodes.cursor().next,
+            len: stored.len,
+        };
+        match Self::read(stored, start) {
+            Ok(cursor) => Ok(Self {
+                batch: array.retained(),
+                cursor,
+            }),
+            Err(fault) => Err(array.reject(fault)),
+        }
+    }
+}
+
+impl<const W: usize, K> Groups<'_, '_, '_, W, K> {
+    pub(super) fn read(
+        stored: &Array<'_, '_>,
+        start: storage::Array,
+    ) -> Result<storage::Cursor<K>, Fault>
+    where
+        K: Shape<W>,
+    {
+        const { assert!(W != 0 && W <= u32::MAX as usize) };
+        let left = (start.len as usize / W) as u32;
         let mut cursor: storage::Cursor = storage::Cursor {
             next: start.next,
             remaining: if K::SCORED { left } else { start.len },
             state: marker::PhantomData,
         };
         while let Some(next) = cursor.pop() {
-            // SAFETY: this positive cursor and address belong to the same live Array.
-            let stored = unsafe { array.assume_init().as_ref() };
             let node = stored.nodes.read(*next);
-            let value = node.kind();
-            match value {
+            match node.kind() {
                 parser::Kind::Bulk(_) => {}
                 parser::Kind::Nil if K::NIL => {}
-                _ => return Err(wire.reject(array, Fault::expected(K::EXPECTED, value))),
+                value => return Err(Fault::expected(K::EXPECTED, value)),
             }
             *next = if K::SCORED {
-                match stored.number_next(node.next()) {
-                    Ok(next) => next,
-                    Err(error) => return Err(wire.reject(array, error)),
-                }
+                stored.number_next(node.next())?
             } else {
                 node.next()
             };
         }
-        Ok(Groups {
-            batch: Batch {
-                node: wire.0,
-                array,
-            },
-            cursor: storage::Cursor {
-                next: start.next,
-                remaining: left,
-                state: marker::PhantomData,
-            },
+        Ok(storage::Cursor {
+            next: start.next,
+            remaining: left,
+            state: marker::PhantomData,
         })
     }
 }

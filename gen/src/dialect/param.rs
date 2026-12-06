@@ -1,18 +1,26 @@
+use proc_macro2::TokenStream;
+use quote::quote;
 use syn::visit_mut;
 use syn::visit_mut::VisitMut as _;
 
-pub(super) struct Param<'a>(&'a syn::Lifetime, Option<&'a syn::Lifetime>);
+struct Param<'a>(&'a syn::Lifetime, Option<&'a syn::Lifetime>);
 
-impl<'a> Param<'a> {
-    pub(super) fn apply<'t>(
-        types: impl IntoIterator<Item = &'t mut syn::Type>,
-        lifetime: &'a syn::Lifetime,
-    ) -> Option<&'a syn::Lifetime> {
-        let mut param = Self(lifetime, None);
-        for ty in types {
-            param.visit_type_mut(ty);
-        }
-        param.1
+pub(super) fn inputs<'a>(
+    params: &mut [(syn::Ident, syn::Type)],
+    lifetime: &'a syn::Lifetime,
+) -> (TokenStream, TokenStream, Option<&'a syn::Lifetime>) {
+    let mut param = Param(lifetime, None);
+    for slot in &mut *params {
+        param.visit_type_mut(&mut slot.1);
+    }
+    let ids = params.iter().map(|slot| &slot.0);
+    let types = params.iter().map(|slot| &slot.1);
+    let values = quote!(#(#ids),*);
+    let shape = quote!(#(#types),*);
+    if params.len() == 1 {
+        (shape, values, param.1)
+    } else {
+        (quote!((#shape)), quote!((#values)), param.1)
     }
 }
 

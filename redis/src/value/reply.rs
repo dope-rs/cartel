@@ -91,6 +91,16 @@ pub enum Failure<C, B> {
     Decode(Decode<B>),
 }
 
+impl<B> Actual<B> {
+    pub(crate) fn expected<C>(self, expected: Expectation) -> Failure<C, B> {
+        Decode::Expected {
+            expected,
+            actual: self,
+        }
+        .into()
+    }
+}
+
 impl<B: AsRef<[u8]>> Actual<B> {
     pub fn as_ref(&self) -> Actual<&[u8]> {
         match self {

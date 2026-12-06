@@ -7,10 +7,7 @@ use cartel_sqlite::{
 use cartel_sqlite::{database, open, runtime};
 use dope_core::{
     dope_sys::io::reactor::event,
-    driver::{
-        life::creation,
-        settings::{self, claim, demands::slots, errors},
-    },
+    driver::settings::{self, claim, demands::slots, errors},
     executor::{
         Build as _, boot, drive,
         session::{self, Session},
@@ -39,18 +36,12 @@ pub enum Failure {
     Install(open::Error),
 }
 
-#[derive(Debug)]
-pub enum Cause<R> {
-    Start(Failure),
-    Session(session::Error<R>),
-    Cleanup {
-        output: Result<Result<R, session::Error<R>>, Failure>,
-        first: cartel_sqlite::Error,
-        second: Option<cartel_sqlite::Error>,
-    },
-}
-
-type Output<R> = Result<R, Cause<R>>;
+type Observed<R> = (
+    Result<Result<R, session::Error<R>>, Failure>,
+    Result<(), (cartel_sqlite::Error, Option<cartel_sqlite::Error>)>,
+);
+type App<'app, 'env, 'local, 'd, I, Report> =
+    session::App<'app, 'env, 'd, Installed<'local, 'd, I>, Report>;
 
 pub struct Plan<'sql, I: Catalog> {
     storage: runtime::Layout<'sql, I>,
@@ -143,16 +134,10 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self.layout
     }
 
-    pub fn try_run<F, R>(
-        self,
-        op: F,
-        finish: impl for<'error> FnOnce(
-            Result<Output<Result<R, Error>>, creation::Cause<'error, &'error runtime::Error>>,
-        ) -> Output<Result<R, Error>>,
-    ) -> Output<Result<R, Error>>
+    pub fn try_run<F, R>(self, op: F) -> Result<Result<R, Error>, Failure>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
-            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, Shutdown>,
+            &mut App<'app, 'owner, 'local, 'd, I, Shutdown>,
             Connection<'app, 'local, 'd, I>,
         ) -> Result<
             Result<R, cartel_sqlite::Error>,
@@ -165,7 +150,6 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                 op(app, conn).map_err(Error::Run)?.map_err(Error::Call)
             },
             &mut Shutdown,
-            finish,
         )
     }
 
@@ -173,14 +157,22 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self,
         op: F,
         report: &mut Report,
-        finish: impl for<'error> FnOnce(
-            Result<Output<R>, creation::Cause<'error, &'error runtime::Error>>,
-        ) -> Output<R>,
-    ) -> Output<R>
+    ) -> Result<R, Failure>
     where
-        F: for<'app, 'owner, 'local, 'd> FnOnce(
-            &mut session::App<'app, 'owner, 'd, Installed<'local, 'd, I>, Report>,
-        ) -> R,
+        F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
+    {
+        let (output, cleanup) = self.run_observed(op, report);
+        cleanup.expect("SQLite cleanup");
+        Ok(output?.unwrap_or_else(|error| panic!("SQLite session: {:?}", error.cause())))
+    }
+
+    pub fn run_observed<F, R, Report: event::Report<Event = super::Reported>>(
+        self,
+        op: F,
+        report: &mut Report,
+    ) -> Observed<R>
+    where
+        F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
     {
         ().run(
             self.layout,
@@ -194,44 +186,24 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                     Ok(Err(error)) => Err(Failure::Install(error)),
                     Err(error) => Err(Failure::Boot(error)),
                 };
-                match (output, cleanup.take()) {
-                    (output, Err((first, second))) => Err(Cause::Cleanup {
-                        output,
-                        first,
-                        second,
-                    }),
-                    (Ok(Ok(output)), Ok(())) => Ok(output),
-                    (Ok(Err(error)), Ok(())) => Err(Cause::Session(error)),
-                    (Err(error), Ok(())) => Err(Cause::Start(error)),
-                }
+                (output, cleanup.take())
             },
-            finish,
+            |result| result.expect("SQLite driver"),
         )
     }
 
-    pub fn try_install(
-        self,
-        finish: impl for<'error> FnOnce(
-            Result<Output<()>, creation::Cause<'error, &'error runtime::Error>>,
-        ) -> Output<()>,
-    ) -> Output<()> {
-        self.try_app(|_| (), &mut Shutdown, finish)
+    pub fn try_install(self) -> Result<(), Failure> {
+        self.try_app(|_| (), &mut Shutdown)
     }
 
     pub fn try_count<const SLOT: usize>(
         self,
         stmt: Statement<I, SLOT>,
-        finish: impl for<'error> FnOnce(
-            Result<Output<Result<i64, Error>>, creation::Cause<'error, &'error runtime::Error>>,
-        ) -> Output<Result<i64, Error>>,
-    ) -> Output<Result<i64, Error>> {
-        self.try_run(
-            move |driver, mut conn| {
-                let (mut native, _) = conn.split();
-                fibers::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&mut native, (), ()))
-            },
-            finish,
-        )
+    ) -> Result<Result<i64, Error>, Failure> {
+        self.try_run(move |driver, mut conn| {
+            let (mut native, _) = conn.split();
+            fibers::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&mut native, (), ()))
+        })
     }
 
     fn prepare(

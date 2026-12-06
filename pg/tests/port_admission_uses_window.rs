@@ -35,7 +35,7 @@ fn startup_at_capacity() {
                 Queries::try_config().expect("database config"),
                 <config::Config>::new(capacity).expect("single request frame"),
             );
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 let query = client.command("SELECT 1");
                 let result = fibers::TEST
@@ -46,9 +46,7 @@ fn startup_at_capacity() {
                     "startup with full request pool: {:?}",
                     result.as_ref().err().map(reply::Error::kind)
                 );
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("PG peer worker")
@@ -85,7 +83,7 @@ fn admission_uses_window() {
     {
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database config"), config);
-        topology::try_run(plan, addr, (1, 1_024), Throughput, |runtime| {
+        topology::run(plan, addr, (1, 1_024), Throughput, |runtime| {
             let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
             let mut held = Some(client.command("SELECT 1"));
@@ -149,8 +147,6 @@ fn admission_uses_window() {
                     cartel_pg::protocol::encode::Error::StatementSqlNul { position: 6 }
                 ))))
             ));
-        })
-        .map_err(topology::diagnostic)
-        .expect("PostgreSQL topology");
+        });
     }
 }

@@ -25,7 +25,7 @@ fn required_update() {
                 Queries::try_config().expect("credentials"),
                 Queries::try_cancel().expect("capacity"),
             );
-            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver")
                     .as_ref().map_err(reply::Error::kind).expect("PostgreSQL ready");
@@ -68,7 +68,7 @@ fn required_update() {
                         _ => false,
                     });
                 }
-            }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+            });
             server.finish().expect("peer lifecycle").expect("peer protocol");
         }).expect("peer");
     }

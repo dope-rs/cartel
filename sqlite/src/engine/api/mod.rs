@@ -1,12 +1,10 @@
 mod bind;
 pub(crate) mod exec;
-mod state;
 pub(crate) mod stmt;
 pub(crate) mod work;
 
 use crate::{catalogs, conn};
 pub use bind::{Bind, Static};
-pub(crate) use state::Open;
 
 #[doc(hidden)]
 pub trait Query<C, R> {

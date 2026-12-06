@@ -3,7 +3,7 @@ use quote::quote;
 use std::mem;
 use syn::spanned::Spanned as _;
 use syn::visit::Visit as _;
-use syn::{parse, punctuated, visit_mut};
+use syn::{parse, visit_mut};
 
 mod names;
 pub(super) use names::Names;
@@ -126,10 +126,7 @@ impl Parameters {
     }
 
     pub(super) fn bindings(&self) -> TokenStream {
-        self.captures
-            .iter()
-            .rev()
-            .fold(quote!(()), |tail, (_, value)| quote!((#value, #tail)))
+        crate::ext::list(self.captures.iter().map(|capture| &capture.1))
     }
 }
 
@@ -148,15 +145,17 @@ impl visit_mut::VisitMut for Resolve<'_> {
 
 impl Query {
     pub(super) fn parse(
-        mut sig: syn::Signature,
-        attrs: &[syn::Attribute],
-        block: syn::Block,
+        fun: &mut syn::ImplItemFn,
         mode: Mode,
         root: &syn::Path,
         owner: &syn::Ident,
     ) -> syn::Result<Self> {
-        let (mut params, names) = Parameters::parse(&mut sig, attrs)?;
-        let output = match (mode, sig.output) {
+        let sig = &mut fun.sig;
+        let (mut params, names) = Parameters::parse(sig, &fun.attrs)?;
+        let output = match (
+            mode,
+            mem::replace(&mut sig.output, syn::ReturnType::Default),
+        ) {
             (Mode::Command | Mode::Required, syn::ReturnType::Default) => syn::parse_quote!(()),
             (Mode::Command | Mode::Required, output) => {
                 return Err(syn::Error::new_spanned(
@@ -167,12 +166,13 @@ impl Query {
             (_, syn::ReturnType::Type(_, ty)) => *ty,
             (_, syn::ReturnType::Default) => {
                 return Err(syn::Error::new_spanned(
-                    sig.ident,
+                    &sig.ident,
                     "query requires its row type",
                 ));
             }
         };
         let row = Self::row(output, mode, root, owner);
+        let block = &fun.block;
         let [syn::Stmt::Expr(syn::Expr::Tuple(body), None)] = block.stmts.as_slice() else {
             return Err(syn::Error::new_spanned(
                 block,
@@ -274,32 +274,12 @@ impl Query {
                 "query parameter attributes are not supported",
             ));
         }
-        let syn::Pat::Ident(ident) = *param.pat else {
-            return Err(syn::Error::new(
-                param.pat.span(),
+        match *param.pat {
+            syn::Pat::Ident(name) if crate::ext::is_plain(&name) => Ok((name.ident, *param.ty)),
+            pat => Err(syn::Error::new(
+                pat.span(),
                 "query params must be plain identifiers",
-            ));
-        };
-        if !ident.attrs.is_empty()
-            || ident.by_ref.is_some()
-            || ident.mutability.is_some()
-            || ident.subpat.is_some()
-        {
-            return Err(syn::Error::new(
-                ident.span(),
-                "query params must be plain identifiers",
-            ));
+            )),
         }
-        Ok((ident.ident, *param.ty))
-    }
-}
-
-pub(super) fn fields(
-    input: &syn::ItemStruct,
-) -> syn::Result<&punctuated::Punctuated<syn::Field, syn::Token![,]>> {
-    if let syn::Fields::Named(fields) = &input.fields {
-        Ok(&fields.named)
-    } else {
-        Err(syn::Error::new_spanned(input, "row requires named fields"))
     }
 }

@@ -103,6 +103,5 @@ fn query_dispatch() -> Result<(), plan::Error> {
             Ok::<(), Error>(())
         }))
     },
-        |native| native.expect("native runtime"),
     ).expect("SQLite row scope")
 }

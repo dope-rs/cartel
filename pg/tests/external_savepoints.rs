@@ -7,7 +7,6 @@ use crate::{
 use cartel_pg::api::tx::Builder;
 use cartel_pg::{Identifier, api::sql, api::tx::Isolation};
 use common::env;
-use common::topology::diagnostic;
 use std::env::var_os;
 use std::time::Duration;
 
@@ -16,8 +15,8 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_close() {
-    Db::try_run(env::NAMES.map(var_os),Default::default(),|rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = Builder::new(client)
                     .begin()
                     .await
@@ -37,18 +36,18 @@ fn cancels_close() {
                 drop(tx);
                 Ok::<(), own::Error<'_>>(())
             }))?;
-            assert!(
-                result.is_ok(),
-                "cancelled save closes must release the route"
-            );
-            Ok(())
-        }).map_err(diagnostic).expect("PostgreSQL fixture");
+        assert!(
+            result.is_ok(),
+            "cancelled save closes must release the route"
+        );
+        Ok(())
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn drop_rolls_back() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             {
                 let tx = Builder::new(client)
@@ -67,15 +66,13 @@ fn drop_rolls_back() {
         }))?;
         assert!(result.is_ok(), "dropped transactions must roll back");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn isolation() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = (|| -> Result<(), own::Error<'_>> {
             for level in [
                 Isolation::ReadCommitted,
@@ -120,15 +117,13 @@ fn isolation() {
         })();
         assert!(result.is_ok(), "tx isolation modes must commit");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn timeout() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             let tx = Builder::new(client)
                 .timeout(
@@ -148,16 +143,14 @@ fn timeout() {
         }))?;
         assert!(result.is_ok(), "tx statement timeout must permit the query");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn savepoint_end() {
-    Db::try_run(env::NAMES.map(var_os),Default::default(),|rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = Builder::new(client)
                     .begin()
                     .await
@@ -239,16 +232,16 @@ fn savepoint_end() {
                 );
                 Ok::<(), own::Error<'_>>(())
             }))?;
-            assert!(result.is_ok(), "nested save ends must preserve values");
-            Ok(())
-        }).map_err(diagnostic).expect("PostgreSQL fixture");
+        assert!(result.is_ok(), "nested save ends must preserve values");
+        Ok(())
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn releases_server() {
-    Db::try_run(env::NAMES.map(var_os),Default::default(),|rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+        let result = rt.drive(dope_fiber::fiber!('_ => async move {
                 let mut tx = Builder::new(client)
                     .begin()
                     .await
@@ -270,7 +263,7 @@ fn releases_server() {
                 tx.rollback().await.map_err(own::Error::Query)?;
                 Ok::<(), own::Error<'_>>(())
             }))?;
-            assert!(result.is_ok(), "rollback must release the server save");
-            Ok(())
-        }).map_err(diagnostic).expect("PostgreSQL fixture");
+        assert!(result.is_ok(), "rollback must release the server save");
+        Ok(())
+    });
 }

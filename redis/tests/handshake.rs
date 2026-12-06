@@ -102,12 +102,12 @@ fn reconnect_replays_init() {
                     } = node;
                     let mut parser = storage::Storage::default();
                     let root =
-                        cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
+                        cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
                             .map_err(manifold::BuildError::Factory)?;
                     let root = pin!(root);
                     let root = root.as_ref().get_ref();
                     let host = root
-                        .try_bind::<Env, _, _, _>(&config, init, plan, set, &mut core.driver())
+                        .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<plan::Error>>({
                         Session::run_for(core, host, GUARD, |runtime| {
@@ -253,12 +253,12 @@ fn rejection_stops_init() {
                         {
                             let client::Node { config, set, plan, init } = node;
                             let mut parser = storage::Storage::default();
-                            let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, &mut core.driver())
+                            let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
                                 .map_err(manifold::BuildError::Factory)?;
                             let root = pin!(root);
                             let root = root.as_ref().get_ref();
                             let host = root
-                                .try_bind::<Env, _, _, _>(&config, init, plan, set, &mut core.driver())
+                                .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
                                 .map_err(manifold::BuildError::Create)?;
                             Ok::<_, manifold::BuildError<plan::Error>>({
                                 Session::run_for(core, host, GUARD, |runtime| {
@@ -275,7 +275,7 @@ fn rejection_stops_init() {
                                     })).expect("yield rejected connection");
                                     let second = runtime.drive(redis.wait_active())
                                         .expect("drive repeated failure")
-                                        .err().expect("rejection must persist");
+                                        .expect_err("rejection must persist");
                                     for error in [&first, &second] {
                                         match (kind, error) {
                                             (Some(kind), cartel_redis::Error::Handshake(error)) => assert!(
@@ -371,14 +371,14 @@ fn lane_failure_survives() {
                     init,
                 } = node;
                 let mut parser = storage::Storage::default();
-                let root = cartel_redis::Port::try_new(&config, &mut parser, &mut core.driver())
+                let root = cartel_redis::Port::try_new(&config, &mut parser, core.driver())
                     .expect("Redis port");
                 let root = pin!(root);
                 let root = root.as_ref().get_ref();
                 let host = root
-                    .try_bind::<Env, _, _, _>(&config, init, plan, set, &mut core.driver())
+                    .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
                     .expect("Redis connector");
-                let hash = HashState::new(&mut core.driver(), listener::Domain::DEFAULT);
+                let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
                 let port = peer
                     .try_build(core.driver().storage())
                     .expect("peer storage");
@@ -398,7 +398,7 @@ fn lane_failure_survives() {
                     |cause| cause.eliminate(),
                     hash,
                     &watch,
-                    &mut core.driver(),
+                    core.driver(),
                 )
                 .expect("install peer");
                 let peer = listener.handle();
@@ -425,8 +425,7 @@ fn lane_failure_survives() {
                     let first = TEST
                         .try_run(rt, redis.wait_active())
                         .expect("drive rejected lane")
-                        .err()
-                        .expect("authentication must fail");
+                        .expect_err("authentication must fail");
                     assert!(matches!(
                         TEST.try_run(rt, good.write_all(b"+OK\r\n")),
                         Ok(Ok(()))
@@ -467,8 +466,7 @@ fn lane_failure_survives() {
                             .drive(TEST.poll_once(redis.wait_active()))
                             .expect("poll rejected lane")
                             .expect("rejection must be ready")
-                            .err()
-                            .expect("authentication failure must persist");
+                            .expect_err("authentication failure must persist");
                         assert!(matches!(
                             &second,
                             cartel_redis::Error::Handshake(error)

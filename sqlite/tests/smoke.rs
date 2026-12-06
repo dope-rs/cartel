@@ -54,7 +54,6 @@ fn smoke_contracts() -> Result<(), plan::Error> {
                 Ok(())
             },
             &mut Shutdown,
-            |native| native.expect("native runtime"),
         )
         .expect("SQLite connection scope")
 }

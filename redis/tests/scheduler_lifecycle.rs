@@ -79,36 +79,31 @@ fn rejects_unsolicited_tail() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |rt| {
-                        let redis = rt.root_client();
-                        let mut conn = fibers::TEST
-                            .try_run(rt, redis.connection())
-                            .expect("acquire connection")
-                            .ok()
-                            .expect("lease connection");
-                        assert!(matches!(
+                .run(|rt| {
+                    let redis = rt.root_client();
+                    let mut conn = fibers::TEST
+                        .try_run(rt, redis.connection())
+                        .expect("acquire connection")
+                        .ok()
+                        .expect("lease connection");
+                    assert!(matches!(
+                        fibers::TEST.try_run(rt, conn.command::<(), _>(&[b"PING"])),
+                        Ok(Ok(()))
+                    ));
+                    fibers::TEST
+                        .try_pause(rt, Duration::from_millis(20))
+                        .expect("process unsolicited partial response");
+                    assert!(
+                        matches!(
                             fibers::TEST.try_run(rt, conn.command::<(), _>(&[b"PING"])),
-                            Ok(Ok(()))
-                        ));
-                        fibers::TEST
-                            .try_pause(rt, Duration::from_millis(20))
-                            .expect("process unsolicited partial response");
-                        assert!(
-                            matches!(
-                                fibers::TEST.try_run(rt, conn.command::<(), _>(&[b"PING"])),
-                                Ok(Err(reply::Failure::Control(
-                                    cartel_redis::Error::Unavailable
-                                )))
-                            ),
-                            "an unsolicited partial response must not belong to the next request"
-                        );
-                    },
-                );
-            assert!(
-                matches!(reports.events(), Ok(events) if events.is_empty()),
-                "unexpected reclamation"
-            );
+                            Ok(Err(reply::Failure::Control(
+                                cartel_redis::Error::Unavailable
+                            )))
+                        ),
+                        "an unsolicited partial response must not belong to the next request"
+                    );
+                });
+            reports.assert_empty();
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),
                 "Redis peer completion"
@@ -138,31 +133,26 @@ fn keeps_next_request() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |rt| {
-                        let redis = rt.root_client();
-                        let mut conn = fibers::TEST
-                            .try_run(rt, redis.connection())
-                            .expect("acquire connection")
-                            .ok()
-                            .expect("lease connection");
-                        assert!(matches!(
-                            rt.drive(fibers::TEST.poll_once(conn.command::<(), _>(&[b"PING"]))),
-                            Ok(None)
-                        ));
-                        fibers::TEST
-                            .try_pause(rt, Duration::from_millis(20))
-                            .expect("process detached partial response");
-                        assert!(matches!(
-                            fibers::TEST.try_run(rt, conn.command::<i64, _>(&[b"CLIENT", b"ID"])),
-                            Ok(Ok(7))
-                        ));
-                    },
-                );
-            assert!(
-                matches!(reports.events(), Ok(events) if events.is_empty()),
-                "unexpected reclamation"
-            );
+                .run(|rt| {
+                    let redis = rt.root_client();
+                    let mut conn = fibers::TEST
+                        .try_run(rt, redis.connection())
+                        .expect("acquire connection")
+                        .ok()
+                        .expect("lease connection");
+                    assert!(matches!(
+                        rt.drive(fibers::TEST.poll_once(conn.command::<(), _>(&[b"PING"]))),
+                        Ok(None)
+                    ));
+                    fibers::TEST
+                        .try_pause(rt, Duration::from_millis(20))
+                        .expect("process detached partial response");
+                    assert!(matches!(
+                        fibers::TEST.try_run(rt, conn.command::<i64, _>(&[b"CLIENT", b"ID"])),
+                        Ok(Ok(7))
+                    ));
+                });
+            reports.assert_empty();
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),
                 "Redis peer completion"
@@ -193,34 +183,32 @@ fn keeps_truncated_reply() {
             |server| {
                 let reports = topology::Prepared::try_from((config, server.addr()))
                     .expect("Redis topology")
-                    .run(
-                        |rt| {
-                            let redis = rt.root_client();
-                            let result = fibers::TEST
-                                .try_run(rt, redis.command::<(), _>(&[b"PING"]))
-                                .expect("drive truncated response");
-                            assert!(match (partial[0], result) {
-                                (
-                                    b'+',
-                                    Err(reply::Failure::Control(cartel_redis::Error::Protocol(
-                                        Error::Truncated(Truncated::Line {
-                                            kind: Line::Status,
-                                            start,
-                                            actual,
-                                        }),
-                                    ))),
-                                ) => start.get() == 1 && actual.get() == 3,
-                                (
-                                    b'$',
-                                    Err(reply::Failure::Control(cartel_redis::Error::Protocol(
-                                        Error::Truncated(Truncated::Bulk { actual, required }),
-                                    ))),
-                                ) => actual.get() == 5 && required.get() == 9,
-                                _ => false,
-                            });
-                        },
-                    );
-                assert!(reports.events().expect("reclamation events").is_empty());
+                    .run(|rt| {
+                        let redis = rt.root_client();
+                        let result = fibers::TEST
+                            .try_run(rt, redis.command::<(), _>(&[b"PING"]))
+                            .expect("drive truncated response");
+                        assert!(match (partial[0], result) {
+                            (
+                                b'+',
+                                Err(reply::Failure::Control(cartel_redis::Error::Protocol(
+                                    Error::Truncated(Truncated::Line {
+                                        kind: Line::Status,
+                                        start,
+                                        actual,
+                                    }),
+                                ))),
+                            ) => start.get() == 1 && actual.get() == 3,
+                            (
+                                b'$',
+                                Err(reply::Failure::Control(cartel_redis::Error::Protocol(
+                                    Error::Truncated(Truncated::Bulk { actual, required }),
+                                ))),
+                            ) => actual.get() == 5 && required.get() == 9,
+                            _ => false,
+                        });
+                    });
+                reports.assert_empty();
                 assert!(
                     matches!(server.finish(), Ok(Ok(()))),
                     "Redis peer completion"
@@ -273,27 +261,25 @@ fn mixed_close_drains() {
             {
                 let reports = topology::Prepared::try_from((config, addr))
                     .expect("Redis topology")
-                    .run(
-                        |rt| {
-                            let redis = rt.root_client();
+                    .run(|rt| {
+                        let redis = rt.root_client();
 
-                            assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
-                            let keys: [Vec<u8>; 0] = [];
-                            let args = [vec![b'x'; ARGUMENT_BYTES]];
-                            let result = rt.drive(Join::new(
-                                redis.command::<(), _>(&[b"PING"]),
-                                redis.eval::<i64>(&(b"return 1", &keys, &args)),
-                            ));
-                            let (direct, bulk) = result.expect("drive direct and bulk requests");
-                            assert_committed_close(direct);
-                            assert_committed_close(bulk);
-                            assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
-                            assert!(matches!(
-                                rt.drive(redis.command::<(), _>(&[b"PING"])),
-                                Ok(Ok(()))
-                            ));
-                        },
-                    );
+                        assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
+                        let keys: [Vec<u8>; 0] = [];
+                        let args = [vec![b'x'; ARGUMENT_BYTES]];
+                        let result = rt.drive(Join::new(
+                            redis.command::<(), _>(&[b"PING"]),
+                            redis.eval::<i64>(&(b"return 1", &keys, &args)),
+                        ));
+                        let (direct, bulk) = result.expect("drive direct and bulk requests");
+                        assert_committed_close(direct);
+                        assert_committed_close(bulk);
+                        assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
+                        assert!(matches!(
+                            rt.drive(redis.command::<(), _>(&[b"PING"])),
+                            Ok(Ok(()))
+                        ));
+                    });
                 reports.events().expect("valid reclaim observations");
             };
             assert!(
@@ -346,29 +332,24 @@ fn bulk_admission() {
             .expect("production-shaped redis configuration");
 
             {
-                let reports = topology::Prepared::try_from((
-                    config,
-                    addr,
-                ))
+                let reports = topology::Prepared::try_from((config, addr))
                     .expect("Redis topology")
-                    .run(
-                        |rt| {
-                            let redis = rt.root_client();
+                    .run(|rt| {
+                        let redis = rt.root_client();
 
-                            assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
-                            let keys: [Vec<u8>; 0] = [];
-                            let args = [vec![b'x'; ARGUMENT_BYTES]];
-                            let value = rt.drive(redis.eval::<i64>(&(b"return 1", &keys, &args)));
-                            assert!(
-                                matches!(value, Ok(Ok(1))),
-                                "a frame past the direct limit must be admitted through the bulk buffer"
-                            );
-                            assert!(matches!(
-                                rt.drive(redis.command::<(), _>(&[b"PING"])),
-                                Ok(Ok(()))
-                            ));
-                        },
-                    );
+                        assert!(matches!(rt.drive(redis.wait_active()), Ok(Ok(()))));
+                        let keys: [Vec<u8>; 0] = [];
+                        let args = [vec![b'x'; ARGUMENT_BYTES]];
+                        let value = rt.drive(redis.eval::<i64>(&(b"return 1", &keys, &args)));
+                        assert!(
+                            matches!(value, Ok(Ok(1))),
+                            "a frame past the direct limit must be admitted through the bulk buffer"
+                        );
+                        assert!(matches!(
+                            rt.drive(redis.command::<(), _>(&[b"PING"])),
+                            Ok(Ok(()))
+                        ));
+                    });
                 reports.events().expect("valid reclaim observations");
             };
             assert!(
@@ -439,14 +420,14 @@ fn waiter_slot_reclaims() {
                 init,
             } = node;
             let mut parser = storage::Storage::default();
-            let root = cartel_redis::Port::try_new(&config, &mut parser, &mut core.driver())
+            let root = cartel_redis::Port::try_new(&config, &mut parser, core.driver())
                 .expect("Redis port");
             let root = pin!(root);
             let root = root.as_ref().get_ref();
             let host = root
-                .try_bind::<Env, _, _, _>(&config, init, plan, set, &mut core.driver())
+                .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
                 .expect("Redis connector");
-            let hash = HashState::new(&mut core.driver(), listener::Domain::DEFAULT);
+            let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
             let port = peer
                 .try_build(core.driver().storage())
                 .expect("peer storage");
@@ -466,7 +447,7 @@ fn waiter_slot_reclaims() {
                 |cause| cause.eliminate(),
                 hash,
                 &watch,
-                &mut core.driver(),
+                core.driver(),
             )
             .expect("install peer");
             let peer = listener.handle();
@@ -477,7 +458,8 @@ fn waiter_slot_reclaims() {
                     .expect("peer accept driver")
                     .ok()
                     .expect("peer connection");
-                let read = fibers::TEST.try_run(rt, connect::Request(connect::PASSWORD).try_read(&mut io));
+                let read =
+                    fibers::TEST.try_run(rt, connect::Request(connect::PASSWORD).try_read(&mut io));
                 assert!(matches!(read, Ok(Ok(()))), "AUTH request");
                 let wait = redis.wait_active();
                 let mut held = Box::pin(Task::new(wait));
@@ -537,7 +519,8 @@ fn parser_waits_for_replies() {
         |peer| {
             let left = peer.accept()?;
             let right = peer.accept()?;
-            let [a, b] = connect::Request(MEMBERS).first([&left, &right], &mut [0; MEMBERS.len()])?;
+            let [a, b] =
+                connect::Request(MEMBERS).first([&left, &right], &mut [0; MEMBERS.len()])?;
             b.read_wait(Some(GUARD))?;
             a.write_all(b"*2\r\n$3\r\none\r\n$3\r\nuno\r\n")?;
             for (socket, reply) in [
@@ -555,96 +538,94 @@ fn parser_waits_for_replies() {
         |server| {
             let reports = topology::Prepared::try_from((config, server.addr()))
                 .expect("Redis topology")
-                .run(
-                    |rt| {
-                        let redis = rt.root_client();
-                        {
-                            let (a, b) = fibers::TEST
-                                .try_run(rt, Join::new(redis.connection(), redis.connection()))
-                                .expect("activate both connections");
-                            assert!(a.is_ok() && b.is_ok());
-                        }
-                        let held = fibers::TEST
-                            .try_run(
-                                rt,
-                                redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                            )
-                            .expect("first array operation")
-                            .ok()
-                            .expect("first retained array");
-                        assert!(held.iter().eq([[b"one".as_slice()], [b"uno".as_slice()]]));
-                        let mut second = Box::pin(Task::new(
-                            redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                        ));
-                        assert!(
-                            rt.drive(fibers::TEST.poll_once(second.as_mut()))
-                                .expect("submit second array")
-                                .is_none()
-                        );
-                        fibers::TEST
-                            .try_pause(rt, Duration::from_millis(20))
-                            .expect("retain the second decoded reply");
-                        let mut third = Box::pin(Task::new(
-                            redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                        ));
-                        assert!(
-                            rt.drive(fibers::TEST.poll_once(third.as_mut()))
-                                .expect("submit third array")
-                                .is_none()
-                        );
-                        fibers::TEST
-                            .try_pause(rt, Duration::from_millis(20))
-                            .expect("drive parser backpressure");
-                        assert!(
-                            rt.drive(fibers::TEST.poll_once(second.as_mut()))
-                                .expect("second pending")
-                                .is_none()
-                        );
-                        assert!(
-                            rt.drive(fibers::TEST.poll_once(third.as_mut()))
-                                .expect("third pending")
-                                .is_none()
-                        );
-                        drop(held);
-                        {
-                            let values = fibers::TEST.try_run(rt, second.as_mut());
-                            drop(second);
-                            let values = values
-                                .expect("resume second array")
-                                .ok()
-                                .expect("second reply preserves its connection");
-                            assert!(values.iter().eq([[b"two".as_slice()], [b"dos".as_slice()]]));
-                            assert!(
-                                rt.drive(fibers::TEST.poll_once(third.as_mut()))
-                                    .expect("third waits for credit")
-                                    .is_none()
-                            );
-                        }
-                        {
-                            let values = fibers::TEST.try_run(rt, third.as_mut());
-                            drop(third);
-                            let values = values
-                                .expect("resume third array")
-                                .ok()
-                                .expect("third reply preserves FIFO");
-                            assert!(
-                                values
-                                    .iter()
-                                    .eq([[b"tri".as_slice()], [b"tres".as_slice()]])
-                            );
-                        }
+                .run(|rt| {
+                    let redis = rt.root_client();
+                    {
                         let (a, b) = fibers::TEST
-                            .try_run(
-                                rt,
-                                Join::new(
-                                    redis.command::<(), _>(&[b"PING"]),
-                                    redis.command::<(), _>(&[b"PING"]),
-                                ),
-                            )
-                            .expect("reuse both original connections");
+                            .try_run(rt, Join::new(redis.connection(), redis.connection()))
+                            .expect("activate both connections");
                         assert!(a.is_ok() && b.is_ok());
-                    },
-                );
+                    }
+                    let held = fibers::TEST
+                        .try_run(
+                            rt,
+                            redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
+                        )
+                        .expect("first array operation")
+                        .ok()
+                        .expect("first retained array");
+                    assert!(held.iter().eq([[b"one".as_slice()], [b"uno".as_slice()]]));
+                    let mut second = Box::pin(Task::new(
+                        redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
+                    ));
+                    assert!(
+                        rt.drive(fibers::TEST.poll_once(second.as_mut()))
+                            .expect("submit second array")
+                            .is_none()
+                    );
+                    fibers::TEST
+                        .try_pause(rt, Duration::from_millis(20))
+                        .expect("retain the second decoded reply");
+                    let mut third = Box::pin(Task::new(
+                        redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
+                    ));
+                    assert!(
+                        rt.drive(fibers::TEST.poll_once(third.as_mut()))
+                            .expect("submit third array")
+                            .is_none()
+                    );
+                    fibers::TEST
+                        .try_pause(rt, Duration::from_millis(20))
+                        .expect("drive parser backpressure");
+                    assert!(
+                        rt.drive(fibers::TEST.poll_once(second.as_mut()))
+                            .expect("second pending")
+                            .is_none()
+                    );
+                    assert!(
+                        rt.drive(fibers::TEST.poll_once(third.as_mut()))
+                            .expect("third pending")
+                            .is_none()
+                    );
+                    drop(held);
+                    {
+                        let values = fibers::TEST.try_run(rt, second.as_mut());
+                        drop(second);
+                        let values = values
+                            .expect("resume second array")
+                            .ok()
+                            .expect("second reply preserves its connection");
+                        assert!(values.iter().eq([[b"two".as_slice()], [b"dos".as_slice()]]));
+                        assert!(
+                            rt.drive(fibers::TEST.poll_once(third.as_mut()))
+                                .expect("third waits for credit")
+                                .is_none()
+                        );
+                    }
+                    {
+                        let values = fibers::TEST.try_run(rt, third.as_mut());
+                        drop(third);
+                        let values = values
+                            .expect("resume third array")
+                            .ok()
+                            .expect("third reply preserves FIFO");
+                        assert!(
+                            values
+                                .iter()
+                                .eq([[b"tri".as_slice()], [b"tres".as_slice()]])
+                        );
+                    }
+                    let (a, b) = fibers::TEST
+                        .try_run(
+                            rt,
+                            Join::new(
+                                redis.command::<(), _>(&[b"PING"]),
+                                redis.command::<(), _>(&[b"PING"]),
+                            ),
+                        )
+                        .expect("reuse both original connections");
+                    assert!(a.is_ok() && b.is_ok());
+                });
             reports.events().expect("valid reclaim observations");
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),

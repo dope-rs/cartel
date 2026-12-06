@@ -1,4 +1,7 @@
-use dope::{core::driver::{route, schedule::ready}, manifold::client::conn};
+use dope::{
+    core::driver::{route, schedule::ready},
+    manifold::client::conn,
+};
 
 use crate::{
     client,

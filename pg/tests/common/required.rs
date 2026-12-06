@@ -32,9 +32,9 @@ impl Case {
     pub fn serve(self, socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
         socket.prepare()?;
         socket.read_wait(Some(GUARD))?;
-        startup::read(&socket)?;
+        startup::read(socket)?;
         socket.write_all(startup::AUTHENTICATED)?;
-        read_empty(&socket, b'S')?;
+        read_empty(socket, b'S')?;
         socket.write_all(
             &[
                 Frame::new(b'1', b"").encode(),
@@ -56,7 +56,7 @@ impl Case {
                     socket.write_all(&Frame::new(b'C', b"UPDATE 0\0").encode())?;
                     socket
                         .write_all(&Frame::new(b'A', b"\0\0\0\x01required\0pending\0").encode())?;
-                    read_empty(&socket, b'S')?;
+                    read_empty(socket, b'S')?;
                     if late {
                         socket.write_all(
                             &Frame::new(b'E', b"SERROR\0C23505\0Mlate sync\0\0").encode(),

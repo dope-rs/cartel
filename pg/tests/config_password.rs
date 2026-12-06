@@ -28,17 +28,16 @@ fn password_failures() {
         }
     }
 
-    let user = "user".to_owned();
-    let password = "\u{c0}".to_owned();
-    let database = "db\0".to_owned();
-    let result = Tracker::fail_after(0, || Config::new(user, password, database));
-    assert_eq!(
-        result.err(),
-        Some(ConfigError::Nul {
-            field: ConfigField::Database,
-            position: 2,
-        })
-    );
+    for (value, field) in [
+        ("\u{c0}", ConfigField::Database),
+        ("\u{c0}\0", ConfigField::Password),
+    ] {
+        let user = "user".to_owned();
+        let password = value.to_owned();
+        let database = "db\0".to_owned();
+        let error = Tracker::fail_after(0, || Config::new(user, password, database)).err();
+        assert_eq!(error, Some(ConfigError::Nul { field, position: 2 }));
+    }
 }
 
 #[test]

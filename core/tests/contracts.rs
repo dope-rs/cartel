@@ -285,10 +285,7 @@ fn deadline_hits_limit() {
             let turn = control.begin_at(clock::Sample::new(last));
             {
                 let mut context = Context::new(ready.target(), turn.turn().app(), driver);
-                assert_eq!(
-                    source.poll(&alarm, &mut context),
-                    Poll::Ready(())
-                );
+                assert_eq!(source.poll(&alarm, &mut context), Poll::Ready(()));
             }
         },
         |native| native.expect("native runtime"),

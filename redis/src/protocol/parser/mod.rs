@@ -1,9 +1,10 @@
 use crate::{
     Port,
-    client::{self, ops::scripts::Invocation},
+    client::ops::scripts::Invocation,
     port::{
         self,
         app::{Root, reply::reject},
+        routes::Closing,
     },
     protocol::{
         self,
@@ -82,9 +83,11 @@ where
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        self.root
-            .port()
-            .withdraw(id, client::Failure::from_close(reason), &mut regions.0);
+        let cause = match reason {
+            close::Reason::Remote => Closing::Remote,
+            _ => Closing::Native,
+        };
+        self.root.port().withdraw(id, cause, &mut regions.0);
     }
 
     type Observation = Self;
@@ -98,22 +101,21 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
-        id: conn::Id<'d, route::KeyTag<ID>>,
+        (id, _, _): (
+            conn::Id<'d, route::KeyTag<ID>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !conn.next(work, false)? {
             return Ok(false);
         }
         let port = self.root.port();
-        let (source, parser, state, pending) = conn.parts();
-        match consume::read(
-            source, parser, state, pending, port, id, budget, close, driver, EXPECTED,
-        ) {
+        match consume::read(conn.parts(), port, id, budget, close, driver, EXPECTED) {
             Ok(None) => conn.wait(None),
             Ok(Some(again)) => {
                 conn.direct();
@@ -123,6 +125,7 @@ where
                 if matches!(shortage, storage::Error::Blocked)
                     && let Some(target) = port.routes.target(id)
                 {
+                    let (_, parser, _, _) = conn.parts();
                     match parser.builder.wait(id, target) {
                         Ok(()) => {
                             *conn.direct() = response::raw::Pending::InputBlocked;
@@ -139,12 +142,14 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
-        id: conn::Id<'d, route::KeyTag<ID>>,
+        (id, _, _): (
+            conn::Id<'d, route::KeyTag<ID>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if conn.admit(work).is_pending() {

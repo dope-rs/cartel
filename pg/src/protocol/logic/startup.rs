@@ -1,35 +1,27 @@
 use crate::{
     port::{
-        self, Instance,
-        ready::entries::Entry,
+        self, Instance, ready,
         requests::{self, Body, cancel::Key},
         sessions::peers::Status,
     },
     protocol::{
-        Reason, Wire, encode, frame,
+        Reason, Wire, encode,
         logic::{
-            self, State, payloads,
+            State, payloads,
             state::{self, Progress},
         },
         messages::{self, Be},
         scram,
     },
-    reply::{self, server},
+    reply::server,
     schema,
 };
 use cartel_core::{frame::Sensitivity, reply::order};
 use dope::{
     core::driver::{self, route::KeyTag},
-    manifold::{
-        client::{conn, session::response},
-        network::conn::egress::metadata,
-    },
+    manifold::{client::conn, network::conn::egress::metadata},
 };
-use o3::{
-    base::cell::region,
-    buffer::{hold, resident, write::Commit},
-    depot,
-};
+use o3::{base::cell::region, buffer::write::Commit};
 
 enum Expect {
     Parse,
@@ -91,9 +83,9 @@ impl<I: schema::QuerySet> Startup<I> {
 const _: () = assert!(std::mem::size_of::<Progress>() == std::mem::size_of::<bool>());
 const _: () = assert!(std::mem::align_of::<Progress>() == std::mem::align_of::<bool>());
 
-pub(super) fn control<'d, I: Instance, const ID: u8>(
-    state: &mut State<I>,
-    port: &port::Port<'d, I, ID>,
+pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
+    state: &mut State<'p, 'd, I, ID>,
+    port: &'p port::Port<'d, I, ID>,
     id: conn::Id<'d, KeyTag<ID>>,
     sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
     driver: &mut driver::Local<'d>,
@@ -117,14 +109,9 @@ pub(super) fn control<'d, I: Instance, const ID: u8>(
             } => Startup::receive(rest, typ, data),
             state::Phase::Ready(entry)
             | state::Phase::CopyInActive(entry)
-            | state::Phase::CopyOutActive(entry) => state.ready(
-                port,
-                id,
-                driver.region_token(),
-                typ,
-                data,
-                Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, entry)) }),
-            ),
+            | state::Phase::CopyOutActive(entry) => {
+                state.ready(port, id, driver.region_token(), typ, data, entry)
+            }
             state::Phase::Retiring(_) | state::Phase::Failed => Ok(()),
         },
     };
@@ -133,59 +120,9 @@ pub(super) fn control<'d, I: Instance, const ID: u8>(
     }
 }
 
-pub(super) fn server_error<
-    'd,
-    'input,
-    I: Instance,
-    S: hold::raw::Retain<'d> + ?Sized,
-    const ID: u8,
->(
-    state: &mut State<I>,
-    port: &port::Port<'d, I, ID>,
-    id: conn::Id<'d, KeyTag<ID>>,
-    driver: &mut driver::Local<'d>,
-    data: frame::Payload<'input, S>,
-    pending: &mut response::raw::Pending<logic::Pending<'d>>,
-    budget: &resident::Budget<'d>,
-) -> Result<(), crate::Error> {
-    let (plan, scope, fate) = reply::Plan::parse(data)?;
-    match state.phase {
-        state::Phase::Startup
-        | state::Phase::AwaitingReady
-        | state::Phase::Sasl { .. }
-        | state::Phase::Preparing { .. } => {
-            let report = plan.try_build(budget)?;
-            state.retire(
-                &port.shared,
-                id,
-                driver.region_token(),
-                &mut crate::Error::Closed,
-                fate,
-            );
-            if fate == port::Disposition::Permanent {
-                port.shared.signals.record_reply(report);
-            }
-            Ok(())
-        }
-        state::Phase::Ready(entry)
-        | state::Phase::CopyInActive(entry)
-        | state::Phase::CopyOutActive(entry) => state.reply_error(
-            port,
-            id,
-            driver,
-            plan,
-            pending,
-            budget,
-            scope,
-            Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, entry)) }),
-        ),
-        state::Phase::Retiring(_) | state::Phase::Failed => Ok(()),
-    }
-}
-
-fn startup<'d, I: Instance, const ID: u8>(
-    state: &mut State<I>,
-    port: &port::Port<'d, I, ID>,
+fn startup<'p, 'd, I: Instance, const ID: u8>(
+    state: &mut State<'p, 'd, I, ID>,
+    port: &'p port::Port<'d, I, ID>,
     id: conn::Id<'d, KeyTag<ID>>,
     sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
     driver: &mut driver::Local<'d>,
@@ -265,9 +202,9 @@ fn startup<'d, I: Instance, const ID: u8>(
     Ok(())
 }
 
-fn prepared<'d, I: Instance, const ID: u8>(
-    state: &mut State<I>,
-    port: &port::Port<'d, I, ID>,
+fn prepared<'p, 'd, I: Instance, const ID: u8>(
+    state: &mut State<'p, 'd, I, ID>,
+    port: &'p port::Port<'d, I, ID>,
     id: conn::Id<'d, KeyTag<ID>>,
     token: &mut region::Token<region::Identity<'d>>,
     data: Wire<'_>,
@@ -281,7 +218,7 @@ fn prepared<'d, I: Instance, const ID: u8>(
     if depth != order::Depth::ZERO {
         return Err(crate::Error::Protocol(Reason::PrepareRetained));
     }
-    let entry = port.shared.try_ready(id).map_err(crate::Error::Protocol)?;
-    state.phase = state::Phase::Ready(entry.index());
+    let entry = ready::raw::Entry::try_ready(&port.shared, id).map_err(crate::Error::Protocol)?;
+    state.phase = state::Phase::Ready(entry);
     Ok(())
 }

@@ -1,7 +1,7 @@
-use hmac::digest;
-use std::str::Utf8Error;
 use dope_test::harness::peer;
+use hmac::digest;
 use startup::Stream as _;
+use std::str::Utf8Error;
 pub mod accept;
 mod frame;
 pub use frame::Frame;
@@ -9,6 +9,8 @@ pub mod group;
 pub mod notice;
 pub mod retire;
 pub mod startup;
+
+type Notification<'a> = (u32, &'a str, &'a str);
 
 use dope::core::executor::root;
 use dope::core::executor::task::{

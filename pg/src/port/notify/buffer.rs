@@ -1,5 +1,5 @@
 use o3::alloc;
-use o3::depot::{self, queue::ring};
+use o3::depot::queue::ring;
 use std::{cell::Cell, num::NonZero};
 
 pub(super) struct Buffer<'d> {
@@ -27,14 +27,12 @@ impl<'d> Buffer<'d> {
         notice: crate::reply::Notice<'d>,
         dropped: &Cell<u64>,
     ) -> Result<(), crate::Error> {
-        use depot::raw::RingEdit as _;
-
         let bytes = notice.bytes();
         while bytes > self.free {
             // SAFETY: free plus the resident notices equals the admitted byte
             // capacity. This notice fits that capacity, so a deficit proves
             // this exact exclusively borrowed queue has an initialized front.
-            let prior = unsafe { self.queue.front_raw() }.remove();
+            let prior = unsafe { ring::raw::Front::new(&mut self.queue) }.remove();
             self.free += prior.bytes();
             drop(prior);
             Self::try_drop(dropped)?;
@@ -45,7 +43,7 @@ impl<'d> Buffer<'d> {
                 // SAFETY: this constructor retains a nonzero fixed capacity.
                 // A full queue therefore owns an initialized front, whose
                 // removal returns the exact vacancy used for publication.
-                let (prior, entry) = unsafe { self.queue.front_raw() }.take();
+                let (prior, entry) = unsafe { ring::raw::Front::new(&mut self.queue) }.take();
                 self.free += prior.bytes();
                 drop(prior);
                 Self::try_drop(dropped)?;

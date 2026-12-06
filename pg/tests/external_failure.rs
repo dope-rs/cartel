@@ -4,8 +4,6 @@ use crate::{
     common::{external::Db, port::Queries},
 };
 use common::env::{self, Env};
-use common::topology::diagnostic;
-use dope::core::client::provider;
 use dope_test::fibers;
 use std::env::var_os;
 use std::num::NonZero;
@@ -16,7 +14,7 @@ pub mod common;
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn deferred_commit_fails() {
     let input = Env::try_load(env::NAMES.map(var_os)).expect("PostgreSQL environment");
-    Limits::new(NonZero::<usize>::MIN).try_run::<Queries>(input.address(),input.try_config().expect("PostgreSQL credentials"),"public".to_owned(),false,|rt, client| {
+    Limits::new(NonZero::<usize>::MIN).run::<Queries>("PostgreSQL runtime", input.address(),input.try_config().expect("PostgreSQL credentials"),"public".to_owned(),false,|rt, client| {
         let ready = rt.drive(client.wait_ready())?;
         assert!(
             ready.is_ok(),
@@ -56,7 +54,7 @@ fn deferred_commit_fails() {
             reused.as_ref().err().map(cartel_pg::reply::Error::kind),
         );
         Ok(())
-    }).map_err(diagnostic).expect("PostgreSQL runtime");
+    }).assert_ok();
 }
 
 #[test]
@@ -68,7 +66,8 @@ fn failure_stops_retry() {
         try_suffix().expect("fixture suffix")
     );
     Limits::new(NonZero::<usize>::MIN.saturating_add(1))
-        .try_run::<Db>(
+        .run::<Db>(
+            "PostgreSQL runtime",
             input.address(),
             input.try_config().expect("PostgreSQL credentials"),
             schema,
@@ -85,8 +84,7 @@ fn failure_stops_retry() {
                 Ok(())
             },
         )
-        .map_err(diagnostic)
-        .expect("PostgreSQL runtime");
+        .assert_ok();
 }
 
 #[test]
@@ -94,27 +92,24 @@ fn failure_stops_retry() {
 fn body_and_cleanup_fail() {
     let input = Env::try_load(env::NAMES.map(var_os)).expect("PostgreSQL environment");
     let name = format!("cartel_pg_absent_{}", try_suffix().expect("fixture suffix"));
-    let error = Limits::default()
-        .try_run::<Queries>(
-            input.address(),
-            input.try_config().expect("PostgreSQL credentials"),
-            name,
-            true,
-            |rt, client| {
-                rt.drive(client.wait_ready())??;
-                rt.drive(client.command("SET default_transaction_read_only = on"))??;
-                rt.drive(client.command("SELECT 1 / 0"))??;
-                Ok(())
-            },
-        )
-        .err()
-        .expect("query and schema cleanup fail");
+    let result = Limits::default().run::<Queries>(
+        "PostgreSQL runtime",
+        input.address(),
+        input.try_config().expect("PostgreSQL credentials"),
+        name,
+        true,
+        |rt, client| {
+            rt.drive(client.wait_ready())??;
+            rt.drive(client.command("SET default_transaction_read_only = on"))??;
+            rt.drive(client.command("SELECT 1 / 0"))??;
+            Ok(())
+        },
+    );
     assert!(
-        matches!(&error, provider::Error::Output(Drive {
+        matches!(&result, Drive {
             body: Err(Operation::Reply(body)),
             cleanup: Err(Operation::Reply(cleanup)),
-        }) if body.contains("22012") && cleanup.contains("25006")),
-        "{:?}",
-        error.cause()
+        } if body.contains("22012") && cleanup.contains("25006")),
+        "{result:?}"
     );
 }

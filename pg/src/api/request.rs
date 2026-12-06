@@ -1,18 +1,16 @@
 use crate::api::{self, sql, tx};
-use crate::port::replies::groups::Collector;
+use crate::port::replies::groups;
 use crate::port::{self, Instance};
 use crate::protocol::encode::{
     self,
     bind::{unnamed, write},
 };
-use crate::schema::{self, groups};
+use crate::schema::{self, groups::List};
 use dope::manifold::network::conn::egress::NonEmpty;
-use o3::base::cell::region;
 use o3::buffer::{
     pool::{Pool, Span},
     write::{Commit, Sink as _, SpareExt as _},
 };
-use o3::depot::arena::pool::{self, shared};
 
 #[derive(Clone, Copy)]
 pub(super) enum Quoted {
@@ -205,22 +203,11 @@ pub(in crate::api) fn group<
     port: &'port port::Port<'d, I, ID>,
     params: [Q::Params<'_>; N],
     frame: impl api::Frame,
-) -> Result<
-    (
-        NonEmpty<Span>,
-        pool::raw::Unique<
-            'port,
-            shared::Resident<region::Value<region::Identity<'d, 1>, Collector>>,
-            (),
-            shared::Initialized,
-        >,
-    ),
-    crate::Error,
->
+) -> Result<(NonEmpty<Span>, groups::raw::Writer<'port, 'd>), crate::Error>
 where
     Q: schema::TypedQuery,
     I: Instance,
-    <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
+    <I::Queries as schema::QuerySet>::Groups: List<(Q, GroupPath, ItemPath)>,
 {
     let collect = port
         .diagnostics

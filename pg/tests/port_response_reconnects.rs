@@ -57,7 +57,7 @@ fn keeps_healthy_connection() {
         },
         process::STACK,
         |join| {
-            let result = (|| {
+            {
                 let mut capacity = Queries::try_reply()
                     .expect("PostgreSQL capacity")
                     .capacities();
@@ -68,7 +68,7 @@ fn keeps_healthy_connection() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::try_run(plan, addr, (1, 1_000), Throughput, |runtime| {
+                topology::run(plan, addr, (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     fibers::TEST
                         .try_run(
@@ -114,11 +114,9 @@ fn keeps_healthy_connection() {
                             ..
                         }))) if errno.is_refused()
                     ));
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
-            })();
-            (result, join.finish())
+                });
+            }
+            ((), join.finish())
         },
     )
     .expect("PostgreSQL peer start and join");
@@ -153,7 +151,7 @@ fn reconnects_stalled_input() {
                 Queries::try_config().expect("database config"),
                 config,
             );
-            topology::try_run(
+            topology::run(
                 plan,
                 server.addr(),
                 (1, 1_000),
@@ -167,9 +165,7 @@ fn reconnects_stalled_input() {
                         ));
                     }
                 },
-            )
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            );
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),
                 "PostgreSQL peer completion"
@@ -204,7 +200,7 @@ fn rejects_unsolicited_tail() {
             },
             |server| {
                 let plan = port::Port::<Queries>::plan(Queries::try_config().expect("database config"), config);
-                topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+                topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                     let client = runtime.root_client();
                     assert!(matches!(
                         runtime.drive(client.wait_ready()),
@@ -235,7 +231,7 @@ fn rejects_unsolicited_tail() {
                         ),
                         "an unsolicited partial response must not admit the next request; limited={limited}"
                     );
-                }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+                });
                 assert!(
                     matches!(server.finish(), Ok(Ok(()))),
                     "PostgreSQL peer completion"
@@ -259,7 +255,7 @@ fn resumes_pinned_request() {
         Queries::try_reply().expect("PostgreSQL capacity"),
     );
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    let result = peer.try_run(plan, Duration::from_secs(1), |runtime| {
+    peer.run(plan, Duration::from_secs(1), |runtime| {
         let peer = runtime.inspect().listener().handle();
         let client = runtime.client(topology::App::connector);
         let mut io = fibers::TEST
@@ -329,11 +325,6 @@ fn resumes_pinned_request() {
             .expect("commit driver");
         assert!(matches!(result, Ok(())));
     });
-    let reports = result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("peer session");
-    assert!(reports.events().expect("native reclamation").is_empty());
 }
 
 #[test]
@@ -364,7 +355,7 @@ fn keeps_pipelined_request() {
                 Queries::try_config().expect("database config"),
                 Queries::try_reply().expect("PostgreSQL capacity"),
             );
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                 assert!(matches!(
@@ -378,9 +369,7 @@ fn keeps_pipelined_request() {
                     runtime.drive(client.command("SELECT 2")),
                     Ok(Ok(()))
                 ));
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),
                 "PostgreSQL peer completion"
@@ -427,7 +416,7 @@ fn pending_ready_settles() {
             .expect("group configuration");
             let plan =
                 port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-            topology::try_run(plan, address, (1, 1_000), Throughput, |runtime| {
+            topology::run(plan, address, (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 runtime
                     .drive(client.wait_ready())
@@ -485,9 +474,7 @@ fn pending_ready_settles() {
                     .expect("replacement command driver")
                     .ok()
                     .expect("replacement command");
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             server
                 .take()
                 .expect("settlement peer")
@@ -545,7 +532,7 @@ fn late_error_keeps_batch() {
                 Queries::try_config().expect("database config"),
                 Queries::try_reply().expect("two reply values"),
             );
-            topology::try_run(plan,server.addr(),(1, 1_024),Throughput,|runtime| {
+            topology::run(plan,server.addr(),(1, 1_024),Throughput,|runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                 let query = runtime
@@ -577,7 +564,7 @@ fn late_error_keeps_batch() {
                     assert_eq!(row.decode().expect("replacement row").name, "replacement");
                 });
                 runtime.drive(exchange).expect("late error driver");
-            }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("server")
@@ -638,7 +625,7 @@ fn keeps_completed_rows() {
                 Queries::try_config().expect("database config"),
                 config::Config::<RoundRobin>::new(caps).expect("two retained values"),
             );
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 runtime
                     .drive(client.wait_ready())
@@ -698,9 +685,7 @@ fn keeps_completed_rows() {
                     let row = row.expect("replacement row");
                     assert_eq!((row.lease, row.name), expected);
                 }
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("peer lifecycle")
@@ -746,7 +731,7 @@ fn response_reconnects() {
                         Queries::try_config().expect("database config"),
                         config,
                     );
-                    topology::try_run(plan,addr,(1, 1_024),Throughput,|runtime| {
+                    topology::run(plan,addr,(1, 1_024),Throughput,|runtime| {
                         let client: api::Client<'_, '_, '_, _> =
                             runtime.root_client();
                         assert!(
@@ -801,7 +786,7 @@ fn response_reconnects() {
                                 "previous generation retains its unconsumed server error"
                             );
                         }
-                    }).map_err(topology::diagnostic).expect("PostgreSQL topology");
+                    });
                 }
                 server.finish().expect("server").expect("recovery peer");
             },

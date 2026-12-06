@@ -30,16 +30,15 @@ fn statistics_exhaust_open() -> Result<(), plan::Error> {
         .map_err(plan::Error::Runtime)?;
     let mut limits = LIMITS;
     limits.work.open.progress = Progress::new(NonZero::<u64>::MIN);
-    let result = plan::Plan::<Stable>::try_file(runtime, &path, limits, MEMORY)?
-        .try_install(|native| native.expect("native runtime"));
+    let result = plan::Plan::<Stable>::try_file(runtime, &path, limits, MEMORY)?.try_install();
     assert!(matches!(
         result,
-        Err(plan::Cause::Start(plan::Failure::Install(
-            open::Error::Step(Error::WorkExhausted)
+        Err(plan::Failure::Install(open::Error::Step(
+            Error::WorkExhausted
         )))
     ));
     let count = plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
-        .try_count(Stable::COUNT, |native| native.expect("native runtime"))
+        .try_count(Stable::COUNT)
         .expect("statistics database reopens")?;
     assert_eq!(count, 1);
     Ok(())

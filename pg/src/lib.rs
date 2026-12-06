@@ -9,15 +9,15 @@ pub mod schema;
 pub mod scram;
 
 use cartel_core::reply::{retain, usage::Counted};
-use port::replies;
 use o3::{alloc, base::marker::ThreadBound};
+use port::replies;
 use std::{mem, ops};
 
 pub use cartel_core::deadline::RequestPhase;
 pub use cartel_core::{sql, sql::Rows};
 pub use cartel_gen::pg_database;
-pub use o3;
 pub use dope::core::executor::task::Fiber;
+pub use o3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Timestamp(pub i64);
@@ -222,13 +222,20 @@ pub(crate) use scram::Password;
 
 impl Config {
     pub fn new(user: String, password: String, database: String) -> Result<Self, ConfigError> {
-        let password = Password::new(password);
-        Self::without_nul(ConfigField::User, &user)?;
-        Self::without_nul(ConfigField::Password, password.as_str())?;
-        Self::without_nul(ConfigField::Database, &database)?;
+        let mut password = Password::new(password);
+        Self::without_nul(ConfigField::User, user.as_bytes())?;
+        let bytes = password.as_bytes();
+        let prepare = bytes.iter().any(|byte| !matches!(byte, b' '..=b'~'));
+        if prepare {
+            Self::without_nul(ConfigField::Password, bytes)?;
+        }
+        Self::without_nul(ConfigField::Database, database.as_bytes())?;
+        if prepare {
+            password.try_prepare()?;
+        }
         Ok(Self {
             user,
-            password: password.try_prepare()?,
+            password,
             database,
             search_path: None,
         })
@@ -255,8 +262,8 @@ impl Config {
         self.search_path.as_deref()
     }
 
-    fn without_nul(field: ConfigField, value: &str) -> Result<(), ConfigError> {
-        match value.as_bytes().iter().position(|byte| *byte == 0) {
+    fn without_nul(field: ConfigField, value: &[u8]) -> Result<(), ConfigError> {
+        match value.iter().position(|byte| *byte == 0) {
             Some(position) => Err(ConfigError::Nul { field, position }),
             None => Ok(()),
         }

@@ -28,9 +28,8 @@ fn pair_survives_reuse() {
             let address = server.addr();
             {
                 let reports = topology::Prepared::try_commands(2, address)
-                .expect("Redis topology")
-                .run(
-                    |runtime| {
+                    .expect("Redis topology")
+                    .run(|runtime| {
                         let redis = runtime.root_client();
 
                         assert!(
@@ -83,8 +82,7 @@ fn pair_survives_reuse() {
                                 }
                             }
                         }
-                    },
-                );
+                    });
                 reports.events().expect("valid reclaim observations");
             };
             server.finish().expect("finish Redis peer");
@@ -110,9 +108,8 @@ fn drains_before_drop() {
         },
         |server| {
             let reports = topology::Prepared::try_commands(1, server.addr())
-            .expect("Redis topology")
-            .run(
-                |runtime| {
+                .expect("Redis topology")
+                .run(|runtime| {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     let values = runtime
@@ -137,8 +134,7 @@ fn drains_before_drop() {
                         ),
                         Ok(Ok(_))
                     ));
-                },
-            );
+                });
             reports.events().expect("valid reclaim observations");
             server.finish().expect("Redis peer completion");
         },

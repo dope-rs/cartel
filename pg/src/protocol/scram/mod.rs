@@ -3,8 +3,8 @@ use crate::scram::Base64;
 use base64::Engine as _;
 use base64::engine::general_purpose;
 use dope::core::{Backend, dope_sys::thread::Thread as _};
-use o3::{buffer::bytes::bounded, depot::queue::links};
 use o3::buffer::write::Sink as _;
+use o3::{buffer::bytes::bounded, depot::queue::links};
 use sha2::block_api::compress256;
 use std::{iter, mem, slice};
 use subtle::ConstantTimeEq as _;
@@ -126,7 +126,10 @@ impl Scram {
     }
 
     pub(super) fn new(slot: links::Index, nonce: [u8; CLIENT_NONCE_BYTES]) -> Self {
-        Self { slot, state: State::AwaitServerFirst(nonce) }
+        Self {
+            slot,
+            state: State::AwaitServerFirst(nonce),
+        }
     }
 
     pub(super) fn begin(&mut self, password: &[u8], bytes: Wire<'_>) -> Result<(), crate::Error> {

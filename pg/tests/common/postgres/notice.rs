@@ -1,9 +1,10 @@
+use crate::common::postgres::Notification;
 use std::ops::Range;
 
 pub const COMMAND: &str = "SELECT 1";
-pub const SEED: [(u32, &str, &str); 3] = [(23, "é", "🦀"), (37, "", "body"), (41, "", "")];
+pub const SEED: [Notification<'_>; 3] = [(23, "é", "🦀"), (37, "", "body"), (41, "", "")];
 
-pub const BATCHES: [(&[(u32, &str, &str)], Range<usize>, u64); 2] = [
+pub const BATCHES: [(&[Notification<'_>], Range<usize>, u64); 2] = [
     (
         &[
             (51, "", "aa"),
@@ -21,4 +22,4 @@ pub const BATCHES: [(&[(u32, &str, &str)], Range<usize>, u64); 2] = [
         4,
     ),
 ];
-pub const BUDGET: [(u32, &str, &str); 1] = [(73, "", "0123456789")];
+pub const BUDGET: [Notification<'_>; 1] = [(73, "", "0123456789")];

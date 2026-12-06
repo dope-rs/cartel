@@ -27,8 +27,6 @@ fn rejects_second_key() {
             },
             |server| {
                 let error = Queries::startup(server.addr(), Queries::capacity())
-                    .map_err(topology::diagnostic)
-                    .expect("PostgreSQL topology")
                     .expect("PostgreSQL driver");
                 assert!(match error {
                     Some(Protocol(Reason::BackendKeyWidth { actual })) =>
@@ -52,10 +50,7 @@ fn closes_before_send() {
     peer::TcpScript::with(
         |socket| socket.read_closed(),
         |server| {
-            let error = Queries::startup(server.addr(), capacity)
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology")
-                .expect("PostgreSQL driver");
+            let error = Queries::startup(server.addr(), capacity).expect("PostgreSQL driver");
             assert!(
                 matches!(error, Some(cartel_pg::Error::Request(Capacity { required, capacity: 1 }))
                 if required.get() == 4)
@@ -99,12 +94,12 @@ fn cancel_errno() {
         },
         process::STACK,
         |join| {
-            let result = (|| {
+            {
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
                     Queries::try_cancel().expect("cancel config"),
                 );
-                topology::try_run(plan, addr, (1, 1_024), Throughput, |runtime| {
+                topology::run(plan, addr, (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
@@ -126,11 +121,9 @@ fn cancel_errno() {
                         "exact cancellation target and native refusal"
                     );
                     assert!(matches!(runtime.drive(tx.rollback()), Ok(Ok(()))));
-                })
-                .map_err(topology::diagnostic)
-                .expect("PostgreSQL topology");
-            })();
-            (result, join.finish())
+                });
+            }
+            ((), join.finish())
         },
     )
     .expect("server start and join");

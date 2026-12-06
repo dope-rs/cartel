@@ -59,7 +59,7 @@ fn least_inflight_selects() {
                         Queries::try_config().expect("database config"),
                         config,
                     );
-                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client = runtime.root_client();
 
                         let deadline = Instant::now() + Duration::from_secs(1);
@@ -118,9 +118,7 @@ fn least_inflight_selects() {
                             matches!(runtime.drive(client.command("SELECT 1")), Ok(Ok(()))),
                             "least-inflight command"
                         );
-                    })
-                    .map_err(topology::diagnostic)
-                    .expect("PostgreSQL topology");
+                    });
                 }
                 server.finish().expect("server").expect("selection peer");
             },

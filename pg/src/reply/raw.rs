@@ -1,7 +1,7 @@
-use crate::reply::{group, server};
+use crate::reply::{self, owned, server};
 use o3::buffer::{self, resident, storage, storage::alloc};
 use o3::mem::credit;
-use std::{num::NonZero, ops::Range};
+use std::{mem::MaybeUninit, num::NonZero, ops::Range, str};
 
 /// The two validated notification fields in their original source.
 #[must_use]
@@ -62,21 +62,85 @@ impl<'input> Fields<'input> {
 
 const _: () = assert!(size_of::<Fields<'_>>() == 5 * size_of::<usize>());
 
-pub(super) fn group_fields(payload: &[u8], record: group::Record) -> server::Fields<'_> {
-    // SAFETY: group admission reserves the aggregate owner; record publication
-    // follows the complete copy of one parsed diagnostic into this exact range.
-    let payload = unsafe { payload.get_unchecked(record.start as usize..record.end as usize) };
-    // SAFETY: the immutable ledger retains the complete validated source bytes.
-    unsafe { server::Fields::from_valid(payload) }
+pub(super) fn diagnostic<'a>(value: &'a server::Diagnostic<'_>) -> server::Fields<'a> {
+    // SAFETY: the retained diagnostic owns the unchanged, admitted payload.
+    unsafe { server_fields(value.payload.as_ref()) }
 }
 
-/// Replays unchanged numeric bytes retained by Number, with every digit and
-/// multiply/add already checked by parsing.
-pub(super) fn number(value: server::Number<'_>) -> NonZero<u32> {
-    let mut number = 0u32;
-    for byte in value.bytes() {
-        number = number * 10 + u32::from(byte - b'0');
+pub(super) fn owned(value: &owned::Server) -> server::Fields<'_> {
+    // SAFETY: ownership transfer preserves the entire admitted diagnostic.
+    unsafe { server_fields(value.payload.as_ref()) }
+}
+
+/// # Safety
+/// The complete payload must be unchanged since the successful diagnostic classification.
+pub(crate) unsafe fn server_fields(payload: &[u8]) -> server::Fields<'_> {
+    let mut context = reply::Context::default();
+    let server::Fields {
+        severity,
+        code,
+        message,
+        ..
+    } = unsafe { primary(payload, Some(&mut context)) };
+    server::Fields {
+        severity,
+        code,
+        message,
+        context,
     }
-    // SAFETY: numeric admission rejects empty fields and a zero result.
-    unsafe { NonZero::new_unchecked(number) }
+}
+
+/// # Safety
+/// The original payload must have passed diagnostic classification.
+pub(super) unsafe fn primary<'a>(
+    payload: &'a [u8],
+    mut context: Option<&mut reply::Context<'a>>,
+) -> server::Fields<'a, ()> {
+    let mut severity = MaybeUninit::uninit();
+    let mut standard = None;
+    let mut code = MaybeUninit::uninit();
+    let mut message = MaybeUninit::uninit();
+    let mut cursor = payload;
+    loop {
+        let kind = unsafe { *cursor.as_ptr() };
+        if kind == 0 {
+            break;
+        }
+        let tail = unsafe { cursor.get_unchecked(1..) };
+        let mut end = 0;
+        while unsafe { *tail.as_ptr().add(end) } != 0 {
+            end += 1;
+        }
+        let value = unsafe { str::from_utf8_unchecked(tail.get_unchecked(..end)) };
+        if let Some(field) = server::Field::new(kind) {
+            if field == server::Field::Severity {
+                severity.write(value);
+            } else if field == server::Field::NonlocalizedSeverity {
+                standard = Some(value);
+            } else if field == server::Field::Code {
+                code.write(value);
+            } else if field == server::Field::Message {
+                message.write(value);
+            } else if let Some(context) = &mut context
+                && let Some(number) = context.field(field, value)
+            {
+                let mut parsed = 0u32;
+                for byte in value.bytes() {
+                    parsed = parsed * 10 + u32::from(byte - b'0');
+                }
+                // SAFETY: admission checked every digit, overflow and zero.
+                *number = Some(unsafe { NonZero::new_unchecked(parsed) });
+            }
+        }
+        cursor = unsafe { tail.get_unchecked(end + 1..) };
+    }
+    server::Fields {
+        severity: match standard {
+            Some(value) => value,
+            None => unsafe { severity.assume_init() },
+        },
+        code: reply::Code::from_valid(unsafe { code.assume_init() }),
+        message: unsafe { message.assume_init() },
+        context: (),
+    }
 }

@@ -133,14 +133,14 @@ fn native_profile() -> Result<(), plan::Error> {
         .access(cartel_sqlite::Access::Read)
         .open(runtime, path)
         .map_err(plan::Error::Client)?;
-    let result = plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?
-        .try_install(|native| native.expect("native runtime"));
+    let result =
+        plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install();
     assert!(matches!(result,
-        Err(plan::Cause::Start(plan::Failure::Install(
+        Err(plan::Failure::Install(
             open::Error::Step(Error::Sqlite {
                 action: Action::Open, code
             })
-        ))) if code.primary() == libsqlite3_sys::SQLITE_CANTOPEN
+        )) if code.primary() == libsqlite3_sys::SQLITE_CANTOPEN
     ));
     Ok(())
 }

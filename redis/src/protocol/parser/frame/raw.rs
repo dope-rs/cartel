@@ -6,12 +6,15 @@ use crate::{
         self,
         parser::{
             self,
-            frame::{Array, Plan, ReplyNode},
+            frame::{
+                Aggregate, Array, ArrayNode, Bulk, Groups, Plan, Reply, ReplyNode, Row,
+                groups::fault::Fault,
+            },
             nodes::Tag,
             storage,
         },
     },
-    value,
+    value::{self, reply::Failure},
 };
 use cartel_core::reply::{
     order::{self, Cutoff},
@@ -24,8 +27,182 @@ use dope::{
         session::response::{self, work},
     },
 };
-use o3::buffer::{resident, storage::Shared};
-use std::{mem::MaybeUninit, task::Poll};
+use o3::{
+    buffer::{self, resident, storage::Shared},
+    mem::{Rejected, slot},
+};
+use std::{mem::MaybeUninit, ops::ControlFlow, ptr::NonNull, task::Poll};
+
+pub(super) fn bytes(frame: &[u8], span: parser::Span) -> &[u8] {
+    // SAFETY: each private caller uses its original immutable frame and span.
+    unsafe { frame.get_unchecked(span.range()) }
+}
+
+pub(super) fn project<'d>(
+    mut frame: Shared<resident::State<'d>>,
+    span: parser::Span,
+) -> Shared<resident::State<'d>> {
+    // SAFETY: the private caller consumes the frame which admitted this span.
+    buffer::raw::Store::project(unsafe {
+        buffer::raw::Input::from_parts(&mut frame, span.range())
+    });
+    frame
+}
+
+pub(super) struct Batch<'s, 'arena, 'd, P = MaybeUninit<NonNull<Array<'s, 'd>>>> {
+    node: ReplyNode<'s, 'arena, 'd>,
+    array: P,
+}
+
+impl<'s, 'd> Batch<'s, '_, 'd> {
+    pub(super) fn source(&self) -> &MaybeUninit<NonNull<Array<'s, 'd>>> {
+        &self.array
+    }
+}
+
+pub(super) fn aggregate<'s, 'arena, 'd, const ID: u8>(
+    wire: Reply<'s, 'arena, 'd, ID>,
+) -> Aggregate<'s, 'arena, 'd, ID> {
+    match wire.0.get() {
+        value::Event::Array(array) => {
+            let array = NonNull::from(array);
+            Aggregate::Array(Batch {
+                node: wire.0,
+                array,
+            })
+        }
+        value::Event::Nil => Aggregate::Nil(Batch {
+            node: wire.0,
+            array: (),
+        }),
+        _ => Aggregate::Other(wire),
+    }
+}
+
+impl<'s, 'arena, 'd> Batch<'s, 'arena, 'd, NonNull<Array<'s, 'd>>> {
+    pub(super) fn get(&self) -> &Array<'s, 'd> {
+        // SAFETY: the entire selected Array lives in this owner's original slot.
+        unsafe { self.array.as_ref() }
+    }
+
+    pub(super) fn into_parts(self) -> (Array<'s, 'd>, retain::Held<'arena, 'd>) {
+        // SAFETY: the sole selected field and the recycled node are inseparable.
+        unsafe { take(self.node, self.array.as_ptr()) }
+    }
+
+    pub(super) fn retained(self) -> Batch<'s, 'arena, 'd> {
+        Batch {
+            node: self.node,
+            array: MaybeUninit::new(self.array),
+        }
+    }
+}
+
+impl<'s, 'arena, 'd> Batch<'s, 'arena, 'd, ()> {
+    pub(super) fn retained(self) -> Batch<'s, 'arena, 'd> {
+        Batch {
+            node: self.node,
+            array: MaybeUninit::uninit(),
+        }
+    }
+
+    pub(super) fn release(self) -> retain::Held<'arena, 'd> {
+        // SAFETY: selection proved Nil, which owns no payload.
+        unsafe { self.node.recycle() }
+    }
+}
+
+pub(super) fn exact<'a, 's, 'arena, 'd, const N: usize, K>(
+    groups: &'a Groups<'s, 'arena, 'd, 1, K>,
+) -> Result<(&'a Array<'s, 'd>, parser::Key<parser::Occupied>), storage::Length> {
+    const { assert!(N != 0 && N <= u32::MAX as usize) };
+    let actual = groups.len();
+    if actual != N {
+        return Err(storage::Length { width: N, actual });
+    }
+    // SAFETY: positive cardinality proves both fields in this same group.
+    Ok(unsafe {
+        (
+            groups.batch.array.assume_init().as_ref(),
+            groups.cursor.next.assume_init(),
+        )
+    })
+}
+
+pub(super) fn take_exact<'s, 'arena, 'd, const N: usize>(
+    groups: Groups<'s, 'arena, 'd, 1>,
+) -> Result<
+    (ArrayNode<'s, 'arena, 'd>, parser::Key<parser::Occupied>),
+    Rejected<Groups<'s, 'arena, 'd, 1>, storage::Length>,
+> {
+    match exact::<N, _>(&groups) {
+        Ok((array, first)) => {
+            let array = NonNull::from(array);
+            Ok((
+                Batch {
+                    node: groups.batch.node,
+                    array,
+                },
+                first,
+            ))
+        }
+        Err(error) => Err(Rejected::new(groups, error)),
+    }
+}
+
+pub(super) fn next_row<'p, 's, 'arena, 'd, const W: usize>(
+    owner: slot::Occupied<'p, Groups<'s, 'arena, 'd, W>>,
+    mut cursor: storage::Cursor<Bulk<W>>,
+) -> ControlFlow<slot::Occupied<'p, Groups<'s, 'arena, 'd, W>>, Row<'p, 's, 'arena, 'd, W>> {
+    let Some(next) = cursor.pop() else {
+        return ControlFlow::Break(owner);
+    };
+    // SAFETY: the caller advances this owner's admitted positive row cursor.
+    let spans = unsafe { owner.batch.array.assume_init().as_ref() }
+        .nodes
+        .bulks::<W>(next);
+    ControlFlow::Continue(Row {
+        owner,
+        cursor,
+        spans,
+    })
+}
+
+pub(super) fn row<'a, 's, 'd, const W: usize>(
+    row: &'a Row<'_, 's, '_, 'd, W>,
+) -> &'a Array<'s, 'd> {
+    // SAFETY: construction selected a positive row in this live slot.
+    unsafe { row.owner.batch.array.assume_init().as_ref() }
+}
+
+pub(super) fn take_row<'s, 'arena, 'd, const W: usize>(
+    row: Row<'_, 's, 'arena, 'd, W>,
+) -> (Array<'s, 'd>, retain::Held<'arena, 'd>) {
+    let batch = row.owner.into_inner().batch;
+    // SAFETY: this row owns the selected Array and has ended all field loans.
+    unsafe { take(batch.node, batch.array.assume_init().as_ptr()) }
+}
+
+impl<'s, 'arena, 'region> Batch<'s, 'arena, 'region, NonNull<Array<'s, 'region>>> {
+    pub(super) fn failure<const ID: u8>(
+        self,
+        error: Fault,
+    ) -> Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
+        let (Array { frame, nodes, .. }, keep) = self.into_parts();
+        let failure = error.into_reply(frame, keep);
+        drop(nodes);
+        failure
+    }
+
+    pub(super) fn reject<const ID: u8>(
+        self,
+        error: Fault,
+    ) -> Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>> {
+        let (Array { frame, nodes, .. }, keep) = self.into_parts();
+        drop(nodes);
+        error.into_reply(frame, keep)
+    }
+}
 
 /// The field must be the complete owning payload selected in this exact live node.
 pub(super) unsafe fn take<'s, 'arena, 'region, T>(
@@ -37,11 +214,12 @@ pub(super) unsafe fn take<'s, 'arena, 'region, T>(
     (value, unsafe { node.recycle() })
 }
 
-fn discard(
-    storage: &storage::Storage<'_>,
-    frame: &mut Option<Shared<resident::State<'_>>>,
-    tail: &mut Option<parser::Key<parser::Occupied>>,
-) {
+type Payload<'a, 'd> = (
+    &'a mut Option<Shared<resident::State<'d>>>,
+    &'a mut Option<parser::Key<parser::Occupied>>,
+);
+
+fn discard(storage: &storage::Storage<'_>, (frame, tail): Payload<'_, '_>) {
     drop(frame.take());
     storage.tapes.release(tail.take());
 }
@@ -56,7 +234,7 @@ pub struct Pending<'s, 'd> {
 
 impl Drop for Pending<'_, '_> {
     fn drop(&mut self) {
-        discard(self.storage, &mut self.frame, &mut self.tail);
+        discard(self.storage, (&mut self.frame, &mut self.tail));
         if self.root.children().is_some() {
             self.storage.release();
         }
@@ -66,11 +244,8 @@ impl Drop for Pending<'_, '_> {
 /// The complete parser root, charge and optional child chain must belong to this storage and port.
 pub(in crate::protocol::parser) unsafe fn publish<'s, 'd, const ID: u8>(
     port: &Port<'s, 'd, ID>,
-    root: parser::Node<()>,
-    frame: &mut Option<Shared<resident::State<'d>>>,
-    tail: &mut Option<parser::Key<parser::Occupied>>,
-    amount: usage::Counted,
-    storage: &'s storage::Storage<'d>,
+    (root, amount, storage): (parser::Node<()>, usage::Counted, &'s storage::Storage<'d>),
+    (frame, tail): Payload<'_, 'd>,
     token: conn::Id<'d, route::KeyTag<ID>>,
     state: &protocol::ConnState,
     close: &impl close::Request,
@@ -121,7 +296,7 @@ pub(in crate::protocol::parser) unsafe fn publish<'s, 'd, const ID: u8>(
                 unsafe { held.assume_init() };
             }
             Err(order::Front::Detached) => {
-                discard(storage, frame, tail);
+                discard(storage, (frame, tail));
             }
             Err(front) => break 'publication client::Failure::ResponseFront(front),
         }
@@ -139,7 +314,7 @@ pub(in crate::protocol::parser) unsafe fn publish<'s, 'd, const ID: u8>(
         return Poll::Ready(());
     };
     port.fail_reply(failure, token, state, close, driver);
-    discard(storage, frame, tail);
+    discard(storage, (frame, tail));
     Poll::Ready(())
 }
 
@@ -170,11 +345,8 @@ where
         let consumed = unsafe {
             publish(
                 port,
-                root,
-                &mut record.frame,
-                &mut record.tail,
-                record.amount,
-                storage,
+                (root, record.amount, storage),
+                (&mut record.frame, &mut record.tail),
                 id,
                 state,
                 close,

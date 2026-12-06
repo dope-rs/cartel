@@ -49,11 +49,6 @@ pub(super) fn reject<I: catalogs::Catalog, C: Program<I>, const N: usize>(
     }
 }
 
-pub(super) fn finish(work: &Work, retry: &mut retry::Slot<'_>) {
-    work.meter.finish();
-    retry.finish();
-}
-
 pub(super) fn sample<'d>(context: &mut Context<'_, 'd>) -> (clock::Moment<'d>, wake::Waker<'d>) {
     let wake = context.completion();
     let now = context.driver().driver_ref().clock().now();

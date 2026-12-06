@@ -1,6 +1,15 @@
+mod entry;
+mod index;
+
+pub(crate) use entry::Entry;
+pub(crate) use index::Index;
+
 use crate::port::{
-    ready::{Error, Part, Policy, entries::Entry, layout},
-    sessions::peers::Slot,
+    ready::{
+        Error, Part, Policy, layout,
+        targets::{Candidate, Sequence},
+    },
+    sessions::peers::Ready,
 };
 use cartel_core::reply::{layout::Layout, order::Depth};
 use o3::depot::{
@@ -8,7 +17,7 @@ use o3::depot::{
     index::bitmap::{self, Access},
     queue::links,
 };
-use std::{alloc, cell::Cell, num::NonZero, ptr::NonNull, slice};
+use std::{alloc, cell::Cell, marker, num::NonZero, ptr::NonNull, slice};
 
 /// Storage and transitions belonging to one installed policy.
 #[doc(hidden)]
@@ -47,32 +56,6 @@ pub trait Order: Sized {
         rank: Self::Rank,
         end: &Self::End,
     ) -> Option<(links::Index, Self::Rank)>;
-}
-
-pub(super) fn rank<const ID: u8, P: Policy>(
-    entry: &Entry<'_, '_, ID, P>,
-) -> Option<<P::Order as Order>::Rank> {
-    // SAFETY: Entry retains the physical index of this installed policy.
-    unsafe { entry.core.index.order.rank(entry.index) }
-}
-
-pub(super) fn unlist<const ID: u8, P: Policy>(entry: &Entry<'_, '_, ID, P>) {
-    if let Some(rank) = rank(entry) {
-        // SAFETY: this rank was read from the same member in this admission turn.
-        unsafe { entry.core.index.order.remove(entry.index, rank) };
-    }
-}
-
-pub(super) fn reweight<const ID: u8, P: Policy>(
-    entry: &Entry<'_, '_, ID, P>,
-    slot: &Slot<'_, ID>,
-    depth: Depth,
-) {
-    if P::Order::RANKED && let Some(rank) = rank(entry) {
-        let load = depth.get() + slot.barriers();
-        // SAFETY: reindex this same member with its just-read rank.
-        unsafe { entry.core.index.order.insert(entry.index, Some(rank), load) };
-    }
 }
 
 pub struct Round {
@@ -365,3 +348,89 @@ impl Order for Buckets {
 }
 
 const _: () = assert!(size_of::<Node>() == 3 * size_of::<u32>());
+
+pub struct Listed<'a, 'd, const ID: u8, P: Policy> {
+    table: &'a Index<'d, ID, P>,
+    index: links::Index,
+    rank: <P::Order as Order>::Rank,
+}
+
+struct Remaining<'a, 'd, const ID: u8, P: Policy> {
+    table: &'a Index<'d, ID, P>,
+    next: Option<(links::Index, <P::Order as Order>::Rank)>,
+    end: <P::Order as Order>::End,
+}
+
+impl<'a, 'd, const ID: u8, P: Policy> Iterator for Remaining<'a, 'd, ID, P> {
+    type Item = Listed<'a, 'd, ID, P>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (index, rank) = self.next?;
+        // SAFETY: both the cursor and its current member retain the issuing table.
+        self.next = unsafe { self.table.order.following(index, rank, &self.end) };
+        Some(Listed {
+            table: self.table,
+            index,
+            rank,
+        })
+    }
+}
+
+impl<'a, 'd, const ID: u8, P: Policy> Listed<'a, 'd, ID, P> {
+    pub(in crate::port) fn first(table: &'a Index<'d, ID, P>) -> Option<Self> {
+        let (index, rank) = table.order.pick()?;
+        Some(Self { table, index, rank })
+    }
+
+    pub(in crate::port) fn current(entry: Entry<'a, 'd, ID, P>) -> Option<Self> {
+        let table = &entry.core.index;
+        let index = entry.index;
+        // SAFETY: the admitted physical index and its rank belong to this table.
+        let rank = unsafe { table.order.rank(index) }?;
+        Some(Self { table, index, rank })
+    }
+
+    pub(in crate::port) fn detach(self) {
+        // SAFETY: the admission turn consumes its actual member in the original table.
+        unsafe { self.table.order.remove(self.index, self.rank) };
+    }
+}
+
+impl<'p, 'd: 'p, const ID: u8, P: Policy> Candidate<'p, 'd, ID, P> for Listed<'p, 'd, ID, P> {
+    type State = Sequence;
+
+    fn ready(&self) -> Ready<'p, 'd, ID, Sequence> {
+        // SAFETY: only this table's admitted rank or its own cursor constructs a candidate.
+        let slot = unsafe { self.table.values().get_unchecked(self.index.get()) };
+        Ready {
+            slot,
+            proof: marker::PhantomData,
+        }
+    }
+
+    fn remaining(self) -> impl Iterator<Item = Self> {
+        // SAFETY: the consumed member retains the issuing table and exact rank.
+        let (next, end) = unsafe { self.table.order.remaining(self.index, self.rank) };
+        Remaining {
+            table: self.table,
+            next,
+            end,
+        }
+    }
+
+    fn publish(self, ready: Ready<'p, 'd, ID, Sequence>, depth: Depth) {
+        if P::Order::RANKED {
+            let load = depth.get() + ready.slot.barriers();
+            // SAFETY: this selected member retains its table, index and rank.
+            unsafe { self.table.order.insert(self.index, Some(self.rank), load) };
+        }
+        ready.wake();
+    }
+}
+
+const _: () = {
+    use crate::port::ready::{LeastLoad, RoundRobin};
+    assert!(size_of::<Entry<'static, 'static, 0, RoundRobin>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Listed<'static, 'static, 0, RoundRobin>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Listed<'static, 'static, 0, LeastLoad>>() == 2 * size_of::<usize>());
+};

@@ -54,7 +54,6 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
             }),
         )
             },
-            |native| native.expect("native runtime"),
         )
         .expect("reopened foreign key scope")?;
 
@@ -71,17 +70,14 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
         .commands(BROKEN_COMMANDS)
         .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Relations>::try_new(target, LIMITS, memory)?.try_install(
-            |native| native.expect("native runtime"),
-        ),
-        Err(plan::Cause::Start(plan::Failure::Install(open::Error::Step(
+        plan::Plan::<Relations>::try_new(target, LIMITS, memory)?.try_install(),
+        Err(plan::Failure::Install(open::Error::Step(
             Error::Sqlite { action: Action::Step, code }
-        )))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
+        ))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
     ));
     assert_eq!(
         plan::Plan::<Relations>::try_file(runtime, &path, LIMITS, memory)?
-            .try_count(Relations::COUNT_CHILDREN, |native| native
-                .expect("native runtime"))
+            .try_count(Relations::COUNT_CHILDREN)
             .expect("SQLite count scope")?,
         0
     );
@@ -107,7 +103,6 @@ fn assert_relations(plan: plan::Plan<'_, Relations>) -> Result<(), plan::Error> 
             }),
         )
         },
-        |native| native.expect("native runtime"),
     )
     .expect("foreign key scope")
 }

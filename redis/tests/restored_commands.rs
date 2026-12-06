@@ -9,10 +9,7 @@ use cartel_redis::{
         reply,
     },
 };
-use common::{
-    command::restored::SCRIPT,
-    topology,
-};
+use common::{command::restored::SCRIPT, topology};
 use dope_test::{
     alloc::{Activity, Tracker},
     harness::peer::TcpScript,
@@ -103,7 +100,7 @@ fn preserves_wire_and_geo() {
                     let error = runtime.drive(redis.slices::<Coordinates<'_, '_, '_>, _>(&[b"GEOPOS", b"map"], values))
                         .expect("invalid coordinate operation").err().expect("late malformed latitude");
                     assert!(matches!(runtime.drive(redis.command::<Coordinates<'_, '_, '_>, _>(&[b"GEOPOS", b"map"])),
-                        Ok(Ok(found)) if found.is_empty() && found.len() == 0 && found.iter().next().is_none()));
+                        Ok(Ok(found)) if found.is_empty() && found.iter().next().is_none()));
                     assert!(matches!(error,
                         reply::Failure::Number(reply::Number::Float {
                             value,
@@ -136,7 +133,7 @@ fn preserves_wire_and_geo() {
                     drop(scan);
                     assert!(matches!(runtime.drive(redis.command::<(), _>(&[b"PING"])), Ok(Ok(()))));
                     let error = runtime.drive(redis.command::<(), _>(&[b"PING"]))
-                        .expect("nested error operation").err().expect("nested server error");
+                        .expect("nested error operation").expect_err("nested server error");
                     assert!(matches!(runtime.drive(redis.command::<(), _>(&[b"PING"])), Ok(Ok(()))));
                     assert!(matches!(error, reply::Failure::Server(value)
                         if value.as_ref() == b"ERR first"));

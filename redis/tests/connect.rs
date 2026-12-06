@@ -62,7 +62,7 @@ fn parser_tape_bound() {
     };
     let config = Builder::new(cap).parser_lanes(1).build();
     let config = config.expect("one parser lane must be valid");
-    assert_eq!(config.memory_bound().parse_tape_bytes, 16 * 16);
+    assert_eq!(config.memory_bound().parse_tape_bytes, (6 + 7) * 16);
     assert!(matches!(
         client::settings::Builder::new(cap).parser_lanes(0).build(),
         Err(client::settings::Error::Zero(

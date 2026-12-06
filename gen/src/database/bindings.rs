@@ -6,7 +6,7 @@ use crate::database::{
 };
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote, quote_spanned};
-use std::collections::BTreeMap;
+use std::iter;
 use syn::spanned::Spanned as _;
 
 pub(super) struct Bindings {
@@ -15,7 +15,10 @@ pub(super) struct Bindings {
     pub(super) dialect: Dialect,
 }
 
-pub(super) struct Fields<'a>(BTreeMap<String, &'a Scope<'a>>);
+pub(super) struct Fields<'a> {
+    model: (String, &'a Scope<'a>),
+    joined: Option<(String, &'a Scope<'a>)>,
+}
 
 impl<'a> Fields<'a> {
     fn scope(&self, expr: &syn::Expr) -> syn::Result<&'a Scope<'a>> {
@@ -24,24 +27,23 @@ impl<'a> Fields<'a> {
                 let Some(name) = path.path.get_ident() else {
                     return Err(syn::Error::new_spanned(expr, "expected a model argument"));
                 };
-                self.0
-                    .get(&crate::ext::name(name))
-                    .copied()
+                let key = crate::ext::name(name);
+                iter::once(&self.model)
+                    .chain(&self.joined)
+                    .find_map(|(arg, scope)| (*arg == key).then_some(*scope))
                     .ok_or_else(|| syn::Error::new_spanned(name, "unknown model argument"))
             }
             syn::Expr::Field(field) if field.attrs.is_empty() => {
                 let scope = self.scope(&field.base)?;
-                match (&field.member, scope) {
-                    (syn::Member::Unnamed(index), Scope::Pair(left, _)) if index.index == 0 => {
-                        Ok(left)
-                    }
-                    (syn::Member::Unnamed(index), Scope::Pair(_, right)) if index.index == 1 => {
-                        Ok(right)
-                    }
-                    _ => Err(syn::Error::new_spanned(
+                if let (syn::Member::Unnamed(index), Scope::Pair(pair)) = (&field.member, scope)
+                    && let Some(part) = pair.get(index.index as usize)
+                {
+                    Ok(part)
+                } else {
+                    Err(syn::Error::new_spanned(
                         field,
                         "expected a joined model component",
-                    )),
+                    ))
                 }
             }
             _ => Err(syn::Error::new_spanned(expr, "expected a model argument")),
@@ -110,10 +112,36 @@ pub(super) fn same(
 }
 
 impl Bindings {
+    fn argument(&self, input: &syn::Pat, first: Option<&str>) -> syn::Result<String> {
+        let key = match input {
+            syn::Pat::Ident(name) if crate::ext::is_plain(name) => crate::ext::name(&name.ident),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    input,
+                    "model argument is an identifier",
+                ));
+            }
+        };
+        if first == Some(key.as_str())
+            || self
+                .params
+                .inputs
+                .iter()
+                .any(|(id, _)| crate::ext::name(id) == key)
+        {
+            return Err(syn::Error::new_spanned(
+                input,
+                "query argument shadows a parameter",
+            ));
+        }
+        Ok(key)
+    }
+
     pub(super) fn closure<'b, 's>(
         &self,
         expr: &'b syn::Expr,
-        scopes: &[&'s Scope<'s>],
+        model: &'s Scope<'s>,
+        joined: Option<&'s Scope<'s>>,
     ) -> syn::Result<(Fields<'s>, &'b syn::Expr)> {
         let syn::Expr::Closure(closure) = expr else {
             return Err(syn::Error::new_spanned(
@@ -121,52 +149,30 @@ impl Bindings {
                 "expected a Rust declaration closure",
             ));
         };
-        if !closure.attrs.is_empty()
-            || closure.lifetimes.is_some()
-            || closure.asyncness.is_some()
-            || !matches!(closure.output, syn::ReturnType::Default)
-            || closure.capture.is_some()
-            || closure.constness.is_some()
-            || closure.inputs.len() != scopes.len()
-        {
-            return Err(syn::Error::new_spanned(
-                closure,
-                "query closure has only its model arguments",
-            ));
-        }
-        let mut fields = BTreeMap::new();
-        for (input, &scope) in closure.inputs.iter().zip(scopes) {
-            let syn::Pat::Ident(name) = input else {
-                return Err(syn::Error::new_spanned(
-                    input,
-                    "model argument is an identifier",
-                ));
-            };
-            if !name.attrs.is_empty()
-                || name.by_ref.is_some()
-                || name.mutability.is_some()
-                || name.subpat.is_some()
+        let mut args = closure.inputs.iter();
+        let first = match args.next() {
+            Some(first)
+                if closure.attrs.is_empty()
+                    && closure.lifetimes.is_none()
+                    && closure.asyncness.is_none()
+                    && matches!(closure.output, syn::ReturnType::Default)
+                    && closure.capture.is_none()
+                    && closure.constness.is_none()
+                    && closure.inputs.len() == 1 + usize::from(joined.is_some()) =>
             {
+                self.argument(first, None)?
+            }
+            _ => {
                 return Err(syn::Error::new_spanned(
-                    name,
-                    "model argument is an identifier",
+                    closure,
+                    "query closure has only its model arguments",
                 ));
             }
-            if self
-                .params
-                .inputs
-                .iter()
-                .any(|(param, _)| crate::ext::name(param) == crate::ext::name(&name.ident))
-                || fields
-                    .insert(crate::ext::name(&name.ident), scope)
-                    .is_some()
-            {
-                return Err(syn::Error::new_spanned(
-                    name,
-                    "query argument shadows a parameter",
-                ));
-            }
-        }
+        };
+        let joined = match args.next().zip(joined) {
+            Some((arg, scope)) => Some((self.argument(arg, Some(&first))?, scope)),
+            None => None,
+        };
         let mut body = closure.body.as_ref();
         loop {
             body = match body {
@@ -184,7 +190,13 @@ impl Bindings {
                 _ => break,
             };
         }
-        Ok((Fields(fields), body))
+        Ok((
+            Fields {
+                model: (first, model),
+                joined,
+            },
+            body,
+        ))
     }
 
     fn placeholder(&self) -> String {

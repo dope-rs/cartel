@@ -64,7 +64,7 @@ impl Pools {
             .as_ref()
             .ok_or_else(|| Error::Capacity(consume::Error::empty(length.nonzero())))?;
         pool::Limit::try_bind(pool, length.get(), Sensitivity::Plain)
-            .map_err(|(_, cause)| Error::Capacity(cause))
+            .map_err(|failure| Error::Capacity(failure.1))
     }
 
     pub(crate) fn sized(
@@ -84,14 +84,13 @@ impl Pools {
         pool: &pool::Pool,
         length: encode::Length,
     ) -> Result<pool::Limit<pool::Span, Sensitivity>, Error> {
-        pool::Limit::try_acquire(pool, length.get(), Sensitivity::Plain).map_err(|(_, cause)| {
-            match cause {
-                pool::Error::Capacity(cause) => Error::Capacity(cause),
-                pool::Error::Empty => Error::Entries {
-                    required: num::NonZero::<usize>::MIN,
-                },
-            }
-        })
+        match pool::Limit::try_acquire(pool, length.get(), Sensitivity::Plain) {
+            Ok(frame) => Ok(frame),
+            Err((_, pool::Error::Capacity(cause))) => Err(Error::Capacity(cause)),
+            Err((_, pool::Error::Empty)) => Err(Error::Entries {
+                required: num::NonZero::<usize>::MIN,
+            }),
+        }
     }
 }
 
@@ -121,15 +120,13 @@ where
     ) {
         let port = self.root.port();
         let token = reqs.connection();
-        let result = {
-            let Some((conn, _)) = port.routes.bound(token) else {
-                return;
-            };
-            if let Some(reason) = conn.retry_reason(token) {
+        let result = match port.routes.request(token) {
+            Some(Ok(id)) => port.request_lane(id).drain(reqs).1,
+            Some(Err(reason)) => {
                 reqs.close(close::Directive::cut_retry(reason));
                 return;
             }
-            port.request_lane(conn.connection()).drain(reqs).1
+            None => return,
         };
         if let Err(cause) = result {
             let cause = client::Failure::RequestReserve(cause);

@@ -47,7 +47,7 @@ fn probe_keeps_preparation() {
                 Queries::try_config().expect("database configuration"),
                 Queries::try_reply().expect("port configuration"),
             );
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = app.root_client();
                 assert!(matches!(
                     app.drive(client.wait_ready()).expect("driver"),
@@ -55,9 +55,7 @@ fn probe_keeps_preparation() {
                         Reason::ReadyBeforeDescription
                     )))
                 ));
-            })
-            .map_err(topology::diagnostic)
-            .expect("PostgreSQL topology");
+            });
             server
                 .finish()
                 .expect("peer execution")

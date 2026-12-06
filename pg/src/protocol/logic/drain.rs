@@ -1,8 +1,7 @@
 use crate::{
     port::{
         Instance, Port,
-        ready::entries::Entry,
-        replies::{self, Kind},
+        replies::{self, Kind, groups},
         sessions::peers::{Readiness, Status},
     },
     protocol::{
@@ -15,12 +14,11 @@ use dope::{
     core::driver::{self, route::KeyTag},
     manifold::client::{conn, session::response::work},
 };
-use o3::depot;
 
 pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, const ID: u8>(
     port: &'life Port<'d, I, ID>,
     conn: conn::Id<'d, KeyTag<ID>>,
-    state: &mut State<I>,
+    state: &mut State<'_, 'd, I, ID>,
     driver: &mut driver::Local<'d>,
     status: Status,
     work: &mut impl work::Admission,
@@ -30,8 +28,6 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
     let entry = state
         .entry()
         .ok_or(crate::Error::Protocol(protocol::Reason::ReadyUnknown))?;
-    // SAFETY: the connection retains the Ready index admitted by this same Port.
-    let entry = Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, entry)) });
     let progress = state.progress;
     let batch = state.batch;
     let regions = driver.regions_mut();
@@ -62,7 +58,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             };
             let mut fault = if matches!(progress, Unknown) {
                 Some(
-                    tag.diagnostic()
+                    groups::raw::Collector::diagnostic(tag)
                         .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                 )
             } else {
@@ -99,7 +95,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                 tag = next;
                 fault = if matches!(progress, Unknown) {
                     Some(
-                        tag.diagnostic()
+                        groups::raw::Collector::diagnostic(tag)
                             .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                     )
                 } else {

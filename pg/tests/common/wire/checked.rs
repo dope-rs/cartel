@@ -13,17 +13,17 @@ use cartel_pg::{
     schema::result,
 };
 use dope::{
-    core::{
-        client::provider,
-        executor::{drive, session},
-        topology::lending,
-    },
+    core::{client::provider, executor::drive},
     manifold::timing::Throughput,
 };
 use dope_test::alloc::Tracker;
 use dope_test::harness::{GUARD, peer};
 use o3::buffer::pool;
-use std::{cell::Cell, iter};
+use std::{
+    cell::Cell,
+    io::{self, Write as _},
+    iter,
+};
 
 pub struct Database;
 
@@ -397,39 +397,47 @@ impl Bind {
     }
 }
 
-#[derive(Debug)]
-pub enum RowError {
-    Topology(topology::Error),
-    Native(String),
-    Session(session::Error<Result<Result<[usize; 4], String>, drive::Error>>),
-    Drive(drive::Error),
-    Reply(String),
-}
-
-impl From<topology::Error> for RowError {
-    fn from(error: topology::Error) -> Self {
-        Self::Topology(error)
-    }
-}
-
 impl Database {
-    pub fn try_row<Q, GroupPath, ItemPath>(
+    pub fn row<Q, GroupPath, ItemPath>(
         bytes: &[u8],
         check: impl for<'port, 'd> FnOnce(Row<'port, 'd, Q::Row>),
-    ) -> Result<[usize; 4], RowError>
+    ) -> [usize; 4]
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         <<Database as port::Instance>::Queries as QuerySet>::Groups:
             groups::List<(Q, GroupPath, ItemPath)>,
         for<'p> Q::Params<'p>: Default,
     {
-        peer::TcpScript::with(
+        let received =
+            |outcome: provider::Finished<'_, topology::Error<'_>, Result<[usize; 4], String>>| {
+                match outcome {
+                    Ok(row) => Some(row),
+                    Err(error) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "row session {:?}, output {:?}",
+                            error.cause,
+                            error.output
+                        );
+                        None
+                    }
+                }
+            };
+        let row = peer::TcpScript::with(
             |socket| Database::serve(socket, [[bytes]]),
             |server| {
-                let login = Queries::try_config().map_err(topology::Error::Credentials)?;
-                let config = Database::config().map_err(topology::Error::Config)?;
-                let plan = port::Port::<Database>::plan(login, config);
-                let counts = topology::try_session::<true, _, _, _, _, _>(
+                let plan = Queries::try_config()
+                    .map_err(topology::Error::Credentials)
+                    .and_then(|login| {
+                        Database::config()
+                            .map(|config| port::Port::<Database>::plan(login, config))
+                            .map_err(topology::Error::Config)
+                    });
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(error) => return received(Err(provider::Diagnostic::build(&error))),
+                };
+                let row = topology::session::<true, _, _, _, _, _>(
                     plan,
                     server.addr(),
                     (1, 1_000),
@@ -453,22 +461,16 @@ impl Database {
                         });
                         Ok::<_, drive::Error>(result?.map(|()| counts))
                     },
-                )
-                .map_err(|error| match error {
-                    provider::Error::Run(lending::Error::Build(cause)) => RowError::Topology(cause),
-                    provider::Error::Run(lending::Error::Run(cause)) => RowError::Session(cause),
-                    provider::Error::Output(cause) => RowError::Drive(cause),
-                    native => RowError::Native(topology::diagnostic(native)),
-                })?
-                .map_err(RowError::Reply)?;
-                server
-                    .finish()
-                    .map_err(topology::Error::Finish)?
-                    .map_err(topology::Error::Script)?;
-                Ok(counts)
+                    received,
+                );
+                if matches!(&row, Some(Ok(_))) {
+                    server.finish().expect("row peer").expect("row script");
+                }
+                row
             },
         )
-        .map_err(topology::Error::Peer)?
+        .expect("row listener");
+        row.expect("row session").expect("PostgreSQL row")
     }
 }
 

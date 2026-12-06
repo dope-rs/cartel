@@ -3,7 +3,6 @@ use crate::common::external::runtime::Limits;
 use crate::common::postgres::{Error, Frame, SELECT_ONE_IDLE, read_empty, startup::Stream as _};
 use cartel_pg::api::traits::{Sink as _, Stream as _};
 use common::env;
-use common::topology::diagnostic;
 use dope::core::executor::task::PollFn;
 use dope_test::harness::peer;
 use std::array;
@@ -42,7 +41,8 @@ fn copy_out_done_ends_data() {
             },
             |server| {
                 Limits::new(NonZero::<usize>::MIN)
-                    .try_run::<Queries>(
+                    .run::<Queries>(
+                        "PostgreSQL runtime",
                         server.addr(),
                         Queries::try_config().expect("database config"),
                         "public".to_owned(),
@@ -62,8 +62,7 @@ fn copy_out_done_ends_data() {
                             Ok(())
                         },
                     )
-                    .map_err(diagnostic)
-                    .expect("PostgreSQL runtime");
+                    .assert_ok();
                 server.finish().expect("COPY peer").expect("COPY protocol");
             },
         )
@@ -99,7 +98,8 @@ fn finish_at_capacity() {
         },
         |server| {
             Limits::new(NonZero::<usize>::MIN)
-                .try_run::<Queries>(
+                .run::<Queries>(
+                    "PostgreSQL runtime",
                     server.addr(),
                     Queries::try_config().expect("database config"),
                     "public".to_owned(),
@@ -147,8 +147,7 @@ fn finish_at_capacity() {
                         Ok(())
                     },
                 )
-                .map_err(diagnostic)
-                .expect("PostgreSQL runtime");
+                .assert_ok();
             server.finish().expect("COPY peer").expect("COPY protocol");
         },
     )
@@ -161,8 +160,8 @@ fn copy_cancel_reconnect() {
         |listener| listener.copy_recover(),
         |server| {
             Limits::new(NonZero::<usize>::MIN)
-                .try_run::<Queries>(
-                    server.addr(),
+                .run::<Queries>(
+                    "PostgreSQL runtime",                     server.addr(),
                     Queries::try_config().expect("database config"),
                     "public".to_owned(),
                     false,
@@ -182,16 +181,8 @@ fn copy_cancel_reconnect() {
                                 } else {
                                     rt.drive(copy.write(&[]))?
                                 };
-                                let error = rejected.err().expect("COPY rejection");
-                                assert_eq!(
-                                    error
-                                        .as_server()
-                                        .expect("server error")
-                                        .fields()
-                                        .code()
-                                        .as_str(),
-                                    "42P01",
-                                );
+                                assert!(matches!(rejected, Err(ref error) if error.as_server()
+                                    .is_some_and(|server| server.fields().code().as_str() == "42P01")));
                             } else {
                                 copy.cancel();
                             }
@@ -203,8 +194,7 @@ fn copy_cancel_reconnect() {
                         Ok(())
                     },
                 )
-                .map_err(diagnostic)
-                .expect("PostgreSQL runtime");
+                .assert_ok();
             server
                 .finish()
                 .expect("COPY peer")
@@ -217,7 +207,7 @@ fn copy_cancel_reconnect() {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn copy_in_binary() {
-    Db::try_run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
         let result = rt.drive(dope_fiber::fiber!('_ => async move {
             client
                 .command("DELETE FROM cartel_pg_copy")
@@ -250,15 +240,13 @@ fn copy_in_binary() {
         }))?;
         assert!(result.is_ok(), "binary COPY IN must preserve rows");
         Ok(())
-    })
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    });
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn copy_out_deadline() {
-    Db::try_run(
+    Db::run(
         env::NAMES.map(var_os),
         Limits {
             window: Some(Positive::from_millis::<100>()),
@@ -280,15 +268,13 @@ fn copy_out_deadline() {
             );
             Ok(())
         },
-    )
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    );
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn copy_in_deadline() {
-    Db::try_run(
+    Db::run(
         env::NAMES.map(var_os),
         Limits {
             window: Some(Positive::from_millis::<100>()),
@@ -310,15 +296,13 @@ fn copy_in_deadline() {
             )));
             Ok(())
         },
-    )
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    );
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn stream_chunks_at_limit() {
-    Db::try_run(
+    Db::run(
         env::NAMES.map(var_os),
         Limits {
             inflight: Some(NonZero::<usize>::MIN),
@@ -355,15 +339,13 @@ fn stream_chunks_at_limit() {
             assert!(result.is_ok(), "streamed COPY IN must complete");
             Ok(())
         },
-    )
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    );
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancel_reconnects() {
-    Db::try_run(
+    Db::run(
         env::NAMES.map(var_os),
         Limits {
             inflight: Some(NonZero::<usize>::MIN),
@@ -403,7 +385,5 @@ fn cancel_reconnects() {
             assert!(result.is_ok(), "cancelled COPY must release the connection");
             Ok(())
         },
-    )
-    .map_err(diagnostic)
-    .expect("PostgreSQL fixture");
+    );
 }

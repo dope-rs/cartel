@@ -1,36 +1,20 @@
 use crate::backend::{self, Mode};
 use crate::dialect::param;
-use std::mem;
-use syn::visit::Visit as _;
-
-pub(crate) struct GroupQuery {
-    pub(crate) compiled: backend::Query,
-    pub(crate) group_ty: syn::Type,
-    pub(crate) group_ident: syn::Ident,
-    pub(crate) marker: syn::Ident,
-    pub(crate) method: syn::Ident,
-    pub(crate) vis: syn::Visibility,
-    pub(crate) query_vis: syn::Visibility,
-}
 
 pub(crate) fn emit_query(
-    q: GroupQuery,
-    attrs: &[syn::Attribute],
+    mut code: backend::Query,
+    group: &syn::Type,
+    id: &syn::Ident,
+    query: &syn::Ident,
+    fun: &syn::ImplItemFn,
+    access: &syn::Visibility,
     index: usize,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let GroupQuery {
-        compiled: mut code,
-        group_ty: group,
-        group_ident: ident,
-        marker: query,
-        method,
-        vis,
-        query_vis: access,
-    } = q;
-    let stmt = format!("{ident}.{method}");
-    let mut names = mem::take(&mut code.names);
-    names.visit_type(&group);
-    names.visit_ident(&query);
+    let method = &fun.sig.ident;
+    let vis = &fun.vis;
+    let attrs = &fun.attrs;
+    let stmt = format!("{id}.{method}");
+    let names = &mut code.names;
     let instance = names.fresh("__CartelInstance");
     let route = names.fresh("__CartelRoute");
     let storage = names.fresh("__CartelInput");
@@ -68,7 +52,6 @@ pub(crate) fn emit_query(
     let mode = code.mode;
     let row = code.row;
     let sql = code.sql;
-    let single = params.len() == 1;
     let oids =
         code.params.captures.iter().map(
             |(ty, _)| quote::quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::OID),
@@ -126,15 +109,8 @@ pub(crate) fn emit_query(
         .iter()
         .map(|(id, ty)| quote::quote! { #id: #ty })
         .collect();
-    let ids = params.iter().map(|(id, _)| id);
-    let mut values = quote::quote!(#(#ids),*);
-    let bound = param::Param::apply(params.iter_mut().map(|(_, ty)| ty), &input).into_iter();
-    let types = params.iter().map(|(_, ty)| ty);
-    let mut params = quote::quote!(#(#types),*);
-    if !single {
-        values = quote::quote!((#values));
-        params = quote::quote!((#params));
-    }
+    let (params, values, bound) = param::inputs(&mut params, &input);
+    let bound = bound.into_iter();
     let binding = if project {
         quote::quote! {
             impl #(<#bound>)* ::cartel_pg::protocol::value::encode::Parameters<#query> for #params {

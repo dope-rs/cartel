@@ -1,10 +1,5 @@
 use crate::{
-    port::{
-        Instance,
-        ready::entries::Entry,
-        replies,
-        sessions::peers::Status,
-    },
+    port::{Instance, replies, sessions::peers::Status},
     protocol::{
         Reason,
         logic::{Session, State, drain},
@@ -22,7 +17,6 @@ use dope::{
 use o3::{
     base::Either,
     buffer::{self, hold, resident},
-    depot,
     mem::slot,
 };
 use std::{
@@ -92,12 +86,13 @@ impl<'d> Pending<'d> {
 }
 
 impl<'port, 'd: 'port, I: Instance, const ID: u8>
-    response::Resume<'d, Session<'port, 'd, I, ID>, State<I>, KeyTag<ID>> for Pending<'d>
+    response::Resume<'d, Session<'port, 'd, I, ID>, State<'port, 'd, I, ID>, KeyTag<ID>>
+    for Pending<'d>
 {
     fn resume<A: work::Admission>(
         mut pending: response::raw::Ready<'_, Self>,
         app: &mut Session<'port, 'd, I, ID>,
-        native: &mut State<I>,
+        native: &mut State<'port, 'd, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
         work: &mut A,
         _: &impl close::Request,
@@ -120,7 +115,7 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
         if work.admit().is_pending() {
             return;
         }
-        let Some(index) = native.entry() else {
+        let Some(mut entry) = native.entry() else {
             native.fail(
                 &port.shared,
                 id,
@@ -130,9 +125,6 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
             pending.clear();
             return;
         };
-        // SAFETY: this continuation retains the Ready index from this native Port.
-        let mut entry =
-            Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, index)) });
         let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
         let lane = queue.lane;
         let selected = queue.ordered();
@@ -148,7 +140,7 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
                             value,
                         }) => drop(value),
                         Err(usage::InsertError::Backpressure { value, .. }) => {
-                            drop(value.into_uninit());
+                            value.into_uninit();
                             break 'insert;
                         }
                         Err(usage::InsertError::Capacity { value, cause }) => {
@@ -188,7 +180,7 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
                                     None
                                 }
                                 Err((usage::Acquire::Backpressure(_), report)) => {
-                                    drop(report.into_uninit());
+                                    report.into_uninit();
                                     break 'publish;
                                 }
                                 Err((usage::Acquire::Capacity(cause), report)) => {

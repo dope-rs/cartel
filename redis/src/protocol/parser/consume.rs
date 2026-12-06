@@ -37,11 +37,20 @@ fn retain<'d, S: hold::raw::Retain<'d>>(
     }
 }
 
+type Input<'a, 's, 'd, S> = (
+    &'a mut S,
+    &'a mut Parser<'s, 'd>,
+    &'a mut protocol::ConnState,
+    &'a mut response::raw::Pending<frame::raw::Pending<'s, 'd>>,
+);
+
 pub(super) fn read<'s, 'd, const ID: u8>(
-    source: &mut (impl hold::raw::Retain<'d> + buffer::raw::Consume),
-    parser: &mut Parser<'s, 'd>,
-    state: &mut protocol::ConnState,
-    pending: &mut response::raw::Pending<frame::raw::Pending<'s, 'd>>,
+    (source, parser, state, pending): Input<
+        '_,
+        's,
+        'd,
+        impl hold::raw::Retain<'d> + buffer::raw::Consume,
+    >,
     port: &Port<'s, 'd, ID>,
     id: conn::Id<'d, route::KeyTag<ID>>,
     budget: &resident::Budget<'d>,
@@ -315,7 +324,12 @@ pub(super) fn read<'s, 'd, const ID: u8>(
                     // SAFETY: this grammar completed the root and charged its original tape.
                     if unsafe {
                         frame::raw::publish(
-                            port, root, &mut frame, &mut tail, amount, storage, id, state, close,
+                            port,
+                            (root, amount, storage),
+                            (&mut frame, &mut tail),
+                            id,
+                            state,
+                            close,
                             driver,
                         )
                     }

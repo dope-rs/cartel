@@ -223,7 +223,7 @@ impl Binder<'_> {
         value: &[u8],
     ) -> Result<(), crate::Error> {
         let (pointer, release) = if value.is_empty() {
-            (b"\0".as_ptr(), libsqlite3_sys::SQLITE_STATIC())
+            (c"".as_ptr().cast(), libsqlite3_sys::SQLITE_STATIC())
         } else {
             (value.as_ptr(), libsqlite3_sys::SQLITE_TRANSIENT())
         };

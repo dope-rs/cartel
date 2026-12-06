@@ -111,6 +111,10 @@ impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
         self.usage().values()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn into_owned(mut self) -> Result<Vec<T>, crate::Error> {
         use o3::alloc::VecExt as _;
         let mut rows = Vec::try_new(self.usage().values()).map_err(crate::Error::Allocation)?;

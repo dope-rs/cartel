@@ -1,8 +1,7 @@
 use crate::{
     port::{
-        self, Disposition, Instance,
-        ready::entries::Entry,
-        replies::{self, Kind, Tag},
+        self, Disposition, Instance, ready,
+        replies::{self, Kind, Tag, groups},
         requests,
         sessions::{
             Shared,
@@ -31,18 +30,18 @@ use dope::{
 use o3::{
     base::cell::region,
     buffer::{hold, resident},
-    depot::{self, queue::links},
+    depot,
     mem::slot,
 };
 use std::mem::MaybeUninit;
 
-pub struct State<I: Instance> {
-    pub(super) phase: Phase<I>,
+pub struct State<'p, 'd, I: Instance, const ID: u8> {
+    pub(super) phase: Phase<'p, 'd, I, ID>,
     pub(super) progress: Progress,
     pub(super) batch: replies::Batch,
 }
 
-impl<I: Instance> Default for State<I> {
+impl<'p, 'd, I: Instance, const ID: u8> Default for State<'p, 'd, I, ID> {
     fn default() -> Self {
         Self {
             phase: Phase::Startup,
@@ -65,8 +64,8 @@ pub(super) enum Progress {
     Unknown,
 }
 
-impl<I: Instance> State<I> {
-    pub(super) fn entry(&self) -> Option<links::Index> {
+impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
+    pub(super) fn entry(&self) -> Option<ready::raw::Entry<'p, 'd, ID, I::Policy>> {
         match self.phase {
             Phase::Ready(entry)
             | Phase::CopyInActive(entry)
@@ -80,7 +79,7 @@ impl<I: Instance> State<I> {
         }
     }
 
-    pub(super) fn cancel<'d, const ID: u8>(
+    pub(super) fn cancel(
         &self,
         shared: &Shared<'d, ID, I::Policy>,
         token: &mut region::Token<region::Identity<'d>>,
@@ -105,7 +104,7 @@ impl<I: Instance> State<I> {
     }
 }
 
-pub(super) enum Phase<I: Instance> {
+pub(super) enum Phase<'p, 'd, I: Instance, const ID: u8> {
     Startup,
     Sasl {
         scram: scram::Scram,
@@ -114,17 +113,17 @@ pub(super) enum Phase<I: Instance> {
     Preparing {
         remaining: Option<Startup<I::Queries>>,
     },
-    Ready(links::Index),
-    CopyInActive(links::Index),
-    CopyOutActive(links::Index),
-    Retiring(links::Index),
+    Ready(ready::raw::Entry<'p, 'd, ID, I::Policy>),
+    CopyInActive(ready::raw::Entry<'p, 'd, ID, I::Policy>),
+    CopyOutActive(ready::raw::Entry<'p, 'd, ID, I::Policy>),
+    Retiring(ready::raw::Entry<'p, 'd, ID, I::Policy>),
     Failed,
 }
 
 const _: () = assert!(std::mem::size_of::<Startup<()>>() <= 16);
 
-impl<I: Instance> State<I> {
-    pub(super) fn try_flush<'d, const ID: u8>(
+impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
+    pub(super) fn try_flush(
         &mut self,
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
@@ -138,12 +137,7 @@ impl<I: Instance> State<I> {
             state::Phase::Ready(entry)
             | state::Phase::CopyInActive(entry)
             | state::Phase::CopyOutActive(entry) => {
-                let mut lane = replies::Lane::new(
-                    port,
-                    id,
-                    Entry::from_source(unsafe { depot::raw::Proof::new((&port.shared, *entry)) }),
-                    region,
-                );
+                let mut lane = replies::Lane::new(port, id, *entry, region);
                 let receive = match input {
                     Input::Empty => false,
                     Input::Partial => lane.current(self.batch)?.is_none(),
@@ -165,14 +159,14 @@ impl<I: Instance> State<I> {
         Ok(())
     }
 
-    pub(super) fn ready<'d, const ID: u8>(
+    pub(super) fn ready(
         &mut self,
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
         token: &mut region::Token<region::Identity<'d>>,
         typ: u8,
         data: Wire<'_>,
-        entry: Entry<'_, 'd, ID, I::Policy>,
+        entry: ready::raw::Entry<'p, 'd, ID, I::Policy>,
     ) -> Result<(), crate::Error> {
         if !matches!(self.progress, state::Progress::Running) && typ != Be::PARAMETER_STATUS {
             return Err(crate::Error::UnexpectedReadyMessage(typ));
@@ -191,14 +185,14 @@ impl<I: Instance> State<I> {
             }
             Be::COPY_DONE if matches!(self.phase, state::Phase::CopyOutActive(_)) => {
                 payloads::empty(typ, data)?;
-                self.phase = state::Phase::Ready(entry.index());
+                self.phase = state::Phase::Ready(entry);
             }
             Be::COPY_IN_RESPONSE | Be::COPY_OUT_RESPONSE if !copy => {
                 payloads::copy_format(data)?;
                 self.phase = if typ == Be::COPY_IN_RESPONSE {
-                    state::Phase::CopyInActive(entry.index())
+                    state::Phase::CopyInActive(entry)
                 } else {
-                    state::Phase::CopyOutActive(entry.index())
+                    state::Phase::CopyOutActive(entry)
                 };
             }
             Be::COMMAND_COMPLETE | Be::EMPTY_QUERY_RESPONSE => {
@@ -258,7 +252,7 @@ impl<I: Instance> State<I> {
                     }
                 }
                 if copy {
-                    self.phase = state::Phase::Ready(entry.index());
+                    self.phase = state::Phase::Ready(entry);
                 }
             }
             other => return Err(crate::Error::UnexpectedReadyMessage(other)),
@@ -266,13 +260,13 @@ impl<I: Instance> State<I> {
         Ok(())
     }
 
-    pub(super) fn ready_status<'d, const ID: u8>(
+    pub(super) fn ready_status(
         &mut self,
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
         token: &mut region::Token<region::Identity<'d>>,
         data: Wire<'_>,
-        entry: Entry<'_, 'd, ID, I::Policy>,
+        entry: ready::raw::Entry<'p, 'd, ID, I::Policy>,
     ) -> Result<Status, crate::Error> {
         let copy = matches!(
             self.phase,
@@ -280,48 +274,66 @@ impl<I: Instance> State<I> {
         );
         let status = payloads::ready_status(data)?;
         match (status, entry.slot().access(id)) {
-            (Status::Transaction, Some(peers::State::Reserved(_))) => {
+            (Status::Transaction, Some((peers::Kind::Reserved, _))) => {
                 let batch = self.batch;
                 let queue = replies::Lane::new(port, id, entry, token);
                 if !matches!(queue.current(batch)?.map(Tag::kind), Some(Kind::Begin)) {
                     return Err(crate::Error::Protocol(Reason::TransactionLease));
                 }
             }
-            (Status::Transaction, Some(peers::State::Held(_))) => {}
-            (Status::Transaction, Some(peers::State::Finalizing(_))) => {
+            (Status::Transaction, Some((peers::Kind::Held, _))) => {}
+            (Status::Transaction, Some((peers::Kind::Finalizing, _))) => {
                 return Err(crate::Error::Protocol(Reason::TransactionOpen));
             }
-            (Status::Transaction, _) | (Status::Idle, Some(peers::State::Held(_))) => {
+            (Status::Transaction, _) | (Status::Idle, Some((peers::Kind::Held, _))) => {
                 return Err(crate::Error::Protocol(Reason::TransactionLease));
             }
             (Status::Idle, _) => {}
         }
         if copy {
-            self.phase = state::Phase::Ready(entry.index());
+            self.phase = state::Phase::Ready(entry);
         }
         Ok(status)
     }
 
-    pub(super) fn reply_error<'d, 'input, S: hold::raw::Retain<'d> + ?Sized, const ID: u8>(
+    pub(super) fn server_error<'input, S: hold::raw::Retain<'d> + ?Sized>(
         &mut self,
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
         driver: &mut driver::Local<'d>,
-        plan: reply::Plan<'input, S>,
+        data: crate::protocol::frame::Payload<'input, S>,
         pending: &mut response::raw::Pending<logic::Pending<'d>>,
         budget: &resident::Budget<'d>,
-        scope: reply::Scope,
-        mut entry: Entry<'_, 'd, ID, I::Policy>,
     ) -> Result<(), crate::Error> {
         use crate::{api::results::group::Position, port::replies};
 
+        let (plan, scope, fate) = reply::Plan::parse(data)?;
+        let mut entry = match self.phase {
+            Phase::Ready(entry) => entry,
+            Phase::CopyInActive(entry) | Phase::CopyOutActive(entry) => {
+                self.phase = Phase::Ready(entry);
+                entry
+            }
+            Phase::Startup
+            | Phase::AwaitingReady
+            | Phase::Sasl { .. }
+            | Phase::Preparing { .. } => {
+                let report = plan.try_build(budget)?;
+                self.retire(
+                    &port.shared,
+                    id,
+                    driver.region_token(),
+                    &mut crate::Error::Closed,
+                    fate,
+                );
+                if fate == Disposition::Permanent {
+                    port.shared.signals.record_reply(report);
+                }
+                return Ok(());
+            }
+            Phase::Retiring(_) | Phase::Failed => return Ok(()),
+        };
         let regions = driver.regions_mut();
-        if matches!(
-            self.phase,
-            state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
-        ) {
-            self.phase = state::Phase::Ready(entry.index());
-        }
         let mut queue = replies::Lane::new(port, id, entry, &mut regions.0);
         let lane = queue.lane;
         let selected = queue.ordered();
@@ -336,7 +348,7 @@ impl<I: Instance> State<I> {
             );
             return Ok(());
         };
-        if let Some((group, command)) = tag.diagnostic() {
+        if let Some((group, command)) = groups::raw::Collector::diagnostic(tag) {
             let skipping = matches!(
                 self.progress,
                 state::Progress::Skipping | state::Progress::Unknown
@@ -347,10 +359,7 @@ impl<I: Instance> State<I> {
                 reply::Scope::Unknown => Position::Unknown,
                 reply::Scope::Command => command,
             };
-            regions
-                .1
-                .borrow_mut(group)
-                .record(position, plan.as_slice())?;
+            regions.1.borrow_mut(group).record(position, &plan)?;
             match position {
                 Position::Recovery => return Ok(()),
                 Position::Unknown => {
@@ -409,9 +418,9 @@ impl<I: Instance> State<I> {
     }
 }
 
-impl<I: Instance> State<I> {
+impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
     #[cold]
-    pub(super) fn fail<'d, const ID: u8>(
+    pub(super) fn fail(
         &mut self,
         shared: &Shared<'d, ID, I::Policy>,
         conn: conn::Id<'d, KeyTag<ID>>,
@@ -435,7 +444,7 @@ impl<I: Instance> State<I> {
         }
     }
 
-    pub(super) fn retire<'d, const ID: u8>(
+    pub(super) fn retire(
         &mut self,
         shared: &Shared<'d, ID, I::Policy>,
         conn: conn::Id<'d, KeyTag<ID>>,
