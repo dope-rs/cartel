@@ -6,7 +6,7 @@ use dope_core::platform::thread;
 use dope_runtime::process;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
-use std::{env, num::NonZero, path::Path};
+use std::num::NonZero;
 
 pub mod common;
 
@@ -22,11 +22,9 @@ fn wal_contracts() -> Result<(), plan::Error> {
 }
 
 fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "cartel-sqlite-checkpoint-pages",
-        |removed| removed.expect("temporary directory cleanup"),
-    )
+    let dir = Directory::try_new("cartel-sqlite-checkpoint-pages", |removed| {
+        removed.expect("temporary directory cleanup")
+    })
     .expect("temporary directory");
     let path = dir.path().join("database.db");
     let maximum = i32::MAX as u32;
@@ -57,7 +55,7 @@ fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
-    let dir = Directory::try_with(&env::temp_dir(), "cartel-sqlite-wal", |removed| {
+    let dir = Directory::try_new("cartel-sqlite-wal", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");

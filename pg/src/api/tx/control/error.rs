@@ -62,7 +62,7 @@ pub(super) enum Failure<'tx, 'd: 'tx, const ID: u8> {
     },
 }
 
-impl<'tx, 'd: 'tx, const ID: u8> Error<'tx, 'd, ID> {
+impl<'d, const ID: u8> Error<'_, 'd, ID> {
     pub fn kind(&self) -> Kind<'_, 'd, ID> {
         match &self.failure {
             Failure::Backend(rejected) => match rejected {

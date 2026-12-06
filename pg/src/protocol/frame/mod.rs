@@ -1,6 +1,4 @@
-use o3::buffer::{self, bytes::bounded};
-
-use crate::protocol::Wire;
+use o3::buffer;
 
 mod codec;
 pub(crate) mod raw;
@@ -17,11 +15,6 @@ pub struct Payload<'input, S: ?Sized>(pub(super) buffer::View<'input, S>);
 impl<'input, S: ?Sized> Payload<'input, S> {
     pub fn as_slice(&self) -> &'input [u8] {
         self.0.as_slice()
-    }
-
-    pub(crate) fn wire(&self) -> Wire<'input> {
-        // SAFETY: the codec admitted this exact immutable range with u32 endpoints.
-        Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_slice()) })
     }
 
     pub(crate) fn into_inner(self) -> buffer::View<'input, S> {

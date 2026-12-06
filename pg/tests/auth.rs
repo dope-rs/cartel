@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization as _;
 pub mod common;
 
 #[test]
-fn authenticates_peers() {
+fn authenticates_peers() -> Result<(), topology::Failure> {
     let marks = format!("A{}{}", "\u{315}".repeat(512), "\u{300}".repeat(512));
     let nfkc = marks.nfkc().collect::<String>();
     let ascii = "p".repeat(127);
@@ -69,7 +69,7 @@ fn authenticates_peers() {
                         .expect("valid PostgreSQL credentials");
                 {
                     let plan = port::Port::<Queries>::plan(login, limits);
-                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                         let result = runtime.drive(client.wait_ready()).expect("SCRAM driver");
@@ -78,14 +78,16 @@ fn authenticates_peers() {
                             (true, Ok(())) | (false, Err(Driver(ServerFinal(SignatureMismatch))))
                         ));
                         assert!(valid || client.live_count() == 0);
-                    });
+                    })?;
                 }
                 server
                     .finish()
                     .expect("SCRAM peer server")
                     .expect("SCRAM peer protocol");
+                Ok(())
             },
         )
-        .expect("SCRAM peer worker");
+        .expect("SCRAM peer worker")?;
     }
+    Ok(())
 }

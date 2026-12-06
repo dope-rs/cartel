@@ -67,6 +67,7 @@ fn admitted<Q: TypedQuery, A: Arguments>(values: A) -> A {
 pub trait Param: Sealed {
     const OID: u32;
     const FORMAT: u16 = 1;
+    const SQL_CAST: &'static str = "";
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error>;
 }
@@ -79,45 +80,7 @@ impl Param for bool {
     }
 }
 
-impl Param for i16 {
-    const OID: u32 = desc::INT2;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        write_with_len(out, &self.to_be_bytes())
-    }
-}
-
-impl Param for i32 {
-    const OID: u32 = desc::INT4;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        out.write_words(&[4i32.to_be_bytes(), self.to_be_bytes()])
-    }
-}
-
-impl Param for i64 {
-    const OID: u32 = desc::INT8;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        write_with_len(out, &self.to_be_bytes())
-    }
-}
-
-impl Param for f32 {
-    const OID: u32 = desc::FLOAT4;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        out.write_words(&[4i32.to_be_bytes(), self.to_be_bytes()])
-    }
-}
-
-impl Param for f64 {
-    const OID: u32 = desc::FLOAT8;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        write_with_len(out, &self.to_be_bytes())
-    }
-}
+cartel_gen::pg_scalars!(Param);
 
 impl Param for str {
     const OID: u32 = desc::TEXT;
@@ -143,7 +106,10 @@ impl Param for String {
     }
 }
 
-impl Param for crate::Text {
+impl<S: AsRef<[u8]>> Param for crate::Text<S>
+where
+    Self: Sealed,
+{
     const OID: u32 = desc::TEXT;
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
@@ -151,7 +117,10 @@ impl Param for crate::Text {
     }
 }
 
-impl Param for crate::Jsonb {
+impl<S: AsRef<[u8]>> Param for crate::Jsonb<S>
+where
+    Self: Sealed,
+{
     const OID: u32 = desc::JSONB;
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
@@ -159,9 +128,13 @@ impl Param for crate::Jsonb {
     }
 }
 
-impl Param for crate::Ltree {
+impl<S: AsRef<[u8]>> Param for crate::Ltree<S>
+where
+    Self: Sealed,
+{
     const OID: u32 = desc::TEXT;
     const FORMAT: u16 = 0;
+    const SQL_CAST: &'static str = "::ltree";
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
         self.as_ref().payload(out)
@@ -184,22 +157,6 @@ impl Param for crate::Uuid {
     }
 }
 
-impl Param for crate::Timestamp {
-    const OID: u32 = desc::TIMESTAMP;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        self.0.payload(out)
-    }
-}
-
-impl Param for crate::Date {
-    const OID: u32 = desc::DATE;
-
-    fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        self.0.payload(out)
-    }
-}
-
 impl Param for &str {
     const OID: u32 = desc::TEXT;
 
@@ -214,26 +171,6 @@ pub(crate) trait Element: Param {
 
 impl Element for bool {
     const ARRAY_OID: u32 = 1000;
-}
-
-impl Element for i16 {
-    const ARRAY_OID: u32 = 1005;
-}
-
-impl Element for i32 {
-    const ARRAY_OID: u32 = desc::INT4_ARRAY;
-}
-
-impl Element for i64 {
-    const ARRAY_OID: u32 = desc::INT8_ARRAY;
-}
-
-impl Element for f32 {
-    const ARRAY_OID: u32 = 1021;
-}
-
-impl Element for f64 {
-    const ARRAY_OID: u32 = 1022;
 }
 
 impl Element for &str {

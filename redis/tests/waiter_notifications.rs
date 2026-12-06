@@ -9,7 +9,7 @@ use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::manifold;
 use dope::{
     core::driver::route::Id,
-    core::executor::session::Session,
+    core::executor::session::PROPAGATE,
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
@@ -56,7 +56,7 @@ fn wakes_waiters() {
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<plan::Error>>({
                         let timer = core.driver().driver_ref().timer();
-                        Session::run_for(core, host, GUARD, |runtime| {
+                        PROPAGATE.run_for(core, host, GUARD, |runtime| {
                             let redis = runtime.root_client();
                             let mut held = fibers::TEST.try_run(runtime, redis.connection())
                                 .expect("acquire runtime").ok().expect("held connection");

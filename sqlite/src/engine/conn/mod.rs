@@ -8,6 +8,7 @@ use crate::{
     sys,
 };
 use dope_core::executor::task::Fiber;
+use dope_fiber::{dope, fiber};
 use std::{cell, marker, mem};
 use stmt::control::Control;
 
@@ -44,15 +45,12 @@ pub struct Transaction<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty>
 impl<'d, I: catalogs::Catalog, const N: usize> Source<'d, N> for Native<'_, 'd, I, N> {
     type Catalog = I;
 
-    fn native<'call>(&'call mut self) -> Native<'call, 'd, I, N>
-    where
-        'd: 'call,
-    {
+    fn native(&mut self) -> Native<'_, 'd, I, N> {
         self.with_tx(self.transaction)
     }
 }
 
-impl<'call, 'd: 'call, I: catalogs::Catalog, const CURRENT: usize> Native<'call, 'd, I, CURRENT> {
+impl<'d, I: catalogs::Catalog, const CURRENT: usize> Native<'_, 'd, I, CURRENT> {
     fn with_tx<'query, const N: usize>(
         &'query mut self,
         tx: exec::Tx<'query, N>,
@@ -65,13 +63,12 @@ impl<'call, 'd: 'call, I: catalogs::Catalog, const CURRENT: usize> Native<'call,
     }
 }
 
-impl<'call, 'd: 'call, I: catalogs::Catalog> Native<'call, 'd, I> {
+impl<'d, I: catalogs::Catalog> Native<'_, 'd, I> {
     pub fn transaction(
         &mut self,
-    ) -> impl Fiber<'d, Output = Result<Transaction<'_, 'd, I>, crate::Error>> + use<'_, 'call, 'd, I>
-    {
+    ) -> impl Fiber<'d, Output = Result<Transaction<'_, 'd, I>, crate::Error>> {
         let mut native = self.native();
-        dope_fiber::fiber!('d => async move {
+        fiber!('d => async move {
             native.control::<0, 0>(exec::Tx::NONE).await?;
             Ok(Transaction { native, failed: cell::Cell::new(None) })
         })
@@ -85,11 +82,22 @@ impl<'call, 'd: 'call, I: catalogs::Catalog> Native<'call, 'd, I> {
     }
 }
 
-impl<'call, 'd: 'call, I: catalogs::Catalog> Transaction<'call, 'd, I> {
-    pub fn commit(
-        mut self,
-    ) -> impl Fiber<'d, Output = Result<(), crate::Error>> + use<'call, 'd, I> {
-        dope_fiber::fiber!('d => async move {
+impl<'d, I: catalogs::Catalog> Transaction<'_, 'd, I> {
+    pub fn finish<T, E>(
+        self,
+        outcome: Result<T, E>,
+    ) -> impl Fiber<'d, Output = Result<T, crate::sql::FinishError<E, crate::Error>>> {
+        fiber!('d => async move {
+            let end = match &outcome {
+                Ok(_) => self.commit().await,
+                Err(_) => self.rollback().await,
+            };
+            crate::sql::FinishError::settle(outcome, end)
+        })
+    }
+
+    pub fn commit(mut self) -> impl Fiber<'d, Output = Result<(), crate::Error>> {
+        fiber!('d => async move {
             let tx = exec::Tx::new(&self.failed);
             tx.check()?;
             let result = self.native.control::<1, 1>(tx).await;
@@ -100,11 +108,13 @@ impl<'call, 'd: 'call, I: catalogs::Catalog> Transaction<'call, 'd, I> {
         })
     }
 
-    pub fn rollback(
-        mut self,
-    ) -> impl Fiber<'d, Output = Result<(), crate::Error>> + use<'call, 'd, I> {
-        dope_fiber::fiber!('d => async move {
-            exec::Tx::new(&self.failed).rollback()?;
+    pub fn rollback(mut self) -> impl Fiber<'d, Output = Result<(), crate::Error>> {
+        fiber!('d => async move {
+            if let Some(fault) = self.failed.get()
+                && fault.is_aborted()
+            {
+                return Err(fault.error());
+            }
             let result = self.native.control::<2, 0>(exec::Tx::NONE).await;
             if result.is_ok() || matches!(ffi::transaction(&mut self.native), sys::Tx::Idle) {
                 mem::forget(self);
@@ -117,10 +127,7 @@ impl<'call, 'd: 'call, I: catalogs::Catalog> Transaction<'call, 'd, I> {
 impl<'d, I: catalogs::Catalog> Source<'d, 1> for Transaction<'_, 'd, I> {
     type Catalog = I;
 
-    fn native<'call>(&'call mut self) -> Native<'call, 'd, I, 1>
-    where
-        'd: 'call,
-    {
+    fn native(&mut self) -> Native<'_, 'd, I, 1> {
         self.native.with_tx(exec::Tx::new(&self.failed))
     }
 }

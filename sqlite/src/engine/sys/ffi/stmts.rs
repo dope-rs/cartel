@@ -3,7 +3,7 @@ use crate::{
     open::journal,
     row, sys,
 };
-use std::{marker::PhantomData, mem, ptr};
+use std::{cell, marker::PhantomData, mem, ptr};
 use sys::sql::PrepareError;
 
 /// Owns one live native statement, tied to the database that prepared it.
@@ -68,11 +68,7 @@ impl<'db> Statement<'db> {
     }
 
     pub(crate) fn transaction(&self) -> sys::Tx {
-        let db = unsafe { libsqlite3_sys::sqlite3_db_handle(self.raw.as_ptr()) };
-        match unsafe { libsqlite3_sys::sqlite3_get_autocommit(db) } {
-            0 => sys::Tx::Active,
-            _ => sys::Tx::Idle,
-        }
+        transaction(self.raw)
     }
 
     pub(crate) fn shape(&self, params: usize, columns: usize) -> Result<(u32, u32), crate::Error> {
@@ -188,6 +184,41 @@ impl<'db> Statement<'db> {
         if let Some(fault) = self.finalize() {
             work.health.finalized(fault);
         }
+    }
+}
+
+pub(crate) struct Ending(cell::Cell<Option<ptr::NonNull<libsqlite3_sys::sqlite3_stmt>>>);
+
+impl Ending {
+    pub(crate) const fn new() -> Self {
+        Self(cell::Cell::new(None))
+    }
+
+    pub(in crate::engine) fn step(&self, stmt: &mut Statement<'_>) -> Result<sys::Step, sys::Code> {
+        self.0.set(Some(stmt.raw));
+        let result = stmt.step();
+        self.0.set(None);
+        result
+    }
+
+    pub(in crate::engine) fn is_active(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(in crate::engine) fn is_finished(&self) -> bool {
+        self.0.get().is_some_and(|stmt| {
+            // SAFETY: the exclusive synchronous control step retains this statement and its database.
+            (unsafe { libsqlite3_sys::sqlite3_stmt_busy(stmt.as_ptr()) == 0 })
+                && matches!(transaction(stmt), sys::Tx::Idle)
+        })
+    }
+}
+
+fn transaction(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>) -> sys::Tx {
+    let db = unsafe { libsqlite3_sys::sqlite3_db_handle(stmt.as_ptr()) };
+    match unsafe { libsqlite3_sys::sqlite3_get_autocommit(db) } {
+        0 => sys::Tx::Active,
+        _ => sys::Tx::Idle,
     }
 }
 

@@ -3,6 +3,8 @@ use dope::core::executor::task::Fiber;
 
 mod sealed;
 pub(crate) use sealed::Sealed;
+mod sync;
+pub(crate) use sync::Sync;
 
 /// One COPY IN operation; each write borrows its sink and input together.
 pub trait Sink<'d, const ID: u8 = 0>: Sealed + Sized {

@@ -12,23 +12,17 @@ use crate::{
     },
 };
 use cartel_core::reply::order::Cutoff;
-use dope::core::driver::{
-    self, route,
-    schedule::{app::Work, ready},
-};
+use dope::core::driver::{self, route, schedule::app::Work};
 use dope::manifold::{
     app::receive,
     client::{
-        close, conn,
+        Destination, close, conn,
         session::{
             self,
             response::{self, work},
         },
     },
-    network::{
-        conn::egress::{self, metadata::Queue},
-        wire,
-    },
+    network::{conn::egress, wire},
 };
 use o3::{base::cell::region, buffer::resident};
 use std::{mem, num, ops};
@@ -101,21 +95,18 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, route::KeyTag<ID>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, route::KeyTag<ID>>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        let id = output.id();
         if !conn.next(work, false)? {
             return Ok(false);
         }
         let port = self.root.port();
-        match consume::read(conn.parts(), port, id, budget, close, driver, EXPECTED) {
+        match sealed::read(conn.parts(), port, id, budget, close, driver, EXPECTED) {
             Ok(None) => conn.wait(None),
             Ok(Some(again)) => {
                 conn.direct();
@@ -142,11 +133,7 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, route::KeyTag<ID>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, route::KeyTag<ID>>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
@@ -159,21 +146,22 @@ where
         let (source, parser, state, _) = conn.parts();
         let failure = parser.eof(source.as_ref().len(), port.codec.frame);
         if let Some(failure) = failure {
-            reject(port, failure, id, state, close, driver);
+            reject(port, failure, output.id(), state, close, driver);
         }
         *conn.clear(&port.codec) = response::raw::Pending::default();
         Ok(true)
     }
 }
 
-use nodes::{Key, Node, Occupied, Pool, Vacant};
-mod consume;
-mod nodes;
+use storage::sealed::{
+    Key, Node, Occupied, Pool, Vacant,
+    tape::{Cursor, Tape},
+};
+mod sealed;
 
 pub mod capacity;
 pub mod frame;
 pub mod limit;
-mod number;
 mod state;
 pub mod storage;
 
@@ -223,40 +211,31 @@ impl<'a, 'd> Parser<'a, 'd> {
 }
 
 const _: [(); 8] = [(); mem::size_of::<Span>()];
-const _: [(); 8] = [(); mem::size_of::<Option<Span>>()];
-/// A parser-validated byte range packed into one non-zero word.
+/// A parser-validated byte range. Empty fields use the empty frame prefix.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct Span(num::NonZero<u64>);
+pub(crate) struct Span(u64);
 
 impl Span {
-    const fn stored(self) -> u64 {
-        self.0.get()
-    }
-
-    fn parts(self) -> (usize, usize) {
-        let raw = self.0.get() - 1;
-        (raw as u32 as usize, (raw >> 32) as u32 as usize)
+    fn parts(self) -> (u32, u32) {
+        (self.0 as u32, (self.0 >> 32) as u32)
     }
 
     fn range(self) -> ops::Range<usize> {
         let (start, end) = self.parts();
-        start..end
+        start as usize..end as usize
     }
+
+    fn nonempty(self) -> Option<(u32, num::NonZero<u32>)> {
+        let (start, end) = self.parts();
+        Some((start, num::NonZero::new(end - start)?))
+    }
+
     pub(in crate::protocol::parser) const fn terminated(body: limit::Body) -> Self {
-        let raw = if body.start() == body.stop() {
+        Self(if body.start() == body.stop() {
             0
         } else {
             body.raw().get()
-        };
-        // SAFETY: Body admits trailing CRLF within the frame bound; its packed
-        // range cannot be u64::MAX. Empty ranges use the canonical [0, 0].
-        Self(unsafe { num::NonZero::new_unchecked(raw + 1) })
-    }
-
-    pub(in crate::protocol::parser) const fn from_stored(stored: u64) -> Self {
-        // SAFETY: only unchanged span nodes are decoded here. Typed numeric
-        // nodes are consumed exclusively as their validated float payload.
-        Self(unsafe { num::NonZero::new_unchecked(stored) })
+        })
     }
 }

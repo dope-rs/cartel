@@ -35,15 +35,12 @@ impl Case {
         startup::read(socket)?;
         socket.write_all(startup::AUTHENTICATED)?;
         read_empty(socket, b'S')?;
-        socket.write_all(
-            &[
-                Frame::new(b'1', b"").encode(),
-                Frame::new(b't', b"\0\x02\0\0\0\x17\0\0\0\x19").encode(),
-                Frame::new(b'n', b"").encode(),
-                Frame::new(b'Z', b"I").encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(&Frame::batch([
+            Frame::new(b'1', b""),
+            Frame::new(b't', b"\0\x02\0\0\0\x17\0\0\0\x19"),
+            Frame::new(b'n', b""),
+            Frame::new(b'Z', b"I"),
+        ]))?;
 
         read_empty(socket, b'S')?;
         match self {

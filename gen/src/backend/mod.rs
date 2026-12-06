@@ -48,7 +48,7 @@ impl parse::Parse for Mode {
 
 pub(super) struct Query {
     pub(super) params: Parameters,
-    pub(super) sql: syn::LitStr,
+    pub(super) sql: TokenStream,
     pub(super) row: syn::Type,
     pub(super) mode: Mode,
     pub(super) names: Names,
@@ -57,7 +57,7 @@ pub(super) struct Query {
 pub(super) struct Parameters {
     pub(super) inputs: Vec<(syn::Ident, syn::Type)>,
     pub(super) args: syn::Ident,
-    pub(super) captures: Vec<(syn::Type, TokenStream)>,
+    pub(super) captures: Vec<usize>,
 }
 
 impl Parameters {
@@ -88,45 +88,49 @@ impl Parameters {
         ))
     }
 
-    pub(super) fn capture(&mut self, expr: &syn::Expr) -> syn::Result<&syn::Type> {
-        let syn::Expr::Path(path) = expr else {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "capture names a query parameter",
-            ));
-        };
-        let Some(id) = path
-            .path
-            .get_ident()
-            .filter(|_| path.qself.is_none() && path.attrs.is_empty())
-        else {
-            return Err(syn::Error::new_spanned(
-                path,
-                "capture names a query parameter",
-            ));
-        };
+    pub(super) fn capture<const UNIQUE: bool>(
+        &mut self,
+        mut expr: &syn::Expr,
+    ) -> syn::Result<(&syn::Type, usize)> {
+        while UNIQUE
+            && let syn::Expr::Reference(borrow) = expr
+            && borrow.attrs.is_empty()
+            && borrow.mutability.is_none()
+        {
+            expr = &borrow.expr;
+        }
+        let id = crate::ext::expr_ident(expr)
+            .ok_or_else(|| syn::Error::new_spanned(expr, "capture names a query parameter"))?;
         let name = crate::ext::name(id);
         let (index, (_, ty)) = self
             .inputs
             .iter()
             .enumerate()
-            .find(|(_, (param, _))| crate::ext::name(param) == name)
+            .find(|(_index, (param, _ty))| crate::ext::name(param) == name)
             .ok_or_else(|| syn::Error::new_spanned(id, "unknown query parameter"))?;
-        let args = &self.args;
-        let single = self.inputs.len() == 1;
-        let slot = syn::Index::from(index);
-        let (ty, value) = match (single, ty) {
-            (true, syn::Type::Reference(r)) => (r.elem.as_ref(), quote!(&**#args)),
-            (false, syn::Type::Reference(r)) => (r.elem.as_ref(), quote!(&*#args.#slot)),
-            (true, ty) => (ty, quote!(#args)),
-            (false, ty) => (ty, quote!(&#args.#slot)),
-        };
-        self.captures.push((ty.clone(), value));
-        Ok(ty)
+        let ty = crate::ext::referent(ty);
+        if UNIQUE && let Some(slot) = self.captures.iter().position(|&i| i == index) {
+            return Ok((ty, slot + 1));
+        }
+        self.captures.push(index);
+        Ok((ty, self.captures.len()))
+    }
+
+    pub(super) fn ty(&self, slot: usize) -> &syn::Type {
+        crate::ext::referent(&self.inputs[self.captures[slot]].1)
     }
 
     pub(super) fn bindings(&self) -> TokenStream {
-        crate::ext::list(self.captures.iter().map(|capture| &capture.1))
+        let args = &self.args;
+        crate::ext::list(self.captures.iter().map(|&index| {
+            let slot = syn::Index::from(index);
+            match (self.inputs.len() == 1, &self.inputs[index].1) {
+                (true, syn::Type::Reference(_)) => quote!(&**#args),
+                (false, syn::Type::Reference(_)) => quote!(&*#args.#slot),
+                (true, _ty) => quote!(#args),
+                (false, _ty) => quote!(&#args.#slot),
+            }
+        }))
     }
 }
 
@@ -147,7 +151,7 @@ impl Query {
     pub(super) fn parse(
         fun: &mut syn::ImplItemFn,
         mode: Mode,
-        root: &syn::Path,
+        root: &TokenStream,
         owner: &syn::Ident,
     ) -> syn::Result<Self> {
         let sig = &mut fun.sig;
@@ -172,19 +176,16 @@ impl Query {
             }
         };
         let row = Self::row(output, mode, root, owner);
-        let block = &fun.block;
-        let [syn::Stmt::Expr(syn::Expr::Tuple(body), None)] = block.stmts.as_slice() else {
+        let (sql, captures) = if let [syn::Stmt::Expr(syn::Expr::Tuple(body), None)] =
+            fun.block.stmts.as_slice()
+            && body.elems.len() == 2
+            && let (syn::Expr::Lit(sql), syn::Expr::Tuple(captures)) =
+                (&body.elems[0], &body.elems[1])
+        {
+            (sql, captures)
+        } else {
             return Err(syn::Error::new_spanned(
-                block,
-                "expected (SQL literal, (ordered captures))",
-            ));
-        };
-        let mut body = body.elems.iter();
-        let (Some(syn::Expr::Lit(sql)), Some(syn::Expr::Tuple(captures)), None) =
-            (body.next(), body.next(), body.next())
-        else {
-            return Err(syn::Error::new_spanned(
-                block,
+                &fun.block,
                 "expected (SQL literal, (ordered captures))",
             ));
         };
@@ -192,11 +193,11 @@ impl Query {
             return Err(syn::Error::new_spanned(sql, "SQL must be a string literal"));
         };
         for expr in &captures.elems {
-            params.capture(expr)?;
+            params.capture::<false>(expr)?;
         }
         Ok(Self {
             params,
-            sql: sql.clone(),
+            sql: quote!(#sql),
             row,
             mode,
             names,
@@ -206,7 +207,7 @@ impl Query {
     pub(crate) fn row(
         mut output: syn::Type,
         mode: Mode,
-        root: &syn::Path,
+        root: &TokenStream,
         owner: &syn::Ident,
     ) -> syn::Type {
         visit_mut::VisitMut::visit_type_mut(&mut Resolve(owner), &mut output);

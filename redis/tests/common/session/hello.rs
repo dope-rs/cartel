@@ -1,3 +1,4 @@
+use crate::common::{connect::PASSWORD, session::held::PING};
 use cartel_redis::client::ops::scripts::Invocation;
 use cartel_redis::protocol::parser::frame::Step;
 
@@ -36,4 +37,31 @@ pub const REQUESTS: [(&[u8], Step); 4] = [
     (SELECT, Step::Select),
     (SETNAME, Step::SetClientName),
     (EVAL, Step::Eval),
+];
+
+const INFO: &[u8] = b"*4\r\n$5\r\nproto\r\n:2\r\n$7\r\nmodules\r\n*0\r\n";
+pub const SESSIONS: &[&[(&[u8], &[u8])]] = &[
+    &[
+        (b"*1\r\n$5\r\nHELLO\r\n", INFO),
+        (b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n", INFO),
+        (
+            b"*2\r\n$5\r\nHELLO\r\n$1\r\n9\r\n",
+            b"-NOPROTO unsupported protocol version\r\n",
+        ),
+        (AUTH, DENIED),
+        (PING, b"+PONG\r\n"),
+        (SELECT, b"+OK\r\n"),
+        (SETNAME, b"+OK\r\n"),
+        (PASSWORD, b"+OK\r\n"),
+        super::TRANSACTION[4],
+        super::TRANSACTION[5],
+    ],
+    &[(SELECT, b"+OK\r\n"), (AUTH, DENIED)],
+    &[(b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n", b"%1\r\n")],
+    &[
+        (b"*2\r\n$6\r\ncLiEnT\r\n$2\r\niD\r\n", b":71\r\n"),
+        (b"*2\r\n$5\r\nwAtCh\r\n$1\r\na\r\n", b"+OK\r\n"),
+    ],
+    &[(b"*1\r\n$8\r\nEXT.call\r\n", DENIED)],
+    &[super::TRANSACTION[0]],
 ];

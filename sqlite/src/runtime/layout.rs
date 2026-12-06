@@ -1,4 +1,5 @@
 use crate::{
+    api::stmt::{self, control},
     catalogs, config, database,
     runtime::{self, heap, local},
 };
@@ -14,8 +15,8 @@ use std::marker;
 pub struct Layout<'sql, I: catalogs::Catalog> {
     settings: local::Settings,
     sqlite: layout::Layout,
-    database: database::Target<'sql>,
-    statement_bytes: usize,
+    database: database::Input<'sql>,
+    backing_bytes: usize,
     lookaside: crate::memory::Lookaside,
     marker: marker::PhantomData<I>,
 }
@@ -25,7 +26,7 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
         (
             self.sqlite,
             self.settings.config.result_bytes(),
-            self.statement_bytes,
+            self.backing_bytes,
             self.lookaside.bytes(),
         )
     }
@@ -34,32 +35,65 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
         self,
     ) -> (
         local::Settings,
-        database::Target<'sql>,
+        database::Input<'sql>,
         crate::memory::Lookaside,
     ) {
         (self.settings, self.database, self.lookaside)
     }
 
     pub(crate) fn try_new(
-        database: database::Target<'sql>,
-        config: config::Config,
+        database: database::Input<'sql>,
+        open_sql: usize,
+        limits: crate::Limits,
         memory: crate::Memory,
     ) -> Result<Self, database::Error> {
-        let (plan, sqlite) = memory.admit::<I>().map_err(database::Error::Runtime)?;
-        if plan.targets.retained > sqlite.capacity() {
-            return Err(database::Error::Runtime(runtime::Error::SqliteCapacity));
-        }
+        use runtime::Error::{
+            CapacityOverflow, SqliteBytes, SqliteCapacity, SqliteMemory, StatementSqlBytes,
+        };
+        use runtime::raw::Span;
+
+        let shape = catalogs::Shape::try_of::<I>().map_err(database::Error::Catalog)?;
+        let config = config::Config::from_parts(limits, memory)?;
+        let sqlite = layout::Layout::new(memory.sqlite_bytes).ok_or(SqliteBytes)?;
+        let items = shape
+            .statements
+            .checked_add(config::CONTROL_STATEMENT_ITEMS)
+            .ok_or(CapacityOverflow)?;
+        let slots = stmt::bytes(items).ok_or(CapacityOverflow)?;
+        let rows = config
+            .result_bytes()
+            .checked_next_multiple_of(Span::ALIGNMENT)
+            .ok_or(CapacityOverflow)?;
+        let aside = memory.lookaside.bytes().next_multiple_of(Span::ALIGNMENT);
+        let backing = sqlite
+            .backing()
+            .ok_or(CapacityOverflow)?
+            .checked_add(rows)
+            .ok_or(CapacityOverflow)?
+            .checked_add(slots)
+            .ok_or(CapacityOverflow)?
+            .checked_add(aside)
+            .ok_or(CapacityOverflow)?;
+        let retained = memory
+            .cache
+            .main_bytes
+            .checked_add(memory.cache.temporary_bytes)
+            .ok_or(CapacityOverflow)?
+            .checked_add(memory.statement_bytes)
+            .ok_or(CapacityOverflow)?;
         let values = sqlite.capacity();
-        if values > i32::MAX as usize {
-            return Err(database::Error::Runtime(runtime::Error::SqliteMemory {
-                actual: values,
-            }));
+        if retained > values {
+            return Err(SqliteCapacity.into());
         }
-        let actual = plan.statements.sql_bytes.max(database.sql_bytes());
+        if values > i32::MAX as usize {
+            return Err(SqliteMemory { actual: values }.into());
+        }
+        let actual = shape
+            .max_sql_bytes
+            .max(control::MAX_SQL_BYTES)
+            .max(open_sql);
         if actual > i32::MAX as usize {
-            return Err(database::Error::Runtime(
-                runtime::Error::StatementSqlBytes { actual },
-            ));
+            return Err(StatementSqlBytes { actual }.into());
         }
         let sql = actual as i32;
         Ok(Self {
@@ -70,7 +104,7 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
             },
             sqlite,
             database,
-            statement_bytes: plan.statements.slots_bytes,
+            backing_bytes: backing,
             lookaside: memory.lookaside,
             marker: marker::PhantomData,
         })

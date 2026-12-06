@@ -3,7 +3,7 @@ use crate::{
         self,
         task::{self, Finishing, Stream},
     },
-    port::{Instance, ready::targets::Route, replies, requests},
+    port::{Instance, ready::targets::Route, replies},
     protocol::encode,
     reply::Error,
 };
@@ -29,7 +29,7 @@ pub(super) struct Step<'target, 'd, S, A = ()> {
     waiter: wait::Waiter<'target, 'd>,
 }
 
-impl<'target, 'd, S, A> Step<'target, 'd, S, A> {
+impl<'d, S, A> Step<'_, 'd, S, A> {
     pub(super) fn new(
         deadline: Result<Option<timer::Alarm<'d>>, timer::Exhausted>,
         stream: S,
@@ -44,18 +44,8 @@ impl<'target, 'd, S, A> Step<'target, 'd, S, A> {
     }
 }
 
-impl<
-    'borrow,
-    'app,
-    'port: 'app + 'borrow,
-    'd: 'port,
-    I,
-    D,
-    T,
-    const ID: u8,
-    const OPEN: bool,
-    B: api::Wire<'d>,
-> Fiber<'d> for Step<'borrow, 'd, &'borrow mut Stream<'app, 'port, 'd, I, D, T, ID, false, OPEN, B>>
+impl<'borrow, 'port, 'd, I, D, T, const ID: u8, const OPEN: bool, B: api::Wire<'d>> Fiber<'d>
+    for Step<'borrow, 'd, &'borrow mut Stream<'_, 'port, 'd, I, D, T, ID, false, OPEN, B>>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,
@@ -66,7 +56,7 @@ where
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
-        if matches!(this.stream.state.phase(), task::raw::Phase::Empty) {
+        if matches!(this.stream.state.phase(), task::sealed::Phase::Empty) {
             return Poll::Ready(Ok(None));
         }
         let ready = ready!(this.stream.receive(this.deadline, this.waiter.as_ref(), cx))?;
@@ -75,7 +65,7 @@ where
         let result = match ready!(
             active
                 .terminal
-                .poll_stream::<Error<'d, ID>>(cx.region_token(), Some(wake),)
+                .poll_stream::<Error<'d, ID>>(cx.region_token(), Some(wake))
         ) {
             Ok(Some(node)) => {
                 let item = T::from(replies::Payload::from_node(node));
@@ -91,13 +81,8 @@ where
     }
 }
 
-impl<'borrow, 'app, 'port: 'app + 'borrow, 'd: 'port, I, D, const ID: u8> Fiber<'d>
-    for Step<
-        'borrow,
-        'd,
-        &'borrow mut Stream<'app, 'port, 'd, I, D, (), ID, true, false>,
-        &'borrow [u8],
-    >
+impl<'borrow, 'd, I, D, const ID: u8> Fiber<'d>
+    for Step<'borrow, 'd, &'borrow mut Stream<'_, '_, 'd, I, D, (), ID, true, false>, &'borrow [u8]>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,
@@ -125,9 +110,8 @@ where
             if let Err(error) = port.shared.failure().map_or(Ok(()), Err) {
                 break 'write Err(error);
             }
-            let mut span = match requests::try_acquire(&port.requests.frames) {
-                Ok(span) => span,
-                Err(error) => break 'write Err(error.into()),
+            let Some(mut span) = port.requests.frames.acquire() else {
+                break 'write Err(crate::Error::RequestCapacity.into());
             };
             let mut writer = encode::Writer(span.spare());
             let encoded = writer.copy_data(this.action);
@@ -138,9 +122,7 @@ where
             let mut storage = MaybeUninit::uninit();
             let frame = match NonEmpty::try_new(span) {
                 Ok(frame) => slot::raw::Vacant::new(&mut storage).insert(frame),
-                Err(rejected) => {
-                    break 'write Err(crate::Error::RequestLoad(rejected.discard()).into());
-                }
+                Err(rejected) => break 'write Err(crate::Error::from(rejected).into()),
             };
             break 'write port
                 .requests
@@ -152,8 +134,8 @@ where
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I, D, const ID: u8> Fiber<'d>
-    for Step<'app, 'd, Stream<'app, 'port, 'd, I, D, (), ID, true, false>, Finishing>
+impl<'app, 'd, I, D, const ID: u8> Fiber<'d>
+    for Step<'app, 'd, Stream<'app, '_, 'd, I, D, (), ID, true, false>, Finishing>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,

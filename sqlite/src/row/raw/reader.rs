@@ -234,7 +234,10 @@ impl Scalar for i32 {
     fn read(row: &mut Reader<'_>) -> result::Result<Self, crate::Error> {
         let column = row.column;
         let value = i64::read(row)?;
-        Self::try_from(value).map_err(|_| crate::Error::ColumnI32 { column, value })
+        match Self::try_from(value) {
+            Ok(number) => Ok(number),
+            Err(_) => Err(crate::Error::ColumnI32 { column, value }),
+        }
     }
 }
 

@@ -2,23 +2,21 @@ use crate::{
     client,
     protocol::parser::{
         self,
-        frame::{self, Aggregate, Array, ArrayNode, Bulk, Groups, ReplyNode, groups::fault::Fault},
-        storage,
+        frame::{
+            self, Aggregate, Array, ArrayNode, ReplyNode, groups::fault::Fault, members::Members,
+            rows,
+        },
+        storage::Coordinate,
     },
     value::{
         self,
         list::{Scan, coords},
-        reply, scalar,
+        reply,
     },
 };
-use cartel_core::reply::retain;
-use std::{
-    marker,
-    mem::{self, MaybeUninit},
-};
+use std::mem;
 
-pub(super) mod raw;
-mod tryfrom;
+pub(super) mod sealed;
 
 /// One validated response in its original reply node.
 pub struct Reply<'s, 'arena, 'region, const ID: u8 = 0>(pub(crate) ReplyNode<'s, 'arena, 'region>);
@@ -30,10 +28,10 @@ impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
 
     pub fn decode<R>(
         self,
-    ) -> Result<R, reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>>
+    ) -> Result<R, reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>>
     where
         R: TryFrom<Self>,
-        R::Error: Into<reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>>,
+        R::Error: Into<reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>>,
     {
         R::try_from(self).map_err(Into::into)
     }
@@ -42,19 +40,26 @@ impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
 const _: [(); 4 * mem::size_of::<usize>()] = [(); mem::size_of::<Reply<'_, '_, '_>>()];
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
+    pub fn type_name(
+        self,
+    ) -> Result<
+        crate::Bytes<'arena, 'region>,
+        reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>,
+    > {
+        value::Text::<false>::try_from(self).map(value::Text::into_bytes)
+    }
+
     fn pair(
         self,
     ) -> Result<
         Pair<'s, 'arena, 'region>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
+        reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>,
     > {
         let actual = match frame::raw::aggregate(self) {
             Aggregate::Nil(_) => 0,
-            Aggregate::Other(wire) => return Err(raw::actual(wire, reply::Expectation::Array)),
-            Aggregate::Array(owner) => match Pair::new(owner) {
-                Ok(pair) => return Ok(pair),
-                Err(owner) => owner.get().len(),
-            },
+            Aggregate::Other(wire) => return Err(sealed::actual(wire, reply::Expectation::Array)),
+            Aggregate::Array(owner) if owner.get().len == 2 => return Ok(Pair(owner)),
+            Aggregate::Array(owner) => owner.get().len(),
         };
         Err(reply::Decode::ArrayLength {
             expected: 2,
@@ -66,73 +71,53 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
 
 struct Pair<'s, 'arena, 'region>(ArrayNode<'s, 'arena, 'region>);
 
-impl<'s, 'arena, 'region> Pair<'s, 'arena, 'region> {
-    fn new(owner: ArrayNode<'s, 'arena, 'region>) -> Result<Self, ArrayNode<'s, 'arena, 'region>> {
-        if owner.get().len == 2 {
-            Ok(Self(owner))
+impl Pair<'_, '_, '_> {
+    fn bulks(&self) -> Result<[parser::Span; 2], Fault> {
+        fn bulk(kind: parser::Kind) -> Result<parser::Span, Fault> {
+            match kind {
+                parser::Kind::Bulk(span) => Ok(span),
+                other => Err(Fault::expected(reply::Expectation::Bulk, other)),
+            }
+        }
+        let member = sealed::first(self);
+        Ok([
+            bulk(member.kind())?,
+            bulk(self.0.get().nodes.read(member.next()).kind())?,
+        ])
+    }
+}
+
+impl<'s, 'a, 'd: 'a, const ID: u8, const OK: bool> TryFrom<Reply<'s, 'a, 'd, ID>>
+    for value::Text<'a, 'd, OK>
+{
+    type Error = reply::Failure<crate::Error<'d, ID>, crate::Bytes<'a, 'd>>;
+    fn try_from(wire: Reply<'s, 'a, 'd, ID>) -> Result<Self, Self::Error> {
+        let expected = if OK {
+            reply::Expectation::Status
         } else {
-            Err(owner)
-        }
-    }
-}
-
-fn coordinates(array: &Array<'_, '_>) -> Result<storage::Cursor<storage::Coordinate>, Fault> {
-    let start = storage::Cursor {
-        next: array.nodes.cursor().next,
-        remaining: array.len,
-        state: marker::PhantomData,
-    };
-    let mut cursor = start;
-    while let Some(next) = cursor.pop() {
-        let node = array.nodes.read(*next);
-        *next = node.next();
-        match node.kind() {
-            parser::Kind::Nil => continue,
-            parser::Kind::Array(2) => {}
-            parser::Kind::Array(len) => {
-                return Err(Fault::ArrayLength {
-                    expected: 2,
-                    actual: len as usize,
-                });
-            }
-            actual => {
-                return Err(Fault::expected(reply::Expectation::ArrayOrNil, actual));
-            }
-        }
-        for _ in 0..2 {
-            *next = array.number_next(*next)?;
-        }
-    }
-    Ok(start)
-}
-
-impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
-    pub fn type_name(
-        self,
-    ) -> Result<
-        value::Bytes<'arena, 'region>,
-        reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>,
-    > {
-        raw::text::<true, ID>(self)
+            reply::Expectation::TypeName
+        };
+        sealed::text::<ID, true, OK>(wire, expected).map(Self)
     }
 }
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for coords::Coordinates<'s, 'arena, 'region>
 {
-    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    type Error = reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>;
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let owner = match frame::raw::aggregate(wire) {
             Aggregate::Array(array) => array,
             Aggregate::Nil(nil) => {
                 return Ok(coords::Coordinates {
-                    coordinates: storage::Tape::empty().region(storage::Cursor::empty()),
+                    coordinates: parser::Tape::empty().region(parser::Cursor::empty()),
                     _values: nil.release().into_parts().1,
                 });
             }
-            Aggregate::Other(wire) => return Err(raw::actual(wire, reply::Expectation::Array)),
+            Aggregate::Other(wire) => return Err(sealed::actual(wire, reply::Expectation::Array)),
         };
-        let cursor = coordinates(owner.get());
+        let stored = owner.get();
+        let cursor = Members::<false>::decode::<2, Coordinate>(&mut stored.reader(), stored.len);
         let (Array { frame, nodes, .. }, keep) = owner.into_parts();
         match cursor {
             Ok(cursor) => {
@@ -151,68 +136,31 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
 }
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
-    for (value::Bytes<'arena, 'region>, value::Bytes<'arena, 'region>)
+    for (crate::Bytes<'arena, 'region>, crate::Bytes<'arena, 'region>)
 {
-    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    type Error = reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let pair = wire.pair()?;
-        let member = raw::first(&pair);
-        let array = pair.0.get();
-        let first = match member.kind() {
-            parser::Kind::Bulk(span) => span,
-            value => {
-                return Err(pair
-                    .0
-                    .failure(Fault::expected(reply::Expectation::Bulk, value)));
-            }
-        };
-        let second = match array.nodes.read(member.next()).kind() {
-            parser::Kind::Bulk(span) => span,
-            value => {
-                return Err(pair
-                    .0
-                    .failure(Fault::expected(reply::Expectation::Bulk, value)));
-            }
+        let spans = match pair.bulks() {
+            Ok(spans) => spans,
+            Err(error) => return Err(pair.0.failure(error)),
         };
         let (Array { frame, nodes, .. }, keep) = pair.0.into_parts();
-        let cloned = match frame.try_clone() {
-            Ok(frame) => frame,
-            Err(error) => {
-                drop(frame);
-                drop(nodes);
-                drop(keep);
-                return Err(crate::Error::ResponseRetain(error).into());
-            }
-        };
-        let (credit, _) = keep.into_parts();
-        let retained = match credit.as_ref().map(retain::Bytes::try_clone).transpose() {
-            Ok(credit) => credit,
-            Err(error) => {
-                drop(credit);
-                drop(cloned);
-                drop(frame);
-                drop(nodes);
-                return Err(crate::Error::ResponseRetain(error).into());
-            }
-        };
-        let pair = (
-            value::Bytes::new(frame::raw::project(frame, first), credit),
-            value::Bytes::new(frame::raw::project(cloned, second), retained),
-        );
+        let values = frame::raw::pair(crate::Bytes::new(frame, keep.into_parts().0), spans);
         drop(nodes);
-        Ok(pair)
+        Ok(values.map_err(crate::Error::ResponseRetain)?)
     }
 }
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for client::GeoCoord
 {
-    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    type Error = reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let pair = wire.pair()?;
-        let member = raw::first(&pair);
+        let member = sealed::first(&pair);
         let array = pair.0.get();
         let first = match array.number(member.kind()) {
             Ok(value) => value,
@@ -233,77 +181,14 @@ impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'regio
 impl<'s, 'arena, 'region: 'arena, const ID: u8> TryFrom<Reply<'s, 'arena, 'region, ID>>
     for Scan<'s, 'arena, 'region>
 {
-    type Error = reply::Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    type Error = reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let owner = match frame::raw::aggregate(wire) {
-            Aggregate::Array(array) => array,
-            Aggregate::Nil(nil) => {
-                drop(nil.release());
-                return Err(reply::Decode::ArrayLength {
-                    expected: 2,
-                    actual: 0,
-                }
-                .into());
-            }
-            Aggregate::Other(wire) => return Err(raw::actual(wire, reply::Expectation::Array)),
-        };
-        let pair = match Pair::new(owner) {
-            Ok(pair) => pair,
-            Err(owner) => {
-                let (array, keep) = owner.into_parts();
-                let actual = array.len();
-                drop(keep);
-                drop(array);
-                return Err(reply::Decode::ArrayLength {
-                    expected: 2,
-                    actual,
-                }
-                .into());
-            }
-        };
-        let member = raw::first(&pair);
-        let array = pair.0.get();
-        let span = match member.kind() {
-            parser::Kind::Bulk(span) => span,
-            value => {
-                return Err(pair
-                    .0
-                    .failure(Fault::expected(reply::Expectation::ScanCursor, value)));
-            }
-        };
-        let cursor = match scalar::unsigned(array.slice(span)) {
-            Ok(cursor) => cursor,
-            Err(scalar::Error::Negative(value)) => {
-                return Err(pair.0.failure(Fault::NegativeCursor(value)));
-            }
-            Err(scalar::Error::Invalid(reason)) => {
-                return Err(pair.0.failure(Fault::Integer { span, reason }));
-            }
-        };
-        let keys = array.nodes.read(member.next());
-        let keys = match keys.kind() {
-            parser::Kind::Array(len) => storage::Array {
-                next: MaybeUninit::new(keys.next()),
-                len,
-            },
-            parser::Kind::Nil => storage::Array {
-                next: MaybeUninit::uninit(),
-                len: 0,
-            },
-            value => {
-                return Err(pair
-                    .0
-                    .failure(Fault::expected(reply::Expectation::Array, value)));
-            }
-        };
-        match Groups::<1, Bulk<1>>::read(array, keys) {
-            Ok(start) => Ok(Self {
+        let pair = wire.pair()?;
+        match Members::<false>::decode::<2, rows::Scan>(&mut pair.0.get().reader(), 2) {
+            Ok((cursor, keys)) => Ok(Self {
                 cursor,
-                keys: Groups {
-                    batch: pair.0.retained(),
-                    cursor: start,
-                },
+                keys: pair.0.groups(keys),
             }),
             Err(fault) => Err(pair.0.reject(fault)),
         }

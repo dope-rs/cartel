@@ -1,15 +1,20 @@
 use std::{mem, ops};
 
-use dope::{core::driver::route, manifold::client::conn};
+use dope::core::driver::{route, schedule::ready};
+use dope::manifold::client::conn;
 use o3::depot::queue::indexed::fifo::store;
 
 use crate::{
     Port, client,
-    port::{Link, publish, routes::Conn},
+    port::{
+        Link, publish,
+        routes::{Closing, Conn, State},
+        sealed,
+    },
     protocol::parser::frame,
     value::Event,
 };
-use cartel_core::reply::{self, usage::Counted};
+use cartel_core::reply::{self, order::Cutoff, usage::Counted};
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared},
@@ -25,6 +30,71 @@ pub(crate) struct Bound<'a, 'd, const ID: u8> {
 }
 
 impl<'d, const ID: u8> Bound<'_, 'd, ID> {
+    pub(crate) fn frontier(&self) -> [Cutoff; 2] {
+        self.frontier.get()
+    }
+
+    pub(crate) fn advance(&self, finality: bool) {
+        let next = if finality {
+            Cutoff::EMPTY
+        } else {
+            self.frontier()[1]
+        };
+        self.frontier.set([next; 2]);
+    }
+
+    pub(crate) fn isolate(&self) {
+        self.phase.set(State::Session);
+    }
+
+    pub(crate) fn pending(&self) {
+        match self.phase.get() {
+            State::Exclusive => self.phase.set(State::Pending),
+            State::Pending => self.phase.set(State::Session),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn settle(&self, dirty: bool) {
+        if matches!(self.live(), Some((State::Pending, _))) {
+            self.phase.set(if dirty {
+                State::Session
+            } else {
+                State::Exclusive
+            });
+        }
+    }
+
+    pub(super) fn live(&self) -> Option<(State, ready::Target<'d>)> {
+        let (phase, bound) = sealed::live(self)?;
+        (bound.connection == self.id).then_some((phase, bound.ready))
+    }
+
+    pub(in crate::port) fn acquire(&self) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
+        let (State::Shared, _) = self.live()? else {
+            return None;
+        };
+        self.phase.set(State::Exclusive);
+        Some(self.id)
+    }
+
+    pub(crate) fn release(&self, port: &Port<'_, 'd, ID>) {
+        let Some((phase, ready)) = self.live() else {
+            return;
+        };
+        match phase {
+            State::Exclusive => {
+                self.phase.set(State::Shared);
+                self.schedule::<1>();
+            }
+            State::Pending | State::Session => {
+                port.routes.close_active(self, Closing::Cancel, ready);
+            }
+            _ => return,
+        }
+        port.activity.wake_all();
+    }
+
     pub(in crate::port) fn withdraw<'s>(
         &self,
         reps: reply::raw::Lane<
@@ -32,7 +102,7 @@ impl<'d, const ID: u8> Bound<'_, 'd, ID> {
             'd,
             Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
             Counted,
-            client::Failure<'d>,
+            client::Failure,
             (),
             true,
             0,
@@ -63,7 +133,7 @@ impl<'a, 'd, const ID: u8> ops::Deref for Bound<'a, 'd, ID> {
     }
 }
 
-impl<'a, 'd, const ID: u8> Slot<'a, 'd, ID> {
+impl<'d, const ID: u8> Slot<'_, 'd, ID> {
     pub(in crate::port) fn unlink<const P: usize>(&self, target: conn::Id<'d, route::KeyTag<ID>>) {
         if self.0.get::<P>() == Some(target) {
             self.0.clear::<P>();
@@ -98,7 +168,7 @@ pub(in crate::port) fn refresh<'s, 'd, const ID: u8>(
             continue;
         }
         let reps = state.lane(token);
-        let reqs = state.request_lane(token);
+        let reqs = sealed::requests(state, reps.index());
         match publish(&conn, reps.depth(region), reqs, region) {
             Link::Unchanged => {
                 deferred.get_or_insert(token);

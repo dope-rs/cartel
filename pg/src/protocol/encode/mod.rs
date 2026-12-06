@@ -42,6 +42,27 @@ pub(crate) const fn put<'a>(tail: &'a mut [u8], bytes: &[u8]) -> &'a mut [u8] {
     rest
 }
 
+pub(crate) const fn parse<'a>(
+    out: &'a mut [u8],
+    name: &str,
+    sql: &str,
+    mut oids: &[u32],
+    length: i32,
+) -> &'a mut [u8] {
+    let mut tail = put(out, &[messages::Fe::PARSE]);
+    tail = put(tail, &length.to_be_bytes());
+    tail = put(tail, name.as_bytes());
+    tail = put(tail, &[0]);
+    tail = put(tail, sql.as_bytes());
+    tail = put(tail, &[0]);
+    tail = put(tail, &(oids.len() as i16).to_be_bytes());
+    while let Some((&oid, rest)) = oids.split_first() {
+        tail = put(tail, &oid.to_be_bytes());
+        oids = rest;
+    }
+    tail
+}
+
 pub(crate) const fn wire_length(value: usize) -> Result<i32, Error> {
     const MAXIMUM: usize = i32::MAX as usize;
     if value > MAXIMUM {
@@ -53,20 +74,6 @@ pub(crate) const fn wire_length(value: usize) -> Result<i32, Error> {
 
 fn write_cstr(out: &mut Writer<'_>, value: &str) -> Result<(), Error> {
     out.write_slices([value.as_bytes(), &[0]])
-}
-
-fn write_search_path(out: &mut Writer<'_>, schema: &str) -> Result<(), Error> {
-    out.write_byte(b'"')?;
-    let mut parts = schema.split('"');
-    if let Some(first) = parts.next() {
-        out.write_slice(first.as_bytes())?;
-    }
-    for part in parts.by_ref() {
-        out.write_slice(b"\"\"")?;
-        out.write_slice(part.as_bytes())?;
-    }
-    out.write_slice(b"\",public")?;
-    out.write_byte(0)
 }
 
 #[repr(transparent)]
@@ -86,6 +93,19 @@ impl write::Sink for Writer<'_> {
 }
 
 impl Writer<'_> {
+    pub(crate) fn quoted(&mut self, prefix: &[u8], name: &str, suffix: &[u8]) -> Result<(), Error> {
+        self.write_slice(prefix)?;
+        let mut parts = name.split('"');
+        if let Some(first) = parts.next() {
+            self.write_slice(first.as_bytes())?;
+        }
+        for part in parts {
+            self.write_slice(b"\"\"")?;
+            self.write_slice(part.as_bytes())?;
+        }
+        self.write_slice(suffix)
+    }
+
     pub(in crate::protocol) fn write_words(&mut self, words: &[[u8; 4]]) -> Result<(), Error> {
         self.0.write_slice(words.as_flattened()).map_err(|error| {
             let (_, room) = error.into_parts();
@@ -115,35 +135,29 @@ impl Writer<'_> {
         }
     }
 
-    pub(crate) fn startup(
-        &mut self,
-        user: &str,
-        database: &str,
-        app: &str,
-        schema: Option<&str>,
-        timeout: u32,
-    ) -> Result<(), Error> {
+    pub(crate) fn startup(&mut self, config: &crate::Config) -> Result<(), Error> {
         let mut edit = Edit::try_new(self.0.spare(), &[0; 4]).map_err(Error::capacity)?;
         let (prefix, spare) = edit.parts();
         let mut out = Writer(spare);
         let result = (|| {
             out.write_slice(&messages::Fe::STARTUP_PROTOCOL.to_be_bytes())?;
             write_cstr(&mut out, "user")?;
-            write_cstr(&mut out, user)?;
+            write_cstr(&mut out, &config.user)?;
             write_cstr(&mut out, "database")?;
-            write_cstr(&mut out, database)?;
+            write_cstr(&mut out, &config.database)?;
             write_cstr(&mut out, "application_name")?;
-            write_cstr(&mut out, app)?;
+            write_cstr(&mut out, "cartel-pg")?;
             write_cstr(&mut out, "client_encoding")?;
             write_cstr(&mut out, "UTF8")?;
-            if timeout > 0 {
+            if let Some(timeout) = config.statement_timeout {
                 write_cstr(&mut out, "statement_timeout")?;
-                out.write_u32(timeout)?;
+                out.write_u32(timeout.milliseconds())?;
                 out.write_byte(0)?;
             }
-            if let Some(schema) = schema {
+            if let Some(schema) = config.search_path.as_deref() {
                 write_cstr(&mut out, "search_path")?;
-                write_search_path(&mut out, schema)?;
+                out.quoted(b"\"", schema, b"\",public")?;
+                out.write_byte(0)?;
             }
             out.write_byte(0)
         })();

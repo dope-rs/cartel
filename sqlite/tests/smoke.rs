@@ -3,7 +3,7 @@ use cartel_sqlite::{
     Error, First, open,
     runtime::{self, Runtime},
 };
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 use dope_test::fibers;
 
 pub mod common;
@@ -73,7 +73,9 @@ fn repeat_open_is_rejected(runtime: Runtime) -> Result<(), plan::Error> {
                 .drive(state.install(&mut cleanup))
                 .expect("SQLite installation driver")
                 .expect("SQLite first installation");
-            Session::run(core, live, |_| ()).expect("SQLite installation scope");
+            PROPAGATE
+                .run(core, live, |_| ())
+                .expect("SQLite installation scope");
             cleanup.take().expect("SQLite installation cleanup");
             assert!(matches!(
                 core.drive(state.install(&mut cleanup)),

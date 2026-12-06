@@ -1,10 +1,10 @@
 use crate::protocol::{self, frame, messages::Be};
 use cartel_core::memory;
-use o3::buffer::{self, resident};
+use o3::buffer::resident;
 
 use crate::port::{config, ready};
 use codec::staging::{Buffered, Policy};
-use dope::manifold::client::session::codec::{self, storage};
+use dope::manifold::client::session::codec;
 use std::num;
 
 pub struct Codec {
@@ -28,7 +28,7 @@ impl Codec {
     fn length(
         limit: u32,
         header: &[u8; 5],
-        available: usize,
+        buffered: usize,
     ) -> Result<u32, (protocol::Reason, usize)> {
         let declared = frame::declared(header);
         if declared < 4 {
@@ -37,7 +37,7 @@ impl Codec {
                     declared,
                     minimum: 4,
                 },
-                available,
+                buffered,
             ));
         }
         if declared >= limit {
@@ -55,7 +55,7 @@ impl Codec {
     /// Extends one admitted row; returns remaining bytes and the total row count.
     pub fn rows(limit: u32, input: protocol::Wire<'_>) -> (usize, num::NonZero<u32>) {
         let mut tail = input.as_slice();
-        let mut rows = num::NonZero::<u32>::MIN;
+        let mut extra = 0u32;
         while let Some(header @ [Be::DATA_ROW, ..]) = tail.first_chunk::<5>() {
             let Ok(len) = Self::length(limit, header, tail.len()) else {
                 break;
@@ -63,11 +63,10 @@ impl Codec {
             let Some(next) = tail.get(len as usize..) else {
                 break;
             };
-            // SAFETY: one initial row plus at most u32::MAX / 5 following rows fits.
-            rows = unsafe { num::NonZero::new_unchecked(rows.get() + 1) };
+            extra += 1;
             tail = next;
         }
-        (tail.len(), rows)
+        (tail.len(), num::NonZero::<u32>::MIN.saturating_add(extra))
     }
 }
 
@@ -82,13 +81,5 @@ impl codec::Codec for Codec {
 
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
         (source, ())
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> storage::Edit<'_, S> {
-        storage::Edit::new(storage)
     }
 }

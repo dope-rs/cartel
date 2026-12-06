@@ -1,4 +1,5 @@
 use crate::{catalogs, database, options, runtime::local, sys};
+use sys::Sql;
 
 pub(crate) struct Opening {
     storage: database::Kind,
@@ -66,15 +67,15 @@ impl Opening {
                 Step::TemporaryStore
             }
             Step::TemporaryStore => {
-                db.exec(work, "PRAGMA temp_store=FILE")?;
+                db.exec(work, Sql::TEMP_FILE)?;
                 Step::MainCache
             }
             Step::MainCache => {
-                db.pragma(work, "cache_size", i64::from(-config.main_kib()))?;
+                db.pragma(work, c"cache_size", i64::from(-config.main_kib()))?;
                 Step::TemporaryCache
             }
             Step::TemporaryCache => {
-                db.pragma(work, "temp.cache_size", i64::from(-config.temp_kib()))?;
+                db.pragma(work, c"temp.cache_size", i64::from(-config.temp_kib()))?;
                 Step::Journal
             }
             Step::Journal => {
@@ -105,7 +106,7 @@ impl Opening {
             }
             Step::VerifyMapped => {
                 let found = match self.storage {
-                    database::Kind::File => db.query_i64(work, "PRAGMA mmap_size")?,
+                    database::Kind::File => db.integer(work, Sql::MMAP_SIZE)?,
                     database::Kind::Memory => 0,
                 };
                 let expected = self.options.mapped(self.storage)?;
@@ -119,7 +120,7 @@ impl Opening {
                 Step::VerifyTemporaryStore
             }
             Step::VerifyTemporaryStore => {
-                let actual = db.query_i64(work, "PRAGMA temp_store")?;
+                let actual = db.integer(work, Sql::TEMP_STORE)?;
                 if actual != 1 {
                     return Err(crate::Error::TemporaryStore { actual }.into());
                 }
@@ -127,7 +128,7 @@ impl Opening {
             }
             Step::VerifyMainCache => {
                 let expected = i64::from(-config.main_kib());
-                let actual = db.query_i64(work, "PRAGMA cache_size")?;
+                let actual = db.integer(work, Sql::MAIN_CACHE)?;
                 if actual != expected {
                     return Err(crate::Error::MainCache { expected, actual }.into());
                 }
@@ -135,7 +136,7 @@ impl Opening {
             }
             Step::VerifyTemporaryCache => {
                 let expected = i64::from(-config.temp_kib());
-                let actual = db.query_i64(work, "PRAGMA temp.cache_size")?;
+                let actual = db.integer(work, Sql::TEMP_CACHE)?;
                 if actual != expected {
                     return Err(crate::Error::TemporaryCache { expected, actual }.into());
                 }

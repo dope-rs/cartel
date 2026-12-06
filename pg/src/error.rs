@@ -24,7 +24,7 @@ use o3::depot::queue::indexed::shared;
 use o3::{
     alloc,
     buffer::{hold, storage, write::consume},
-    mem::{credit::fair, rc},
+    mem::{Rejected, credit::fair, rc},
 };
 use std::{mem::size_of, num};
 
@@ -253,6 +253,18 @@ impl Error {
 impl From<encode::Error> for Error {
     fn from(error: encode::Error) -> Self {
         Self::Request(error)
+    }
+}
+
+impl From<rc::Error> for Error {
+    fn from(cause: rc::Error) -> Self {
+        Self::ResponseRetain(cause)
+    }
+}
+
+impl<B> From<Rejected<B, load::Error>> for Error {
+    fn from(rejected: Rejected<B, load::Error>) -> Self {
+        Self::RequestLoad(rejected.discard())
     }
 }
 

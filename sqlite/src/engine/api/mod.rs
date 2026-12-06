@@ -27,7 +27,5 @@ pub trait Source<'d, const N: usize>: Sealed {
     type Catalog: catalogs::Catalog;
 
     #[doc(hidden)]
-    fn native<'call>(&'call mut self) -> conn::Native<'call, 'd, Self::Catalog, N>
-    where
-        'd: 'call;
+    fn native(&mut self) -> conn::Native<'_, 'd, Self::Catalog, N>;
 }

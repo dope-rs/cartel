@@ -157,7 +157,7 @@ impl Scram<'_> {
     }
 }
 
-pub const REJECTED: [(u32, &str, &str); 8] = [
+pub const REJECTED: [(u32, &str, &str); 9] = [
     (
         11,
         "r",
@@ -167,6 +167,11 @@ pub const REJECTED: [(u32, &str, &str); 8] = [
         11,
         "r=a,s=Zg==,i=4x",
         "ServerFirst(Iteration { error: Invalid { offset: Offset(14), byte: 120 } })",
+    ),
+    (
+        11,
+        "r=a,s=Zg==,i=0x",
+        "ServerFirst(Iteration { error: LeadingZero { offset: Offset(13) } })",
     ),
     (
         11,

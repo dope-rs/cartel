@@ -3,16 +3,12 @@ use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Access, Action, Command, Error, OpenOptions, Progress, RequestPhase, open};
 use common::catalog::*;
 use dope_core::executor::Build as _;
-use dope_core::{
-    driver::settings::{self, claim, demands::slots::Slots},
-    platform::thread,
-};
-use dope_manifold::timing::Throughput;
+use dope_core::{driver::settings::demands::slots::Slots, platform::thread};
+use dope_fiber::{dope, fiber};
 use dope_runtime::process;
 use dope_test::fibers;
 use dope_test::harness::support::file::Directory;
 use std::num::NonZero;
-use std::path::Path;
 use std::time;
 
 pub mod common;
@@ -25,18 +21,14 @@ fn work_limit_releases() -> Result<(), plan::Error> {
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
     {
-        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let dir = Directory::try_with(base, "cartel-sqlite-bounded-command", |removed| {
+        let dir = Directory::try_new("cartel-sqlite-bounded-command", |removed| {
             removed.expect("temporary directory cleanup")
         })
         .expect("temporary path");
         let path = dir.path().join("catalog.db");
-        let target = OpenOptions::new()
-            .open(runtime, &path)
-            .map_err(plan::Error::Client)?
-            .commands(EXPENSIVE_COMMANDS)
-            .map_err(plan::Error::Client)?;
-        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
+        let result =
+            plan::Plan::<Commands>::try_file(runtime, &path, EXPENSIVE_COMMANDS, LIMITS, MEMORY)?
+                .try_install();
         assert!(matches!(result,
             Err(plan::Failure::Install(
                 open::Error::Step(Error::WorkLimit {
@@ -45,7 +37,7 @@ fn work_limit_releases() -> Result<(), plan::Error> {
             )) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
         ));
         assert_eq!(
-            plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
+            plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
                 .try_count(Bounded::COUNT)
                 .expect("SQLite count scope")?,
             0
@@ -59,34 +51,26 @@ fn work_limit_releases() -> Result<(), plan::Error> {
 }
 
 fn open_work_is_aggregate(runtime: Runtime) -> Result<(), plan::Error> {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let mut bounded = LIMITS;
     bounded.work.open.progress = Progress::new(NonZero::<u64>::MIN.saturating_add(69));
 
-    let one = Directory::try_with(base, "cartel-sqlite-single-open-work", |removed| {
+    let one = Directory::try_new("cartel-sqlite-single-open-work", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
-    let target = OpenOptions::new()
-        .open(runtime, one.path().join("catalog.db"))
-        .map_err(plan::Error::Client)?
-        .commands(SINGLE_WORK_COMMANDS)
-        .map_err(plan::Error::Client)?;
-    plan::Plan::<Commands>::try_new(target, bounded, MEMORY)?
+    let path = one.path().join("catalog.db");
+    plan::Plan::<Commands>::try_file(runtime, &path, SINGLE_WORK_COMMANDS, bounded, MEMORY)?
         .try_install()
         .expect("one command fits the open work budget");
 
-    let sum = Directory::try_with(base, "cartel-sqlite-aggregate-open-work", |removed| {
+    let sum = Directory::try_new("cartel-sqlite-aggregate-open-work", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
     let path = sum.path().join("catalog.db");
-    let target = OpenOptions::new()
-        .open(runtime, &path)
-        .map_err(plan::Error::Client)?
-        .commands(AGGREGATE_WORK_COMMANDS)
-        .map_err(plan::Error::Client)?;
-    let result = plan::Plan::<Commands>::try_new(target, bounded, MEMORY)?.try_install();
+    let result =
+        plan::Plan::<Commands>::try_file(runtime, &path, AGGREGATE_WORK_COMMANDS, bounded, MEMORY)?
+            .try_install();
     assert!(matches!(result,
         Err(plan::Failure::Install(
             open::Error::Step(Error::WorkLimit {
@@ -95,7 +79,7 @@ fn open_work_is_aggregate(runtime: Runtime) -> Result<(), plan::Error> {
         )) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
     ));
     assert_eq!(
-        plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
+        plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
             .try_count(Aggregate::COUNT)
             .expect("SQLite count scope")?,
         1001
@@ -108,12 +92,8 @@ fn short_commands_limit(runtime: Runtime) -> Result<(), plan::Error> {
         (&SHORT_WORK_COMMANDS[..2], true),
         (SHORT_WORK_COMMANDS, false),
     ] {
-        let target = OpenOptions::new()
-            .open_memory(runtime)
-            .map_err(plan::Error::Client)?
-            .commands(commands)
-            .map_err(plan::Error::Client)?;
-        let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
+        let result =
+            plan::Plan::<Commands>::try_memory(runtime, commands, LIMITS, MEMORY)?.try_install();
         if fits {
             result.expect("short command prefix fits the open work budget");
         } else {
@@ -129,18 +109,14 @@ fn short_commands_limit(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn use_connection_limits(runtime: Runtime) -> Result<(), plan::Error> {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = Directory::try_with(base, "cartel-sqlite-local-command", |removed| {
+    let dir = Directory::try_new("cartel-sqlite-local-command", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
     let path = dir.path().join("catalog.db");
-    let target = OpenOptions::new()
-        .open(runtime, &path)
-        .map_err(plan::Error::Client)?
-        .commands(OVERSIZED_COMMANDS)
-        .map_err(plan::Error::Client)?;
-    let result = plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install();
+    let result =
+        plan::Plan::<Commands>::try_file(runtime, &path, OVERSIZED_COMMANDS, LIMITS, MEMORY)?
+            .try_install();
     assert!(matches!(result,
         Err(plan::Failure::Install(
             open::Error::Step(Error::Sqlite {
@@ -149,7 +125,7 @@ fn use_connection_limits(runtime: Runtime) -> Result<(), plan::Error> {
         )) if code.primary() == libsqlite3_sys::SQLITE_TOOBIG
     ));
     assert_eq!(
-        plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
+        plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
             .try_count(Compact::COUNT)
             .expect("SQLite count scope")?,
         0
@@ -159,28 +135,18 @@ fn use_connection_limits(runtime: Runtime) -> Result<(), plan::Error> {
 
 fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
     let memory = MEMORY.ok_or(plan::Error::Lookaside)?;
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = Directory::try_with(base, "cartel-sqlite-startup-contention", |removed| {
+
+    let dir = Directory::try_new("cartel-sqlite-startup-contention", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
     let path = dir.path().join("catalog.db");
     assert_eq!(
-        plan::Plan::try_new(
-            OpenOptions::new()
-                .open(runtime, &path)
-                .map_err(plan::Error::Client)?
-                .commands(STABLE_COMMANDS)
-                .map_err(plan::Error::Client)?,
-            LIMITS,
-            MEMORY
-        )
-        .and_then(|plan| plan.try_count(Stable::COUNT).expect("SQLite count scope"))?,
+        plan::Plan::try_file(runtime, &path, STABLE_COMMANDS, LIMITS, MEMORY)?
+            .try_count(Stable::COUNT)
+            .expect("SQLite count scope")?,
         1
     );
-    let held = OpenOptions::new()
-        .open(runtime, &path)
-        .map_err(plan::Error::Client)?;
     let rival = OpenOptions::new()
         .open(runtime, &path)
         .map_err(plan::Error::Client)?
@@ -188,9 +154,9 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
         .map_err(plan::Error::Client)?;
     let yielding = &path;
 
-    plan::Plan::<Stable>::try_new(held, LIMITS, MEMORY)?
+    plan::Plan::<Stable>::try_file(runtime, &path, &[], LIMITS, MEMORY)?
         .try_run(|driver, mut conn| {
-            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+            fibers::TEST.try_run(driver, fiber!('_ => async move {
                 let (mut native, _) = conn.split();
                 let mut tx = native.transaction().await?;
                 Stable::INSERT.run::<Command, _>(&mut tx, (), (2_i64, ())).await?;
@@ -204,17 +170,9 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                         limits.work.open.busy.window = time::Duration::MAX;
                         limits.work.open.busy.interval = time::Duration::ZERO;
                         limits.work.open.busy.retries = retries;
-                        let layout = OpenOptions::new().open(runtime, yielding).map_err(plan::Error::Client)
-                            .expect("yielding database")
-                            .commands(CONTENDED_COMMANDS)
-                            .expect("yielding startup commands")
-                            .plan::<Commands>(limits, memory)
-                            .expect("yielding contention plan");
-                        let config = claim::Needs::from_tree(&layout)
-                            .and_then(|needs| {
-                                needs.apply_to(settings::Config::for_profile::<Throughput>())
-                            })
-                            .expect("yielding contention resources");
+                        let (layout, config) = plan::Plan::<Commands>::try_file(
+                            runtime, yielding, CONTENDED_COMMANDS, limits, memory,
+                        ).expect("yielding contention plan").into_parts();
                         let mut reports = Shutdown;
                         ().run(
                             config,
@@ -263,41 +221,26 @@ fn startup_timeout_releases(runtime: Runtime) -> Result<(), plan::Error> {
                 tx.rollback().await?;
                 Ok::<(), Error>(())
             }))
-        },
-    )
+        })
         .expect("command contention scope")?;
 
     assert!(
-        plan::Plan::<Commands>::try_new(
-            OpenOptions::new()
-                .open(runtime, &path)
-                .map_err(plan::Error::Client)?
-                .commands(CONTENDED_COMMANDS)
-                .map_err(plan::Error::Client)?,
-            LIMITS,
-            MEMORY
-        )
-        .expect("SQLite runtime succeeds")
-        .try_install()
-        .is_ok(),
+        plan::Plan::<Commands>::try_file(runtime, &path, CONTENDED_COMMANDS, LIMITS, MEMORY)
+            .expect("SQLite runtime succeeds")
+            .try_install()
+            .is_ok(),
         "SQLite installation succeeds"
     );
     Ok(())
 }
 
 fn readonly_reuses_schema(runtime: Runtime) -> Result<(), plan::Error> {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = Directory::try_with(base, "cartel-sqlite-read-only", |removed| {
+    let dir = Directory::try_new("cartel-sqlite-read-only", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary path");
     let path = dir.path().join("catalog.db");
-    let target = OpenOptions::new()
-        .open(runtime, &path)
-        .map_err(plan::Error::Client)?
-        .commands(STABLE_COMMANDS)
-        .map_err(plan::Error::Client)?;
-    plan::Plan::<Stable>::try_new(target, LIMITS, MEMORY)?
+    plan::Plan::<Stable>::try_file(runtime, &path, STABLE_COMMANDS, LIMITS, MEMORY)?
         .try_install()
         .expect("fresh schema installation succeeds");
     assert_eq!(

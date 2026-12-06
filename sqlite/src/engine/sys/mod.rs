@@ -4,7 +4,8 @@ use std::mem;
 pub use action::Action;
 pub use code::Code;
 pub(crate) use fault::{Failure, Fault};
-pub(crate) use ffi::{Binder, Connection, Filename, Statement};
+pub(crate) use ffi::{Binder, Connection, Ending, Filename, Statement};
+pub use sql::Schema;
 pub(crate) use sql::{Commands, Sql};
 pub(crate) use tx::Tx;
 
@@ -53,11 +54,18 @@ fn failed(work: &work::Work, error: Failure, cleanup: Option<Finalized>) -> Fail
     error.charged(work.charge())
 }
 
-fn reject(work: &work::Work, stmt: ffi::Statement<'_>, error: Failure) -> Failure {
+pub(in crate::engine) fn reject(
+    work: &work::Work,
+    stmt: ffi::Statement<'_>,
+    error: Failure,
+) -> Failure {
     failed(work, error, stmt.finalize())
 }
 
-fn finish(work: &work::Work, stmt: ffi::Statement<'_>) -> Result<(), Failure> {
+pub(in crate::engine) fn finish(
+    work: &work::Work,
+    stmt: ffi::Statement<'_>,
+) -> Result<(), Failure> {
     match stmt.finalize() {
         None => {
             work.charge();
@@ -67,10 +75,21 @@ fn finish(work: &work::Work, stmt: ffi::Statement<'_>) -> Result<(), Failure> {
     }
 }
 
-fn end<const ROW: bool>(work: &work::Work, mut stmt: ffi::Statement<'_>) -> Result<(), Failure> {
-    if !ROW && let Err(error) = stmt.shape(0, 0) {
-        return Err(reject(work, stmt, error.into()));
+fn end<T>(
+    work: &work::Work,
+    stmt: ffi::Statement<'_>,
+    row: Result<T, Failure>,
+) -> Result<T, Failure> {
+    match row {
+        Ok(value) => complete::<true>(work, stmt).map(|()| value),
+        Err(error) => Err(reject(work, stmt, error)),
     }
+}
+
+pub(in crate::engine) fn complete<const ROW: bool>(
+    work: &work::Work,
+    mut stmt: ffi::Statement<'_>,
+) -> Result<(), Failure> {
     match stmt.step() {
         Ok(Step::Done) => finish(work, stmt),
         Ok(Step::Row) => {

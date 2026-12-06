@@ -5,13 +5,22 @@ use std::{
 };
 
 use dope::{
-    core::{driver::route::KeyTag, executor::task::Fiber},
-    manifold::network::{
-        listener::conn,
-        wire::{Identity, terminal},
+    core::{
+        driver::{self, route::KeyTag},
+        executor::task::Fiber,
+        io::socket,
     },
+    manifold::{
+        app::creation,
+        network::{
+            listener::{self, conn},
+            wire::{Identity, open, terminal},
+        },
+    },
+    net::tcp::Tcp,
+    runtime::random::HashState,
 };
-use dope_fiber::net::{Io, error::read::Read};
+use dope_fiber::net::{Io, error::read::Read, server};
 use dope_test::harness::{
     GUARD,
     peer::{self, Stream},
@@ -28,20 +37,53 @@ pub struct App<'d, C, L> {
     connector: C,
     #[pin]
     #[app]
-    listener: L,
+    pub listener: L,
     #[dispatcher(state)]
     scope: PhantomData<&'d ()>,
 }
 
-impl<'d, C, L> App<'d, C, L> {
-    pub fn new(client: C, listener: L) -> Self {
-        Self {
+type Listening<'scope, 'w, 'd, C, F> = Result<
+    App<'d, C, server::Listener<'scope, 'scope, 'w, 'd, KeyTag<1>, Tcp, Identity, F>>,
+    creation::Error,
+>;
+
+impl<'d, C> App<'d, C, ()> {
+    pub fn try_listen<'scope, 'w, const BACKLOG: i32>(
+        client: C,
+        port: &'scope server::ListenerPort<'w, 'd, Identity, KeyTag<1>>,
+        bound: socket::Listener,
+        watch: &'scope listener::Watch<'d>,
+        driver: &mut driver::Local<'d>,
+    ) -> Listening<'scope, 'w, 'd, C, impl FnMut(open::Error<'w, Identity>) + use<'w, C, BACKLOG>>
+    where
+        'd: 'w + 'scope,
+    {
+        let listener = server::Listener::adopt(
+            port,
+            server::Config {
+                direct_flights: 0.into(),
+                bind: bound.local_addr(),
+                backlog: socket::Backlog::fixed::<BACKLOG>(),
+                stream: Default::default(),
+                transport: Default::default(),
+                egress: Default::default(),
+                bound,
+                wire: Identity,
+            },
+            open::Error::eliminate,
+            HashState::new(driver, listener::Domain::DEFAULT),
+            watch,
+            driver,
+        )?;
+        Ok(App {
             connector: client,
             listener,
             scope: PhantomData,
-        }
+        })
     }
+}
 
+impl<C, L> App<'_, C, L> {
     pub fn connector(self: Pin<&Self>) -> Pin<&C> {
         self.project_ref().connector
     }

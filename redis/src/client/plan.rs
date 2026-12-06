@@ -53,7 +53,7 @@ impl<const ID: u8> Plan<ID> {
 
     pub fn assemble<E, I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>(
         self,
-        set: client::Snapshot<E>,
+        set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
         base: time::Duration,
         max: time::Duration,
         init: frame::Plan<I, EXPECTED, COUNT>,

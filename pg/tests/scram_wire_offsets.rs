@@ -9,7 +9,8 @@ fn rejects_wire() {
         TcpScript::with(
             |socket| auth::Message(code, bytes).reject(socket),
             |server| {
-                let error = Queries::startup(server.addr(), Queries::capacity())
+                let error = Queries::startup(server.addr(), Queries::CAPACITY)
+                    .expect("PostgreSQL topology")
                     .expect("PostgreSQL driver");
                 assert_eq!(
                     format!("{:?}", error.expect("SCRAM driver failure")),

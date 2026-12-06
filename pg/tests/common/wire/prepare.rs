@@ -35,3 +35,24 @@ pub struct Duplicates;
 impl schema::QueryGroup for Duplicates {
     type Items = (LtreeQuery, (LtreeQuery, ()));
 }
+
+cartel_pg::pg_database! {
+    #[catalog]
+    pub struct Casts;
+
+    #[table("$1")]
+    pub struct Paths {
+        #[column("$10")]
+        pub path: cartel_pg::Ltree,
+        pub id: i64,
+    }
+
+    impl Paths {
+        pub fn labels(path: &cartel_pg::Ltree, a: i64, b: i64, c: i64, d: i64,
+            e: i64, f: i64, g: i64, h: i64, i: i64) -> Vec<String> {
+            Paths::filter(|row| row.path.is_descendant_of(path)
+                && row.id == a + b + c + d + e + f + g + h + i)
+                .select(|_row| "$1::text $10").all()
+        }
+    }
+}

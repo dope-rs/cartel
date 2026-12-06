@@ -1,19 +1,13 @@
-use crate::common::connect::App;
-use crate::common::connect::Request;
+use crate::common::connect::{App, Request};
 use crate::common::session;
 use cartel_redis::protocol::parser::frame;
-use cartel_redis::{
-    client::connect,
-    protocol::parser::storage::Storage,
-    value::{Bytes, reply},
-};
+use cartel_redis::{Bytes, client::connect, protocol::parser::storage::Storage, value::reply};
 use dope::core::executor::task::Join;
 use dope::manifold::network::listener::topology::Layout;
-use dope::runtime::random::HashState;
 use dope::{
     core::{
         client::Pair,
-        executor::{Build as _, session::Session},
+        executor::{Build as _, session::PROPAGATE},
     },
     core::{
         driver::{
@@ -32,7 +26,6 @@ use dope::{
         network::{conn::event::ConnectError, listener, wire::Identity},
         timing::Balanced,
     },
-    net::tcp::Tcp,
 };
 use dope_fiber::net::server;
 use dope_test::{alloc::Tracker, fibers, harness::GUARD, reclaim::Reports};
@@ -80,37 +73,40 @@ fn keeps_first_refusal() {
                 .try_bind(&config, init, layout, core.driver())
                 .expect("second connector");
             assert!(
-                Session::run_for(core, Pair::new(first, second), GUARD, |runtime| {
-                    let target =
-                        StreamTarget::new(&([127, 0, 0, 1], 0).into(), socket::option::Set::EMPTY);
-                    let (contact, _) = runtime.root_client();
-                    let result = fibers::TEST
-                        .try_run(runtime, contact.connect(target))
-                        .expect("first attempt must settle");
-                    let key = match result {
-                        Err(connect::Error::Attempt {
-                            key,
-                            cause: ConnectFault::Transport(ConnectError::Connect(cause)),
-                        }) if cause.is_refused() => key,
-                        _ => panic!("native refusal must retain its attempt"),
-                    };
-                    let measured = Tracker::begin();
-                    let error: reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>> =
-                        cartel_redis::Error::ConnectionExhausted {
-                            key,
-                            cause: Exhaustion::Identity,
-                        }
-                        .into();
-                    assert!(matches!(
-                        error,
-                        reply::Failure::Control(cartel_redis::Error::ConnectionExhausted {
-                            key: actual, cause: Exhaustion::Identity,
-                        }) if actual == key
-                    ));
-                    let counts = measured.finish();
-                    assert_eq!((counts.allocations, counts.allocated_bytes), (0, 0));
-                },)
-                .is_ok()
+                PROPAGATE
+                    .run_for(core, Pair::new(first, second), GUARD, |runtime| {
+                        let target = StreamTarget::new(
+                            &([127, 0, 0, 1], 0).into(),
+                            socket::option::Set::EMPTY,
+                        );
+                        let (contact, _) = runtime.root_client();
+                        let result = fibers::TEST
+                            .try_run(runtime, contact.connect(target))
+                            .expect("first attempt must settle");
+                        let key = match result {
+                            Err(connect::Error::Attempt {
+                                key,
+                                cause: ConnectFault::Transport(ConnectError::Connect(cause)),
+                            }) if cause.is_refused() => key,
+                            _ => panic!("native refusal must retain its attempt"),
+                        };
+                        let measured = Tracker::begin();
+                        let error: reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>> =
+                            cartel_redis::Error::ConnectionExhausted {
+                                key,
+                                cause: Exhaustion::Identity,
+                            }
+                            .into();
+                        assert!(matches!(
+                            error,
+                            reply::Failure::Control(cartel_redis::Error::ConnectionExhausted {
+                                key: actual, cause: Exhaustion::Identity,
+                            }) if actual == key
+                        ));
+                        let counts = measured.finish();
+                        assert_eq!((counts.allocations, counts.allocated_bytes), (0, 0));
+                    },)
+                    .is_ok()
             );
         },
         |entry| entry.expect("executor completion"),
@@ -128,7 +124,6 @@ fn initialization_lifetime() {
         Some(b"+OK\r\n".as_slice()),
     ] {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
-        let addr = bound.local_addr();
         let config = session::BASE.build().expect("Redis config");
         let init = frame::Plan::new()
             .user(b"user", b"secret")
@@ -144,9 +139,9 @@ fn initialization_lifetime() {
         ().run(
             layout,
             (),
-            (plan, peer, bound, addr, auth),
+            (plan, peer, bound, auth),
             &mut reports,
-            |(plan, peer, bound, addr, auth), _, core| {
+            |(plan, peer, bound, auth), _, core| {
                 let connect::Plan {
                     config,
                     init,
@@ -158,35 +153,16 @@ fn initialization_lifetime() {
                 let host = endpoint
                     .try_bind(&config, init, layout, core.driver())
                     .expect("connector");
-                let hash = HashState::new(
-                    core.driver(),
-                    listener::Domain::DEFAULT,
-                );
+                let addr = bound.local_addr();
                 let port = peer
                     .try_build(core.driver().storage())
                     .expect("peer storage");
                 let watch = listener::Watch::new();
-                let listener = server::Listener::<KeyTag<1>, Tcp, Identity, _>::adopt(
-                    &port,
-                    server::Config {
-                        direct_flights: 0.into(),
-                        bind: addr,
-                        backlog: socket::Backlog::fixed::<1>(),
-                        stream: Default::default(),
-                        transport: Default::default(),
-                        egress: Default::default(),
-                        bound,
-                        wire: Identity,
-                    },
-                    |cause| cause.eliminate(),
-                    hash,
-                    &watch,
-                    core.driver(),
-                )
-                .expect("install peer");
-                let peer = listener.handle();
-                assert!(Session::run_for(
-                    core, App::new(host, listener), GUARD, |runtime| {
+                let app = App::try_listen::<1>(host, &port, bound, &watch, core.driver())
+                    .expect("install peer");
+                let peer = app.listener.handle();
+                assert!(PROPAGATE.run_for(
+                    core, app, GUARD, |runtime| {
                         let contact = runtime.client(App::connector);
                 let client = dope_fiber::fiber!('_ => async move {
                     let target = StreamTarget::new(&addr, socket::option::Set::EMPTY);
@@ -205,7 +181,7 @@ fn initialization_lifetime() {
                             let connected = result.ok().expect("AUTH and SELECT ready");
                             let redis = connected.redis();
                             assert!(redis.command::<(), _>(&[b"PING"]).await.is_ok());
-                            let value = redis.command::<Option<Bytes<'_, '_>>, _>(&[b"GET", b"key"]).await.ok().expect("GET reply").expect("present value");
+                            let value = redis.get(b"key").await.ok().expect("GET reply").expect("present value");
                             assert_eq!(value.as_ref(), b"foo");
                         }
                     }

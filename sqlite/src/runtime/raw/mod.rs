@@ -141,11 +141,10 @@ impl Memory {
     pub(in crate::runtime) fn new<I: catalogs::Catalog>(
         layout: &runtime::Layout<'_, I>,
     ) -> Result<(Self, heap::raw::Span, Span, stmt::raw::Storage<I>, Span), runtime::Error> {
-        let (sqlite, row_len, stmt_len, look_len) = layout.dimensions();
+        let (sqlite, row_len, bytes, look_len) = layout.dimensions();
         let collect = Layout::PREFIX_BYTES + sqlite.bytes();
         let stmts = collect + row_len.next_multiple_of(Span::ALIGNMENT);
-        let aside = stmts + stmt_len;
-        let bytes = aside + look_len.next_multiple_of(Span::ALIGNMENT);
+        let aside = look_len.next_multiple_of(Span::ALIGNMENT);
         let units = bytes / Span::ALIGNMENT;
         let mut memory =
             array::raw::Block::try_new(units, ()).map_err(runtime::Error::Allocation)?;
@@ -154,7 +153,7 @@ impl Memory {
         let collect = Span::new(base, collect, row_len);
         // SAFETY: Layout<I> reserves the aligned header followed by every catalog and control slot.
         let stmts = unsafe { stmt::raw::Storage::new(base.add(stmts).cast()) };
-        let aside = Span::new(base, aside, bytes - aside);
+        let aside = Span::new(base, bytes - aside, aside);
         // SAFETY: start and Layout describe the checked SQLite partition in this allocation.
         let sqlite = unsafe { heap::raw::Span::new(base, sqlite) };
         Ok((Self { _memory: memory }, sqlite, collect, stmts, aside))

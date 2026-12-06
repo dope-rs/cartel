@@ -1,11 +1,10 @@
-use o3::buffer::{self, resident};
+use o3::buffer::resident;
 
 use std::{mem, num};
 
 use crate::protocol::parser::frame::Step;
 use cartel_core::memory;
 use codec::staging::{Buffered, Policy};
-use codec::storage;
 use dope::manifold::client::session::codec;
 
 pub mod parser;
@@ -178,17 +177,5 @@ impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
         _: resident::Budget<'d>,
     ) -> (S, parser::Parser<'storage, 'g>) {
         (source, parser::Parser::new(self.store))
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> storage::Edit<'_, S> {
-        storage::Edit::new(storage)
-    }
-
-    fn restart<'a, 'd, S>(&self, storage: &'a mut S, _: &Self::State<'d>) -> storage::Edit<'a, S> {
-        Self::edit(storage)
     }
 }

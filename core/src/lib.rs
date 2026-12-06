@@ -1,3 +1,5 @@
+mod sealed;
+pub use sealed::bytes::Bytes;
 pub mod deadline;
 pub mod frame;
 pub mod memory;

@@ -1,23 +1,17 @@
-use crate::common::external::Db;
-use crate::{
-    common::external::own, common::external::own::Convert as _, common::external::row::AllTypes,
-};
-use common::env;
-use std::env::var_os;
+use crate::common::external::{Db, row::AllTypes, runtime};
 
-use cartel_pg::{Date, Timestamp, Uuid};
+use cartel_pg::{Date, Timestamp, Uuid, api::results::owned::Convert as _};
 
 pub mod common;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn type_roundtrips_full() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
+fn type_roundtrips_full() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
             client
                 .command("DELETE FROM cartel_pg_types")
-                .await
-                .map_err(own::Error::Query)?;
+                .await?;
             client
                 .command(
                     "INSERT INTO cartel_pg_types
@@ -36,8 +30,7 @@ fn type_roundtrips_full() {
                  '20202020-2020-2020-2020-202020202020'::uuid,
                  ARRAY[1,2,3]::int4[], ARRAY[10,20,30]::int8[], ARRAY['x','y']::text[])",
                 )
-                .await
-                .map_err(own::Error::Query)?;
+                .await?;
             client
                 .command(
                     "INSERT INTO cartel_pg_types
@@ -55,8 +48,7 @@ fn type_roundtrips_full() {
                  NULL, NULL, NULL, NULL, NULL, NULL,
                  ARRAY[]::int4[], ARRAY[]::int8[], ARRAY[]::text[])",
                 )
-                .await
-                .map_err(own::Error::Query)?;
+                .await?;
 
             let row = AllTypes::by_id(client, 1)
                 .await
@@ -92,32 +84,34 @@ fn type_roundtrips_full() {
             assert_eq!(row.1.1.arr_i32, [1, 2, 3]);
             assert_eq!(row.1.1.arr_i64, [10, 20, 30]);
             assert_eq!(row.1.1.arr_str, ["x", "y"]);
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(
-            result.is_ok(),
-            "all field types must roundtrip: {:?}",
-            result.as_ref().err().map(|error| match error {
-                own::Error::Query(error) => Ok(error.kind()),
-                own::Error::Decode(error) => Err(error),
-            })
-        );
-        Ok(())
-    });
+            let search = AllTypes::search(client, &[1, 4], &["x", "y"], "rust").await.try_own()?;
+            assert!(matches!(search.as_slice(), [(1, rank)] if *rank > 0.0));
+            let missing = AllTypes::search(client, &[1, 4], &["x", "missing"], "rust").await.try_own()?;
+            assert!(missing.is_empty());
+            assert_eq!(AllTypes::sizes(client, 2, &[1, 2], 1).await.try_own()?, (None, 0, Some(2), 2));
+            let matched = AllTypes::patterns(client, 1, "^op", "^OP").await.try_own()?;
+            assert_eq!(matched, (Some(true), Some(true), Some(true), Some(false)));
+            let absent = AllTypes::patterns(client, 2, "^op", "^OP").await.try_own()?;
+            assert_eq!(absent, (None, None, None, None));
+            let ancestor = cartel_pg::Ltree::from(&mut String::from("a.b"));
+            let descendant = cartel_pg::Ltree::from(&mut String::from("a.b.c.d"));
+            let paths = AllTypes::paths(client, &ancestor, &descendant, "RUST%").await.try_own()?;
+            assert_eq!(paths, [(1, String::from("$1::text $10"))]);
+            Ok(())
+        }))?
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn type_param_binding_each() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
+fn type_param_binding_each() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
             client
                 .command("DELETE FROM cartel_pg_types")
-                .await
-                .map_err(own::Error::Query)?;
+                .await?;
             Db::seed(client)
-                .await
-                .map_err(own::Error::Query)?;
+                .await?;
             let arrays = AllTypes::arrays(client, &[1, 2, 3], &[10, 20, 30], &["x", "y"])
                 .await
                 .try_own()?;
@@ -127,20 +121,17 @@ fn type_param_binding_each() {
             let uuid = Uuid::from_bytes([0x31; 16]);
             let ts = Timestamp(100i64);
             let date = Date(1000i32);
-            let ltree = cartel_pg::Ltree::try_from(&mut String::from("a.b.c"))
-                .expect("ltree storage must allocate");
+            let ltree = cartel_pg::Ltree::from(&mut String::from("a.b.c"));
             AllTypes::set_ints(client, 42, 321i16, 654i32, 987i64, false)
-                .await
-                .try_own()?;
+                .await?;
             let update = {
                 let text = String::from("updated");
                 AllTypes::set_scalars(client, 42, 1.25f32, 6.5f64, &text)
             };
-            update.await.try_own()?;
-            AllTypes::set_bytes(client, 42, ::std::vec![0xaa, 0xbb]).await.try_own()?;
+            update.await?;
+            AllTypes::set_bytes(client, 42, ::std::vec![0xaa, 0xbb]).await?;
             AllTypes::set_temporal(client, 42, uuid, ts, date, ltree)
-                .await
-                .try_own()?;
+                .await?;
             let row = AllTypes::by_id(client, 42)
                 .await
                 .try_own()?;
@@ -156,16 +147,7 @@ fn type_param_binding_each() {
             ::core::assert_eq!(row.0.1.v_ts.0, 100);
             ::core::assert_eq!(row.0.1.v_date.0, 1000);
             ::core::assert!(row.0.1.v_ltree == "a.b.c");
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(
-            result.is_ok(),
-            "all parameter types must bind: {:?}",
-            result.as_ref().err().map(|error| match error {
-                own::Error::Query(error) => Ok(error.kind()),
-                own::Error::Decode(error) => Err(error),
-            })
-        );
-        Ok(())
-    });
+            Ok(())
+        }))?
+    })
 }

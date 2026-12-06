@@ -37,6 +37,8 @@ use crate::{
 };
 
 type Mailbox<'d, const ID: u8> = mailbox::Domain<'d, Tcp, (), Result<(), ConnectFault>, KeyTag<ID>>;
+type Completion<'a, 'r, 'd, const ID: u8> =
+    attempt::Completion<'a, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>;
 type Machine<'r, 'd, const ID: u8, App> = engine::Machine<
     'r,
     'd,
@@ -179,7 +181,7 @@ impl<'r, 's, 'd: 'r, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: u
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized + 'app, const ID: u8> Contact<'app, 's, 'd, B, ID> {
+impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8> Contact<'app, 's, 'd, B, ID> {
     pub fn connect(
         self,
         target: attempt::StreamTarget<Tcp>,
@@ -198,7 +200,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized + 'app, const ID: u8> Contact<'app, 's, 'd, B
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connected<'app, 's, 'd, B, ID> {
+impl<'s, 'd, B: ?Sized, const ID: u8> Connected<'_, 's, 'd, B, ID> {
     pub fn redis(&self) -> client::Redis<'_, 's, 'd, B, ID> {
         client::Redis {
             port: self.contact.bound.borrow().bind(&self.contact.root.port),
@@ -206,11 +208,17 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Connected<'app, 's, 'd, B, ID>
     }
 }
 
+fn settle<'d, const ID: u8>(key: &Completion<'_, '_, 'd, ID>, outcome: Result<(), ConnectFault>) {
+    if let Ok(((), Some(waiter))) = key.try_settle(outcome) {
+        waiter.wake();
+    }
+}
+
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     I: Invocation + Unpin + 'r,
     W,
     const ID: u8,
@@ -219,26 +227,17 @@ impl<
 > app::Connected<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID>>
     for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
 {
     fn register(
         &self,
         entry: &conn::Activation<'_, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>,
     ) -> app::Admission {
-        let port = self.root.port();
-        match port.activate(entry) {
-            Ok(()) => app::Admission::Attached,
-            Err(reason) => {
-                port.activity
-                    .record_stop(port::Stop::Closed(reason.reason()));
-                if let Ok(((), Some(waiter))) = entry.completion().try_settle(Ok(())) {
-                    waiter.wake();
-                }
-                app::Admission::Rejected(reason)
-            }
+        let status = self.root.port.activate(entry);
+        if let app::Admission::Rejected(_) = status {
+            settle(entry.completion(), Ok(()));
         }
+        status
     }
 
     fn connect(
@@ -258,17 +257,15 @@ where
             queue,
             driver,
         );
-        if let Ok(((), Some(waiter))) = key.try_settle(Ok(())) {
-            waiter.wake();
-        }
+        settle(&key, Ok(()));
     }
 }
 
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     I: Invocation + Unpin + 'r,
     W,
     const ID: u8,
@@ -277,13 +274,11 @@ impl<
 > app::Exhausted<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID>>
     for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
 {
     fn exhaust(
         &mut self,
-        key: attempt::Completion<'_, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>,
+        key: Completion<'_, 'r, 'd, ID>,
         cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
@@ -292,17 +287,15 @@ where
             key: key.id(),
             cause,
         });
-        if let Ok(((), Some(waiter))) = key.try_settle(Ok(())) {
-            waiter.wake();
-        }
+        settle(&key, Ok(()));
     }
 }
 
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     I: Invocation + Unpin + 'r,
     W,
     const ID: u8,
@@ -311,18 +304,14 @@ impl<
 > app::Failed<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID>>
     for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
 {
     fn failed(
         &mut self,
-        key: attempt::Completion<'_, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>,
+        key: Completion<'_, 'r, 'd, ID>,
         cause: ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        if let Ok(((), Some(waiter))) = key.try_settle(Err(cause)) {
-            waiter.wake();
-        }
+        settle(&key, Err(cause));
     }
 }

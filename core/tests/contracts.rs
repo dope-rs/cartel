@@ -156,7 +156,7 @@ fn queue_domain() {
             .try_bind(replies.capacity())
             .err()
             .expect("different lane extent");
-        assert_eq!((mismatch.expected.get(), mismatch.actual), (2, 1));
+        assert_eq!((mismatch.expected.get(), mismatch.actual.get()), (2, 1));
 
         let config = fair::Plan::new(2, 2).expect("queue layout");
         let requests = queue::Arena::<_, ()>::try_new(config, &token)

@@ -1,12 +1,20 @@
-use crate::api::Wire;
 use crate::protocol::{
     Reason,
-    encode::Error,
+    encode::{Error, Scope, put},
     value::{decode, encode, encode::Param},
 };
+use crate::{
+    Fiber,
+    api::{
+        Client, Input, Wire, results,
+        task::{self, sealed::repeat},
+        traits,
+    },
+    port::{self, Instance, ready::targets::Route},
+    reply,
+};
 use desc::Validate as _;
-use o3::base::marker::ThreadBound;
-use std::mem;
+use std::{array::IntoIter, mem};
 
 pub mod array;
 mod bind;
@@ -15,6 +23,8 @@ pub mod desc;
 pub(crate) mod sealed;
 
 pub mod result;
+#[doc(hidden)]
+pub mod retained;
 
 #[doc(hidden)]
 pub mod groups;
@@ -38,6 +48,30 @@ pub struct QueryMeta<'a> {
 const _: () = assert!(mem::size_of::<QueryMeta<'_>>() == 7 * mem::size_of::<usize>());
 
 impl QueryMeta<'_> {
+    #[doc(hidden)]
+    pub const fn try_sql<const N: usize>(mut parts: &[&str]) -> Result<[u8; N], Error> {
+        let mut bytes = [0; N];
+        let mut tail = bytes.as_mut_slice();
+        let mut len = 0;
+        while let Some((&part, rest)) = parts.split_first() {
+            len = match groups::add(Scope::Preparation, len, part.len()) {
+                Ok(next) => next,
+                Err(error) => return Err(error),
+            };
+            if len <= N {
+                tail = put(tail, part.as_bytes());
+            }
+            parts = rest;
+        }
+        if len != N {
+            return Err(Error::PreparationSize {
+                expected: len,
+                actual: N,
+            });
+        }
+        Ok(bytes)
+    }
+
     pub(crate) const fn check<Q: TypedQuery>() -> Result<(), Error> {
         let result = <Q::Result as result::Shape>::KIND;
         if matches!(result, result::Kind::Rows) != (Q::N_RESULT_COLS != 0)
@@ -180,6 +214,53 @@ pub trait TypedQuery {
 
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     const RESULT_FORMAT_CODES: &[u16] = &[1];
+
+    fn stream<'app, 'port: 'app, 'd: 'port, GroupPath, ItemPath, I, R, S, const ID: u8>(
+        client: Client<'app, 'port, 'd, I, ID, R, S>,
+        params: Self::Params<'_>,
+    ) -> impl traits::Stream<'d, ID, Item = results::Row<'port, 'd, Self::Row>>
+    + use<'app, 'port, 'd, Self, GroupPath, ItemPath, I, R, S, ID>
+    where
+        Self: Sized + TypedQuery<Result = result::Rows>,
+        I: Instance<Queries: 'd>,
+        R: Route<'d, ID>,
+        S: Input<'d>,
+        <I::Queries as QuerySet>::Groups: groups::List<(Self, GroupPath, ItemPath)>,
+    {
+        task::Stream::<_, _, results::Row<'port, 'd, Self::Row>, ID, false, true, _>::typed::<Self, S>(
+            client, params,
+        )
+    }
+
+    #[doc(hidden)]
+    fn each<
+        'a,
+        'p,
+        'app,
+        'port: 'app,
+        'd: 'port,
+        GroupPath,
+        ItemPath,
+        X,
+        I,
+        R,
+        O,
+        const ID: u8,
+        const N: usize,
+    >(
+        client: Client<'app, 'port, 'd, I, ID, R>,
+        params: &'a [Self::Params<'p>; N],
+    ) -> impl Fiber<'d, Output = O>
+    where
+        Self: Sized,
+        I: Instance<Queries: 'd>,
+        R: Route<'d, ID>,
+        X: port::raw::Read<'port, 'd, Row = Self::Row, Shape = Self::Result>,
+        O: From<IntoIter<Result<X::Output, reply::Error<'d, ID>>, N>>,
+        <I::Queries as QuerySet>::Groups: groups::List<(Self, GroupPath, ItemPath)>,
+    {
+        repeat::<I, R, Self, X, O, ID, N>(client, params)
+    }
 }
 
 pub trait QueryGroup {
@@ -217,20 +298,7 @@ impl Row for () {
     }
 }
 
-impl<A: Row, B: Row> Row for (A, B) {
-    type Description = (A::Description, B::Description);
-    type View<'row> = (A::View<'row>, B::View<'row>);
-
-    fn decode<'row>(
-        reader: &mut decode::RowReader<'row>,
-    ) -> Result<Self::View<'row>, crate::Error> {
-        Ok((A::decode(reader)?, B::decode(reader)?))
-    }
-
-    fn decode_owned(reader: &mut decode::RowReader<'_>) -> Result<Self, crate::Error> {
-        Ok((A::decode_owned(reader)?, B::decode_owned(reader)?))
-    }
-}
+cartel_gen::pg_rows!(A, B, C, D);
 
 impl<T: Field> Row for T {
     type Description = Self;
@@ -248,6 +316,7 @@ impl<T: Field> Row for T {
 #[doc(hidden)]
 pub trait Field: sealed::Sealed + Sized {
     type View<'row>;
+    type Storage: retained::Store<Self>;
     const TARGET: desc::Target;
     const FORMAT: u16 = 1;
     const DYNAMIC_TYPES: u8 = 0;
@@ -256,11 +325,15 @@ pub trait Field: sealed::Sealed + Sized {
     fn null<'row>(column: u16) -> Result<Self::View<'row>, Reason> {
         Err(Reason::ColumnNull { column })
     }
+    fn check(_: Self::View<'_>) -> Result<(), crate::Error> {
+        Ok(())
+    }
     fn into_owned<'row>(value: Self::View<'row>) -> Result<Self, crate::Error>;
 }
 
 impl<T: Field + Nullable> Field for Option<T> {
     type View<'row> = Option<T::View<'row>>;
+    type Storage = retained::Optional;
     const TARGET: desc::Target = T::TARGET;
     const FORMAT: u16 = T::FORMAT;
     const DYNAMIC_TYPES: u8 = T::DYNAMIC_TYPES;
@@ -273,12 +346,16 @@ impl<T: Field + Nullable> Field for Option<T> {
         Ok(None)
     }
 
+    fn check(value: Self::View<'_>) -> Result<(), crate::Error> {
+        value.map_or(Ok(()), T::check)
+    }
+
     fn into_owned<'row>(value: Self::View<'row>) -> Result<Self, crate::Error> {
         value.map(T::into_owned).transpose()
     }
 }
 
-trait Nullable {}
+pub(crate) trait Nullable {}
 
 impl<T: Scalar> Nullable for T {}
 impl Nullable for String {}
@@ -286,13 +363,15 @@ impl Nullable for crate::Text {}
 impl Nullable for crate::Jsonb {}
 impl Nullable for crate::Ltree {}
 impl Nullable for Vec<u8> {}
+impl<T: crate::expr::Item> Nullable for Vec<T> {}
 
-trait Scalar: Copy {
+pub(crate) trait Scalar: Copy {
     fn read(column: decode::Column<'_>) -> Result<Self, Reason>;
 }
 
 impl<T: Scalar + Param> Field for T {
     type View<'row> = Self;
+    type Storage = retained::Owned;
     const TARGET: desc::Target = desc::Target::Exact(T::OID);
 
     fn read<'row>(column: decode::Column<'row>) -> Result<Self, Reason> {
@@ -310,38 +389,11 @@ impl Scalar for bool {
     }
 }
 
-impl Scalar for i16 {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self::from_be_bytes(*column.fixed()?))
-    }
-}
-
-impl Scalar for i32 {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self::from_be_bytes(*column.fixed()?))
-    }
-}
-
-impl Scalar for i64 {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self::from_be_bytes(*column.fixed()?))
-    }
-}
-
-impl Scalar for f32 {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self::from_be_bytes(*column.fixed()?))
-    }
-}
-
-impl Scalar for f64 {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self::from_be_bytes(*column.fixed()?))
-    }
-}
+cartel_gen::pg_scalars!(Scalar);
 
 impl Field for String {
     type View<'row> = &'row str;
+    type Storage = retained::Owned;
     const TARGET: desc::Target = desc::Target::String;
 
     fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
@@ -353,49 +405,9 @@ impl Field for String {
     }
 }
 
-impl Field for crate::Text {
-    type View<'row> = &'row str;
-    const TARGET: desc::Target = desc::Target::String;
-
-    fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        Ok(column.text()?.as_str())
-    }
-
-    fn into_owned(value: &str) -> Result<Self, crate::Error> {
-        Ok(Self((crate::Error::try_string(value)?, ThreadBound::NEW)))
-    }
-}
-
-impl Field for crate::Jsonb {
-    type View<'row> = &'row str;
-    const TARGET: desc::Target = desc::Target::Exact(desc::JSONB);
-
-    fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        Ok(column.json()?.as_str())
-    }
-
-    fn into_owned(value: &str) -> Result<Self, crate::Error> {
-        Ok(Self((crate::Error::try_string(value)?, ThreadBound::NEW)))
-    }
-}
-
-impl Field for crate::Ltree {
-    type View<'row> = &'row str;
-    const TARGET: desc::Target = desc::Target::Ltree;
-    const FORMAT: u16 = 0;
-    const DYNAMIC_TYPES: u8 = desc::DYNAMIC_LTREE;
-
-    fn read<'row>(column: decode::Column<'row>) -> Result<&'row str, Reason> {
-        Ok(column.text()?.as_str())
-    }
-
-    fn into_owned(value: &str) -> Result<Self, crate::Error> {
-        Ok(Self((crate::Error::try_string(value)?, ThreadBound::NEW)))
-    }
-}
-
 impl Field for Vec<u8> {
     type View<'row> = &'row [u8];
+    type Storage = retained::Owned;
     const TARGET: desc::Target = desc::Target::Exact(desc::BYTEA);
 
     fn read<'row>(column: decode::Column<'row>) -> Result<&'row [u8], Reason> {
@@ -413,53 +425,23 @@ impl Scalar for crate::Uuid {
     }
 }
 
-impl Scalar for crate::Timestamp {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self(i64::from_be_bytes(*column.fixed()?)))
-    }
-}
+impl<T: array::Kind> Field for Vec<T> {
+    type View<'row> = array::Array<'row, T::View<'row>>;
+    type Storage = retained::Owned;
+    const TARGET: desc::Target = T::ARRAY;
 
-impl Scalar for crate::Date {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self(i32::from_be_bytes(*column.fixed()?)))
-    }
-}
-
-impl Field for Vec<i32> {
-    type View<'row> = array::Array<'row, i32>;
-    const TARGET: desc::Target = desc::Target::Exact(desc::INT4_ARRAY);
-
-    fn read<'row>(column: decode::Column<'row>) -> Result<array::Array<'row, i32>, Reason> {
-        column.array(decode::ArrayElement::Exact(desc::INT4))
+    fn read<'row>(column: decode::Column<'row>) -> Result<Self::View<'row>, Reason> {
+        column.array::<T>()
     }
 
-    fn into_owned<'row>(value: array::Array<'row, i32>) -> Result<Self, crate::Error> {
-        value.try_collect()
-    }
-}
-
-impl Field for Vec<i64> {
-    type View<'row> = array::Array<'row, i64>;
-    const TARGET: desc::Target = desc::Target::Exact(desc::INT8_ARRAY);
-
-    fn read<'row>(column: decode::Column<'row>) -> Result<array::Array<'row, i64>, Reason> {
-        column.array(decode::ArrayElement::Exact(desc::INT8))
+    fn check(value: Self::View<'_>) -> Result<(), crate::Error> {
+        for element in value {
+            element?;
+        }
+        Ok(())
     }
 
-    fn into_owned<'row>(value: array::Array<'row, i64>) -> Result<Self, crate::Error> {
-        value.try_collect()
-    }
-}
-
-impl Field for Vec<String> {
-    type View<'row> = array::Array<'row, &'row str>;
-    const TARGET: desc::Target = desc::Target::StringArray;
-
-    fn read<'row>(column: decode::Column<'row>) -> Result<array::Array<'row, &'row str>, Reason> {
-        column.array(decode::ArrayElement::String)
-    }
-
-    fn into_owned<'row>(value: array::Array<'row, &'row str>) -> Result<Self, crate::Error> {
+    fn into_owned<'row>(value: Self::View<'row>) -> Result<Self, crate::Error> {
         value.try_collect()
     }
 }

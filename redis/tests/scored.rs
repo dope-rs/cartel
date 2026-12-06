@@ -1,9 +1,5 @@
-use cartel_redis::{
-    protocol::parser::frame::{self, Groups},
-    value,
-    value::reply,
-};
-use common::{command::scored::*, topology};
+use cartel_redis::{value, value::reply};
+use common::{command::scored::*, session::held::Socket as _, topology};
 use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
 
@@ -23,10 +19,7 @@ fn scored_reply_contracts() {
         TcpScript::with(
             move |socket| {
                 (socket.read_wait(Some(Duration::from_secs(1)))).expect("read timeout");
-                let mut request = [0_u8; REQUEST.len()];
-                (socket.read_exact(&mut request)).expect("ZREVRANGE request");
-                assert_eq!(request, REQUEST);
-                (socket.write_all(reply)).expect("ZREVRANGE response");
+                socket.exchange(&mut [0; REQUEST.len()], REQUEST, reply).expect("ZREVRANGE");
             },
             |server| {
                 let addr = server.addr();
@@ -40,13 +33,7 @@ fn scored_reply_contracts() {
 
                                 assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                                 let result = runtime
-                                    .drive(redis.range::<Groups<'_, '_, '_, 2, frame::Scored>, _>(
-                                        b"ZREVRANGE",
-                                        &[b"WITHSCORES"],
-                                        b"board",
-                                        0,
-                                        -1,
-                                    ))
+                                    .drive(redis.zrev_range_with_scores(b"board", 0, -1))
                                     .expect("drive scored reply");
                                 match case {
                                     Scored::Valid => {
@@ -108,7 +95,7 @@ fn scored_reply_contracts() {
                                                         }),
                                                     },
                                                 }) if bytes.as_ref() == b"x.y"
-                                                    && *error == "x.y".parse::<f64>().expect_err("invalid float")
+                                                    && "x.y".parse::<f64>().as_ref().err() == Some(error)
                                             ),
                                             "wrong score failure"
                                         );

@@ -18,6 +18,7 @@ o3.workspace = true
 libsqlite3-sys.workspace = true
 
 [dev-dependencies]
+clap.workspace = true
 dope-runtime.workspace = true
 dope-test.workspace = true
 dope-manifold.workspace = true

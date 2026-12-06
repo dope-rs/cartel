@@ -2,7 +2,7 @@ use crate::common::postgres::{
     Error, Frame, read_empty,
     startup::{self, Stream as _},
 };
-use cartel_pg::api::tx::Builder;
+use cartel_pg::port::config;
 use cartel_pg::{api, api::tx::control::error::Kind, port};
 use common::{port::*, topology};
 use dope::core::executor::task::Join;
@@ -14,7 +14,7 @@ use std::time::Duration;
 pub mod common;
 
 #[test]
-fn cancel_reuses_slot() {
+fn cancel_reuses_slot() -> Result<(), topology::Failure> {
     peer::AcceptScript::with(
         |listener| {
             const PID: i32 = 0x1020_3040;
@@ -48,13 +48,13 @@ fn cancel_reuses_slot() {
             Ok::<_, Error>(())
         },
         |server| {
-            let config = Queries::try_cancel().expect("cancel config");
+            let config = <config::Config>::new(Queries::CAPACITY).expect("cancel config");
             {
                 let plan = port::Port::<Queries>::plan(
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(
@@ -62,7 +62,7 @@ fn cancel_reuses_slot() {
                         "PostgreSQL connection ready"
                     );
                     let tx = runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("runtime")
                         .ok()
                         .expect("tx");
@@ -90,13 +90,14 @@ fn cancel_reuses_slot() {
                         matches!(runtime.drive(tx.rollback()), Ok(Ok(()))),
                         "rollback"
                     );
-                });
+                })?;
             }
             server
                 .finish()
                 .expect("cancel peer")
                 .expect("cancel protocol");
+            Ok(())
         },
     )
-    .expect("cancel listener");
+    .expect("cancel listener")
 }

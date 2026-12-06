@@ -1,5 +1,4 @@
 use crate::{
-    api::sql,
     port::{Disposition, Instance, Port, requests},
     protocol::{Codec, encode},
 };
@@ -35,10 +34,10 @@ use std::{ops::ControlFlow, pin::Pin};
 
 mod drain;
 mod payloads;
-mod pending;
+mod sealed;
 mod state;
 
-pub use pending::Pending;
+pub use sealed::pending::Pending;
 pub(super) use state::State;
 
 #[doc(hidden)]
@@ -47,7 +46,7 @@ pub struct Session<'port, 'd: 'port, I: Instance, const ID: u8> {
     pub(crate) codec: Codec,
 }
 
-impl<'port, 'd: 'port, I: Instance, const ID: u8>
+impl<'port, 'd, I: Instance, const ID: u8>
     session::Observation<'d, Self, State<'port, 'd, I, ID>, KeyTag<ID>>
     for Session<'port, 'd, I, ID>
 {
@@ -71,9 +70,7 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
     }
 }
 
-impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> lending::Root<'d>
-    for Session<'port, 'd, I, ID>
-{
+impl<'port, 'd, I: Instance + 'port, const ID: u8> lending::Root<'d> for Session<'port, 'd, I, ID> {
     type Provider = &'port Port<'d, I, ID>;
 
     fn provider(self: Pin<&Self>) -> Pin<&Self::Provider> {
@@ -99,8 +96,8 @@ impl<'port, 'd, I: Instance, const ID: u8>
     }
 }
 
-impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8>
-    app::Application<'w, 'd, W, KeyTag<ID>> for Session<'port, 'd, I, ID>
+impl<'port, 'w, 'd: 'w, I: Instance, W, const ID: u8> app::Application<'w, 'd, W, KeyTag<ID>>
+    for Session<'port, 'd, I, ID>
 where
     W: wire::Spec + 'd,
 {
@@ -179,9 +176,7 @@ where
         driver: &mut driver::Local<'d>,
     ) {
         let state = state.get_mut().as_mut();
-        if let Some(wake) = state.cancel(&self.port.shared, driver.region_token()) {
-            self.port.shared.wake(wake);
-        }
+        sealed::cancel(state, &self.port.shared, driver.region_token());
         if state.entry().is_some() {
             state.phase = state::Phase::Failed;
         }
@@ -206,8 +201,8 @@ where
     }
 }
 
-impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8> app::Requests<'w, 'd, W, KeyTag<ID>>
-    for Session<'port, 'd, I, ID>
+impl<'w, 'd: 'w, I: Instance, W, const ID: u8> app::Requests<'w, 'd, W, KeyTag<ID>>
+    for Session<'_, 'd, I, ID>
 where
     W: wire::Spec + 'd,
 {
@@ -221,7 +216,7 @@ where
     }
 }
 
-impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8> app::Connected<'w, 'd, W, KeyTag<ID>>
+impl<'port, 'w, 'd: 'w, I: Instance, W, const ID: u8> app::Connected<'w, 'd, W, KeyTag<ID>>
     for Session<'port, 'd, I, ID>
 where
     W: wire::Spec + 'd,
@@ -243,13 +238,7 @@ where
         let frame = (|| {
             let mut frame = port.requests.control(Sensitivity::Plain)?;
             let mut out = encode::Writer(frame.spare());
-            let result = out.startup(
-                port.shared.database.user(),
-                port.shared.database.database(),
-                "cartel-pg",
-                port.shared.database.schema(),
-                sql::Timeout::DEFAULT.milliseconds(),
-            );
+            let result = out.startup(&port.shared.database);
             Commit::commit(out.0);
             result?;
             requests::Body::Owned(frame).try_complete()
@@ -262,8 +251,8 @@ where
     }
 }
 
-impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8> app::Failed<'w, 'd, W, KeyTag<ID>>
-    for Session<'port, 'd, I, ID>
+impl<'w, 'd: 'w, I: Instance, W, const ID: u8> app::Failed<'w, 'd, W, KeyTag<ID>>
+    for Session<'_, 'd, I, ID>
 where
     W: wire::Spec + 'd,
 {
@@ -279,8 +268,8 @@ where
     }
 }
 
-impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8> app::Exhausted<'w, 'd, W, KeyTag<ID>>
-    for Session<'port, 'd, I, ID>
+impl<'w, 'd: 'w, I: Instance, W, const ID: u8> app::Exhausted<'w, 'd, W, KeyTag<ID>>
+    for Session<'_, 'd, I, ID>
 where
     W: wire::Spec + 'd,
 {

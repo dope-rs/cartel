@@ -1,30 +1,30 @@
 use crate::{
     protocol::parser::{
         self,
-        frame::{self, Aggregate, Array, Bulk, Exact, Iter, Maybe, Reply, Row, Scored, reply},
+        frame::{
+            self, Aggregate, Array, Bulk, Exact, Iter, Maybe, Reply, ReplyNode, Row, Scored,
+            members::Members, reply::sealed,
+        },
         storage,
     },
-    value::{
-        self,
-        reply::{Decode, Expectation, Failure},
-    },
+    value::reply::{Decode, Expectation, Failure},
 };
 use o3::mem::{Rejected, slot};
-use std::{marker, mem, ops::ControlFlow, str};
+use std::{marker, mem, ops::ControlFlow, ptr::NonNull, str};
 
 pub(in crate::protocol::parser::frame) mod fault;
 mod shape;
 
-use fault::Fault;
-use shape::Shape;
+pub(super) use shape::Shape;
 
 /// A retained child array carrying its validated row form.
 pub struct Groups<'s, 'arena, 'region, const W: usize, K = Bulk<W>> {
-    pub(super) batch: frame::raw::Batch<'s, 'arena, 'region>,
-    pub(super) cursor: storage::Cursor<K>,
+    pub(super) owner: Result<ReplyNode<'s, 'arena, 'region>, K>,
+    pub(super) source: NonNull<Array<'s, 'region>>,
+    pub(super) cursor: parser::Cursor<K>,
 }
 
-impl<'s, 'arena, 'region, const W: usize, K> Groups<'s, 'arena, 'region, W, K> {
+impl<'s, 'region, const W: usize, K> Groups<'s, '_, 'region, W, K> {
     pub fn len(&self) -> usize {
         self.cursor.remaining() as usize
     }
@@ -38,14 +38,14 @@ impl<'s, 'arena, 'region, const W: usize, K> Groups<'s, 'arena, 'region, W, K> {
         K: Copy,
     {
         Iter {
-            source: self.batch.source(),
+            source: self.source,
             cursor: self.cursor,
+            borrow: marker::PhantomData,
         }
     }
 }
 
-impl<'a, 's, 'arena, 'region, const W: usize, K> IntoIterator
-    for &'a Groups<'s, 'arena, 'region, W, K>
+impl<'a, 's, 'region, const W: usize, K> IntoIterator for &'a Groups<'s, '_, 'region, W, K>
 where
     K: Copy,
     Iter<'a, 's, 'region, K>: Iterator,
@@ -74,9 +74,11 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
         if !actual.is_multiple_of(N) {
             return Err(Rejected::new(self, storage::Length { width: N, actual }));
         }
+        let Ok(owner) = self.owner;
         Ok(Groups {
-            batch: self.batch,
-            cursor: storage::Cursor {
+            owner: Ok(owner),
+            source: self.source,
+            cursor: parser::Cursor {
                 next: self.cursor.next,
                 remaining: (actual / N) as u32,
                 state: marker::PhantomData,
@@ -95,9 +97,11 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 2, Scored> {
                 return Err(Rejected::new(self, (index, error)));
             }
         }
+        let Ok(owner) = self.owner;
         Ok(Groups {
-            batch: self.batch,
-            cursor: storage::Cursor {
+            owner: Ok(owner),
+            source: self.source,
+            cursor: parser::Cursor {
                 next: self.cursor.next,
                 remaining: self.cursor.remaining,
                 state: marker::PhantomData,
@@ -108,9 +112,11 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 2, Scored> {
 
 impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
     pub fn into_bulks(self) -> Groups<'s, 'arena, 'region, 1> {
+        let Ok(owner) = self.owner;
         Groups {
-            batch: self.batch,
-            cursor: storage::Cursor {
+            owner: Ok(owner),
+            source: self.source,
+            cursor: parser::Cursor {
                 next: self.cursor.next,
                 remaining: self.cursor.remaining() * W as u32,
                 state: marker::PhantomData,
@@ -127,91 +133,44 @@ impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
     }
 }
 
-impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1, Maybe> {
+impl Default for Groups<'_, '_, '_, 1, Maybe> {
+    fn default() -> Self {
+        Self {
+            owner: Err(Maybe),
+            source: NonNull::dangling(),
+            cursor: parser::Cursor::empty(),
+        }
+    }
+}
+
+impl<'arena, 'region> Groups<'_, 'arena, 'region, 1, Maybe> {
     pub fn try_array<const N: usize>(
         &self,
-    ) -> Result<[Option<&[u8]>; N], Decode<value::Bytes<'arena, 'region>>> {
+    ) -> Result<[Option<&[u8]>; N], Decode<crate::Bytes<'arena, 'region>>> {
         let (stored, mut next) =
             frame::raw::exact::<N, _>(self).map_err(|length| Decode::ArrayLength {
                 expected: length.width,
                 actual: length.actual,
             })?;
-        let spans = stored.nodes.optionals::<N>(&mut next);
-        Ok(spans.map(|span| span.map(|span| stored.slice(span))))
+        Ok(stored.optionals::<N>(&mut next))
     }
 }
 
 impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Shape<W>>
     TryFrom<Reply<'s, 'arena, 'region, ID>> for Groups<'s, 'arena, 'region, W, K>
 {
-    type Error = Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>;
+    type Error = Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>;
 
     fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
         let array = match frame::raw::aggregate(wire) {
             Aggregate::Array(array) => array,
-            Aggregate::Nil(nil) => {
-                return Ok(Self {
-                    batch: nil.retained(),
-                    cursor: storage::Cursor::empty(),
-                });
-            }
-            Aggregate::Other(wire) => return Err(reply::raw::actual(wire, Expectation::Array)),
+            Aggregate::Nil(nil) => return Ok(nil.groups()),
+            Aggregate::Other(wire) => return Err(sealed::actual(wire, Expectation::Array)),
         };
         let stored = array.get();
-        let actual = stored.len();
-        if !actual.is_multiple_of(W) {
-            let (Array { frame, nodes, .. }, keep) = array.into_parts();
-            drop(nodes);
-            drop(frame);
-            drop(keep);
-            return Err(Decode::ArrayMultiple { width: W, actual }.into());
-        }
-        let start = storage::Array {
-            next: stored.nodes.cursor().next,
-            len: stored.len,
-        };
-        match Self::read(stored, start) {
-            Ok(cursor) => Ok(Self {
-                batch: array.retained(),
-                cursor,
-            }),
+        match Members::<false>::decode::<W, K>(&mut stored.reader(), stored.len) {
+            Ok(cursor) => Ok(array.groups(cursor)),
             Err(fault) => Err(array.reject(fault)),
         }
-    }
-}
-
-impl<const W: usize, K> Groups<'_, '_, '_, W, K> {
-    pub(super) fn read(
-        stored: &Array<'_, '_>,
-        start: storage::Array,
-    ) -> Result<storage::Cursor<K>, Fault>
-    where
-        K: Shape<W>,
-    {
-        const { assert!(W != 0 && W <= u32::MAX as usize) };
-        let left = (start.len as usize / W) as u32;
-        let mut cursor: storage::Cursor = storage::Cursor {
-            next: start.next,
-            remaining: if K::SCORED { left } else { start.len },
-            state: marker::PhantomData,
-        };
-        while let Some(next) = cursor.pop() {
-            let node = stored.nodes.read(*next);
-            match node.kind() {
-                parser::Kind::Bulk(_) => {}
-                parser::Kind::Nil if K::NIL => {}
-                value => return Err(Fault::expected(K::EXPECTED, value)),
-            }
-            *next = if K::SCORED {
-                stored.number_next(node.next())?
-            } else {
-                node.next()
-            };
-        }
-        Ok(storage::Cursor {
-            next: start.next,
-            remaining: left,
-            state: marker::PhantomData,
-        })
     }
 }

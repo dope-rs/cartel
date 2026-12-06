@@ -6,7 +6,6 @@ pub(crate) mod scram;
 pub mod value;
 mod wire;
 
-use o3::buffer::bytes::bounded;
 use std::str;
 
 pub use frame::Codec;
@@ -17,21 +16,16 @@ pub use wire::Wire;
 #[repr(transparent)]
 pub struct Text<'a>(&'a str);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TextError {
-    pub valid: Length,
-    pub error: Utf8,
-}
-
 impl<'a> Text<'a> {
     pub const fn as_str(&self) -> &'a str {
         self.0
     }
+}
 
-    pub fn bytes(self) -> Wire<'a> {
-        // SAFETY: Text is constructed by validating this exact admitted Wire.
-        Wire::from_raw(unsafe { bounded::raw::Input::new(self.0.as_bytes()) })
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextError {
+    pub valid: Length,
+    pub error: Utf8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,9 +37,10 @@ impl Length {
     }
 
     pub(crate) fn try_new(value: usize) -> Result<Self, crate::Error> {
-        u32::try_from(value)
-            .map(Self)
-            .map_err(|_| crate::Error::Protocol(Reason::WireLength { actual: value }))
+        match u32::try_from(value) {
+            Ok(length) => Ok(Self(length)),
+            Err(_) => Err(crate::Error::Protocol(Reason::WireLength { actual: value })),
+        }
     }
 
     pub const fn get(self) -> u32 {

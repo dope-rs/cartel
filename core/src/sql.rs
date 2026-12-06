@@ -14,6 +14,27 @@ pub struct Command;
 #[derive(Debug)]
 pub struct Rows<R>(PhantomData<fn() -> R>);
 
+#[derive(Debug)]
+pub enum FinishError<E, F> {
+    Operation(E),
+    Commit(F),
+    Rollback { operation: E, rollback: F },
+}
+
+impl<E, F> FinishError<E, F> {
+    pub fn settle<T>(outcome: Result<T, E>, finish: Result<(), F>) -> Result<T, Self> {
+        match (outcome, finish) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(Self::Commit(error)),
+            (Err(error), Ok(())) => Err(Self::Operation(error)),
+            (Err(cause), Err(rollback)) => Err(Self::Rollback {
+                operation: cause,
+                rollback,
+            }),
+        }
+    }
+}
+
 #[doc(hidden)]
 pub trait Output<M> {
     type Row;

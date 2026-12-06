@@ -2,11 +2,14 @@ use cartel_redis::{client::settings, request};
 use o3::{base::time::Positive, buffer::segments::Chunks};
 
 const NESTED_PAIR: &[u8] = b"*2\r\n$1\r\n1\r\n*3\r\n$-1\r\n$-1\r\n$-1\r\n";
-pub const PAIR_REPLIES: [&[u8]; 4] = [
+pub const PAIR_REPLIES: [&[u8]; 7] = [
     b"*2\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n",
     b"*2\r\n$4\r\n1.25\r\n:-2\r\n",
     NESTED_PAIR,
     NESTED_PAIR,
+    b"*2\r\n$0\r\n\r\n$1\r\nr\r\n",
+    b"*2\r\n$1\r\nl\r\n$0\r\n\r\n",
+    b"*2\r\n$0\r\n\r\n$0\r\n\r\n",
 ];
 pub const EMPTY_REPLIES: [&[u8]; 2] = [b"$0\r\n\r\n", b":17\r\n"];
 pub const ACK: &[u8] =

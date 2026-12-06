@@ -2,14 +2,12 @@ use cartel_sqlite::runtime::{self, Runtime};
 use common::catalog::{LIMITS, MEMORY, Stable};
 use common::plan;
 use dope_test::harness::support::file::Directory;
-use std::path::Path;
 
 pub mod common;
 
 #[test]
 fn reopen_utf16_journal() -> Result<(), plan::Error> {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = Directory::try_with(base, "cartel-sqlite-utf16-journal", |removed| {
+    let dir = Directory::try_new("cartel-sqlite-utf16-journal", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary directory");
@@ -22,7 +20,7 @@ fn reopen_utf16_journal() -> Result<(), plan::Error> {
     // exclusively owned by their originating worker.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let count = plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
+    let count = plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
         .try_count(Stable::COUNT)
         .expect("UTF-16 database opens")?;
     assert_eq!(count, 1);

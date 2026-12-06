@@ -5,23 +5,24 @@ members = ["core", "gen", "pg", "redis", "sqlite"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.46.0"
+version = "0.47.0"
 license = "MIT"
 repository = "https://github.com/dope-rs/cartel"
 authors = ["inq <gofiri@gmail.com>"]
 
 [workspace.dependencies]
-dope-test = { path = "../dope/layer2/test", version = "0.76.0" }
-dope = { path = "../dope/layer1/dope", version = "0.76.0" }
-dope-core = { path = "../dope/layer0/core", version = "0.76.0" }
-dope-fiber = { path = "../dope/layer2/fiber", version = "0.76.0" }
-dope-manifold = { path = "../dope/layer1/manifold", version = "0.76.0" }
-dope-runtime = { path = "../dope/layer1/runtime", version = "0.76.0" }
-o3 = { path = "../o3", version = "0.62.0" }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+dope-test = { path = "../dope/layer2/test", version = "0.77.0" }
+dope = { path = "../dope/layer1/dope", version = "0.77.0" }
+dope-core = { path = "../dope/layer0/core", version = "0.77.0" }
+dope-fiber = { path = "../dope/layer2/fiber", version = "0.77.0" }
+dope-manifold = { path = "../dope/layer1/manifold", version = "0.77.0" }
+dope-runtime = { path = "../dope/layer1/runtime", version = "0.77.0" }
+o3 = { path = "../o3", version = "0.63.0" }
 pin-project = "1"
 ryu = "1"
-cartel-core = { path = "core", version = "0.46.0" }
-cartel-gen = { path = "gen", version = "0.46.0" }
+cartel-core = { path = "core", version = "0.47.0" }
+cartel-gen = { path = "gen", version = "0.47.0" }
 libsqlite3-sys = { version = "=0.39.1", features = ["bundled"] }
 
 [profile.release]

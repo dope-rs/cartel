@@ -7,16 +7,31 @@ use std::{mem, ptr, result};
 use stmt::control::Program;
 
 pub(crate) mod control;
+pub(in crate::engine) mod owned;
 pub(crate) mod raw;
+
+pub(in crate::engine) struct CatalogSql<'sql>(&'sql str);
+
+impl<'sql> CatalogSql<'sql> {
+    pub(in crate::engine) fn bytes(self) -> &'sql [u8] {
+        self.0.as_bytes()
+    }
+}
 
 fn persistent<'connection>(
     db: &'connection sys::Connection,
     work: &work::Work,
-    sql: &str,
+    sql: CatalogSql<'_>,
     params: usize,
     columns: usize,
 ) -> result::Result<Prepared<'connection>, sys::Failure> {
-    let prepared = Prepared::new(db, work, sql, params, columns);
+    let prepared = Prepared::new::<{ libsqlite3_sys::SQLITE_PREPARE_PERSISTENT }>(
+        db,
+        work,
+        sql.into(),
+        params,
+        columns,
+    );
     let work = work.charge();
     let prepared = prepared.map_err(|error| error.charged(work))?;
     if let Err(error) = work.output(()) {
@@ -107,16 +122,14 @@ impl<'connection> Prepared<'connection> {
         self.statement.transaction()
     }
 
-    fn new(
+    fn new<const FLAGS: u32>(
         db: &'connection sys::Connection,
         work: &work::Work,
-        sql: &str,
+        sql: sys::Sql<'_>,
         params: usize,
         columns: usize,
     ) -> result::Result<Self, sys::Failure> {
-        let sql = sys::Sql::new(sql)?;
-        let stmt =
-            sys::Statement::prepare(db, work, sql, libsqlite3_sys::SQLITE_PREPARE_PERSISTENT)?;
+        let stmt = sys::Statement::prepare(db, work, sql, FLAGS)?;
         match stmt.shape(params, columns) {
             Ok((params, columns)) => Ok(Self {
                 statement: stmt,
@@ -135,7 +148,13 @@ impl<'connection> Prepared<'connection> {
         txn: exec::Tx<'_, N>,
         work: &work::Work,
     ) -> Result<sys::Step, sys::Fault> {
-        match self.statement.step() {
+        let _grant = (C::CONTROL && C::SLOT == 0).then(|| work.grant(work::Permission::Control));
+        let result = if C::CONTROL && C::SLOT != 0 {
+            work.ending.step(&mut self.statement)
+        } else {
+            self.statement.step()
+        };
+        match result {
             Ok(step) => Ok(step),
             Err(code) => {
                 self.statement.reset();
@@ -159,7 +178,7 @@ impl<'connection> Prepared<'connection> {
     }
 
     pub(in crate::engine::api) fn clear_for<I: catalogs::Catalog, C: Program<I>>(&mut self) {
-        if !C::CONTROL {
+        if C::PARAMETERS != 0 {
             self.statement.clear();
         }
     }

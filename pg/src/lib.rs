@@ -2,15 +2,27 @@ mod error;
 pub use error::Error;
 
 pub mod api;
+pub mod expr;
 pub mod port;
 pub mod protocol;
 pub mod reply;
 pub mod schema;
 pub mod scram;
 
+use api::sql::Timeout;
+use cartel_core::Bytes;
 use cartel_core::reply::{retain, usage::Counted};
+use o3::buffer::{hold, storage};
 use o3::{alloc, base::marker::ThreadBound};
 use port::replies;
+use protocol::{
+    Reason,
+    value::{decode::Column, encode::Param},
+};
+use schema::{
+    Field, desc,
+    retained::{Input, Store, Value, keep_text},
+};
 use std::{mem, ops};
 
 pub use cartel_core::deadline::RequestPhase;
@@ -22,10 +34,15 @@ pub use o3;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Timestamp(pub i64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct TimestampTz(pub i64);
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Date(pub i32);
 
-type Node<'p, 'd> = retain::raw::Node<'p, 'd, replies::Row<'d>, Counted>;
+type ReplyRow<'d> = replies::Row<storage::Shared<hold::Owner<'d>>>;
+type Node<'p, 'd> = retain::raw::Node<'p, 'd, ReplyRow<'d>, Counted>;
 
 type TextStorage = (String, ThreadBound);
 
@@ -36,42 +53,14 @@ fn take_text(source: &mut String) -> TextStorage {
     (mem::take(source), ThreadBound::NEW)
 }
 
-#[derive(PartialEq, Eq)]
-pub struct Ltree(TextStorage);
+#[cartel_gen::pg_text(desc::Target::String)]
+pub struct Text<S = String>(Value<S>);
 
-impl TryFrom<&mut String> for Ltree {
-    type Error = alloc::Exhausted;
+#[cartel_gen::pg_text(desc::Target::Exact(desc::JSONB))]
+pub struct Jsonb<S = String>(Value<S>);
 
-    fn try_from(s: &mut String) -> Result<Self, Self::Error> {
-        Ok(Self(take_text(s)))
-    }
-}
-
-impl ops::Deref for Ltree {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.0.0.as_str()
-    }
-}
-
-impl AsRef<str> for Ltree {
-    fn as_ref(&self) -> &str {
-        self.0.0.as_str()
-    }
-}
-
-impl PartialEq<str> for Ltree {
-    fn eq(&self, other: &str) -> bool {
-        self.0.0 == other
-    }
-}
-
-impl PartialEq<&str> for Ltree {
-    fn eq(&self, other: &&str) -> bool {
-        self.0.0 == *other
-    }
-}
+#[cartel_gen::pg_text(desc::Target::Ltree)]
+pub struct Ltree<S = String>(Value<S>);
 
 /// An owned PostgreSQL identifier used by operations that retain its name.
 pub struct Identifier(TextStorage);
@@ -110,72 +99,6 @@ impl AsRef<str> for Identifier {
         self.0.0.as_str()
     }
 }
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub struct Text(TextStorage);
-
-impl TryFrom<&mut String> for Text {
-    type Error = alloc::Exhausted;
-
-    fn try_from(s: &mut String) -> Result<Self, Self::Error> {
-        Ok(Self(take_text(s)))
-    }
-}
-
-impl ops::Deref for Text {
-    type Target = str;
-    fn deref(&self) -> &str {
-        self.0.0.as_str()
-    }
-}
-
-impl AsRef<str> for Text {
-    fn as_ref(&self) -> &str {
-        self.0.0.as_str()
-    }
-}
-
-impl PartialEq<str> for Text {
-    fn eq(&self, other: &str) -> bool {
-        self.0.0 == other
-    }
-}
-
-impl PartialEq<&str> for Text {
-    fn eq(&self, other: &&str) -> bool {
-        self.0.0 == *other
-    }
-}
-
-pub struct Jsonb(TextStorage);
-
-impl Jsonb {
-    pub fn as_bytes(&self) -> &[u8] {
-        self.0.0.as_bytes()
-    }
-}
-
-impl TryFrom<&mut String> for Jsonb {
-    type Error = alloc::Exhausted;
-
-    fn try_from(s: &mut String) -> Result<Self, Self::Error> {
-        Ok(Self(take_text(s)))
-    }
-}
-
-impl AsRef<str> for Jsonb {
-    fn as_ref(&self) -> &str {
-        self.0.0.as_str()
-    }
-}
-
-impl ops::Deref for Jsonb {
-    type Target = str;
-    fn deref(&self) -> &str {
-        self.0.0.as_str()
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Uuid(pub [u8; 16]);
 
@@ -202,6 +125,7 @@ pub struct Config {
     password: Password,
     database: String,
     search_path: Option<Identifier>,
+    statement_timeout: Option<Timeout>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +162,7 @@ impl Config {
             password,
             database,
             search_path: None,
+            statement_timeout: Some(Timeout::DEFAULT),
         })
     }
 
@@ -246,20 +171,14 @@ impl Config {
         self
     }
 
-    pub(crate) fn user(&self) -> &str {
-        &self.user
+    /// Sets each connection's statement timeout. `None` inherits the server setting.
+    pub fn stmt_timeout(mut self, timeout: impl Into<Option<Timeout>>) -> Self {
+        self.statement_timeout = timeout.into();
+        self
     }
 
     pub(crate) fn password(&self) -> &Password {
         &self.password
-    }
-
-    pub(crate) fn database(&self) -> &str {
-        &self.database
-    }
-
-    pub(crate) fn schema(&self) -> Option<&str> {
-        self.search_path.as_deref()
     }
 
     fn without_nul(field: ConfigField, value: &[u8]) -> Result<(), ConfigError> {

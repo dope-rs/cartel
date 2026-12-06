@@ -55,7 +55,7 @@ where
     target: T,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8> Lease<'app, 'port, 'd, I, T, ID>
+impl<'app, 'port, 'd, I, T, const ID: u8> Lease<'app, 'port, 'd, I, T, ID>
 where
     I: Instance<Queries: 'd>,
     T: Target<'d, ID>,
@@ -86,7 +86,7 @@ where
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I, T, const ID: u8> Drop for Lease<'app, 'port, 'd, I, T, ID>
+impl<'d, I, T, const ID: u8> Drop for Lease<'_, '_, 'd, I, T, ID>
 where
     I: Instance<Queries: 'd>,
     T: Target<'d, ID>,

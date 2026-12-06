@@ -23,6 +23,7 @@ subtle = { version = "2.6", default-features = false }
 pin-project.workspace = true
 
 [dev-dependencies]
+clap.workspace = true
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 dope-test.workspace = true

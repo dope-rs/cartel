@@ -128,6 +128,16 @@ pub enum Field {
     ParserLane,
 }
 
+impl Field {
+    fn try_u32(self, actual: usize) -> Result<u32, Error> {
+        u32::try_from(actual).ok().ok_or(Error::Above {
+            field: self,
+            actual,
+            maximum: u32::MAX as usize,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Calc {
     ParserLaneValues,
@@ -408,27 +418,16 @@ impl Builder {
             left: fixed,
             right: extra,
         })?;
-        let entries = flight
-            .checked_add(bulk.map_or(0, |bulk| bulk.entries))
-            .ok_or(Error::Overflow {
-                calc: Calc::EgressEntries,
-                op: Op::Add,
-                left: flight,
-                right: bulk.map_or(0, |bulk| bulk.entries),
-            })?;
-        let entries = u32::try_from(entries).map_err(|_| Error::Above {
-            field: Field::EgressEntries,
-            actual: entries,
-            maximum: u32::MAX as usize,
-        })?;
-        let resident = u32::try_from(reqs).map_err(|_| Error::Above {
-            field: Field::EgressResident,
-            actual: reqs,
-            maximum: u32::MAX as usize,
+        let extra = bulk.map_or(0, |bulk| bulk.entries);
+        let entries = flight.checked_add(extra).ok_or(Error::Overflow {
+            calc: Calc::EgressEntries,
+            op: Op::Add,
+            left: flight,
+            right: extra,
         })?;
         let egress = egress::Config::shared(egress::Credit::new(
-            egress::Entries::new(entries),
-            egress::Resident::new(resident),
+            egress::Entries::new(Field::EgressEntries.try_u32(entries)?),
+            egress::Resident::new(Field::EgressResident.try_u32(reqs)?),
         ));
         let retain =
             Layout::try_framed(policy, bytes, conns, limit, 0).map_err(Error::Retention)?;

@@ -1,9 +1,8 @@
-use crate::common::external::Db;
 use crate::common::external::runtime::Limits;
 use crate::common::external::runtime::try_suffix;
+use crate::common::external::{Db, runtime};
 use cartel_pg::Identifier;
-use common::env;
-use std::env::var_os;
+use cartel_pg::api::Client;
 use std::num::NonZero;
 
 use dope_test::fibers;
@@ -12,8 +11,8 @@ pub mod common;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn listen_unlisten_api() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+fn listen_unlisten_api() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
         let suffix = try_suffix().expect("fixture suffix");
         let channel = ::std::format!("cartel_test_\"{suffix}");
         let guard = rt.drive(
@@ -23,13 +22,13 @@ fn listen_unlisten_api() {
         ::core::assert_eq!(guard.channel(), channel);
         assert!(rt.drive(guard.unlisten())?.is_ok(), "UNLISTEN succeeds");
         Ok(())
-    });
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn listen_cancel() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+fn listen_cancel() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
         let channel = ::std::format!(
             "cartel_cancel_open_{}",
             try_suffix().expect("fixture suffix")
@@ -54,13 +53,13 @@ fn listen_cancel() {
                 );
             }))?;
         Ok(())
-    });
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn unlisten_cancel() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
+fn unlisten_cancel() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
         let channel = ::std::format!(
             "cartel_cancel_close_{}",
             try_suffix().expect("fixture suffix")
@@ -85,14 +84,13 @@ fn unlisten_cancel() {
             );
         }))?;
         Ok(())
-    });
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn listen_notify_delivery() {
-    Db::run(
-        env::NAMES.map(var_os),
+fn listen_notify_delivery() -> Result<(), runtime::Error> {
+    Db::try_run(
         Limits::new(NonZero::<usize>::MIN.saturating_add(1)),
         |rt, client| {
             let suffix = try_suffix().expect("fixture suffix");
@@ -110,7 +108,7 @@ fn listen_notify_delivery() {
                 .command(&sql)
                 .await
                 .is_ok(), "NOTIFY succeeds");
-            let n = guard.query().next().await;
+            let n = Client::from(&guard).next().await;
             let n = n.ok().expect("notification arrives");
             ::core::assert_eq!(n.channel(), channel);
             ::core::assert_eq!(n.payload(), payload);
@@ -119,5 +117,5 @@ fn listen_notify_delivery() {
         }))?;
             Ok(())
         },
-    );
+    )
 }

@@ -85,12 +85,11 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::
     const BEGIN: bool = true;
     fn prepare(_: api::Pooled, ready: &Ready<'p, 'd, ID, Sequence>) -> Result<Self, ()> {
         // SAFETY: Listed retains this exact Shared slot until the synchronous commit.
-        let generation = unsafe { (*ready.slot.value.get()).sequence }
-            .next()
-            .ok_or(())?;
         Ok(Self {
+            generation: unsafe { (*ready.slot.value.get()).sequence }
+                .next()
+                .ok_or(())?,
             conn: ready.connection(),
-            generation,
         })
     }
     fn discard<I: Instance<Policy = P>>(

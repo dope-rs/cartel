@@ -13,22 +13,13 @@ pub(crate) const DYNAMIC_LTREE: u8 = 1;
 pub(crate) const BOOL: u32 = 16;
 pub(crate) const BYTEA: u32 = 17;
 pub(crate) const NAME: u32 = 19;
-pub(crate) const INT8: u32 = 20;
-pub(crate) const INT2: u32 = 21;
-pub(crate) const INT4: u32 = 23;
 pub(crate) const TEXT: u32 = 25;
-pub(crate) const FLOAT4: u32 = 700;
-pub(crate) const FLOAT8: u32 = 701;
 pub(crate) const BPCHAR: u32 = 1042;
 pub(crate) const VARCHAR: u32 = 1043;
-pub(crate) const DATE: u32 = 1082;
-pub(crate) const TIMESTAMP: u32 = 1114;
 pub(crate) const NAME_ARRAY: u32 = 1003;
-pub(crate) const INT4_ARRAY: u32 = 1007;
 pub(crate) const TEXT_ARRAY: u32 = 1009;
 pub(crate) const BPCHAR_ARRAY: u32 = 1014;
 pub(crate) const VARCHAR_ARRAY: u32 = 1015;
-pub(crate) const INT8_ARRAY: u32 = 1016;
 pub(crate) const UUID: u32 = 2950;
 pub(crate) const JSONB: u32 = 3802;
 
@@ -188,8 +179,7 @@ impl<T: schema::Field> Validate for T {
     const FORMAT: u16 = T::FORMAT;
 
     fn values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {
-        let _ = <T as schema::Row>::decode(reader)?;
-        Ok(())
+        T::check(<T as schema::Row>::decode(reader)?)
     }
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error> {

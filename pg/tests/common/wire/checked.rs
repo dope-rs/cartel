@@ -1,5 +1,5 @@
-use crate::common::port::{Queries, Reply};
-use crate::common::postgres::{self, Error, Frame, group, startup, startup::Stream as _};
+use crate::common::port::{Reply, try_plan};
+use crate::common::postgres::{self, Error, Frame, group, retire, startup, startup::Stream as _};
 use crate::common::topology;
 use cartel_pg::{
     api::results::Row,
@@ -8,22 +8,19 @@ use cartel_pg::{
 };
 use cartel_pg::{
     port::config,
+    protocol::Reason,
     protocol::value::encode::{Arguments, Parameters},
     schema,
     schema::result,
 };
 use dope::{
-    core::{client::provider, executor::drive},
+    core::{BranchError, executor::drive},
     manifold::timing::Throughput,
 };
 use dope_test::alloc::Tracker;
 use dope_test::harness::{GUARD, peer};
 use o3::buffer::pool;
-use std::{
-    cell::Cell,
-    io::{self, Write as _},
-    iter,
-};
+use std::{cell::Cell, fmt::Debug, iter};
 
 pub struct Database;
 
@@ -275,26 +272,24 @@ impl Database {
         Ok(())
     }
 
-    pub fn config() -> Result<config::Config, config::Error> {
-        config::Config::new(config::Capacities {
-            connections: 1,
-            inflight: 1,
-            admission_waiters: 1,
-            requests: config::Request {
-                frames: 1,
-                frame_bytes: 512,
-            },
-            responses: config::Response {
-                items: 8,
-                bytes: 4096,
-                frame_bytes: 4096,
-            },
-            notifications: config::Notification {
-                items: 1,
-                bytes: 64,
-            },
-        })
-    }
+    pub const CAPACITY: config::Capacities = config::Capacities {
+        connections: 1,
+        inflight: 1,
+        admission_waiters: 1,
+        requests: config::Request {
+            frames: 1,
+            frame_bytes: 512,
+        },
+        responses: config::Response {
+            items: 8,
+            bytes: 4096,
+            frame_bytes: 4096,
+        },
+        notifications: config::Notification {
+            items: 1,
+            bytes: 64,
+        },
+    };
 }
 
 pub const OVERSIZED: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -385,58 +380,54 @@ impl Bind {
                     return Err(Error::UnexpectedRequest);
                 }
             }
-            socket.write_all(
-                &[
-                    Frame::new(b'2', &[]).encode(),
-                    Frame::new(b'C', command).encode(),
-                    Frame::new(b'Z', b"I").encode(),
-                ]
-                .concat(),
-            )?;
+            socket.write_all(&Frame::batch([
+                Frame::new(b'2', &[]),
+                Frame::new(b'C', command),
+                Frame::new(b'Z', b"I"),
+            ]))?;
         }
     }
 }
 
+#[derive(Debug)]
+pub enum RowError {
+    Spawn(peer::Spawn),
+    Plan(BranchError<cartel_pg::ConfigError, config::Error>),
+    Session(String),
+    Query(String),
+    Unexpected(Result<(), cartel_pg::Error>),
+    Finish(peer::Finish),
+    Script(Error),
+}
+
 impl Database {
-    pub fn row<Q, GroupPath, ItemPath>(
+    pub fn rejection<Q, GroupPath, ItemPath>(bytes: &[u8]) -> Result<Reason, RowError>
+    where
+        Q: schema::TypedQuery<Result = result::Rows>,
+        <Self as QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
+        for<'p> Q::Params<'p>: Default,
+    {
+        let (result, _) = Self::row::<Q, GroupPath, ItemPath, _>(bytes, |row| row.validate())?;
+        match result {
+            Err(cartel_pg::Error::Protocol(reason)) => Ok(reason),
+            other => Err(RowError::Unexpected(other)),
+        }
+    }
+
+    pub fn row<Q, GroupPath, ItemPath, T: Debug>(
         bytes: &[u8],
-        check: impl for<'port, 'd> FnOnce(Row<'port, 'd, Q::Row>),
-    ) -> [usize; 4]
+        check: impl for<'port, 'd> FnOnce(Row<'port, 'd, Q::Row>) -> T,
+    ) -> Result<(T, [usize; 4]), RowError>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         <<Database as port::Instance>::Queries as QuerySet>::Groups:
             groups::List<(Q, GroupPath, ItemPath)>,
         for<'p> Q::Params<'p>: Default,
     {
-        let received =
-            |outcome: provider::Finished<'_, topology::Error<'_>, Result<[usize; 4], String>>| {
-                match outcome {
-                    Ok(row) => Some(row),
-                    Err(error) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "row session {:?}, output {:?}",
-                            error.cause,
-                            error.output
-                        );
-                        None
-                    }
-                }
-            };
-        let row = peer::TcpScript::with(
+        peer::TcpScript::with(
             |socket| Database::serve(socket, [[bytes]]),
             |server| {
-                let plan = Queries::try_config()
-                    .map_err(topology::Error::Credentials)
-                    .and_then(|login| {
-                        Database::config()
-                            .map(|config| port::Port::<Database>::plan(login, config))
-                            .map_err(topology::Error::Config)
-                    });
-                let plan = match plan {
-                    Ok(plan) => plan,
-                    Err(error) => return received(Err(provider::Diagnostic::build(&error))),
-                };
+                let plan = try_plan::<Self>(Self::CAPACITY).map_err(RowError::Plan)?;
                 let row = topology::session::<true, _, _, _, _, _>(
                     plan,
                     server.addr(),
@@ -459,18 +450,26 @@ impl Database {
                                     .map_err(|error| format!("{:?}", Reply::from(&error))),
                             )
                         });
-                        Ok::<_, drive::Error>(result?.map(|()| counts))
+                        Ok::<_, drive::Error>(result?.map(|value| (value, counts)))
                     },
-                    received,
-                );
-                if matches!(&row, Some(Ok(_))) {
-                    server.finish().expect("row peer").expect("row script");
-                }
-                row
+                    |outcome| {
+                        outcome.map_err(|error| {
+                            RowError::Session(format!(
+                                "{:?}, output {:?}",
+                                error.cause, error.output
+                            ))
+                        })
+                    },
+                )?
+                .map_err(RowError::Query)?;
+                server
+                    .finish()
+                    .map_err(RowError::Finish)?
+                    .map_err(RowError::Script)?;
+                Ok(row)
             },
         )
-        .expect("row listener");
-        row.expect("row session").expect("PostgreSQL row")
+        .map_err(RowError::Spawn)?
     }
 }
 
@@ -495,23 +494,14 @@ impl Database {
                 return Err(Error::NonemptyFrame);
             }
         }
-        socket.write_all(
-            &[
-                Frame::new(b'E', group::COMMAND_ERROR).encode(),
-                Frame::new(b'Z', b"I").encode(),
-                Frame::new(b'C', b"BEGIN\0").encode(),
-                Frame::new(b'Z', b"T").encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(&Frame::batch([
+            Frame::new(b'E', group::COMMAND_ERROR),
+            Frame::new(b'Z', b"I"),
+            Frame::new(b'C', b"BEGIN\0"),
+            Frame::new(b'Z', b"T"),
+        ]))?;
         postgres::read_empty(&socket, b'S')?;
-        socket.write_all(
-            &[
-                Frame::new(b'C', b"ROLLBACK\0").encode(),
-                Frame::new(b'Z', b"I").encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(retire::ROLLED_BACK)?;
         socket.read_closed()
     }
 
@@ -519,20 +509,14 @@ impl Database {
         let mut socket = listener.accept()?;
         socket.try_start(None)?;
         socket.read_wait(Some(GUARD))?;
-        for (command, status) in [
-            (b"SELECT 1\0".as_slice(), b"I"),
-            (b"BEGIN\0".as_slice(), b"T"),
-            (b"COMMIT\0".as_slice(), b"I"),
-            (b"SELECT 1\0".as_slice(), b"I"),
+        for response in [
+            &postgres::SELECT_ONE_IDLE,
+            retire::BEGUN,
+            retire::COMMITTED,
+            &postgres::SELECT_ONE_IDLE,
         ] {
             postgres::read_empty(&socket, b'S')?;
-            socket.write_all(
-                &[
-                    Frame::new(b'C', command).encode(),
-                    Frame::new(b'Z', status).encode(),
-                ]
-                .concat(),
-            )?;
+            socket.write_all(response)?;
         }
         socket.read_closed()
     }
@@ -542,26 +526,17 @@ impl Database {
         socket.try_start(None)?;
         socket.read_wait(Some(GUARD))?;
         postgres::read_empty(&socket, b'S')?;
-        socket.write_all(
-            &[
-                Frame::new(b'C', b"BEGIN\0").encode(),
-                Frame::new(b'Z', b"T").encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(retire::BEGUN)?;
         postgres::read_empty(&socket, b'S')?;
         let response = if rejected {
             Frame::new(b'E', group::COMMAND_ERROR)
         } else {
             Frame::new(b'C', b"COMMIT\0")
         };
-        socket.write_all(
-            &[
-                response.encode(),
-                Frame::new(b'Z', if rejected { b"E" } else { b"T" }).encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(&Frame::batch([
+            response,
+            Frame::new(b'Z', if rejected { b"E" } else { b"T" }),
+        ]))?;
         socket.read_closed()?;
         let mut socket = listener.accept()?;
         socket.try_start(None)?;
@@ -581,24 +556,15 @@ impl Database {
         socket.read_wait(Some(GUARD))?;
         postgres::read_empty(&socket, b'S')?;
         postgres::read_empty(&socket, b'S')?;
-        socket.write_all(
-            &[
-                Frame::new(b'C', if external { b"BEGIN\0" } else { b"SELECT 1\0" }).encode(),
-                Frame::new(b'Z', if external { b"T" } else { b"I" }).encode(),
-                Frame::new(b'C', b"BEGIN\0").encode(),
-                Frame::new(b'Z', if invalid { b"I" } else { b"T" }).encode(),
-            ]
-            .concat(),
-        )?;
+        socket.write_all(&Frame::batch([
+            Frame::new(b'C', if external { b"BEGIN\0" } else { b"SELECT 1\0" }),
+            Frame::new(b'Z', if external { b"T" } else { b"I" }),
+            Frame::new(b'C', b"BEGIN\0"),
+            Frame::new(b'Z', if invalid { b"I" } else { b"T" }),
+        ]))?;
         if !invalid && !external {
             postgres::read_empty(&socket, b'S')?;
-            socket.write_all(
-                &[
-                    Frame::new(b'C', b"ROLLBACK\0").encode(),
-                    Frame::new(b'Z', b"I").encode(),
-                ]
-                .concat(),
-            )?;
+            socket.write_all(retire::ROLLED_BACK)?;
         }
         socket.read_closed()?;
         let mut socket = listener.accept()?;

@@ -1,6 +1,6 @@
 use crate::{
     protocol,
-    reply::{self, context, owned},
+    reply::{self, owned},
 };
 use cartel_core::reply::usage;
 use o3::buffer::storage::Shared;
@@ -23,8 +23,7 @@ impl<'d> Diagnostic<'d> {
     }
 
     pub(crate) fn kind<const ID: u8>(&self) -> reply::Kind<'_, 'd, ID> {
-        // SAFETY: the diagnostic owns the unchanged, admitted payload.
-        reply::Kind::Server(unsafe { reply::raw::primary(self.payload.as_ref(), None) })
+        reply::Kind::Server(reply::raw::primary(self))
     }
 
     pub fn fields(&self) -> Fields<'_> {
@@ -114,7 +113,7 @@ impl<'a> Fields<'a> {
                     match field {
                         Field::Code => code = Some(value),
                         Field::Position | Field::InnerPosition | Field::Line => {
-                            context::try_number(kind, value)?;
+                            Wire::from(value).try_position(kind)?;
                         }
                         _ => {}
                     }

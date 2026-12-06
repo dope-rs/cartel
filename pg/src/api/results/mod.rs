@@ -1,5 +1,5 @@
 use crate::api::traits::Sealed;
-use crate::schema::result;
+use crate::schema::{result, retained};
 use crate::{
     port::{Instance, Port},
     reply::Error,
@@ -7,18 +7,15 @@ use crate::{
 use dope::core::executor::task::{Fiber, context, wait};
 use std::{marker::PhantomData, task::Poll};
 pub mod group;
-use crate::{
-    port::replies,
-    protocol::{self, frame, value::decode},
-    schema,
-};
+pub mod owned;
+mod sealed;
+use crate::{port::replies, protocol::value::decode, schema};
 use cartel_core::reply::{self, usage};
-use o3::{alloc, buffer::bytes::bounded};
 
 type Storage<'port, 'd> = reply::Batch<
     'port,
     'd,
-    replies::Row<'d>,
+    crate::ReplyRow<'d>,
     usage::Counted,
     replies::ReplyFailure<'d>,
     replies::Tag<'d>,
@@ -77,29 +74,44 @@ impl<T: schema::Row> Row<'_, '_, T, true> {
     }
 }
 
+impl<'p, 'd, T: retained::Retain> Row<'p, 'd, T> {
+    pub fn try_retain(self) -> Result<T::Retained<'p, 'd>, crate::Error> {
+        let source = self.payload.into_source()?;
+        let reader = decode::RowReader::for_row::<T>(source.wire())?;
+        retained::Reader::decode::<T>(reader, source.bytes())
+    }
+}
+
+impl<'p, 'd, T: retained::Retain> Row<'p, 'd, T, true> {
+    pub fn try_retain(self) -> Result<Option<T::Retained<'p, 'd>>, crate::Error> {
+        let source = self.payload.into_source()?;
+        decode::RowReader::nullable(source.wire())?
+            .map(|reader| retained::Reader::decode::<T>(reader, source.bytes()))
+            .transpose()
+    }
+}
+
 impl<T: schema::Row, const SCALAR: bool> Row<'_, '_, T, SCALAR> {
     pub fn validate(self) -> Result<(), crate::Error> {
-        decode::RowReader::for_row::<T>(self.payload.wire())?.validate::<T>()
+        let wire = self.payload.wire();
+        if SCALAR {
+            decode::RowReader::nullable(wire)?.map_or(Ok(()), decode::RowReader::validate::<T>)
+        } else {
+            decode::RowReader::for_row::<T>(wire)?.validate::<T>()
+        }
     }
 }
 
 impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
-    pub(in crate::api) const fn new(batch: Storage<'port, 'd>) -> Self {
+    pub(crate) const fn new(batch: Storage<'port, 'd>) -> Self {
         Self {
             batch,
             marker: PhantomData,
         }
     }
 
-    fn frames(&self) -> Rows<'_, 'd> {
-        Rows {
-            groups: self.batch.iter(),
-            frames: Frames(&[]),
-        }
-    }
-
     pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = Result<T::View<'rows>, crate::Error>> {
-        self.frames()
+        sealed::Rows::new(&self.batch)
             .map(|wire| decode::RowReader::for_row::<T>(wire)?.view::<T>())
     }
 
@@ -115,77 +127,15 @@ impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
         self.len() == 0
     }
 
-    pub fn into_owned(mut self) -> Result<Vec<T>, crate::Error> {
-        use o3::alloc::VecExt as _;
-        let mut rows = Vec::try_new(self.usage().values()).map_err(crate::Error::Allocation)?;
-        while let Some(front) = self.batch.front() {
-            let result = 'decode: {
-                for row in Frames(front.as_ref().as_slice()) {
-                    let mut reader = match decode::RowReader::for_row::<T>(row) {
-                        Ok(reader) => reader,
-                        Err(error) => break 'decode Err(error),
-                    };
-                    let value = match T::decode_owned(&mut reader) {
-                        Ok(value) => value,
-                        Err(error) => break 'decode Err(error),
-                    };
-                    // SAFETY: the completed batch's value credits bound all initialized appends.
-                    let insert = unsafe { alloc::raw::Vacant::new(&mut rows) };
-                    insert.insert(value);
-                    if let Err(error) = reader.finish() {
-                        break 'decode Err(error);
-                    }
-                }
-                Ok(())
-            };
-            drop(front);
-            result?;
-        }
-        Ok(rows)
+    pub fn into_owned(self) -> Result<Vec<T>, crate::Error> {
+        sealed::owned(self.batch)
     }
 
     pub fn validate(self) -> Result<(), crate::Error> {
-        for row in self.frames() {
+        for row in sealed::Rows::new(&self.batch) {
             decode::RowReader::for_row::<T>(row)?.validate::<T>()?;
         }
         Ok(())
-    }
-}
-
-struct Frames<'a>(&'a [u8]);
-
-impl<'a> Iterator for Frames<'a> {
-    type Item = protocol::Wire<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (header, tail) = self.0.split_first_chunk::<5>()?;
-        let length = frame::declared(header).wrapping_sub(4);
-        // SAFETY: Complete::collected admitted this entire frame in the same immutable
-        // run. Its body is within tail and inherits the run's u32 extent.
-        let row = unsafe {
-            let (body, next) = tail.split_at_unchecked(length as usize);
-            self.0 = next;
-            bounded::raw::Input::new(body)
-        };
-        Some(protocol::Wire::from_raw(row))
-    }
-}
-
-struct Rows<'a, 'd> {
-    groups: reply::BatchIter<'a, replies::Row<'d>, usage::Counted>,
-    frames: Frames<'a>,
-}
-
-impl<'a, 'd> Iterator for Rows<'a, 'd> {
-    type Item = protocol::Wire<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(row) = self.frames.next() {
-                return Some(row);
-            }
-            self.frames = Frames(self.groups.next()?.as_slice());
-        }
     }
 }
 
@@ -226,9 +176,7 @@ where
     pub(super) waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8> Fiber<'d>
-    for Next<'app, 'port, 'd, I, ID>
-{
+impl<'d, I: Instance<Queries: 'd>, const ID: u8> Fiber<'d> for Next<'_, '_, 'd, I, ID> {
     type Output = Result<crate::reply::Notice<'d>, Error<'d, ID>>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {

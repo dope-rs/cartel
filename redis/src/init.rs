@@ -46,7 +46,7 @@ impl<B: AsRef<[u8]>> Failure<B> {
     }
 }
 
-impl<'d> Failure<Shared<resident::State<'d>>> {
+impl Failure<Shared<resident::State<'_>>> {
     pub(crate) fn observe(&self) -> Self {
         Self {
             step: self.step,

@@ -10,11 +10,15 @@ use syn::visit::Visit as _;
 
 mod bindings;
 mod compiler;
+mod fields;
 mod model;
+mod scalar;
 mod select;
 
 use compiler::Compiler;
-use model::Model;
+use model::{Model, Scope};
+
+type Argument<'a> = (syn::Ident, &'a Scope<'a>);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Dialect {
@@ -23,10 +27,10 @@ pub(crate) enum Dialect {
 }
 
 impl Dialect {
-    fn root(self) -> syn::Path {
+    fn root(self) -> TokenStream {
         match self {
-            Self::Postgres => syn::parse_quote!(::cartel_pg),
-            Self::Sqlite => syn::parse_quote!(::cartel_sqlite),
+            Self::Postgres => quote!(::cartel_pg),
+            Self::Sqlite => quote!(::cartel_sqlite),
         }
     }
     pub(crate) fn row(self) -> TokenStream {
@@ -39,6 +43,7 @@ impl Dialect {
 
 pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result<TokenStream> {
     let mut catalog = None;
+    let mut schema = TokenStream::new();
     for item in &mut items {
         let syn::Item::Struct(item) = item else {
             continue;
@@ -73,6 +78,10 @@ pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result
             syn::Meta::List(_) if matches!(dialect, Dialect::Postgres) => {
                 Some(attr.parse_args::<syn::Type>()?)
             }
+            syn::Meta::List(_) => {
+                schema = sqlite::schema(&attr)?;
+                None
+            }
             _ => {
                 return Err(syn::Error::new_spanned(
                     attr,
@@ -90,10 +99,10 @@ pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result
     }
     let name = catalog
         .as_ref()
-        .map(|(name, _)| quote!(#name))
+        .map(|catalog| catalog.0.to_token_stream())
         .unwrap_or_default();
-    let (body, groups, queries) = contents(dialect, items, &name)?;
-    let decl = match (dialect, catalog) {
+    let (mut body, groups, queries) = contents(dialect, items, &name)?;
+    body.extend(match (dialect, catalog) {
         (Dialect::Postgres, Some((name, explicit))) => {
             let groups = match explicit {
                 Some(groups) => quote!(#groups),
@@ -110,10 +119,10 @@ pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result
                 }
             }
         }
-        (Dialect::Sqlite, Some((name, _))) => sqlite::catalogue(&name, &queries),
+        (Dialect::Sqlite, Some((name, _))) => sqlite::catalogue(&name, &queries, schema),
         (_, None) => TokenStream::new(),
-    };
-    Ok(quote!(#body #decl))
+    });
+    Ok(body)
 }
 
 fn contents(
@@ -122,15 +131,14 @@ fn contents(
     schema: &TokenStream,
 ) -> syn::Result<(TokenStream, Vec<syn::Type>, Vec<sqlite::Entry>)> {
     let root = dialect.root();
-    let mut slot = 0;
     let mut models = Vec::new();
-    let mut rows = Vec::new();
+    let mut rows = TokenStream::new();
     let mut access = BTreeMap::new();
     for item in &mut items {
         if let syn::Item::Struct(model) = item {
             access.insert(model.ident.to_string(), model.vis.clone());
             if let Some((data, row)) = Model::parse(model, dialect)? {
-                rows.push(row);
+                rows.extend(row);
                 models.push(data);
             }
         } else if let syn::Item::Enum(owner) = item {
@@ -140,7 +148,7 @@ fn contents(
     let mut queries = Vec::new();
     let mut groups = Vec::new();
     let mut impls = TokenStream::new();
-    let mut output = Vec::new();
+    let mut output = TokenStream::new();
     for item in items {
         if let syn::Item::Mod(module) = &item {
             return Err(syn::Error::new_spanned(
@@ -157,17 +165,16 @@ fn contents(
             let value = &constant.expr;
             queries.push(sqlite::Entry {
                 path: quote!(#value),
-                statement: Some((name.clone(), slot)),
+                statement: Some(name.clone()),
             });
-            slot += 1;
             continue;
         }
         let syn::Item::Impl(mut block) = item else {
-            output.push(quote!(#item));
+            item.to_tokens(&mut output);
             continue;
         };
         if let Some((path, _)) = &block.trait_ {
-            output.push(quote!(#block));
+            block.to_tokens(&mut output);
             if path
                 .segments
                 .last()
@@ -178,24 +185,24 @@ fn contents(
             }
             continue;
         }
-        if !block.generics.params.is_empty() || block.generics.where_clause.is_some() {
-            output.push(quote!(#block));
-            continue;
-        }
         let owner = block.self_ty.as_ref();
-        let syn::Type::Path(path) = owner else {
-            output.push(quote!(#block));
-            continue;
+        let id = match owner {
+            syn::Type::Path(path)
+                if block.generics.params.is_empty() && block.generics.where_clause.is_none() =>
+            {
+                path.path.get_ident()
+            }
+            _ => None,
         };
-        let Some(id) = path.path.get_ident() else {
-            output.push(quote!(#block));
+        let Some(id) = id else {
+            block.to_tokens(&mut output);
             continue;
         };
         let mut emitted = Vec::new();
-        let mut keep = Vec::new();
+        let mut pg_slot = TokenStream::new();
         for item in mem::take(&mut block.items) {
             let syn::ImplItem::Fn(mut fun) = item else {
-                keep.push(item);
+                block.items.push(item);
                 continue;
             };
             let literal = fun
@@ -203,16 +210,20 @@ fn contents(
                 .iter()
                 .position(|attr| attr.path().is_ident("query"));
             if literal.is_none() && !is_typed(&fun.block, &models, id) {
-                keep.push(syn::ImplItem::Fn(fun));
+                block.items.push(syn::ImplItem::Fn(fun));
                 continue;
             }
             let mut code = if let Some(index) = literal {
                 let mode = fun.attrs.remove(index).parse_args::<Mode>()?;
                 backend::Query::parse(&mut fun, mode, &root, id)?
             } else {
-                let (query, checks) = Compiler::compile(&models, id, dialect, &root, &mut fun)?;
-                impls.extend(checks);
-                query
+                match Compiler::compile(&models, id, dialect, &root, &mut fun, &mut impls) {
+                    Ok(query) => query,
+                    Err(error) => {
+                        impls.extend(error.into_compile_error());
+                        continue;
+                    }
+                }
             };
             let marker = query_name(id, &fun.sig.ident);
             code.names.visit_type(owner);
@@ -222,26 +233,37 @@ fn contents(
             } else {
                 &fun.vis
             };
-            impls.extend(match dialect {
+            match dialect {
                 Dialect::Postgres => {
-                    pg::emit_query(code, owner, id, &marker, &fun, vis, emitted.len())?
+                    pg_slot = if emitted.is_empty() {
+                        quote!(())
+                    } else {
+                        quote!((#pg_slot,))
+                    };
+                    impls.extend(pg::emit_query(
+                        code, owner, id, &marker, &fun, vis, &pg_slot,
+                    )?);
+                    emitted.push(marker);
                 }
                 Dialect::Sqlite => {
-                    sqlite::emit_query(code, owner, &marker, &fun, vis, schema, slot)?
+                    impls.extend(sqlite::emit_query(
+                        code,
+                        owner,
+                        &marker,
+                        &fun,
+                        vis,
+                        schema,
+                        queries.len(),
+                    )?);
+                    queries.push(sqlite::Entry {
+                        path: quote!(#marker::ENTRY),
+                        statement: None,
+                    });
                 }
-            });
-            slot += 1;
-            if matches!(dialect, Dialect::Sqlite) {
-                queries.push(sqlite::Entry {
-                    path: quote!(#marker::ENTRY),
-                    statement: None,
-                });
             }
-            emitted.push(marker);
         }
-        block.items = keep;
-        output.push(quote!(#block));
-        if !emitted.is_empty() && matches!(dialect, Dialect::Postgres) {
+        block.to_tokens(&mut output);
+        if !emitted.is_empty() {
             let list = crate::ext::list(emitted.iter());
             impls.extend(quote! {
                 impl ::cartel_pg::schema::QueryGroup for #owner {
@@ -251,14 +273,21 @@ fn contents(
             groups.push(*block.self_ty);
         }
     }
-    Ok((quote!(#(#output)* #(#rows)* #impls), groups, queries))
+    output.extend([rows, impls]);
+    Ok((output, groups, queries))
 }
 
 fn is_typed(block: &syn::Block, models: &[Model], owner: &syn::Ident) -> bool {
-    let [syn::Stmt::Expr(expr, None)] = block.stmts.as_slice() else {
-        return false;
+    let mut expr = match block.stmts.as_slice() {
+        [syn::Stmt::Expr(expr, None)] => expr,
+        [syn::Stmt::Local(local), ..]
+            if let Some(init) = &local.init
+                && matches!(&*init.expr, syn::Expr::MethodCall(call) if call.method == "cte") =>
+        {
+            &*init.expr
+        }
+        _ => return false,
     };
-    let mut expr = expr;
     while let syn::Expr::MethodCall(call) = expr {
         expr = &call.receiver;
     }
@@ -291,7 +320,8 @@ fn query_name(owner: &syn::Ident, method: &syn::Ident) -> syn::Ident {
 }
 
 fn one<'a, T, P>(args: &'a Punctuated<T, P>, at: &impl ToTokens) -> syn::Result<&'a T> {
-    args.first()
-        .filter(|_| args.len() == 1)
-        .ok_or_else(|| syn::Error::new_spanned(at, "expected one argument"))
+    match (args.first(), args.len()) {
+        (Some(arg), 1) => Ok(arg),
+        _ => Err(syn::Error::new_spanned(at, "expected one argument")),
+    }
 }

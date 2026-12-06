@@ -1,6 +1,9 @@
 //! Borrowed request payloads written directly into the Redis wire frame.
 
+pub mod batch;
 pub mod encode;
+#[doc(hidden)]
+pub mod sequence;
 
 use std::{iter, num};
 
@@ -20,6 +23,12 @@ pub enum Error {
     Items { declared: usize, actual: usize },
     Incomplete { remaining: num::NonZero<usize> },
     Egress(load::Error),
+}
+
+impl Error {
+    pub(crate) const NO_FRAME: Self = Self::Entries {
+        required: num::NonZero::<usize>::MIN,
+    };
 }
 
 /// A RESP bulk-string payload with an exact logical length.

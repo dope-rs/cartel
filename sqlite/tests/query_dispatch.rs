@@ -6,6 +6,7 @@ use crate::common::{
 use cartel_sqlite::row;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Collect, Command, Error, First, Static, Value};
+use dope_fiber::{dope, fiber};
 use dope_test::fibers;
 
 pub mod common;
@@ -18,8 +19,8 @@ fn query_dispatch() -> Result<(), plan::Error> {
         concat!(
             r#"SELECT q0."id",q1."id" FROM "users" AS q0 "#,
             r#"INNER JOIN "users" AS q1 ON (q0."id" < q1."id" AND q0."active" = q1."active") "#,
-            r#"WHERE ((q1."id" >= ?1 AND (q0."age" >= ?2 OR q1."age" >= ?3)) "#,
-            r#"AND q0."nickname" IS NOT NULL)"#,
+            r#"WHERE (((q1."id" >= ?1 AND (q0."age" >= ?2 OR q1."age" >= ?2)) "#,
+            r#"AND q0."nickname" IS NOT NULL) AND q0."name" GLOB ?3)"#,
         )
     );
     assert_eq!((entry.parameters, entry.columns), (3, 2));
@@ -27,9 +28,9 @@ fn query_dispatch() -> Result<(), plan::Error> {
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
     plan::Plan::try_schema(runtime)?.try_run(|driver, mut conn| {
-        fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+        fibers::TEST.try_run(driver, fiber!('_ => async move {
             let (mut native, mut arena) = conn.split();
-            let pairs = UserQuery::peer_ids(&mut native, &mut arena, 30, 2).await?;
+            let pairs = UserQuery::peer_ids(&mut native, &mut arena, 30, 2, "[ab]*").await?;
             assert_eq!(pairs, &[(1, 2)]);
             Db::SET_FIELDS.run::<Command, _>(&mut native, (), (2_i64, (Static("bobby"), (26_i32, (7.5_f64, ()))))).await?;
             let user = UserQuery::by_id(&mut native, &mut arena, 2_i64).await?;

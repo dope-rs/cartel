@@ -83,7 +83,7 @@ impl Fault {
     }
 
     pub(crate) fn charged(mut self, work: &Work) -> Self {
-        if matches!(self.kind, Kind::Interrupt) && !work.meter.has_budget() {
+        if matches!(self.kind, Kind::Interrupt) && !work.has_budget() {
             self.kind = Kind::Limited;
         }
         self

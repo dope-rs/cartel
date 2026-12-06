@@ -1,11 +1,13 @@
 use crate::{
     client::{
         self,
-        ops::scripts::{Invocation, Prepared},
+        ops::{
+            batch,
+            scripts::{Frame as _, Invocation},
+        },
     },
     port::Ready,
     protocol::{self, parser::frame::Step},
-    request::encode,
 };
 use cartel_core::frame::Buffer;
 use dope::{
@@ -45,7 +47,7 @@ pub(super) enum Command<'a> {
 
 pub(in crate::protocol::parser) fn fail<'s, 'd, const ID: u8>(
     port: &crate::Port<'s, 'd, ID>,
-    cause: client::Failure<'d>,
+    cause: client::Failure,
     id: conn::Id<'d, route::KeyTag<ID>>,
     close: &conn::Closing,
     driver: &mut driver::Local<'d>,
@@ -85,41 +87,36 @@ pub(super) fn begin<'s, 'd, I: Invocation, const ID: u8>(
                 Command::Select(_) => Step::Select,
                 Command::Name(_) => Step::SetClientName,
             });
-            let out = match port.requests.frame() {
-                Ok(frame) => encode::Encoder::new(frame),
+            let frame = match port.requests.frame() {
+                Ok(frame) => frame,
                 Err(cause) => {
                     return fail(port, client::Failure::Request(cause), id, close, driver);
                 }
             };
             match command {
-                Command::Authenticate(Auth::Password(pass)) => out.auth(pass),
+                Command::Authenticate(Auth::Password(pass)) => batch::auth(pass).frame(frame),
                 Command::Authenticate(Auth::User { username, password }) => {
-                    out.auth_user(username.as_ref(), password)
+                    batch::auth_user(username.as_ref(), password).frame(frame)
                 }
-                Command::Select(database) => out.select(database),
-                Command::Name(name) => out.set_name(name),
+                Command::Select(database) => batch::select_db(database).frame(frame),
+                Command::Name(name) => batch::client_set_name(name).frame(frame),
             }
         }
         Some(Either::Right(call)) => {
             state.begin_init(Step::Eval);
-            let Prepared {
-                source,
-                keys,
-                args,
-                length,
-            } = match call.prepare() {
+            let call = match call.prepare() {
                 Ok(call) => call,
                 Err(cause) => {
                     return fail(port, client::Failure::Request(cause), id, close, driver);
                 }
             };
-            let out = match port.requests.sized(length) {
-                Ok(out) => encode::Writer::new(out),
+            let out = match port.sized(call.length) {
+                Ok(out) => out,
                 Err(cause) => {
                     return fail(port, client::Failure::Request(cause), id, close, driver);
                 }
             };
-            out.eval(source, keys, args)
+            call.write(out)
         }
         None => return ready(port, id, state, close, driver),
     };

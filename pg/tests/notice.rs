@@ -8,7 +8,7 @@ use std::iter;
 pub mod common;
 
 #[test]
-fn retains_fields_and_pid() {
+fn retains_fields_and_pid() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |peer| {
             let mut socket = peer.accept().expect("notification peer connection");
@@ -48,7 +48,7 @@ fn retains_fields_and_pid() {
             let login = Queries::try_config().expect("valid PostgreSQL credentials");
             {
                 let plan = port::Port::<Queries>::plan(login, limits);
-                topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(
@@ -112,10 +112,11 @@ fn retains_fields_and_pid() {
                         (notice.pid(), notice.channel(), notice.payload()),
                         notice::BUDGET[0]
                     );
-                });
+                })?;
             }
             server.finish().expect("notification server");
+            Ok(())
         },
     )
-    .expect("spawn notification peer");
+    .expect("spawn notification peer")
 }

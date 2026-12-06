@@ -1,16 +1,50 @@
 use crate::{backend, dialect::param};
 use proc_macro2::TokenStream;
 use quote::quote;
+use std::num::NonZeroI32;
 
 pub(crate) struct Entry {
     pub(crate) path: TokenStream,
-    pub(crate) statement: Option<(syn::Ident, usize)>,
+    pub(crate) statement: Option<syn::Ident>,
 }
 
-pub(crate) fn catalogue(name: &syn::Ident, entries: &[Entry]) -> TokenStream {
+pub(crate) fn schema(attr: &syn::Attribute) -> syn::Result<TokenStream> {
+    let mut version = None;
+    let mut ddl = None;
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("version") && version.is_none() {
+            let lit: syn::LitInt = meta.value()?.parse()?;
+            version = Some(lit.base10_parse::<NonZeroI32>()?.get());
+        } else if meta.path.is_ident("from_zero") && ddl.is_none() {
+            ddl = Some(meta.value()?.parse::<syn::Expr>()?);
+        } else {
+            return Err(meta.error("expected one version and one from_zero declaration"));
+        }
+        Ok(())
+    })?;
+    let (Some(version), Some(ddl)) = (version, ddl) else {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "version and from_zero are both required",
+        ));
+    };
+    Ok(quote! {
+        const SCHEMA: ::core::option::Option<&::cartel_sqlite::Schema<'_>> = Some(&const {
+            if let Some(version) = ::core::num::NonZeroI32::new(#version)
+                && let Ok(schema) = ::cartel_sqlite::Schema::from_zero(version, #ddl)
+            {
+                schema
+            } else {
+                panic!("invalid schema SQL")
+            }
+        });
+    })
+}
+
+pub(crate) fn catalogue(name: &syn::Ident, entries: &[Entry], schema: TokenStream) -> TokenStream {
     let values = entries.iter().map(|entry| &entry.path);
-    let decls = entries.iter().filter_map(|entry| {
-        entry.statement.as_ref().map(|(name, slot)| {
+    let decls = entries.iter().enumerate().filter_map(|(slot, entry)| {
+        entry.statement.as_ref().map(|name| {
             quote! {
                 pub const #name: ::cartel_sqlite::Statement<Self, #slot> =
                     ::cartel_sqlite::Statement::of();
@@ -19,6 +53,7 @@ pub(crate) fn catalogue(name: &syn::Ident, entries: &[Entry]) -> TokenStream {
     });
     quote! {
         impl ::cartel_sqlite::Catalog for #name {
+            #schema
             const STATEMENTS: &[::cartel_sqlite::Entry<'_>] = &[#(#values,)*];
         }
         impl #name { #(#decls)* }
@@ -107,7 +142,7 @@ pub(crate) fn emit_query(
     } else {
         quote!(<#row as ::cartel_sqlite::row::raw::Decode>::N_COLS)
     };
-    let (shape, mut values, bound) = param::inputs(&mut params, &input);
+    let (shape, mut values, bound) = param::inputs(&mut params, &input, None);
     let bound = bound.into_iter();
     let decls = params.iter().map(|(id, ty)| quote!(#id: #ty));
     let decl = if params.is_empty() {
@@ -144,7 +179,6 @@ pub(crate) fn emit_query(
                 + use<#input, #call, #driver, #capture #source, #depth>
             where
                 #source: ::cartel_sqlite::Source<#driver, #depth, Catalog = #schema>,
-                #schema: #driver,
             {
                 ::cartel_sqlite::Statement::<#schema, #slot>::of()
                     .run::<#output, #depth>(#client, #target, #values)

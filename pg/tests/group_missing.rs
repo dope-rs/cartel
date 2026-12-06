@@ -1,7 +1,8 @@
 use std::mem::MaybeUninit;
-use std::num::NonZero;
 
-use cartel_pg::{api::results::group::Outcome, port, reply};
+use cartel_pg::{
+    api::results::group::Outcome, port, port::config::DEFAULT_OPERATION_WINDOW, reply,
+};
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
 
@@ -18,7 +19,7 @@ use common::{
 pub mod common;
 
 #[test]
-fn missing_keeps_rows() {
+fn missing_keeps_rows() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| {
             Database::begin(socket)?;
@@ -33,11 +34,11 @@ fn missing_keeps_rows() {
             socket.read_closed()
         },
         |server| {
-            let config = Queries::try_groups(NonZero::<usize>::MIN, NonZero::<usize>::MIN)
+            let config = Queries::try_groups(Queries::MIN_GROUPS, DEFAULT_OPERATION_WINDOW)
                 .expect("group config");
             let plan =
                 port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-            topology::run(
+            topology::try_run(
                 plan,
                 server.addr(),
                 (1, 1_000),
@@ -82,12 +83,13 @@ fn missing_keeps_rows() {
                     && first.decode().expect("first row").lease == 3
                     && last.decode().expect("last row").lease == 7));
                 },
-            );
+            )?;
             server
                 .finish()
                 .expect("peer execution")
                 .expect("peer protocol");
-        },
+            Ok(())
+},
     )
-    .expect("group peer");
+    .expect("group peer")
 }

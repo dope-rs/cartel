@@ -7,6 +7,7 @@ use o3::{
     buffer::{hold, resident, storage, write::consume},
     mem::rc,
 };
+use std::borrow::Borrow;
 
 use crate::{client::Failure, init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
@@ -100,17 +101,15 @@ impl<'d, const ID: u8> Error<'d, ID> {
     }
 }
 
-impl<'d, const ID: u8> From<Failure<'d>> for Error<'d, ID> {
-    fn from(failure: Failure<'d>) -> Self {
-        match failure {
-            Failure::Input(cause) => Self::Input(cause),
+impl<F: Borrow<Failure>, const ID: u8> From<F> for Error<'_, ID> {
+    fn from(failure: F) -> Self {
+        match *failure.borrow() {
             Failure::Closed(reason) => Self::Closed(reason),
             Failure::Receive(error) => Self::Receive(error),
             Failure::Transmit(error) => Self::Transmit(error),
             Failure::Timeout(kind) => Self::Timeout(kind),
             Failure::RequestTimeout(due) => Self::RequestTimeout(due),
             Failure::Protocol(error) => Self::Protocol(error),
-            Failure::Handshake(error) => Self::Handshake(error),
             Failure::InitReply(error) => Self::InitReply(error),
             Failure::UnexpectedResponse => Self::UnexpectedResponse,
             Failure::ResponseCapacity(cause) => Self::ResponseCapacity(cause),
@@ -131,19 +130,19 @@ impl<const ID: u8> From<rc::Error> for Error<'_, ID> {
     }
 }
 
-impl<'d, const ID: u8> From<Elapsed> for Error<'d, ID> {
+impl<const ID: u8> From<Elapsed> for Error<'_, ID> {
     fn from(due: Elapsed) -> Self {
         Self::RequestTimeout(due)
     }
 }
 
-impl<'d, const ID: u8> From<request::Error> for Error<'d, ID> {
+impl<const ID: u8> From<request::Error> for Error<'_, ID> {
     fn from(error: request::Error) -> Self {
         Self::Request(error)
     }
 }
 
-impl<'d, const ID: u8> From<storage::AllocError> for Error<'d, ID> {
+impl<const ID: u8> From<storage::AllocError> for Error<'_, ID> {
     fn from(error: storage::AllocError) -> Self {
         match error {
             storage::AllocError::Capacity(error) => Self::ResponseStorageCapacity(error),

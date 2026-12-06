@@ -295,9 +295,7 @@ where
             }
             Phase::Offline | Phase::Init(_) | Phase::Ready => {
                 if input != session::Input::Partial
-                    || !port.routes.bound(id).is_some_and(|(_, frontier)| {
-                        frontier.is_some_and(|[first, _]| first.is_empty())
-                    })
+                    || !matches!(port.routes.bound(id), Some((conn, Some(_))) if conn.frontier()[0].is_empty())
                 {
                     port.activity.wake_send();
                     return;
@@ -317,8 +315,8 @@ where
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     P: 'r,
     I: Invocation + Unpin + 'r,
     W,
@@ -327,8 +325,6 @@ impl<
     const COUNT: usize,
 > app::Application<'w, 'd, W, route::KeyTag<ID>> for Plan<I, EXPECTED, COUNT, &'r P>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {

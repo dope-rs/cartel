@@ -77,9 +77,7 @@ impl<'d, T> From<Poll<Option<ReplyFailure<'d>>>> for Outcome<T, ReplyFailure<'d>
 
 impl<T> From<rc::Error> for Outcome<T, replies::ReplyFailure<'_>> {
     fn from(cause: rc::Error) -> Self {
-        Self::Failed(replies::ReplyFailure::Failed(crate::Error::ResponseRetain(
-            cause,
-        )))
+        Self::Failed(ReplyFailure::Failed(cause.into()))
     }
 }
 

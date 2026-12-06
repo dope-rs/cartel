@@ -1,30 +1,28 @@
-use crate::common::external::Db;
-use crate::{
-    common::external::own, common::external::own::Convert as _,
-    common::external::reports::Aggregate, common::external::user::Lookup,
-    common::external::user::Write,
+use crate::common::external::{
+    Db, runtime,
+    user::{Aggregate, Lookup, Write},
 };
-use cartel_pg::api::tx::Builder;
-use cartel_pg::{Identifier, api::sql, api::tx::Isolation};
-use common::env;
-use std::env::var_os;
+use cartel_pg::api::{Client, results::owned::Convert as _};
+use cartel_pg::{
+    Identifier,
+    api::{
+        sql,
+        tx::{AccessMode, Isolation, Options},
+    },
+};
 use std::time::Duration;
 
 pub mod common;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn cancels_close() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-                let mut tx = Builder::new(client)
-                    .begin()
-                    .await
-                    .map_err(own::Error::Query)?;
+fn cancels_close() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
+                let mut tx = client.begin().await?;
                 let save = tx
                     .savepoint(Identifier::try_from(&mut String::from("cancel_close")).expect("identifier storage"))
-                    .await
-                    .map_err(own::Error::Query)?;
+                    .await?;
                 drop(save);
                 ::core::assert_eq!(
                     Lookup::by_id(client, 1)
@@ -34,141 +32,101 @@ fn cancels_close() {
                     "alice"
                 );
                 drop(tx);
-                Ok::<(), own::Error<'_>>(())
-            }))?;
-        assert!(
-            result.is_ok(),
-            "cancelled save closes must release the route"
-        );
-        Ok(())
-    });
+                Ok(())
+            }))?
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn drop_rolls_back() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
+fn drop_rolls_back() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
             {
-                let tx = Builder::new(client)
-                    .begin()
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(tx.query(), 1, "drop-rollback".into())
-                    .await
-                    .try_own()?;
+                let tx = client.begin().await?;
+                Write::rename(&tx, 1, "drop-rollback".into())
+                    .await?;
             }
             let u = Lookup::by_id(client, 1)
                 .await
                 .try_own()?;
             ::core::assert_eq!(u.name, "alice");
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "dropped transactions must roll back");
-        Ok(())
-    });
-}
-
-#[test]
-#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn isolation() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = (|| -> Result<(), own::Error<'_>> {
-            for level in [
-                Isolation::ReadCommitted,
-                Isolation::RepeatableRead,
-                Isolation::Serializable,
-            ] {
-                let tx = rt
-                    .drive(Builder::new(client).isolation(level).begin())
-                    .expect("runtime drive")
-                    .map_err(own::Error::Query)?;
-                ::core::assert_eq!(
-                    rt.drive(Lookup::by_id(tx.query(), 1))
-                        .expect("runtime drive")
-                        .try_own()?
-                        .id,
-                    1
-                );
-                rt.drive(tx.commit())
-                    .expect("runtime drive")
-                    .map_err(own::Error::Query)?;
-            }
-            let tx = rt
-                .drive(
-                    Builder::new(client)
-                        .isolation(Isolation::Serializable)
-                        .read_only()
-                        .deferrable()
-                        .begin(),
-                )
-                .expect("runtime drive")
-                .map_err(own::Error::Query)?;
-            ::core::assert_eq!(
-                rt.drive(Aggregate::count_all(tx.query()))
-                    .expect("runtime drive")
-                    .try_own()?,
-                5
-            );
-            rt.drive(tx.commit())
-                .expect("runtime drive")
-                .map_err(own::Error::Query)?;
             Ok(())
-        })();
-        assert!(result.is_ok(), "tx isolation modes must commit");
-        Ok(())
-    });
+        }))?
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn timeout() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-            let tx = Builder::new(client)
-                .timeout(
-                    sql::Timeout::new(Duration::from_secs(10)).expect("positive statement timeout"),
-                )
-                .begin()
-                .await
-                .map_err(own::Error::Query)?;
+fn isolation() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        for level in [
+            Isolation::ReadCommitted,
+            Isolation::RepeatableRead,
+            Isolation::Serializable,
+        ] {
+            let tx = rt.drive(
+                Options {
+                    isolation: level,
+                    ..Options::DEFAULT
+                }
+                .begin(client),
+            )??;
+            assert_eq!(rt.drive(Lookup::by_id(&tx, 1))?.try_own()?.id, 1);
+            rt.drive(tx.commit())??;
+        }
+        let options = Options {
+            isolation: Isolation::Serializable,
+            access_mode: AccessMode::ReadOnly,
+            deferrable: true,
+            ..Options::DEFAULT
+        };
+        let tx = rt.drive(options.begin(client))??;
+        assert_eq!(rt.drive(Aggregate::count_all(&tx))?.try_own()?, 5);
+        rt.drive(tx.commit())??;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
+fn timeout() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
+            let options = Options {
+                timeout: Some(sql::Timeout::new(Duration::from_secs(10)).expect("positive timeout")),
+                ..Options::DEFAULT
+            };
+            let tx = options.begin(client).await?;
             ::core::assert_eq!(
-                Aggregate::count_all(tx.query())
+                Aggregate::count_all(&tx)
                     .await
                     .try_own()?,
                 5
             );
-            tx.commit().await.map_err(own::Error::Query)?;
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "tx statement timeout must permit the query");
-        Ok(())
-    });
+            tx.commit().await?;
+            Ok(())
+        }))?
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn savepoint_end() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-                let mut tx = Builder::new(client)
-                    .begin()
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(tx.query(), 1, "lvl-0".into())
-                    .await
-                    .try_own()?;
+fn savepoint_end() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
+                let mut tx = client.begin().await?;
+                Write::rename(&tx, 1, "lvl-0".into())
+                    .await?;
 
                 let sp = tx
                     .savepoint(Identifier::try_from(&mut String::from("a\"quoted")).expect("identifier storage"))
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(sp.query(), 1, "lvl-1".into())
-                    .await
-                    .try_own()?;
-                sp.release().await.map_err(own::Error::Query)?;
+                    .await?;
+                Write::rename(&sp, 1, "lvl-1".into())
+                    .await?;
+                sp.release().await?;
                 ::core::assert_eq!(
-                    Lookup::by_id(tx.query(), 1)
+                    Lookup::by_id(&tx, 1)
                         .await
                         .try_own()?
                         .name,
@@ -177,21 +135,19 @@ fn savepoint_end() {
 
                 let sp2 = tx
                     .savepoint(Identifier::try_from(&mut String::from("b\"quoted")).expect("identifier storage"))
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(sp2.query(), 1, "lvl-2".into())
-                    .await
-                    .try_own()?;
+                    .await?;
+                Write::rename(&sp2, 1, "lvl-2".into())
+                    .await?;
                 ::core::assert_eq!(
-                    Lookup::by_id(sp2.query(), 1)
+                    Lookup::by_id(&sp2, 1)
                         .await
                         .try_own()?
                         .name,
                     "lvl-2"
                 );
-                sp2.rollback().await.map_err(own::Error::Query)?;
+                sp2.rollback().await?;
                 ::core::assert_eq!(
-                    Lookup::by_id(tx.query(), 1)
+                    Lookup::by_id(&tx, 1)
                         .await
                         .try_own()?
                         .name,
@@ -200,29 +156,25 @@ fn savepoint_end() {
 
                 let mut sp_a = tx
                     .savepoint(Identifier::try_from(&mut String::from("aa")).expect("identifier storage"))
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(sp_a.query(), 1, "lvl-3a".into())
-                    .await
-                    .try_own()?;
+                    .await?;
+                Write::rename(&sp_a, 1, "lvl-3a".into())
+                    .await?;
                 let sp_b = sp_a
                     .savepoint(Identifier::try_from(&mut String::from("bb\"quoted")).expect("identifier storage"))
-                    .await
-                    .map_err(own::Error::Query)?;
-                Write::rename(sp_b.query(), 1, "lvl-3b".into())
-                    .await
-                    .try_own()?;
-                sp_b.rollback().await.map_err(own::Error::Query)?;
+                    .await?;
+                Write::rename(&sp_b, 1, "lvl-3b".into())
+                    .await?;
+                sp_b.rollback().await?;
                 ::core::assert_eq!(
-                    Lookup::by_id(sp_a.query(), 1)
+                    Lookup::by_id(&sp_a, 1)
                         .await
                         .try_own()?
                         .name,
                     "lvl-3a"
                 );
-                sp_a.release().await.map_err(own::Error::Query)?;
+                sp_a.release().await?;
 
-                tx.commit().await.map_err(own::Error::Query)?;
+                tx.commit().await?;
                 ::core::assert_eq!(
                     Lookup::by_id(client, 1)
                         .await
@@ -230,29 +182,23 @@ fn savepoint_end() {
                         .name,
                     "lvl-3a"
                 );
-                Ok::<(), own::Error<'_>>(())
-            }))?;
-        assert!(result.is_ok(), "nested save ends must preserve values");
-        Ok(())
-    });
+                Ok(())
+            }))?
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn releases_server() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
-                let mut tx = Builder::new(client)
-                    .begin()
-                    .await
-                    .map_err(own::Error::Query)?;
+fn releases_server() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
+                let mut tx = client.begin().await?;
                 let save = tx
                     .savepoint(Identifier::try_from(&mut String::from("released_after_rollback")).expect("identifier storage"))
-                    .await
-                    .map_err(own::Error::Query)?;
-                save.rollback().await.map_err(own::Error::Query)?;
+                    .await?;
+                save.rollback().await?;
 
-                let error = tx.query()
+                let error = Client::from(&tx)
                     .command("RELEASE SAVEPOINT \"released_after_rollback\"")
                     .await;
                 ::core::assert_eq!(
@@ -260,10 +206,8 @@ fn releases_server() {
                         .map(|error| error.fields().code().as_str()),
                     Some("3B001")
                 );
-                tx.rollback().await.map_err(own::Error::Query)?;
-                Ok::<(), own::Error<'_>>(())
-            }))?;
-        assert!(result.is_ok(), "rollback must release the server save");
-        Ok(())
-    });
+                tx.rollback().await?;
+                Ok(())
+            }))?
+    })
 }

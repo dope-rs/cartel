@@ -1,5 +1,5 @@
 use crate::client;
-use crate::port::{Stop, failures};
+use crate::port::{Stop, sealed::failures::Failures};
 use dope::{
     core::{
         driver::schedule::app::Work,
@@ -13,7 +13,7 @@ use std::{cell, pin};
 pub(crate) struct Activity<'d, const ID: u8> {
     pub(crate) dispatch: wait::Notifier<'d>,
     pub(super) leases: wait::Notifier<'d>,
-    pub(super) failures: region::Value<region::Identity<'d>, failures::Failures<'d, ID>>,
+    pub(super) failures: region::Value<region::Identity<'d>, Failures<'d, ID>>,
     pub(super) terminal: cell::Cell<Option<Stop<'d, ID>>>,
 }
 

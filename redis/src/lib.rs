@@ -1,3 +1,4 @@
+pub use cartel_gen::transaction;
 pub mod api;
 pub mod client;
 pub mod init;
@@ -11,13 +12,13 @@ pub mod value;
 mod error;
 pub use error::Error;
 
-pub use cartel_core::deadline::RequestPhase;
+pub use cartel_core::{Bytes, deadline::RequestPhase};
 
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
 use dope::core::driver::schedule::clock::timer;
 use dope::core::{Errno, driver::route, executor::task::wait};
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact};
+use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact, service};
 use dope::net::link::egress;
 use dope_fiber::reply::{order, usage};
 use o3::{
@@ -27,6 +28,10 @@ use o3::{
     mem::{credit::fair, rc},
 };
 use protocol::parser::limit;
+use value::reply::Failure;
+
+type Endpoints<A> = service::Snapshot<service::Endpoint<A, A>>;
+type ReplyFailure<'app, 'd, const ID: u8> = Failure<Error<'d, ID>, Bytes<'app, 'd>>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Block {

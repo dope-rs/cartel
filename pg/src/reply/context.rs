@@ -1,4 +1,4 @@
-use crate::{protocol, reply::server::Field};
+use crate::reply::server::Field;
 use std::{mem, num};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -124,54 +124,5 @@ impl<'a> Context<'a> {
             self.origin.routine = Some(value);
         }
         None
-    }
-}
-
-pub(super) fn try_number(
-    kind: u8,
-    value: protocol::Text<'_>,
-) -> Result<num::NonZero<u32>, protocol::Reason> {
-    use protocol::Offset;
-
-    let mut bytes = value.bytes();
-    let length = bytes.length().get();
-    if bytes.is_empty() {
-        return Err(protocol::Reason::DiagnosticPosition {
-            kind,
-            error: protocol::Number::Empty,
-        });
-    }
-    let mut number = 0u32;
-    while let Some((byte, tail)) = bytes.split_first() {
-        if !byte.is_ascii_digit() {
-            return Err(protocol::Reason::DiagnosticPosition {
-                kind,
-                error: protocol::Number::Invalid {
-                    offset: Offset::from_u32(length - bytes.length().get()),
-                    byte,
-                },
-            });
-        }
-        let Some(next) = number
-            .checked_mul(10)
-            .and_then(|number| number.checked_add(u32::from(byte - b'0')))
-        else {
-            return Err(protocol::Reason::DiagnosticPosition {
-                kind,
-                error: protocol::Number::Overflow {
-                    offset: Offset::from_u32(length - bytes.length().get()),
-                    byte,
-                },
-            });
-        };
-        number = next;
-        bytes = tail;
-    }
-    match num::NonZero::<u32>::new(number) {
-        Some(number) => Ok(number),
-        None => Err(protocol::Reason::DiagnosticPosition {
-            kind,
-            error: protocol::Number::Zero,
-        }),
     }
 }

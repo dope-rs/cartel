@@ -1,6 +1,6 @@
 mod rows;
 
-use crate::{api, catalogs, conn, retry, sys};
+use crate::{api, catalogs, conn, sys};
 use api::{exec::active, stmt::control::Program};
 use dope_core::executor::task::{
     Fiber,
@@ -31,7 +31,7 @@ enum Phase<P, O: Output> {
     Done,
 }
 
-impl<'call, 'd: 'call, I, P, C, O, const N: usize> Task<'call, 'd, I, P, C, O, N>
+impl<'call, 'd, I, P, C, O, const N: usize> Task<'call, 'd, I, P, C, O, N>
 where
     I: catalogs::Catalog,
     C: Program<I>,
@@ -57,7 +57,7 @@ enum End {
     Failed(crate::Error),
 }
 
-impl<'call, 'd, I, P, C, O, const N: usize> Fiber<'d> for Task<'call, 'd, I, P, C, O, N>
+impl<'d, I, P, C, O, const N: usize> Fiber<'d> for Task<'_, 'd, I, P, C, O, N>
 where
     I: catalogs::Catalog,
     P: api::Query<C, O::Row>,
@@ -128,22 +128,12 @@ where
                         }
                         Phase::Active(current) => {
                             state = current;
-                            if !matches!(retry.wait(), retry::Wait::Pending) {
+                            if !retry.is_pending() {
                                 scope = work.heap.enter();
                                 stmt = slots.select::<C>();
-                                step = match active::step::<false, I, C, N>(
-                                    stmt,
-                                    tx,
-                                    retry,
-                                    work,
-                                    &config.work.call.contention,
-                                    context,
-                                ) {
-                                    task::Poll::Ready(Ok(step)) => step,
-                                    task::Poll::Ready(Err(error)) => {
-                                        break 'ended End::Failed(error);
-                                    }
-                                    task::Poll::Pending => break 'suspend,
+                                step = match work.native(stmt.step::<I, C, N>(tx, work)) {
+                                    Ok(step) => step,
+                                    Err(error) => break 'ended End::Failed(error),
                                 };
                                 break 'first;
                             }
@@ -157,17 +147,18 @@ where
                         }
                         Phase::Done => return task::Poll::Pending,
                     }
-                    step = match active::step::<true, I, C, N>(
-                        stmt,
-                        tx,
-                        retry,
-                        work,
-                        &config.work.call.contention,
-                        context,
-                    ) {
-                        task::Poll::Ready(Ok(step)) => step,
-                        task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
-                        task::Poll::Pending => break 'suspend,
+                    step = match stmt.step::<I, C, N>(tx, work) {
+                        Err(fault) if fault.is_busy() && work.has_budget() => {
+                            let (now, wake) = active::sample(context);
+                            match retry.defer(&config.work.call.contention, now, fault, wake) {
+                                Ok(()) => break 'suspend,
+                                Err(error) => break 'ended End::Failed(error),
+                            }
+                        }
+                        result => match work.native(result) {
+                            Ok(step) => step,
+                            Err(error) => break 'ended End::Failed(error),
+                        },
                     };
                     if let Some(expected) = O::COLUMNS
                         && let Err(error) = stmt.check_cols::<true>(expected, C::COLUMNS)
@@ -183,17 +174,9 @@ where
                     let Continue::Permit(_permit) = context.try_continue() else {
                         break 'suspend;
                     };
-                    step = match active::step::<false, I, C, N>(
-                        stmt,
-                        tx,
-                        retry,
-                        work,
-                        &config.work.call.contention,
-                        context,
-                    ) {
-                        task::Poll::Ready(Ok(step)) => step,
-                        task::Poll::Ready(Err(error)) => break 'ended End::Failed(error),
-                        task::Poll::Pending => break 'suspend,
+                    step = match work.native(stmt.step::<I, C, N>(tx, work)) {
+                        Ok(step) => step,
+                        Err(error) => break 'ended End::Failed(error),
                     };
                 }
                 break 'ended End::Done;
@@ -256,17 +239,16 @@ where
         let work = &source.work;
         let tx = self.native.transaction;
         let (retry, slots) = conn::ffi::execution(&mut self.native);
-        if matches!(retry.wait(), retry::Wait::Pending) {
-            if !C::CONTROL {
+        if retry.is_pending() {
+            if C::PARAMETERS != 0 {
                 let _scope = work.heap.enter();
                 slots.select::<C>().clear_for::<I, C>();
             }
-            work.finish(retry);
         } else {
             let _scope = work.heap.enter();
             active::reject::<I, C, N>(slots.select::<C>(), tx, work);
-            work.finish(retry);
         }
+        work.finish(retry);
     }
 }
 

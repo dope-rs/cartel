@@ -1,10 +1,7 @@
-use crate::protocol::{Length, Number, Offset, Reason, Wire};
+use crate::protocol::{Length, Offset, Reason, Wire, scram::CLIENT_NONCE_BYTES};
 use crate::scram;
-use o3::buffer::{
-    bytes::{bounded, scope},
-    storage,
-};
-use std::{marker::PhantomData, num, ops};
+use o3::{alloc::BoxSliceExt as _, buffer::bytes::scope};
+use std::{marker::PhantomData, num, ops::Range};
 
 struct Attribute<'a> {
     name: u8,
@@ -16,78 +13,88 @@ impl Attribute<'_> {
     fn offset(&self) -> Offset {
         Offset::from_u32(self.start - 2)
     }
+
+    fn invalid_byte<const NONCE: bool>(&self) -> Option<(Offset, u8)> {
+        let (relative, byte) =
+            (0u32..)
+                .zip(self.value.as_slice().iter().copied())
+                .find(|entry| {
+                    if NONCE {
+                        !matches!(entry.1, 0x21..=0x2b | 0x2d..=0x7e)
+                    } else {
+                        !matches!(entry.1, 0x01..=0x2b | 0x2d..=0x3c | 0x3e..=0x7f)
+                    }
+                })?;
+        Some((Offset::from_u32(self.start + relative), byte))
+    }
 }
 
-struct Attributes<'a> {
+struct Parser<'a> {
     tail: Option<Wire<'a>>,
     length: Length,
 }
 
-pub(super) struct Parser<'a> {
-    bytes: Wire<'a>,
+pub(super) fn server_first<'a>(
+    input: Wire<'a>,
+    expected: &[u8; CLIENT_NONCE_BYTES],
+) -> Result<ServerFirst<'a>, Reason> {
+    let mut attrs = Parser::new(input);
+    let nonce = attrs.required(b'r')?;
+    if let Some((offset, byte)) = nonce.invalid_byte::<true>() {
+        return Err(Reason::NonceChar { offset, byte });
+    }
+    let salt = attrs.required(b's')?;
+    let count = attrs.required(b'i')?;
+    let count = count.value.try_rounds(count.start)?;
+    attrs.extensions()?;
+    if nonce.value.len() <= expected.len() {
+        return Err(Reason::NonceLength {
+            actual: nonce.value.length(),
+            minimum: Length::from_u32(CLIENT_NONCE_BYTES as u32 + 1),
+        });
+    }
+    for (relative, (actual, expected)) in (0u32..).zip(nonce.value.as_slice().iter().zip(expected))
+    {
+        if actual != expected {
+            return Err(Reason::NonceByte {
+                offset: Offset::from_u32(relative),
+                actual: *actual,
+                expected: *expected,
+            });
+        }
+    }
+    Ok(ServerFirst {
+        input,
+        nonce_end: nonce.start + nonce.value.length().get(),
+        salt: salt.value,
+        iterations: count,
+    })
+}
+
+pub(super) fn server_final(input: Wire<'_>) -> Result<ServerFinal<'_>, Reason> {
+    let mut attrs = Parser::new(input);
+    let first = attrs.next()?.ok_or(Reason::MissingResult)?;
+    if first.name == b'm' {
+        return Err(Reason::Extension {
+            offset: first.offset(),
+        });
+    }
+    let value = first.value;
+    let result = match first.name {
+        b'e' => {
+            if let Some((offset, byte)) = first.invalid_byte::<false>() {
+                return Err(Reason::FinalValue { offset, byte });
+            }
+            ServerFinal::Error(parse_server_error(value.as_slice()))
+        }
+        b'v' => ServerFinal::Verifier(value),
+        actual => return Err(Reason::FinalAttribute { actual }),
+    };
+    attrs.extensions()?;
+    Ok(result)
 }
 
 impl<'a> Parser<'a> {
-    pub(super) const fn new(bytes: Wire<'a>) -> Self {
-        Self { bytes }
-    }
-
-    pub(super) fn server_first(self) -> Result<ServerFirst<'a>, Reason> {
-        let mut attrs = Attributes::new(self.bytes);
-        let nonce = attrs.required(b'r')?;
-        if let Some((relative, byte)) = (0u32..)
-            .zip(nonce.value.as_slice().iter().copied())
-            .find(|(_, byte)| !is_nonce_char(*byte))
-        {
-            return Err(Reason::NonceChar {
-                offset: wire_offset(nonce.start, relative),
-                byte,
-            });
-        }
-        let salt = attrs.required(b's')?;
-        let count = attrs.required(b'i')?;
-        let count =
-            positive_u32(count.value, count.start).map_err(|error| Reason::Iteration { error })?;
-        attrs.extensions()?;
-        Ok(ServerFirst {
-            input: self.bytes,
-            nonce: nonce.start..nonce.start + nonce.value.length().get(),
-            salt: salt.start..salt.start + salt.value.length().get(),
-            iterations: count,
-        })
-    }
-
-    pub(super) fn server_final(self) -> Result<ServerFinal<'a>, Reason> {
-        let mut attrs = Attributes::new(self.bytes);
-        let first = attrs.next()?.ok_or(Reason::MissingResult)?;
-        if first.name == b'm' {
-            return Err(Reason::Extension {
-                offset: first.offset(),
-            });
-        }
-        let value = first.value;
-        let result = match first.name {
-            b'e' => {
-                if let Some((relative, byte)) = (0u32..)
-                    .zip(value.as_slice().iter().copied())
-                    .find(|(_, byte)| !is_value_char(*byte))
-                {
-                    return Err(Reason::FinalValue {
-                        offset: wire_offset(first.start, relative),
-                        byte,
-                    });
-                }
-                ServerFinal::Error(parse_server_error(value.as_slice()))
-            }
-            b'v' => ServerFinal::Verifier(value),
-            actual => return Err(Reason::FinalAttribute { actual }),
-        };
-        attrs.extensions()?;
-        Ok(result)
-    }
-}
-
-impl<'a> Attributes<'a> {
     const fn new(bytes: Wire<'a>) -> Self {
         Self {
             tail: Some(bytes),
@@ -181,20 +188,11 @@ impl<'a> Attributes<'a> {
                     offset: attr.offset(),
                 });
             }
-            if names.contains(attr.name) {
-                return Err(Reason::DuplicateAttribute {
-                    name: attr.name,
-                    offset: attr.offset(),
-                });
-            }
-            names.insert(attr.name);
-            if let Some((relative, byte)) = (0u32..)
-                .zip(attr.value.as_slice().iter().copied())
-                .find(|(_, byte)| !is_value_char(*byte))
-            {
+            names.try_insert(&attr)?;
+            if let Some((offset, byte)) = attr.invalid_byte::<false>() {
                 return Err(Reason::ExtensionValue {
                     name: attr.name,
-                    offset: wire_offset(attr.start, relative),
+                    offset,
                     byte,
                 });
             }
@@ -207,94 +205,73 @@ impl<'a> Attributes<'a> {
 struct Names(u64);
 
 impl Names {
-    fn contains(&self, name: u8) -> bool {
-        self.0 & Self::bit(name) != 0
-    }
-
-    fn insert(&mut self, name: u8) {
-        self.0 |= Self::bit(name);
-    }
-
-    fn bit(name: u8) -> u64 {
+    fn try_insert(&mut self, attr: &Attribute<'_>) -> Result<(), Reason> {
+        let name = attr.name;
         let index = if name.is_ascii_lowercase() {
             name - b'a'
         } else {
             name - b'A' + 26
         };
-        1u64 << index
+        let bit = 1u64 << index;
+        if self.0 & bit != 0 {
+            return Err(Reason::DuplicateAttribute {
+                name,
+                offset: attr.offset(),
+            });
+        }
+        self.0 |= bit;
+        Ok(())
     }
 }
 
 pub(super) struct ServerFirst<'a> {
     input: Wire<'a>,
-    nonce: ops::Range<u32>,
-    salt: ops::Range<u32>,
-    iterations: num::NonZero<u32>,
+    nonce_end: u32,
+    pub(super) salt: Wire<'a>,
+    pub(super) iterations: num::NonZero<u32>,
 }
 
 pub(super) struct Retained {
-    bytes: storage::Shared,
-    nonce: ops::Range<u32>,
+    bytes: Box<[u8]>,
+    nonce_end: u32,
 }
 
-struct Selection<'id> {
-    bounds: ops::Range<u32>,
+impl ServerFirst<'_> {
+    pub(super) fn try_retain(self) -> Result<Retained, crate::Error> {
+        Ok(Retained {
+            bytes: Box::try_copy(self.input.as_slice()).map_err(crate::Error::StorageExhausted)?,
+            nonce_end: self.nonce_end,
+        })
+    }
+}
+
+struct Nonce<'id> {
+    end: u32,
     brand: PhantomData<fn(&'id mut ()) -> &'id mut ()>,
 }
 
-impl Selection<'_> {
-    fn new(bounds: ops::Range<u32>) -> Self {
-        Self {
-            bounds,
-            brand: PhantomData,
-        }
-    }
-}
-
-// SAFETY: only the methods below mint selections, inside the scope of their
-// parsed or retained owner. Attribute parsing derives each ordered range from
-// that exact Wire's immutable suffixes; its u32 extent bounds every endpoint.
-// Retention copies the complete original Wire before transferring its nonce
-// range. Neither owner exposes mutation or accepts an independently supplied
-// range, and the invariant brand confines each selection to that owner's scope.
-unsafe impl<'id> scope::raw::Select<'id> for Selection<'id> {
-    fn bounds(self) -> ops::Range<usize> {
-        self.bounds.start as usize..self.bounds.end as usize
-    }
-}
-
-impl<'a> ServerFirst<'a> {
-    pub(super) fn into_parts(self) -> (Self, Wire<'a>, Wire<'a>, num::NonZero<u32>) {
-        scope::Owner::with(self.input.as_slice(), |owner| {
-            let view = owner.borrow();
-            let nonce = view.get(Selection::new(self.nonce.clone())).0;
-            let salt = view.get(Selection::new(self.salt.clone())).0;
-            // SAFETY: both projections retain the same parsed Wire's u32 bound.
-            let nonce = Wire::from_raw(unsafe { bounded::raw::Input::new(nonce) });
-            // SAFETY: the salt is another projection of that exact bounded Wire.
-            let salt = Wire::from_raw(unsafe { bounded::raw::Input::new(salt) });
-            let count = self.iterations;
-            (self, nonce, salt, count)
-        })
-    }
-
-    pub(super) fn try_retain(self) -> Result<Retained, crate::Error> {
-        let bytes = storage::Shared::try_copy(self.input.as_slice()).map_err(crate::Error::from)?;
-        Ok(Retained {
-            bytes,
-            nonce: self.nonce,
-        })
+// SAFETY: parts creates these selections only for its immutable, retained input
+// with its fresh invariant identity. server_first proved that r= starts the input,
+// the nonce ends at nonce_end and its first CLIENT_NONCE_BYTES match the client.
+unsafe impl<'id> scope::raw::Select<'id> for Nonce<'id> {
+    fn bounds(self) -> Range<usize> {
+        2..self.end as usize
     }
 }
 
 impl Retained {
-    pub(super) fn as_slice(&self) -> &[u8] {
-        self.bytes.as_ref()
-    }
-
-    pub(super) fn nonce(&self) -> &[u8] {
-        scope::Owner::with(&self.bytes, |owner| {
-            owner.borrow().get(Selection::new(self.nonce.clone())).0
+    pub(super) fn parts(&self) -> (&[u8], &[u8], &[u8]) {
+        let bytes = self.bytes.as_ref();
+        scope::Owner::with(bytes, |owner| {
+            let view = owner.borrow();
+            let [nonce, client] = [self.nonce_end, 2 + CLIENT_NONCE_BYTES as u32].map(|end| {
+                view.get(Nonce {
+                    end,
+                    brand: PhantomData,
+                })
+                .0
+            });
+            (bytes, nonce, client)
         })
     }
 }
@@ -320,14 +297,6 @@ fn parse_server_error(value: &[u8]) -> scram::Error {
     }
 }
 
-const fn is_nonce_char(byte: u8) -> bool {
-    matches!(byte, 0x21..=0x2b | 0x2d..=0x7e)
-}
-
-const fn is_value_char(byte: u8) -> bool {
-    matches!(byte, 0x01..=0x2b | 0x2d..=0x3c | 0x3e..=0x7f)
-}
-
 const fn is_scram_attribute(name: u8) -> bool {
     matches!(
         name,
@@ -335,48 +304,11 @@ const fn is_scram_attribute(name: u8) -> bool {
     )
 }
 
-fn positive_u32(bytes: Wire<'_>, start: u32) -> Result<num::NonZero<u32>, Number> {
-    let Some((first, _)) = bytes.split_first() else {
-        return Err(Number::Empty);
-    };
-    if first == b'0' {
-        return if bytes.len() == 1 {
-            Err(Number::Zero)
-        } else {
-            Err(Number::LeadingZero {
-                offset: Offset::from_u32(start),
-            })
-        };
-    }
-    let mut value = 0u32;
-    for (relative, byte) in (0u32..).zip(bytes.as_slice().iter().copied()) {
-        if !byte.is_ascii_digit() {
-            return Err(Number::Invalid {
-                offset: wire_offset(start, relative),
-                byte,
-            });
-        }
-        let Some(next) = value
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u32::from(byte - b'0')))
-        else {
-            return Err(Number::Overflow {
-                offset: wire_offset(start, relative),
-                byte,
-            });
-        };
-        value = next;
-    }
-    num::NonZero::<u32>::new(value).ok_or(Number::Zero)
-}
-
-fn wire_offset(position: u32, relative: u32) -> Offset {
-    Offset::from_u32(position + relative)
-}
-
 const _: () = {
-    assert!(size_of::<Attributes<'static>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Parser<'static>>() == 3 * size_of::<usize>());
     assert!(size_of::<Attribute<'static>>() == 3 * size_of::<usize>());
-    assert!(size_of::<ServerFirst<'static>>() == 5 * size_of::<usize>());
-    assert!(size_of::<Retained>() == 4 * size_of::<usize>());
+    assert!(
+        size_of::<ServerFirst<'static>>() == 2 * size_of::<Wire<'static>>() + 2 * size_of::<u32>()
+    );
+    assert!(size_of::<Retained>() == 3 * size_of::<usize>());
 };

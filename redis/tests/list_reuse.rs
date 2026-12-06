@@ -1,7 +1,6 @@
-use cartel_redis::protocol::parser::frame::Groups;
 use std::{mem::MaybeUninit, ops::ControlFlow, time::Duration};
 
-use common::{command::list::*, topology};
+use common::{command::list::*, session::held::Socket as _, topology};
 use dope_test::{alloc::Tracker, harness::peer::TcpScript};
 
 pub mod common;
@@ -18,10 +17,9 @@ fn pair_survives_reuse() {
                 .read_wait(Some(Duration::from_secs(1)))
                 .expect("read timeout");
             for reply in REPLIES {
-                let mut request = [0; ENTRIES.len()];
-                socket.read_exact(&mut request).expect("Redis request");
-                assert_eq!(request, ENTRIES);
-                socket.write_all(reply).expect("Redis response");
+                socket
+                    .exchange(&mut [0; ENTRIES.len()], ENTRIES, reply)
+                    .expect("HGETALL");
             }
         },
         |server| {
@@ -36,9 +34,7 @@ fn pair_survives_reuse() {
                             matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))),
                             "connection"
                         );
-                        let pairs = runtime.drive(
-                            redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash"]),
-                        );
+                        let pairs = runtime.drive(redis.hgetall(b"hash"));
                         let pairs = pairs.expect("runtime").ok().expect("first reply");
                         let ((rejected, origin), counts) = Tracker::usage(|| {
                             let mut place = MaybeUninit::uninit();
@@ -57,9 +53,7 @@ fn pair_survives_reuse() {
                         assert_eq!(counts, (0, 0));
                         assert_eq!(rejected.index(), 1);
                         assert_eq!(*rejected.error(), 7);
-                        let pairs = runtime.drive(
-                            redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash"]),
-                        );
+                        let pairs = runtime.drive(redis.hgetall(b"hash"));
                         let pairs = pairs
                             .expect("runtime")
                             .ok()
@@ -99,11 +93,9 @@ fn drains_before_drop() {
                 .read_wait(Some(Duration::from_secs(1)))
                 .expect("read timeout");
             for (request, reply) in [(MEMBERS, ARRAY), (ENTRIES, REPLIES[0])] {
-                let mut received = [0; ENTRIES.len()];
-                let received = &mut received[..request.len()];
-                socket.read_exact(received).expect("Redis request");
-                assert_eq!(received, request);
-                socket.write_all(reply).expect("Redis response");
+                socket
+                    .exchange(&mut [0; ENTRIES.len()], request, reply)
+                    .expect("Redis command");
             }
         },
         |server| {
@@ -113,7 +105,7 @@ fn drains_before_drop() {
                     let redis = runtime.root_client();
                     assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
                     let values = runtime
-                        .drive(redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]))
+                        .drive(redis.smembers(b"set"))
                         .expect("array operation")
                         .ok()
                         .expect("array reply");
@@ -128,12 +120,7 @@ fn drains_before_drop() {
                             }
                         }
                     }
-                    assert!(matches!(
-                        runtime.drive(
-                            redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash",])
-                        ),
-                        Ok(Ok(_))
-                    ));
+                    assert!(matches!(runtime.drive(redis.hgetall(b"hash")), Ok(Ok(_))));
                 });
             reports.events().expect("valid reclaim observations");
             server.finish().expect("Redis peer completion");

@@ -10,12 +10,10 @@ use std::{cell, iter, marker, mem, num, task::Poll};
 
 use crate::{
     client::GeoCoord,
-    protocol::parser::{self, capacity},
+    protocol::parser::{self, Cursor, Tape, capacity},
 };
 
-mod tape;
-#[doc(hidden)]
-pub use tape::Tape;
+pub(super) mod sealed;
 
 /// Fixed parser storage borrowed by one Redis port.
 #[derive(Default)]
@@ -34,11 +32,11 @@ pub(super) enum Error {
 pub(crate) enum Raw {}
 
 #[derive(Clone, Copy)]
-pub(crate) enum Coordinate {}
+pub enum Coordinate {}
 
 pub(crate) struct Region<'a, K> {
-    tape: Tape<'a>,
-    start: Cursor<K>,
+    pub(super) tape: Tape<'a>,
+    pub(super) start: Cursor<K>,
 }
 
 /// An array length that does not satisfy the requested width.
@@ -48,7 +46,7 @@ pub struct Length {
     pub actual: usize,
 }
 
-impl<'d> Storage<'d> {
+impl Storage<'_> {
     pub(crate) fn try_new(capacity: capacity::Capacity) -> Result<Self, alloc::Error> {
         let nodes = capacity.get();
         let conns = if nodes == 0 {
@@ -80,17 +78,24 @@ impl<K> Region<'_, K> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Iter<'a, 's> {
-    source: &'a Region<'s, Coordinate>,
+    source: &'a Tape<'s>,
     cursor: Cursor<Coordinate>,
 }
 
 impl<'a, 's> Iter<'a, 's> {
     pub(crate) fn new(source: &'a Region<'s, Coordinate>) -> Self {
         Self {
-            source,
+            source: &source.tape,
             cursor: source.cursor(),
         }
+    }
+    pub(in crate::protocol::parser) fn borrowed(
+        source: &'a Tape<'s>,
+        cursor: Cursor<Coordinate>,
+    ) -> Self {
+        Self { source, cursor }
     }
 }
 
@@ -100,12 +105,12 @@ impl Iterator for Iter<'_, '_> {
     /// Reads only validated shapes and float payloads.
     fn next(&mut self) -> Option<Self::Item> {
         let cursor = self.cursor.pop()?;
-        let member = self.source.tape.read(*cursor);
+        let member = self.source.read(*cursor);
         let (value, next) = if member.is_nil() {
             (None, member.next())
         } else {
-            let lon = self.source.tape.read(member.next());
-            let lat = self.source.tape.read(lon.next());
+            let lon = self.source.read(member.next());
+            let lat = self.source.read(lon.next());
             (
                 Some([f64::from_bits(lon.payload()), f64::from_bits(lat.payload())]),
                 lat.next(),
@@ -126,52 +131,6 @@ impl iter::FusedIterator for Iter<'_, '_> {}
 
 const _: [(); 4] = [(); mem::size_of::<Option<parser::Key<parser::Occupied>>>()];
 const _: [(); 16] = [(); mem::size_of::<cell::Cell<parser::Node>>()];
-
-#[derive(Clone, Copy)]
-pub(in crate::protocol::parser) struct Cursor<K = Raw> {
-    pub(in crate::protocol::parser) next: mem::MaybeUninit<parser::Key<parser::Occupied>>,
-    pub(in crate::protocol::parser) remaining: u32,
-    pub(in crate::protocol::parser) state: marker::PhantomData<K>,
-}
-
-pub(in crate::protocol::parser) struct Array {
-    pub(in crate::protocol::parser) next: mem::MaybeUninit<parser::Key<parser::Occupied>>,
-    pub(in crate::protocol::parser) len: u32,
-}
-
-impl<K> Cursor<K> {
-    pub(in crate::protocol::parser) fn pop(
-        &mut self,
-    ) -> Option<&mut parser::Key<parser::Occupied>> {
-        let left = num::NonZero::new(self.remaining)?;
-        self.remaining = left.get() - 1;
-        // SAFETY: positive remaining is created only with a real key from this
-        // owner's validated child chain. Empty cursors have remaining zero.
-        Some(unsafe { self.next.assume_init_mut() })
-    }
-
-    pub(in crate::protocol::parser) fn empty() -> Self {
-        Self {
-            next: mem::MaybeUninit::uninit(),
-            remaining: 0,
-            state: marker::PhantomData,
-        }
-    }
-
-    pub(in crate::protocol::parser) fn new(next: parser::Key<parser::Occupied>, left: u32) -> Self {
-        Self {
-            next: mem::MaybeUninit::new(next),
-            remaining: left,
-            state: marker::PhantomData,
-        }
-    }
-
-    pub(in crate::protocol::parser) fn remaining(&self) -> u32 {
-        self.remaining
-    }
-}
-
-const _: [(); 8] = [(); mem::size_of::<Cursor>()];
 
 pub(in crate::protocol::parser) struct Waiting<'a, 'd> {
     slot: store::Entry<'a, ready::Target<'d>, cell::Cell<Option<ready::Target<'d>>>, 1, ()>,
@@ -207,7 +166,7 @@ impl<'d> Storage<'d> {
     }
 }
 
-impl<'a, 'd> Builder<'a, 'd> {
+impl<'d> Builder<'_, 'd> {
     pub(in crate::protocol::parser) fn try_push(
         &mut self,
         slot: num::NonZero<u32>,

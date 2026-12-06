@@ -1,12 +1,14 @@
 use crate::port::ready::targets::Candidate;
 use dope_fiber::reply::recv::groups::Members;
+mod read;
 mod scram;
+pub(crate) use read::Read;
 pub(crate) use scram::Scram;
 mod start;
 use crate::{
-    api,
+    api::traits,
     port::{
-        Instance, Orders, Port, Registration,
+        Instance, Orders, Port, Registration, Responses,
         ready::targets::Route,
         replies::{self, groups},
         requests,
@@ -20,11 +22,17 @@ use cartel_core::reply::{
     usage,
 };
 use dope::{
-    core::executor::task::{context, wait},
-    manifold::network::conn::egress,
+    core::{
+        driver::route::KeyTag,
+        executor::task::{context, wait},
+    },
+    manifold::{client::conn, network::conn::egress},
 };
-use dope_fiber::reply::retain;
-use o3::mem::{credit::fair, slot};
+use o3::{
+    buffer::{bytes::bounded, hold, storage::Shared},
+    depot::{self, capacity},
+    mem::{credit::fair, slot},
+};
 pub(crate) use start::Start;
 use std::{
     marker::PhantomData,
@@ -33,6 +41,32 @@ use std::{
     ptr,
     task::Poll,
 };
+
+pub(in crate::port) fn physical<'a, 'd, I: Instance, const ID: u8>(
+    port: &'a Port<'d, I, ID>,
+    lane: conn::Lane<'d, KeyTag<ID>>,
+) -> depot::raw::Proof<(&'a Responses<'d>, reply::raw::LaneIndex), capacity::Physical> {
+    // SAFETY: this port creates the endpoint and response arena with the same lane extent.
+    unsafe { depot::raw::Proof::new((&port.responses, reply::raw::LaneIndex::from_conn(lane))) }
+}
+
+pub(in crate::port) fn extent<S: AsRef<[u8]>>(
+    row: &replies::Row<S>,
+) -> bounded::raw::Input<&[u8], { u32::MAX as usize }> {
+    // SAFETY: both Row owners retain the selected frame's original admitted extent.
+    unsafe { bounded::raw::Input::new(row.as_slice()) }
+}
+
+pub(in crate::port) fn backing<'a, 'd>(
+    place: &'a mut MaybeUninit<crate::ReplyRow<'d>>,
+) -> &'a mut MaybeUninit<Shared<hold::Owner<'d>>> {
+    // SAFETY: the transparent Row and its only field have the same layout.
+    unsafe {
+        &mut *place
+            .as_mut_ptr()
+            .cast::<MaybeUninit<Shared<hold::Owner<'d>>>>()
+    }
+}
 
 pub(crate) fn try_report<'a, 'port, 'd>(
     slot: reply::raw::Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
@@ -64,6 +98,7 @@ pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
     fn credit(&mut self, lane: Orders<'p, 'd>) -> Result<Self::Credit, attach::Error>;
     fn publish(
         self,
+        credit: Self::Credit,
         observer: &mut MaybeUninit<Self::Observer>,
         batch: replies::Batch,
         boundary: requests::Boundary,
@@ -73,18 +108,38 @@ pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
     );
 }
 
-impl<'p, 'd: 'p, X: api::Sync> Mode<'p, 'd, 0> for PhantomData<fn() -> X> {
-    type Observer = [groups::raw::Owner<'p, 'd>; 0];
-    type Credit = ();
+trait Single {
+    const ACCEPTED: Accepted;
+    fn boundary(&self) -> requests::Boundary;
+}
+
+impl<X: traits::Sync> Single for PhantomData<fn() -> X> {
     const ACCEPTED: Accepted = X::ACCEPTED;
     fn boundary(&self) -> requests::Boundary {
         X::BOUNDARY
+    }
+}
+
+impl Single for requests::Boundary {
+    const ACCEPTED: Accepted = Accepted::Unit;
+    fn boundary(&self) -> Self {
+        *self
+    }
+}
+
+impl<'p, 'd: 'p, S: Single> Mode<'p, 'd, 0> for S {
+    type Observer = [groups::raw::Owner<'p, 'd>; 0];
+    type Credit = ();
+    const ACCEPTED: Accepted = S::ACCEPTED;
+    fn boundary(&self) -> requests::Boundary {
+        Single::boundary(self)
     }
     fn credit(&mut self, _: Orders<'p, 'd>) -> Result<(), attach::Error> {
         Ok(())
     }
     fn publish(
         self,
+        (): (),
         observer: &mut MaybeUninit<Self::Observer>,
         batch: replies::Batch,
         boundary: requests::Boundary,
@@ -97,92 +152,9 @@ impl<'p, 'd: 'p, X: api::Sync> Mode<'p, 'd, 0> for PhantomData<fn() -> X> {
     }
 }
 
-impl<'p, 'd: 'p> Mode<'p, 'd, 0> for requests::Boundary {
-    type Observer = [groups::raw::Owner<'p, 'd>; 0];
-    type Credit = ();
-    const ACCEPTED: Accepted = Accepted::Unit;
-    fn boundary(&self) -> Self {
-        *self
-    }
-    fn credit(&mut self, _: Orders<'p, 'd>) -> Result<(), attach::Error> {
-        Ok(())
-    }
-    fn publish(
-        self,
-        observer: &mut MaybeUninit<Self::Observer>,
-        batch: replies::Batch,
-        _: requests::Boundary,
-    ) -> (
-        Members<impl DoubleEndedIterator<Item = replies::Tag<'d>>, 0>,
-        replies::Tag<'d>,
-    ) {
-        observer.write([]);
-        ([].into(), replies::Tag::new(batch, self))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Commands<'d, const N: usize> {
-    batch: replies::Batch,
-    group: ptr::NonNull<groups::raw::State<'d>>,
-}
-
-impl<'d, const N: usize> From<(Commands<'d, N>, usize)> for replies::Tag<'d> {
-    fn from((source, index): (Commands<'d, N>, usize)) -> Self {
-        Self {
-            batch: source.batch,
-            kind: if index + 1 == N {
-                replies::Kind::Last(index as u32, source.group)
-            } else {
-                replies::Kind::Group(index as u32, source.group)
-            },
-        }
-    }
-}
-
-impl<'p, 'd: 'p, const N: usize> Mode<'p, 'd, N> for groups::raw::Writer<'p, 'd> {
-    type Observer = [groups::raw::Owner<'p, 'd>; 1];
-    type Credit = retain::Reservation<'p, 'd>;
-    const ACCEPTED: Accepted = Accepted::Unit;
-    fn boundary(&self) -> requests::Boundary {
-        requests::Boundary::Group
-    }
-    fn credit(&mut self, lane: Orders<'p, 'd>) -> Result<Self::Credit, attach::Error> {
-        retain::Reservation::try_new(lane, self.get_mut().usage()).map_err(attach::Error::Payload)
-    }
-    fn publish(
-        self,
-        observer: &mut MaybeUninit<Self::Observer>,
-        batch: replies::Batch,
-        _: requests::Boundary,
-    ) -> (
-        Members<impl DoubleEndedIterator<Item = replies::Tag<'d>>, N>,
-        replies::Tag<'d>,
-    ) {
-        let commands = Commands::<N> {
-            batch,
-            group: ptr::NonNull::from(&*self),
-        };
-        let (observed, owner) = self.freeze_pair();
-        observer.write([observed]);
-        (
-            Members::indexed(commands),
-            replies::Tag {
-                batch,
-                kind: replies::Kind::Sync(owner.into_raw()),
-            },
-        )
-    }
-}
-
-pub(crate) type RegistrationStorage<'p, 'd, D, B, M, G, const N: usize> = Transfer<
-    (D, egress::NonEmpty<B>, M),
-    Receiving<'p, 'd, G, <M as Mode<'p, 'd, N>>::Observer, N>,
->;
-
-pub(crate) union Transfer<F, R> {
-    pub(crate) encoded: mem::ManuallyDrop<F>,
-    pub(crate) receiving: mem::ManuallyDrop<R>,
+pub(crate) union Transfer<'p, 'd: 'p, R, B, M: Mode<'p, 'd, N>, A, const N: usize> {
+    pub(crate) encoded: mem::ManuallyDrop<(R, egress::NonEmpty<B>, M)>,
+    pub(crate) receiving: mem::ManuallyDrop<Receiving<'p, 'd, A, M::Observer, N>>,
 }
 
 pub(crate) struct Receiving<'p, 'd, T, O, const N: usize> {
@@ -207,28 +179,32 @@ pub(crate) unsafe fn register<
     const N: usize,
 >(
     port: &'p Port<'d, I, ID>,
-    storage: &mut RegistrationStorage<'p, 'd, R, B, M, A, N>,
+    storage: &mut Transfer<'p, 'd, R, B, M, A, N>,
     cx: &mut context::Context<'_, 'd>,
     waiter: Pin<&wait::Waiter<'target, 'd>>,
 ) -> Poll<Result<(), Error<'d, ID>>> {
-    let boundary = if A::BEGIN {
-        requests::Boundary::Begin
-    } else {
-        unsafe { storage.encoded.2.boundary() }
-    };
     port.maintain(cx.work(), cx.region_token());
     let core = &port.shared;
     let error = 'failed: {
         if let Some(error) = core.failure() {
             break 'failed error;
         }
-        let origin = unsafe { storage.encoded.0 };
+        let slot = ptr::from_mut(storage);
+        // SAFETY: computing the alternate field address does not read its storage.
+        let output =
+            unsafe { (&raw mut (*slot).receiving).cast::<Receiving<'p, 'd, A, M::Observer, N>>() };
+        // SAFETY: the caller admitted the Encoded phase and no field loan survives registration.
+        let (origin, frame, mode) = unsafe { &mut *(*slot).encoded };
+        let origin = *origin;
+        let boundary = if A::BEGIN {
+            requests::Boundary::Begin
+        } else {
+            mode.boundary()
+        };
         let mut selected = match origin.select(core) {
             Ok(selected) => selected,
             Err(target) => break 'failed Error::Pinned(target),
         };
-        let storage = ptr::from_mut(&mut *storage);
-        let (_, frame, mode) = unsafe { &mut *(*storage).encoded };
         let mut rest = None;
         let mut pressure = None;
         'select: while let Some(view) = selected {
@@ -297,21 +273,11 @@ pub(crate) unsafe fn register<
                         let mode = unsafe { ptr::read(mode) };
                         // SAFETY: publication reuses the encoded union storage, so move its frame first.
                         let frame = unsafe { ptr::read(frame) };
-                        mem::forget(credit);
-                        let output = unsafe {
-                            ptr::addr_of_mut!((*storage).receiving).cast::<Receiving<
-                                'p,
-                                'd,
-                                A,
-                                M::Observer,
-                                N,
-                            >>()
-                        };
                         let observer = unsafe {
                             &mut *ptr::addr_of_mut!((*output).observer)
                                 .cast::<MaybeUninit<M::Observer>>()
                         };
-                        let (commands, tag) = mode.publish(observer, batch, boundary);
+                        let (commands, tag) = mode.publish(credit, observer, batch, boundary);
                         let reply = unsafe {
                             &mut *ptr::addr_of_mut!((*output).terminal).cast::<MaybeUninit<_>>()
                         };
@@ -322,10 +288,10 @@ pub(crate) unsafe fn register<
                             token,
                             slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(frame),
                         );
-                        let destination = unsafe {
+                        let place = unsafe {
                             &mut *ptr::addr_of_mut!((*output).target).cast::<MaybeUninit<A>>()
                         };
-                        target.commit(view, permit, port, lane.depth(token), destination);
+                        target.commit(view, permit, port, lane.depth(token), place);
                         return Poll::Ready(Ok(()));
                     };
                     match rejected {

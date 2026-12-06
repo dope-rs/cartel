@@ -9,8 +9,8 @@ use crate::{
         },
     },
     protocol::{
-        Reason, Wire,
-        logic::{self, payloads, startup::Startup, state},
+        Reason, Wire, frame,
+        logic::{self, payloads, sealed, startup::Startup, state},
         messages::Be,
         scram,
     },
@@ -30,8 +30,6 @@ use dope::{
 use o3::{
     base::cell::region,
     buffer::{hold, resident},
-    depot,
-    mem::slot,
 };
 use std::mem::MaybeUninit;
 
@@ -41,7 +39,7 @@ pub struct State<'p, 'd, I: Instance, const ID: u8> {
     pub(super) batch: replies::Batch,
 }
 
-impl<'p, 'd, I: Instance, const ID: u8> Default for State<'p, 'd, I, ID> {
+impl<I: Instance, const ID: u8> Default for State<'_, '_, I, ID> {
     fn default() -> Self {
         Self {
             phase: Phase::Startup,
@@ -75,30 +73,6 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
             | Phase::Sasl { .. }
             | Phase::AwaitingReady
             | Phase::Preparing { .. }
-            | Phase::Failed => None,
-        }
-    }
-
-    pub(super) fn cancel(
-        &self,
-        shared: &Shared<'d, ID, I::Policy>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<conn::Id<'d, KeyTag<ID>>> {
-        match &self.phase {
-            Phase::Sasl { scram } => {
-                // SAFETY: this native state retains the slot admitted by this same Port.
-                crate::port::raw::Scram::cancel(
-                    unsafe { depot::raw::Proof::new((&shared.scram, scram.slot)) },
-                    token,
-                )
-            }
-            Phase::Startup
-            | Phase::AwaitingReady
-            | Phase::Preparing { .. }
-            | Phase::Ready(_)
-            | Phase::CopyInActive(_)
-            | Phase::CopyOutActive(_)
-            | Phase::Retiring(_)
             | Phase::Failed => None,
         }
     }
@@ -202,7 +176,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                 let selected = queue.ordered();
                 let end = Tag::current(selected.tag(), batch).map(|tag| tag.map(Tag::kind));
                 let found = if typ == Be::COMMAND_COMPLETE {
-                    if matches!(end, Ok(Some(Kind::Required))) {
+                    if matches!(end, Ok(Some(Kind::Required | Kind::EachRequired(_)))) {
                         payloads::update(data)?
                     } else {
                         payloads::command(typ, data)?;
@@ -225,10 +199,10 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                         queue.reindex(depth);
                         self.progress = state::Progress::Complete;
                     }
-                    Kind::Ready | Kind::Begin => {
+                    Kind::Ready | Kind::Each(_) | Kind::Begin => {
                         self.progress = state::Progress::Complete;
                     }
-                    Kind::Required => {
+                    Kind::Required | Kind::EachRequired(_) => {
                         if typ == Be::EMPTY_QUERY_RESPONSE {
                             return Err(crate::Error::UnexpectedReadyMessage(typ));
                         }
@@ -301,13 +275,14 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
         driver: &mut driver::Local<'d>,
-        data: crate::protocol::frame::Payload<'input, S>,
+        data: frame::Payload<'input, S>,
         pending: &mut response::raw::Pending<logic::Pending<'d>>,
         budget: &resident::Budget<'d>,
     ) -> Result<(), crate::Error> {
-        use crate::{api::results::group::Position, port::replies};
+        use crate::api::results::group::Position;
 
         let (plan, scope, fate) = reply::Plan::parse(data)?;
+        let mut storage = MaybeUninit::uninit();
         let mut entry = match self.phase {
             Phase::Ready(entry) => entry,
             Phase::CopyInActive(entry) | Phase::CopyOutActive(entry) => {
@@ -318,7 +293,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
             | Phase::AwaitingReady
             | Phase::Sasl { .. }
             | Phase::Preparing { .. } => {
-                let report = plan.try_build(budget)?;
+                let report = reply::raw::try_build(plan, budget, &mut storage)?;
                 self.retire(
                     &port.shared,
                     id,
@@ -327,7 +302,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     fate,
                 );
                 if fate == Disposition::Permanent {
-                    port.shared.signals.record_reply(report);
+                    port.shared.signals.record_reply(report.into_inner());
                 }
                 return Ok(());
             }
@@ -338,7 +313,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         let lane = queue.lane;
         let selected = queue.ordered();
         let Some(tag) = Tag::current(selected.tag(), self.batch)? else {
-            let _report = plan.try_build(budget)?;
+            let _report = reply::raw::try_build(plan, budget, &mut storage)?;
             self.retire(
                 &port.shared,
                 id,
@@ -380,9 +355,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         } else {
             match selected.try_failure() {
                 Ok(slot) => {
-                    let mut storage = MaybeUninit::uninit();
-                    let report =
-                        slot::raw::Vacant::new(&mut storage).insert(plan.try_build(budget)?);
+                    let report = reply::raw::try_build(plan, budget, &mut storage)?;
                     match port::raw::try_report(slot, lane, report) {
                         Ok(depth) => entry.reindex(depth),
                         Err((Acquire::Backpressure(_), report)) => {
@@ -418,7 +391,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
     }
 }
 
-impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
+impl<'d, I: Instance, const ID: u8> State<'_, 'd, I, ID> {
     #[cold]
     pub(super) fn fail(
         &mut self,
@@ -452,9 +425,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         cause: &mut crate::Error,
         fate: Disposition,
     ) {
-        if let Some(wake) = self.cancel(shared, region) {
-            shared.wake(wake);
-        }
+        sealed::cancel(self, shared, region);
         self.phase = self
             .entry()
             .map_or(state::Phase::Failed, state::Phase::Retiring);

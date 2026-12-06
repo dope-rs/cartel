@@ -1,13 +1,13 @@
 use cartel_pg::api::results::Row;
-use cartel_pg::port::config;
 use cartel_pg::{
-    port,
     protocol::{Reason, Wire},
     schema::array::Element as _,
 };
-use common::port::Reply;
+use common::port::{Reply, try_plan};
 use common::topology;
-use common::wire::checked::{ArrayQuery, Database, MixedRow, MixedRowAllRows, TextQuery, TextRow};
+use common::wire::checked::{
+    ArrayQuery, Database, MixedRow, MixedRowAllRows, RowError, TextQuery, TextRow,
+};
 use dope::core::executor::task::Task;
 use dope::manifold::timing::Throughput;
 use dope_test::alloc::Tracker;
@@ -21,19 +21,20 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn retains_source() {
+fn retains_source() -> Result<(), RowError> {
     let bytes = Database::text(i64::MIN, "여름".as_bytes());
-    Database::row::<TextQuery, _, _>(&bytes, |row| {
+    Database::row::<TextQuery, _, _, _>(&bytes, |row| {
         let (view, count) = Tracker::count(|| row.decode());
         let view = view.expect("decoded row");
         assert_eq!(count, 0);
         assert_eq!(view.lease, i64::MIN);
         assert_eq!(view.name, "여름");
-    });
+    })?;
+    Ok(())
 }
 
 #[test]
-fn collects_multiple_rows() {
+fn collects_multiple_rows() -> Result<(), topology::Failure> {
     let first = Database::mixed(3, 4, 0, b"\x01[]", 5);
     let second = Database::mixed(7, 8, 1, b"\x01{}", 9);
     let total = first.len() + second.len();
@@ -57,16 +58,11 @@ fn collects_multiple_rows() {
             )
         },
         |server| {
-            let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
-                .expect("database credentials");
-            let mut caps = Database::config()
-                .expect("bounded PostgreSQL config")
-                .capacities();
+            let mut caps = Database::CAPACITY;
             caps.responses.items = 2;
             caps.responses.bytes = 65536;
-            let config = <config::Config>::new(caps).expect("two retained rows");
-            let plan = port::Port::<Database>::plan(login, config);
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+            let plan = try_plan::<Database>(caps).expect("two retained rows");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = app.root_client();
                 app.drive(client.wait_ready())
                     .expect("driver ready")
@@ -129,13 +125,12 @@ fn collects_multiple_rows() {
                                 view.map(|array| array.len()),
                                 expected.map(|value| value.0),
                             );
-                            let owned = row.into_owned().expect("owned scalar");
-                            assert_eq!(
-                                owned
-                                    .as_ref()
-                                    .map(|array| (array.len(), array.first().map(String::as_str),)),
-                                expected,
-                            );
+                            let Some(expected) = expected else {
+                                row.validate().expect("null scalar");
+                                continue;
+                            };
+                            let owned = row.into_owned().expect("owned scalar").expect("value");
+                            assert_eq!((owned.len(), owned.first().map(String::as_str)), expected,);
                         }
                         Err(()) => {
                             for error in [row.decode().err(), row.into_owned().err()] {
@@ -163,29 +158,27 @@ fn collects_multiple_rows() {
                         expected: 2,
                     }))
                 ));
-            });
+            })?;
             server
                 .finish()
                 .expect("script execution")
                 .expect("PostgreSQL script");
+            Ok(())
         },
     )
-    .expect("script listener");
+    .expect("script listener")
 }
 
 #[test]
-fn owned_batch_failure() {
+fn owned_batch_failure() -> Result<(), topology::Failure> {
     let first = Database::text(3, b"first");
     let mut second = Database::text(7, b"second");
     second.push(9);
     TcpScript::with(
         |socket| Database::serve(socket, [[first.as_slice(), second.as_slice()]]),
         |server| {
-            let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
-                .expect("database credentials");
-            let config = Database::config().expect("bounded PostgreSQL config");
-            let plan = port::Port::<Database>::plan(login, config);
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |app| {
+            let plan = try_plan::<Database>(Database::CAPACITY).expect("bounded PostgreSQL config");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = app.root_client();
                 app.drive(client.wait_ready())
                     .expect("driver ready")
@@ -217,110 +210,74 @@ fn owned_batch_failure() {
                 assert_eq!(counts[..2], [3, bytes]);
                 assert_eq!(receive[0] + counts[0], receive[2] + counts[2]);
                 assert_eq!(receive[1] + counts[1], receive[3] + counts[3]);
-            });
+            })?;
             server
                 .finish()
                 .expect("script execution")
                 .expect("PostgreSQL script");
+            Ok(())
         },
     )
-    .expect("script listener");
+    .expect("script listener")
 }
 
 #[test]
-fn rejects_invalid_utf8() {
-    Database::row::<TextQuery, _, _>(&Database::text(3, &[0xff]), |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::TextUtf8 {
-                column: 1,
-                ..
-            }))
-        ));
-    });
-}
+fn rejects_malformed_text() -> Result<(), RowError> {
+    let reject = Database::rejection::<TextQuery, _, _>;
+    assert!(matches!(
+        reject(&Database::text(3, &[0xff]))?,
+        Reason::TextUtf8 { column: 1, .. }
+    ));
 
-#[test]
-fn rejects_scalar_width() {
     let mut bytes = Database::text(3, b"name");
     bytes[2..6].copy_from_slice(&7i32.to_be_bytes());
-    Database::row::<TextQuery, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
-                column: 0,
-                ..
-            }))
-        ));
-    });
+    assert!(matches!(
+        reject(&bytes)?,
+        Reason::ColumnWidth { column: 0, .. }
+    ));
+
+    let mut bytes = Database::text(3, b"");
+    bytes[14..18].copy_from_slice(&(-1i32).to_be_bytes());
+    assert_eq!(reject(&bytes)?, Reason::ColumnNull { column: 1 });
+
+    let mut bytes = Database::text(3, b"name");
+    bytes[..2].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(
+        reject(&bytes)?,
+        Reason::ColumnCount {
+            actual: 1,
+            expected: 2
+        }
+    );
+    bytes[..2].copy_from_slice(&2u16.to_be_bytes());
+    bytes.push(0);
+    assert!(matches!(reject(&bytes)?, Reason::RowTrailing { actual } if actual.get() == 1));
+
+    bytes.truncate(bytes.len() - 2);
+    assert!(matches!(
+        reject(&bytes)?, Reason::ColumnBytes { column: 1, actual, required }
+            if actual.get() == 3 && required.get() == 4
+    ));
+    Ok(())
 }
 
 #[test]
-fn reports_missing_bytes() {
-    Database::row::<TextQuery, _, _>(&[0, 2, 0, 0, 0, 7, 0, 0], |row| {
+fn reports_missing_bytes() -> Result<(), RowError> {
+    Database::row::<TextQuery, _, _, _>(&[0, 2, 0, 0, 0, 7, 0, 0], |row| {
         assert!(matches!(
             row.decode(),
             Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
                 column: 0, actual, required,
             })) if actual.get() == 2 && required.get() == 7
         ));
-    });
+    })?;
+    Ok(())
 }
 
 #[test]
-fn rejects_null_text() {
-    let mut bytes = Database::text(3, b"");
-    bytes[14..18].copy_from_slice(&(-1i32).to_be_bytes());
-    Database::row::<TextQuery, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::ColumnNull { column: 1 }))
-        ));
-    });
-}
-
-#[test]
-fn rejects_row_shape() {
-    let mut bytes = Database::text(3, b"name");
-    bytes[..2].copy_from_slice(&1u16.to_be_bytes());
-    Database::row::<TextQuery, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::ColumnCount {
-                actual: 1,
-                expected: 2
-            }))
-        ));
-    });
-    bytes[..2].copy_from_slice(&2u16.to_be_bytes());
-    bytes.push(0);
-    Database::row::<TextQuery, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::RowTrailing { .. }))
-        ));
-    });
-}
-
-#[test]
-fn rejects_truncated_text() {
-    let mut bytes = Database::text(3, b"name");
-    bytes.pop();
-    Database::row::<TextQuery, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::ColumnBytes {
-                column: 1,
-                ..
-            }))
-        ));
-    });
-}
-
-#[test]
-fn retains_mixed_widths() {
+fn retains_mixed_widths() -> Result<(), RowError> {
     let mut bytes = Database::mixed(i64::MIN, i32::MIN, 1, "\x01[\"여름\"]".as_bytes(), i64::MAX);
-    Database::row::<MixedRowAllRows, _, _>(&bytes, |row| {
+    Database::row::<MixedRowAllRows, _, _, _>(&bytes, |row| {
         let (view, count) = Tracker::count(|| row.decode());
         let view = view.expect("mixed scalar fields");
         assert_eq!(count, 0);
@@ -328,56 +285,45 @@ fn retains_mixed_widths() {
             (view.low, view.middle, view.active, view.tags, view.high),
             (i64::MIN, i32::MIN, true, "[\"여름\"]", i64::MAX)
         );
-    });
+    })?;
     bytes[14..18].copy_from_slice(&3i32.to_be_bytes());
-    Database::row::<MixedRowAllRows, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::ColumnWidth {
-                column: 1,
-                ..
-            }))
-        ));
-    });
+    assert!(matches!(
+        Database::rejection::<MixedRowAllRows, _, _>(&bytes)?,
+        Reason::ColumnWidth { column: 1, .. }
+    ));
+    Ok(())
 }
 
 #[test]
-fn rejects_mixed_fields() {
-    let bytes = Database::mixed(3, 4, 2, b"\x01[]", 5);
-    Database::row::<MixedRowAllRows, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::Bool {
-                column: 2,
-                actual: 2
-            }))
-        ));
-    });
-    let bytes = Database::mixed(3, 4, 1, b"\x02[]", 5);
-    Database::row::<MixedRowAllRows, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::JsonVersion {
-                column: 3,
-                actual: 2
-            }))
-        ));
-    });
-    let bytes = Database::mixed(3, 4, 1, b"\x01[\xff]", 5);
-    Database::row::<MixedRowAllRows, _, _>(&bytes, |row| {
-        assert!(matches!(
-            row.validate(),
-            Err(cartel_pg::Error::Protocol(Reason::JsonUtf8 { column: 3, valid, error }))
-                if valid.get() == 1 && error == cartel_pg::protocol::Utf8::One
-        ));
-    });
+fn rejects_mixed_fields() -> Result<(), RowError> {
+    let reject = Database::rejection::<MixedRowAllRows, _, _>;
+    assert_eq!(
+        reject(&Database::mixed(3, 4, 2, b"\x01[]", 5))?,
+        Reason::Bool {
+            column: 2,
+            actual: 2
+        }
+    );
+    assert_eq!(
+        reject(&Database::mixed(3, 4, 1, b"\x02[]", 5))?,
+        Reason::JsonVersion {
+            column: 3,
+            actual: 2
+        }
+    );
+    assert!(matches!(
+        reject(&Database::mixed(3, 4, 1, b"\x01[\xff]", 5))?,
+        Reason::JsonUtf8 { column: 3, valid, error }
+            if valid.get() == 1 && error == cartel_pg::protocol::Utf8::One
+    ));
+    Ok(())
 }
 
 #[test]
-fn owns_json_once() {
+fn owns_json_once() -> Result<(), RowError> {
     let bytes = Database::mixed(3, 4, 1, b"\x01[]", 5);
     for allowed in 0..=1 {
-        Database::row::<MixedRowAllRows, _, _>(&bytes, |row| {
+        Database::row::<MixedRowAllRows, _, _, _>(&bytes, |row| {
             let (result, counts) =
                 Tracker::measure(|| Tracker::fail_after(allowed, || row.into_owned()));
             if allowed == 0 {
@@ -393,18 +339,36 @@ fn owns_json_once() {
                 let ((), counts) = Tracker::measure(|| drop(row));
                 assert_eq!(counts, [0, 0, 1, 2]);
             }
-        });
+        })?;
     }
-    let total = Database::row::<MixedRowAllRows, _, _>(&bytes[..bytes.len() - 1], |row| {
-        let (result, bytes) = Tracker::usage(|| row.into_owned());
-        assert!(matches!(
-            result,
-            Err(cartel_pg::Error::Protocol(Reason::ColumnBytes { column: 4, actual, required }))
-                if actual.get() == 7 && required.get() == 8
-        ));
-        assert_eq!(bytes, (1, 2));
-    });
+    let ((), total) =
+        Database::row::<MixedRowAllRows, _, _, _>(&bytes[..bytes.len() - 1], |row| {
+            let (result, bytes) = Tracker::usage(|| row.into_owned());
+            assert!(matches!(
+                result,
+                Err(cartel_pg::Error::Protocol(Reason::ColumnBytes { column: 4, actual, required }))
+                    if actual.get() == 7 && required.get() == 8
+            ));
+            assert_eq!(bytes, (1, 2));
+        })?;
     assert_eq!(&total[..2], &total[2..]);
+    Ok(())
+}
+
+#[test]
+fn retains_json_field() -> Result<(), RowError> {
+    let bytes = Database::mixed(3, 4, 1, b"\x01[]", 5);
+    let (json, _) = Database::row::<MixedRowAllRows, _, _, _>(&bytes, |row| {
+        let original = row.decode().expect("row").tags.as_ptr();
+        let (model, allocs) = Tracker::count(|| row.try_retain().expect("retained"));
+        assert_eq!(allocs, 0);
+        let tags = model.tags;
+        assert_eq!(tags.as_ptr(), original);
+        assert_eq!(tags.as_ref(), "[]");
+        tags.try_owned().map_err(|(_, error)| error).expect("owned")
+    })?;
+    assert_eq!(json.as_ref(), "[]");
+    Ok(())
 }
 
 #[test]
@@ -463,11 +427,11 @@ fn array_error_progress() {
 }
 
 #[test]
-fn array_collect_owns() {
+fn array_collect_owns() -> Result<(), RowError> {
     for (len, count, bytes) in [(0, 0, 0), (2, 3, 2 * size_of::<String>() + 11)] {
         let values: &[&[u8]] = &[b"first", b"second"];
         let input = ArrayQuery::wire(&values[..len], &[]);
-        Database::row::<ArrayQuery, _, _>(&input, |row| {
+        Database::row::<ArrayQuery, _, _, _>(&input, |row| {
             let array = row.decode().expect("array row");
             let (owned, counts) =
                 Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
@@ -476,12 +440,13 @@ fn array_collect_owns() {
             assert_eq!(counts, [count, bytes, 0, 0]);
             let ((), counts) = Tracker::measure(|| drop(owned));
             assert_eq!(counts, [0, 0, count, bytes]);
-        });
+        })?;
     }
+    Ok(())
 }
 
 #[test]
-fn array_collect_fails() {
+fn array_collect_fails() -> Result<(), RowError> {
     use cartel_pg::Error::{Allocation, Protocol};
     let outer = 2 * size_of::<String>();
     type Case<'a, 'b, 'c> = (&'a [&'b [u8]], &'c [u8], usize, usize);
@@ -492,7 +457,7 @@ fn array_collect_fails() {
     ];
     for (values, trailing, count, size) in cases {
         let bytes = ArrayQuery::wire(values, trailing);
-        Database::row::<ArrayQuery, _, _>(&bytes, |row| {
+        Database::row::<ArrayQuery, _, _, _>(&bytes, |row| {
             let array = row.decode().expect("array row");
             if count == 3 {
                 for (allows, bytes) in [0, outer, outer + 5].into_iter().enumerate() {
@@ -507,13 +472,16 @@ fn array_collect_fails() {
             }
             let (result, counts) =
                 Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
-            assert!(matches!(result, Err(Protocol(reason)) if match reason {
-                Reason::ArrayTrailing { actual } => !trailing.is_empty() && actual.get() == 1,
-                Reason::ArrayTextUtf8 { valid, error } => trailing.is_empty()
-                    && valid.get() == 1 && error == cartel_pg::protocol::Utf8::One,
-                _ => false,
-            }));
+            for result in [result.map(drop), Tracker::fail_after(0, || row.validate())] {
+                assert!(matches!(result, Err(Protocol(reason)) if match reason {
+                    Reason::ArrayTrailing { actual } => !trailing.is_empty() && actual.get() == 1,
+                    Reason::ArrayTextUtf8 { valid, error } => trailing.is_empty()
+                        && valid.get() == 1 && error == cartel_pg::protocol::Utf8::One,
+                    _ => false,
+                }));
+            }
             assert_eq!(counts, [count, size, count, size]);
-        });
+        })?;
     }
+    Ok(())
 }

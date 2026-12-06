@@ -2,8 +2,8 @@ use crate::common::plan;
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, Value, open};
 use common::catalog::*;
+use dope_fiber::{dope, fiber};
 use dope_test::{fibers, harness::support::file::Directory, reclaim::Events};
-use std::path::Path;
 
 pub mod common;
 
@@ -12,36 +12,36 @@ fn commands() -> Result<(), plan::Error> {
     // SAFETY: this sole test initializes SQLite before native calls and retains every owner locally.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
         .map_err(plan::Error::Runtime)?;
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "cartel-sqlite-commands",
-        |removed| removed.expect("temporary directory cleanup"),
-    )
+    for error in [
+        plan::Plan::<InvalidText<false>>::try_memory(runtime, &[], LIMITS, MEMORY).err(),
+        plan::Plan::<InvalidText<true>>::try_memory(runtime, &[], LIMITS, MEMORY).err(),
+    ] {
+        assert!(matches!(
+            error,
+            Some(plan::Error::Plan(cartel_sqlite::database::Error::Catalog(
+                Error::CatalogStatementSql { statement: 1 }
+            )))
+        ));
+    }
+    let dir = Directory::try_new("cartel-sqlite-commands", |removed| {
+        removed.expect("temporary directory cleanup")
+    })
     .expect("temporary path");
 
     let path = dir.path().join("pure.db");
-    let target = OpenOptions::new()
-        .open(runtime, &path)
-        .map_err(plan::Error::Client)?
-        .commands(SEED_COMMANDS)
-        .map_err(plan::Error::Client)?;
-    let plan = plan::Plan::<Seed>::try_new(target, LIMITS, MEMORY)?;
+    let plan = plan::Plan::<Seed>::try_file(runtime, &path, SEED_COMMANDS, LIMITS, MEMORY)?;
     assert!(!path.exists());
     plan.try_install().expect("SQLite installation");
     assert!(path.exists());
 
     let insert = STAGED_COMMANDS[1].to_owned();
     let commands = [STAGED_COMMANDS[0], insert.as_str(), STAGED_COMMANDS[2]];
-    let target = OpenOptions::new()
-        .open(runtime, dir.path().join("ordered.db"))
-        .map_err(plan::Error::Client)?
-        .commands(&commands)
-        .map_err(plan::Error::Client)?;
-    plan::Plan::<Staged>::try_new(target, LIMITS, MEMORY)?
+    let path = dir.path().join("ordered.db");
+    plan::Plan::<Staged>::try_file(runtime, &path, &commands, LIMITS, MEMORY)?
         .try_run(|driver, mut conn| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, _) = conn.split();
                     let count = Staged::COUNT.run::<Value<i64>, _>(&mut native, (), ()).await?;
                     let sum = Staged::SUM.run::<Value<i64>, _>(&mut native, (), ()).await?;
@@ -69,18 +69,13 @@ fn commands() -> Result<(), plan::Error> {
         ),
     ] {
         let path = dir.path().join(name);
-        let target = OpenOptions::new()
-            .open(runtime, &path)
-            .map_err(plan::Error::Client)?
-            .commands(commands)
-            .map_err(plan::Error::Client)?;
         assert!(matches!(
-            plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
+            plan::Plan::<Commands>::try_file(runtime, &path, commands, LIMITS, MEMORY)?.try_install(),
             Err(plan::Failure::Install(open::Error::Step(Error::Sqlite { action, code })))
                 if action == expected && code.get() == native
         ));
         assert_eq!(
-            plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
+            plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
                 .try_count(Stable::COUNT)
                 .expect("reopen after failure")?,
             count
@@ -91,23 +86,16 @@ fn commands() -> Result<(), plan::Error> {
         ("tail.db", TAIL_COMMANDS, 10),
         ("unicode-tail.db", UNICODE_TAIL_COMMANDS, 14),
     ] {
-        let target = OpenOptions::new()
-            .open(runtime, dir.path().join(name))
-            .map_err(plan::Error::Client)?
-            .commands(commands)
-            .map_err(plan::Error::Client)?;
+        let path = dir.path().join(name);
         assert!(matches!(
-            plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
+            plan::Plan::<Commands>::try_file(runtime, &path, commands, LIMITS, MEMORY)?.try_install(),
             Err(plan::Failure::Install(open::Error::Step(Error::StatementTail { offset })))
                 if offset == expected
         ));
     }
-    let target = OpenOptions::new()
-        .open_memory(runtime)
-        .map_err(plan::Error::Client)?;
     let mut reports = Events::default();
-    let result =
-        plan::Plan::<Malformed>::try_new(target, LIMITS, MEMORY)?.try_app(|_| (), &mut reports);
+    let result = plan::Plan::<Malformed>::try_memory(runtime, &[], LIMITS, MEMORY)?
+        .try_app(|_| (), &mut reports);
     assert!(matches!(
         result,
         Err(plan::Failure::Install(open::Error::Step(
@@ -129,24 +117,18 @@ fn commands() -> Result<(), plan::Error> {
     ));
     assert!(!path.exists());
 
-    let target = OpenOptions::new()
-        .open(runtime, dir.path().join("empty.db"))
-        .map_err(plan::Error::Client)?
-        .commands(EMPTY_COMMANDS)
-        .map_err(plan::Error::Client)?;
+    let path = dir.path().join("empty.db");
     assert!(matches!(
-        plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Commands>::try_file(runtime, &path, EMPTY_COMMANDS, LIMITS, MEMORY)?
+            .try_install(),
         Err(plan::Failure::Install(open::Error::Step(
             Error::StatementMissing { bytes: 3 }
         )))
     ));
-    let target = OpenOptions::new()
-        .open(runtime, dir.path().join("parameters.db"))
-        .map_err(plan::Error::Client)?
-        .commands(PARAMETER_COMMANDS)
-        .map_err(plan::Error::Client)?;
+    let path = dir.path().join("parameters.db");
     assert!(matches!(
-        plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Commands>::try_file(runtime, &path, PARAMETER_COMMANDS, LIMITS, MEMORY)?
+            .try_install(),
         Err(plan::Failure::Install(open::Error::Step(
             Error::ParameterCount {
                 expected: 0,
@@ -154,13 +136,10 @@ fn commands() -> Result<(), plan::Error> {
             }
         )))
     ));
-    let target = OpenOptions::new()
-        .open(runtime, dir.path().join("columns.db"))
-        .map_err(plan::Error::Client)?
-        .commands(ROW_COMMANDS)
-        .map_err(plan::Error::Client)?;
+    let path = dir.path().join("columns.db");
     assert!(matches!(
-        plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Commands>::try_file(runtime, &path, ROW_COMMANDS, LIMITS, MEMORY)?
+            .try_install(),
         Err(plan::Failure::Install(open::Error::Step(
             Error::ColumnCount {
                 expected: 0,
@@ -170,25 +149,15 @@ fn commands() -> Result<(), plan::Error> {
     ));
 
     for (index, commands) in FORBIDDEN_COMMANDS.iter().enumerate() {
-        let target = OpenOptions::new()
-            .open(
-                runtime,
-                dir.path().join(format!("authorization-{index}.db")),
-            )
-            .map_err(plan::Error::Client)?
-            .commands(commands)
-            .map_err(plan::Error::Client)?;
+        let path = dir.path().join(format!("authorization-{index}.db"));
         assert!(matches!(
-            plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install(),
+            plan::Plan::<Commands>::try_file(runtime, &path, commands, LIMITS, MEMORY)?.try_install(),
             Err(plan::Failure::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
                 if code.primary() == libsqlite3_sys::SQLITE_AUTH
         ));
     }
-    let target = OpenOptions::new()
-        .open_memory(runtime)
-        .map_err(plan::Error::Client)?;
     assert!(matches!(
-        plan::Plan::<Unauthorized>::try_new(target, LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Unauthorized>::try_memory(runtime, &[], LIMITS, MEMORY)?.try_install(),
         Err(plan::Failure::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
             if code.get() == libsqlite3_sys::SQLITE_AUTH
     ));

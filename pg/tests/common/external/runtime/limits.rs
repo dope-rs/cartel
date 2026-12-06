@@ -11,7 +11,7 @@ use std::num::NonZero;
 use cartel_pg::port::config;
 use o3::base::time::Positive;
 
-use crate::common::external::runtime::{Drive, Error, Operation};
+use crate::common::external::runtime::{Error, Operation};
 use std::convert::{Infallible, identity};
 
 pub struct Limits {
@@ -70,27 +70,23 @@ impl Limits {
             None => Ok(settings),
         }
     }
-}
 
-impl Limits {
-    #[track_caller]
-    pub fn run<I: schema::QuerySet>(
+    pub fn try_run<I: schema::QuerySet>(
         self,
         context: &str,
         address: SocketAddr,
         config: cartel_pg::Config,
-        schema: String,
+        schema: &str,
         cleanup: bool,
         f: impl for<'app, 'life, 'port, 'd> FnOnce(
             &mut Runtime<'app, 'life, 'port, 'd, (I, RoundRobin)>,
             api::Client<'app, 'port, 'd, (I, RoundRobin)>,
         ) -> Result<(), Operation>,
-    ) -> Drive {
-        let settings = self.try_config().expect(context);
-        let name = cartel_pg::Identifier::try_from(&mut schema.clone())
-            .map_err(Error::Identifier)
-            .expect(context);
-        topology::session::<false, _, _, _, Infallible, _>(
+    ) -> Result<(), Error> {
+        let settings = self.try_config()?;
+        let name =
+            cartel_pg::Identifier::try_from(&mut schema.to_owned()).map_err(Error::Identifier)?;
+        let (body, cleanup) = topology::session::<false, _, _, _, Infallible, _>(
             port::Port::<I>::plan(config.search_path(name), settings),
             address,
             (500, 512_000),
@@ -112,10 +108,14 @@ impl Limits {
                 } else {
                     Ok(())
                 };
-                Ok(Drive { body, cleanup })
+                Ok((body, cleanup))
             },
             |result| topology::reported(context, result),
         )
-        .expect(context)
+        .map_err(Error::Session)?;
+        match body {
+            Err(error) => Err(Error::Body(error, cleanup.err().map(Box::new))),
+            Ok(()) => cleanup.map_err(Error::Cleanup),
+        }
     }
 }

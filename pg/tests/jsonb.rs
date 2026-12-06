@@ -18,9 +18,9 @@ fn reuses_string_storage() {
     let ((name, text, json, tree), counts) = Tracker::measure(|| {
         (
             Identifier::try_from(name).expect("identifier transfer"),
-            Text::try_from(text).expect("text transfer"),
-            Jsonb::try_from(json).expect("JSON transfer"),
-            Ltree::try_from(tree).expect("ltree transfer"),
+            Text::from(text),
+            Jsonb::from(json),
+            Ltree::from(tree),
         )
     });
     assert_eq!(counts, [0; 4]);
@@ -39,8 +39,7 @@ fn reuses_string_storage() {
 
     let mut source = String::with_capacity(1024);
     let bytes = source.capacity();
-    let (text, counts) = Tracker::measure(|| Text::try_from(&mut source));
-    let text = text.expect("empty text transfer");
+    let (text, counts) = Tracker::measure(|| Text::from(&mut source));
     assert!(text.is_empty() && source.is_empty() && source.capacity() == 0);
     assert_eq!(counts, [0, 0, 1, bytes]);
     let ((), counts) = Tracker::measure(|| drop(text));

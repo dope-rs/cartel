@@ -13,7 +13,7 @@ use dope::{
     runtime::random,
 };
 
-impl<'d, Q: schema::QuerySet, const ID: u8> Port<'d, Q, ID> {
+impl<Q: schema::QuerySet, const ID: u8> Port<'_, Q, ID> {
     pub fn plan<P: ready::Policy>(
         database: crate::Config,
         config: config::Config<P>,
@@ -22,37 +22,6 @@ impl<'d, Q: schema::QuerySet, const ID: u8> Port<'d, Q, ID> {
     }
 }
 impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
-    pub fn try_bind<'port, E>(
-        &'port self,
-        protocol: crate::protocol::Codec,
-        ingress: ingress::Plan<ingress::Local>,
-        plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
-        set: config::setup::Snapshot<E>,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<<Self as provider::Bind<'d, Prepared<ID, E>>>::Root<'port>, creation::Error>
-    where
-        I: 'port,
-        E: env::Spec<Wire = Identity> + 'd,
-        <E::Transport as net::Transport>::Addr: Eq,
-    {
-        let app = logic::Session {
-            port: self,
-            codec: protocol,
-        };
-        let hash = random::HashState::new(driver, health::Domain::for_id(ID));
-        let pool = plan
-            .bind(Identity, hash)
-            .prepare::<_, _, _, _, sync::Replace, _, E, 16>(
-                ingress,
-                failures::Root,
-                app,
-                side::Enabled::new(&self.lifecycle.cancel),
-                set,
-                driver,
-            )?;
-        Ok(pool)
-    }
-
     pub(crate) fn activate(&self, entry: &conn::Activation<'_, 'd, KeyTag<ID>>) -> Admission {
         let ready = entry.ready();
         let bound = match self.shared.slot(entry.lane()) {
@@ -86,10 +55,17 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         token: conn::Id<'d, KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> bool {
-        let Some(slot) = self.shared.connection(token) else {
+        let Some((slot, phase)) = self.shared.connection(token) else {
             return false;
         };
-        (!INBOUND || !slot.is_receiving())
+        (!INBOUND
+            || !matches!(
+                phase,
+                Lifecycle::Ready {
+                    receiving: true,
+                    ..
+                }
+            ))
             && slot.is_settled()
             && self.lane(token.lane()).depth(region).get() == 0
     }
@@ -105,9 +81,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     }
 
     pub(crate) fn lane(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Orders<'_, 'd> {
-        let index = reply::raw::LaneIndex::from_conn(lane);
-        // SAFETY: this Port admitted and privately retains both physical lane extents.
-        reply::raw::Arena::lane(unsafe { depot::raw::Proof::new((&self.responses, index)) })
+        reply::raw::Arena::lane(raw::physical(self, lane))
     }
 
     pub(crate) fn retire(
@@ -116,7 +90,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         work: Work<'_, 'd>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> egress::Cleared {
-        let Some(cause) = self.shared.close_error(token) else {
+        let Some(cause) = Slot::close_error(&self.shared, token) else {
             return egress::Cleared::Done;
         };
         let lane = self.lane(token.lane());
@@ -146,14 +120,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         let Some(derive) = scram.deriving() else {
             return Ok(());
         };
-        // SAFETY: the native connection retains this same Port's admitted SCRAM slot.
-        let Some(keys) = raw::Scram::poll(
-            unsafe { depot::raw::Proof::new((&self.shared.scram, scram.slot)) },
-            derive.key(),
-            self.shared.database.password().as_bytes(),
-            region,
-            &self.shared,
-        ) else {
+        let Some(keys) = raw::Scram::poll(&self.shared, scram, derive.key(), region) else {
             return Ok(());
         };
         let mut frame = self.requests.control(Sensitivity::Secret)?;
@@ -212,15 +179,27 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     ) {
         let token = drain.connection();
         self.shared.wake_all();
-        let Some(slot) = self.shared.connection(token) else {
+        let Some((slot, phase)) = self.shared.connection(token) else {
             return;
         };
-        if let Err(phase) = slot.try_retire() {
-            self.shared.fail(crate::Error::Retirement {
-                slot: token.index(),
-                phase,
-            });
-        }
+        let phase = match phase {
+            Lifecycle::Closing { .. } => {
+                slot.phase.set(None);
+                return;
+            }
+            Lifecycle::Handshaking => Retirement::Handshaking,
+            Lifecycle::Ready { access, .. } => match access {
+                Kind::Shared => Retirement::Shared,
+                Kind::Reserved => Retirement::Reserved,
+                Kind::Held => Retirement::Held,
+                Kind::Finalizing => Retirement::Finalizing,
+                Kind::Draining => Retirement::Draining,
+            },
+        };
+        self.shared.fail(crate::Error::Retirement {
+            slot: token.index(),
+            phase,
+        });
     }
 }
 
@@ -247,7 +226,7 @@ where
             discover::Silent<{ CONNECTOR_CONNECTION_LIMIT }>,
         >,
         E,
-        side::Enabled<&'port registry::Registry<'d, Payload, KeyTag<ID>>>,
+        side::Enabled<&'port registry::Table<'d, Payload, KeyTag<ID>>>,
     >
     where
         Self: 'port,
@@ -266,7 +245,20 @@ where
     where
         'd: 'port,
     {
-        self.try_bind(protocol, ingress, plan, set, driver)
+        let app = logic::Session {
+            port: self,
+            codec: protocol,
+        };
+        let hash = random::HashState::new(driver, health::Domain::for_id(ID));
+        plan.bind(Identity, hash)
+            .prepare::<_, _, _, _, sync::Replace, _, E, 16>(
+                ingress,
+                failures::Root,
+                app,
+                side::Enabled::new(&self.lifecycle.cancel),
+                set,
+                driver,
+            )
     }
 }
 mod node;
@@ -295,7 +287,7 @@ pub mod sessions;
 use crate::{
     api,
     port::{replies::groups, requests::Body},
-    protocol::{encode, logic, scram},
+    protocol::{Codec, encode, logic, scram},
     schema,
 };
 use cartel_core::{
@@ -304,7 +296,7 @@ use cartel_core::{
     queue,
     reply::{self, layout, order, usage},
 };
-use config::setup::{Plan, Prepared};
+use config::setup::Plan;
 use dope::{
     core::{
         client,
@@ -320,11 +312,22 @@ use o3::{
     alloc,
     base::cell::region,
     buffer::{pool::CreateError, write::Commit},
-    depot,
 };
 use requests::cancel::{Payload, Storage};
-use sessions::{Shared, Step};
+use sessions::{
+    Shared, Step,
+    peers::{Kind, Lifecycle, Slot},
+};
 use std::{ops::ControlFlow, pin, task::Poll};
+
+type Responses<'d> = reply::raw::Arena<
+    'd,
+    crate::ReplyRow<'d>,
+    usage::Counted,
+    replies::ReplyFailure<'d>,
+    replies::Tag<'d>,
+>;
+type Registration<'p, 'd, const N: usize = 0> = reply::raw::Receiver<&'p Responses<'d>, N>;
 
 pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
 
@@ -344,18 +347,18 @@ pub enum Build {
 }
 
 pub(super) struct Cancel<'d, const ID: u8> {
-    pub(super) cancel: registry::Registry<'d, Payload, KeyTag<ID>>,
+    pub(super) cancel: registry::Table<'d, Payload, KeyTag<ID>>,
     pub(super) buffer: Storage,
 }
 
-type Responses<'d> = reply::raw::Arena<
-    'd,
-    replies::Row<'d>,
-    usage::Counted,
-    replies::ReplyFailure<'d>,
-    replies::Tag<'d>,
->;
-type Registration<'p, 'd, const N: usize = 0> = reply::raw::Receiver<&'p Responses<'d>, N>;
+type Endpoints<A> = service::Snapshot<service::Endpoint<A, A>>;
+
+pub struct Prepared<const ID: u8, E: env::Spec> {
+    protocol: Codec,
+    ingress: ingress::Plan<ingress::Local>,
+    plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
+    set: Endpoints<<E::Transport as net::Transport>::Addr>,
+}
 
 pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(super) shared: Shared<'d, ID, I::Policy>,
@@ -368,9 +371,7 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(crate) diagnostics: Option<groups::raw::Access<'d>>,
 }
 
-impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
-    for &'port Port<'d, I, ID>
-{
+impl<'port, 'd, I: Instance + 'port, const ID: u8> client::Provider<'d> for &'port Port<'d, I, ID> {
     type Client<'app>
         = api::Client<'app, 'port, 'd, I, ID>
     where
@@ -394,20 +395,8 @@ impl<'port, 'd: 'port, I: Instance + 'port, const ID: u8> client::Provider<'d>
 
 impl<I: Instance, const ID: u8> Drop for Port<'_, I, ID> {
     fn drop(&mut self) {
-        for index in 0..self.responses.capacity().get() {
-            // SAFETY: the loop enumerates this original reply owner's admitted lanes.
-            let index = unsafe { depot::raw::Compact::from_raw(index) };
-            // SAFETY: no client or native view survives this exclusive Port destruction.
-            while let Some(tag) = reply::raw::Arena::pop_tag(unsafe {
-                depot::raw::Proof::new((&mut self.responses, index))
-            }) {
-                if let Some(tag) = tag {
-                    let lane = reply::raw::Arena::lane(unsafe {
-                        depot::raw::Proof::new((&self.responses, index))
-                    });
-                    groups::raw::Collector::release_tag(tag, lane);
-                }
-            }
+        if let Some(groups) = &self.diagnostics {
+            groups.drain(&mut self.responses);
         }
     }
 }
@@ -432,7 +421,7 @@ pub enum Retirement {
 type Orders<'a, 'd> = reply::raw::Lane<
     'a,
     'd,
-    replies::Row<'d>,
+    crate::ReplyRow<'d>,
     usage::Counted,
     replies::ReplyFailure<'d>,
     replies::Tag<'d>,

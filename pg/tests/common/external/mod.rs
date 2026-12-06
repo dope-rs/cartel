@@ -1,13 +1,10 @@
 use crate::common::{Runtime, env, port::Queries};
 use cartel_pg::{api, port::ready::RoundRobin, reply, schema};
-use dope::core::executor::{drive, task::Fiber};
+use dope::core::executor::task::Fiber;
 use runtime::Limits;
 use seed::{ROWS, SCHEMA};
-use std::{iter, num::NonZero};
-mod observer;
-pub use observer::Observer;
-
-pub mod own;
+use std::iter;
+pub mod observer;
 
 mod seed;
 
@@ -22,7 +19,7 @@ impl schema::QuerySet for Db {
         user::Lookup,
         (
             user::Write,
-            (reports::Aggregate, (row::Copy, (row::AllTypes, ()))),
+            (user::Aggregate, (row::Copy, (row::AllTypes, ()))),
         ),
     );
     const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
@@ -49,55 +46,46 @@ impl Db {
              ARRAY[]::int4[], ARRAY[]::int8[], ARRAY[]::text[])",
         )
     }
-    #[track_caller]
-    pub fn run(
-        values: [Option<std::ffi::OsString>; 6],
+    pub fn try_run(
         limits: Limits,
         f: impl for<'app, 'life, 'port, 'd> FnOnce(
             &mut Runtime<'app, 'life, 'port, 'd, (Db, RoundRobin)>,
             api::Client<'app, 'port, 'd, (Db, RoundRobin)>,
-        ) -> Result<(), drive::Error>,
-    ) {
-        let input = env::Env::try_load(values).expect("PostgreSQL fixture environment");
-        let config = input.try_config().expect("PostgreSQL fixture credentials");
-        let boot = input.try_config().expect("PostgreSQL fixture credentials");
-        let name = format!(
-            "cartel_pg_test_{}",
-            runtime::try_suffix().expect("PostgreSQL fixture suffix")
-        );
+        ) -> Result<(), runtime::Operation>,
+    ) -> Result<(), runtime::Error> {
+        let input = env::Env::try_load()?;
+        let config = input.try_config()?;
+        let boot = input.try_config()?;
+        let name = format!("cartel_pg_test_{}", runtime::try_suffix()?);
         let address = input.address();
-        Limits::new(NonZero::<usize>::MIN)
-            .run::<Queries>(
-                "PostgreSQL fixture",
-                address,
-                boot,
-                name.clone(),
-                false,
-                |rt, client| {
-                    rt.drive(client.wait_ready())??;
-                    let create = format!("CREATE SCHEMA {name}");
-                    rt.drive(dope_fiber::fiber!('_ => async move {
+        Limits::default().try_run::<Queries>(
+            "PostgreSQL fixture",
+            address,
+            boot,
+            &name,
+            false,
+            |rt, client| {
+                rt.drive(client.wait_ready())??;
+                let create = format!("CREATE SCHEMA {name}");
+                rt.drive(dope_fiber::fiber!('_ => async move {
                 for sql in iter::once(create.as_str()).chain(SCHEMA.iter().chain(ROWS).copied()) {
                     client.command(sql).await?;
                 }
                 Ok::<(), reply::Error<'_>>(())
             }))??;
-                    Ok(())
-                },
-            )
-            .assert_ok();
-        limits
-            .run::<Db>(
-                "PostgreSQL fixture",
-                address,
-                config,
-                name,
-                true,
-                |rt, client| {
-                    rt.drive(client.wait_ready())??;
-                    f(rt, client).map_err(runtime::Operation::from)
-                },
-            )
-            .assert_ok();
+                Ok(())
+            },
+        )?;
+        limits.try_run::<Db>(
+            "PostgreSQL fixture",
+            address,
+            config,
+            &name,
+            true,
+            |rt, client| {
+                rt.drive(client.wait_ready())??;
+                f(rt, client)
+            },
+        )
     }
 }

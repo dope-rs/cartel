@@ -5,7 +5,7 @@ use crate::{
     },
     port::{self, Instance, ready::targets::Route, replies, requests},
     reply::Error,
-    schema::{self, groups},
+    schema,
 };
 use cartel_core::{
     deadline::{self, Start as _},
@@ -22,13 +22,13 @@ use std::{marker::PhantomData, pin::Pin, task::Poll};
 
 mod due;
 pub(crate) mod lease;
-pub(crate) mod raw;
+pub(crate) mod sealed;
 
 pub(crate) use due::Due;
 
 struct Mode<const COPY: bool, const OPEN: bool>;
 
-impl<const COPY: bool, const OPEN: bool> api::Sync for Mode<COPY, OPEN> {
+impl<const COPY: bool, const OPEN: bool> traits::Sync for Mode<COPY, OPEN> {
     const BOUNDARY: requests::Boundary = if COPY {
         requests::Boundary::External
     } else if OPEN {
@@ -48,7 +48,7 @@ enum Finishing {
     Response,
 }
 
-pub(in crate::api) struct Stream<
+pub(crate) struct Stream<
     'app,
     'port: 'app,
     'd: 'port,
@@ -61,7 +61,7 @@ pub(in crate::api) struct Stream<
     B = Span,
 > {
     port: &'port port::Port<'d, I, ID>,
-    state: raw::Storage<'port, 'd, D, B, ID, COPY, OPEN>,
+    state: sealed::Storage<'port, 'd, D, B, ID, COPY, OPEN>,
     _bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     budget: Due<'d>,
     item: PhantomData<fn() -> T>,
@@ -72,8 +72,8 @@ impl<I: Instance, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B> Sea
 {
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I, D, T, const ID: u8, const OPEN: bool, B: api::Wire<'d>>
-    traits::Stream<'d, ID> for Stream<'app, 'port, 'd, I, D, T, ID, false, OPEN, B>
+impl<'port, 'd, I, D, T, const ID: u8, const OPEN: bool, B: api::Wire<'d>> traits::Stream<'d, ID>
+    for Stream<'_, 'port, 'd, I, D, T, ID, false, OPEN, B>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,
@@ -86,7 +86,7 @@ where
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I, D, T, const ID: u8, const COPY: bool, const OPEN: bool>
+impl<'app, 'port, 'd, I, D, T, const ID: u8, const COPY: bool, const OPEN: bool>
     Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN>
 where
     I: Instance<Queries: 'd>,
@@ -105,18 +105,8 @@ where
     }
 }
 
-impl<
-    'app,
-    'port: 'app,
-    'd: 'port,
-    I,
-    D,
-    T,
-    const ID: u8,
-    const COPY: bool,
-    const OPEN: bool,
-    B: api::Wire<'d>,
-> Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN, B>
+impl<'app, 'port, 'd, I, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B: api::Wire<'d>>
+    Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN, B>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,
@@ -131,7 +121,7 @@ where
         Self {
             port,
             budget: clock.into(),
-            state: raw::Storage::new(target, frame),
+            state: sealed::Storage::new(target, frame),
             _bound: bound,
             item: PhantomData,
         }
@@ -139,27 +129,24 @@ where
 
     fn try_alarm(&self) -> Result<Option<timer::Alarm<'d>>, timer::Exhausted> {
         match self.state.phase() {
-            raw::Phase::Failed => Ok(None),
-            raw::Phase::Empty if !COPY => Ok(None),
+            sealed::Phase::Failed => Ok(None),
+            sealed::Phase::Empty if !COPY => Ok(None),
             _ => self.port.deadline.reserve().map(Some),
         }
     }
 
-    pub(in crate::api) fn typed<Q, GroupPath, ItemPath, F>(
-        port: &'port port::Port<'d, I, ID>,
-        bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
-        target: D,
+    pub(crate) fn typed<Q, S>(
+        client: api::Client<'app, 'port, 'd, I, ID, D, S>,
         params: Q::Params<'_>,
-        frame: F,
-        clock: impl Into<Due<'d>>,
     ) -> Self
     where
         Q: schema::TypedQuery,
-        F: api::Frame<Body<'d, Q> = B>,
-        <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
+        S: api::Input<'d, Frame: api::Frame<Body<'d, Q> = B>>,
     {
+        let port = client.port;
+        let (frame, clock) = client.input.into_parts(port.deadline);
         let encoded = api::Frame::typed::<Q, _, false>(frame, &port.requests.frames, params);
-        Self::encoded(port, bound, target, encoded, clock)
+        Self::encoded(port, client.bound, client.target, encoded, clock)
     }
 
     fn receive<'target>(
@@ -167,7 +154,9 @@ where
         alarm: &mut Result<Option<timer::Alarm<'d>>, timer::Exhausted>,
         waiter: Pin<&wait::Waiter<'target, 'd>>,
         cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<raw::Active<'_, raw::Storage<'port, 'd, D, B, ID, COPY, OPEN>>, Error<'d, ID>>>
+    ) -> Poll<
+        Result<sealed::Active<'_, sealed::Storage<'port, 'd, D, B, ID, COPY, OPEN>>, Error<'d, ID>>,
+    >
     where
         'port: 'target,
     {
@@ -181,7 +170,7 @@ where
                     return self.state.admit(self.port, alarm, waiter, cx);
                 }
                 let phase = match self.state.phase() {
-                    raw::Phase::Receiving => deadline::RequestPhase::Response,
+                    sealed::Phase::Receiving => deadline::RequestPhase::Response,
                     _ => deadline::RequestPhase::Admission,
                 };
                 crate::Error::RequestTimeout(deadline::Elapsed::new(phase))
@@ -221,8 +210,7 @@ impl<I: Instance, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B> Dro
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I, D, const ID: u8> traits::Sink<'d, ID>
-    for Stream<'app, 'port, 'd, I, D, (), ID, true, false>
+impl<'d, I, D, const ID: u8> traits::Sink<'d, ID> for Stream<'_, '_, 'd, I, D, (), ID, true, false>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,

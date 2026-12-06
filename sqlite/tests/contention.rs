@@ -5,7 +5,7 @@ use common::{MEMORY, engine::contend::*};
 use dope_core::{driver::settings::demands::slots::Slots, executor::task::Task};
 use dope_test::{fibers, harness::support::file::Directory};
 use std::{
-    env, mem,
+    mem,
     pin::{Pin, pin},
     time::Duration,
 };
@@ -44,11 +44,9 @@ fn timer_matches_delay(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
-    let dir = Directory::try_with(
-        &env::temp_dir(),
-        "cartel-sqlite-contention-cause",
-        |removed| removed.expect("temporary directory cleanup"),
-    )
+    let dir = Directory::try_new("cartel-sqlite-contention-cause", |removed| {
+        removed.expect("temporary directory cleanup")
+    })
     .expect("temporary path");
     let path = dir.path().join("database.db");
     let db = OpenOptions::new()
@@ -184,11 +182,9 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn zero_delay_yields(runtime: Runtime) -> Result<(), plan::Error> {
-    let dir = Directory::try_with(
-        &env::temp_dir(),
-        "cartel-sqlite-contention-yield",
-        |removed| removed.expect("temporary directory cleanup"),
-    )
+    let dir = Directory::try_new("cartel-sqlite-contention-yield", |removed| {
+        removed.expect("temporary directory cleanup")
+    })
     .expect("temporary path");
     let path = dir.path().join("database.db");
     let db = OpenOptions::new()

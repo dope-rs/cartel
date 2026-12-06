@@ -163,8 +163,8 @@ impl OpenOptions {
         work: &work::Work,
     ) -> Result<(), sys::Failure> {
         let (sql, expected) = match self.journal {
-            Journal::Rollback => ("PRAGMA journal_mode=DELETE", journal::Mode::Delete),
-            Journal::Wal(_) => ("PRAGMA journal_mode=WAL", journal::Mode::Wal),
+            Journal::Rollback => (sys::Sql::DELETE, journal::Mode::Delete),
+            Journal::Wal(_) => (sys::Sql::WAL, journal::Mode::Wal),
         };
         let actual = db.journal(work, sql)?;
         if actual != expected {
@@ -185,7 +185,7 @@ impl OpenOptions {
                 return Err(crate::Error::JournalBytes { value }.into());
             }
             let bytes = value as i64;
-            db.pragma(work, "journal_size_limit", bytes)?;
+            db.pragma(work, c"journal_size_limit", bytes)?;
         }
         Ok(())
     }
@@ -196,11 +196,11 @@ impl OpenOptions {
         work: &work::Work,
         kind: database::Kind,
     ) -> Result<(), sys::Failure> {
-        db.pragma(work, "mmap_size", self.mapped(kind)?)
+        db.pragma(work, c"mmap_size", self.mapped(kind)?)
     }
 
     pub(crate) fn sync(&self, db: &sys::Connection, work: &work::Work) -> Result<(), sys::Failure> {
-        db.pragma(work, "synchronous", i64::from(self.synchronous.value()))
+        db.pragma(work, c"synchronous", i64::from(self.synchronous.value()))
     }
 
     pub(crate) fn checkpoint(&self, db: &sys::Connection) -> Result<(), crate::Error> {

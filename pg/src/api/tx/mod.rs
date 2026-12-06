@@ -1,26 +1,33 @@
 use crate::{
+    Identifier,
     api::{
         self,
-        request::{self, Quoted},
+        request::{Quoted, Request},
         sql,
         task::{
-            self,
             lease::{Lease, Target},
+            sealed::{begin, request},
         },
     },
     port::{
         self, Instance,
         ready::targets::{Route, Transaction},
-        requests::cancel::Key,
+        requests::{Boundary, cancel::Key},
     },
+    protocol::encode::bind,
     reply::Error,
+    sql::FinishError,
 };
-use dope::core::{client::Bound, executor::task::Fiber};
-use std::mem;
+use dope::{
+    core::{client::Bound, driver::route::KeyTag, executor::task::Fiber},
+    manifold::{client::conn, network::conn::egress::NonEmpty},
+};
 
 pub mod control;
 
 type Held<'app, 'port, 'd, I, const ID: u8> = Lease<'app, 'port, 'd, I, Transaction<'d, ID>, ID>;
+type Named<'app, 'port, 'd, I, T, const ID: u8, const LISTEN: bool> =
+    Guard<Lease<'app, 'port, 'd, I, T, ID>, Identifier, LISTEN>;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Isolation {
@@ -39,79 +46,50 @@ pub enum AccessMode {
     ReadOnly,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum Deferral {
-    #[default]
-    Default,
-    Deferred,
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub isolation: Isolation,
+    pub access_mode: AccessMode,
+    pub deferrable: bool,
+    pub timeout: Option<sql::Timeout>,
 }
 
-pub struct Builder<'app, 'port: 'app, 'd: 'port, I, const ID: u8 = 0>
-where
-    I: Instance<Queries: 'd>,
-{
-    port: &'port port::Port<'d, I, ID>,
-    bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
-    isolation: Isolation,
-    access_mode: AccessMode,
-    deferral: Deferral,
-    timeout: Option<sql::Timeout>,
+impl Default for Options {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
-    Builder<'app, 'port, 'd, I, ID>
-{
-    pub fn new(client: api::Client<'app, 'port, 'd, I, ID>) -> Self {
-        Self {
-            port: client.port,
-            bound: client.bound,
-            isolation: Isolation::Default,
-            access_mode: AccessMode::Default,
-            deferral: Deferral::Default,
-            timeout: None,
-        }
-    }
+impl Options {
+    pub const DEFAULT: Self = Self {
+        isolation: Isolation::Default,
+        access_mode: AccessMode::Default,
+        deferrable: false,
+        timeout: None,
+    };
 
-    pub fn isolation(mut self, level: Isolation) -> Self {
-        self.isolation = level;
-        self
-    }
-
-    pub fn read_only(mut self) -> Self {
-        self.access_mode = AccessMode::ReadOnly;
-        self
-    }
-
-    pub fn read_write(mut self) -> Self {
-        self.access_mode = AccessMode::ReadWrite;
-        self
-    }
-
-    pub fn deferrable(mut self) -> Self {
-        self.deferral = Deferral::Deferred;
-        self
-    }
-
-    pub fn timeout(mut self, time: sql::Timeout) -> Self {
-        self.timeout = Some(time);
-        self
-    }
-
-    pub fn begin(
+    pub fn begin<'app, 'port, 'd, I: Instance<Queries: 'd>, const ID: u8>(
         self,
+        client: api::Client<'app, 'port, 'd, I, ID>,
     ) -> impl Fiber<'d, Output = Result<Guard<Held<'app, 'port, 'd, I, ID>>, Error<'d, ID>>> {
-        let Self {
-            port,
-            bound,
-            isolation: level,
-            access_mode: mode,
-            deferral,
-            timeout,
-        } = self;
+        self.open::<false, _, ID>(client.port, client.bound)
+    }
+
+    pub(super) fn open<
+        'app,
+        'port: 'app,
+        'd,
+        const DEFAULT: bool,
+        I: Instance<Queries: 'd>,
+        const ID: u8,
+    >(
+        self,
+        port: &'port port::Port<'d, I, ID>,
+        bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
+    ) -> impl Fiber<'d, Output = Result<Guard<Held<'app, 'port, 'd, I, ID>>, Error<'d, ID>>> {
         dope_fiber::fiber!('d => async move {
-            let begin = request::Request::begin(level, mode, deferral);
-            let target = task::raw::begin(port, bound, begin).await?;
+            let frame = Request::begin::<DEFAULT>(&port.requests.frames, self)?;
+            let target = begin(port, bound, frame).await?;
             let lease = Lease::new(port, bound, target);
             if port.shared.held(lease.target()).is_none() {
                 let error = crate::Error::Protocol(crate::protocol::Reason::TransactionLease);
@@ -119,13 +97,12 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
                 return Err(error.into());
             }
             let guard = Guard { lease, name: () };
-            if let Some(time) = timeout {
+            if !DEFAULT && let Some(time) = self.timeout {
                 let port = guard.lease.port;
                 let bound = guard.lease.bound.borrow();
                 let target = guard.lease.target();
-                let request = request::Request::timeout(time);
-                task::raw::request::<I, _, api::ExtractUnit<ID>, false, ID>(
-                    port, bound, target, request, (), port.deadline,
+                request::<I, _, api::ExtractUnit, false, ID>(
+                    port, bound, target, Request::timeout(time), (), port.deadline,
                 ).await?;
             }
             Ok(guard)
@@ -134,47 +111,35 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
 }
 
 #[must_use = "finish the operation to preserve its connection"]
-pub struct Guard<L, N = ()> {
+pub struct Guard<L, N = (), const LISTEN: bool = false> {
     lease: L,
     name: N,
 }
 
-/// The operation or transaction finalization failed, retaining both causes
-/// when rollback also fails.
-#[derive(Debug)]
-pub enum FinishError<E, F> {
-    Operation(E),
-    Commit(F),
-    Rollback { operation: E, rollback: F },
-}
-
-const _: () = assert!(mem::size_of::<Deferral>() == mem::size_of::<bool>());
-const _: () = assert!(mem::align_of::<Deferral>() == mem::align_of::<bool>());
-
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8, T, N>
-    Guard<Lease<'app, 'port, 'd, I, T, ID>, N>
+impl<'tx, 'app, 'port, 'd, I, R, N, const ID: u8, const LISTEN: bool>
+    From<&'tx Guard<Lease<'app, 'port, 'd, I, R, ID>, N, LISTEN>>
+    for api::Client<'tx, 'port, 'd, I, ID, R>
 where
-    T: Target<'d, ID> + Route<'d, ID>,
+    I: Instance<Queries: 'd>,
+    R: Target<'d, ID> + Route<'d, ID>,
 {
-    pub fn query(&self) -> api::Client<'_, 'port, 'd, I, ID, T> {
-        api::Client {
-            port: self.lease.port,
-            bound: self.lease.bound.borrow(),
-            target: self.lease.target(),
+    fn from(guard: &'tx Guard<Lease<'app, 'port, 'd, I, R, ID>, N, LISTEN>) -> Self {
+        Self {
+            port: guard.lease.port,
+            bound: guard.lease.bound.borrow(),
+            target: guard.lease.target(),
             input: (),
         }
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
-    Guard<Held<'app, 'port, 'd, I, ID>>
-{
+impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8> Guard<Held<'_, 'port, 'd, I, ID>> {
     pub fn commit(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        finish(self.lease, End::Commit)
+        finish(self.lease, COMMIT)
     }
 
     pub fn rollback(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        finish(self.lease, End::Rollback)
+        finish(self.lease, ROLLBACK)
     }
 
     /// Commits success or rolls back failure after the operation releases its guard borrow.
@@ -185,38 +150,24 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
         outcome: Result<T, E>,
     ) -> impl Fiber<'d, Output = Result<T, FinishError<E, Error<'d, ID>>>> {
         let end = match &outcome {
-            Ok(_) => End::Commit,
-            Err(_) => End::Rollback,
+            Ok(_) => COMMIT,
+            Err(_) => ROLLBACK,
         };
         let finish = finish(self.lease, end);
         dope_fiber::fiber!('d => async move {
-            match (outcome, finish.await) {
-                (Ok(value), Ok(())) => Ok(value),
-                (Ok(_), Err(error)) => Err(FinishError::Commit(error)),
-                (Err(error), Ok(())) => Err(FinishError::Operation(error)),
-                (Err(operation), Err(rollback)) => {
-                    Err(FinishError::Rollback { operation, rollback })
-                }
-            }
+            FinishError::settle(outcome, finish.await)
         })
     }
 
     pub fn savepoint<'tx>(
         &'tx mut self,
-        name: crate::Identifier,
-    ) -> impl Fiber<
-        'd,
-        Output = Result<Guard<Held<'tx, 'port, 'd, I, ID>, crate::Identifier>, Error<'d, ID>>,
-    > {
-        let port = self.lease.port;
-        let bound = self.lease.bound.borrow();
-        let target = self.lease.target();
+        name: Identifier,
+    ) -> impl Fiber<'d, Output = Result<Guard<Held<'tx, 'port, 'd, I, ID>, Identifier>, Error<'d, ID>>>
+    {
+        let client = api::Client::from(&*self);
         dope_fiber::fiber!('d => async move {
-            let request = request::Quoted::Savepoint.request(&name);
-            let selected = task::raw::request::<I, _, api::ExtractUnit<ID>, true, ID>(
-                port, bound, target, request, (), port.deadline,
-            ).await?;
-            Ok(Guard::named(Lease::new(port, bound, target.pin(selected)), name))
+            let selected = opening::<_, _, false, ID>(client, &name).await?;
+            Ok(named(client, name, selected))
         })
     }
 
@@ -234,73 +185,123 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, T, const ID: u8>
-    Guard<Lease<'app, 'port, 'd, I, T, ID>, crate::Identifier>
+pub(super) fn opening<
+    'app,
+    'port,
+    'd,
+    I: Instance,
+    R: Route<'d, ID>,
+    const LISTEN: bool,
+    const ID: u8,
+>(
+    client: api::Client<'app, 'port, 'd, I, ID, R>,
+    name: &Identifier,
+) -> impl Fiber<'d, Output = Result<conn::Id<'d, KeyTag<ID>>, Error<'d, ID>>>
++ use<'app, 'port, 'd, I, R, LISTEN, ID> {
+    let verb = if LISTEN {
+        Quoted::Listen
+    } else {
+        Quoted::Savepoint
+    };
+    request::<I, R, api::ExtractUnit, true, ID>(
+        client.port,
+        client.bound,
+        client.target,
+        verb.request(name),
+        (),
+        client.port.deadline,
+    )
+}
+
+pub(super) fn opened<
+    'app,
+    'port,
+    'd,
+    I: Instance<Queries: 'd>,
+    R: Route<'d, ID>,
+    const LISTEN: bool,
+    const ID: u8,
+>(
+    client: api::Client<'app, 'port, 'd, I, ID, R>,
+    name: Identifier,
+    opening: impl Fiber<'d, Output = Result<conn::Id<'d, KeyTag<ID>>, Error<'d, ID>>>,
+) -> impl Fiber<'d, Output = Result<Named<'app, 'port, 'd, I, R::Pinned, ID, LISTEN>, Error<'d, ID>>>
+{
+    dope_fiber::fiber!('d => async move { Ok(named(client, name, opening.await?)) })
+}
+
+fn named<'app, 'port, 'd, I: Instance, R: Route<'d, ID>, const LISTEN: bool, const ID: u8>(
+    client: api::Client<'app, 'port, 'd, I, ID, R>,
+    name: Identifier,
+    selected: conn::Id<'d, KeyTag<ID>>,
+) -> Named<'app, 'port, 'd, I, R::Pinned, ID, LISTEN> {
+    Guard {
+        lease: Lease::new(client.port, client.bound, client.target.pin(selected)),
+        name,
+    }
+}
+
+impl<'app, 'port, 'd, I: Instance<Queries: 'd>, T, const ID: u8, const LISTEN: bool>
+    Named<'app, 'port, 'd, I, T, ID, LISTEN>
 where
     T: Target<'d, ID> + Route<'d, ID>,
 {
-    pub(in crate::api) fn named(
-        lease: Lease<'app, 'port, 'd, I, T, ID>,
-        name: crate::Identifier,
-    ) -> Self {
-        Self { lease, name }
-    }
-
     fn dispatch(
         &self,
-        request: request::Request<'_>,
-    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'app, 'port, 'd, I, T, ID> {
-        let target = self.lease.target();
-        let port = self.lease.port;
-        let bound = self.lease.bound;
-        task::raw::request::<I, _, api::ExtractUnit<ID>, false, ID>(
-            port,
-            bound,
-            target,
-            request,
+        verb: Quoted,
+    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'app, 'port, 'd, I, T, ID, LISTEN>
+    {
+        let lease = &self.lease;
+        request::<I, _, api::ExtractUnit, false, ID>(
+            lease.port,
+            lease.bound,
+            lease.target(),
+            verb.request(&self.name),
             (),
-            port.deadline,
+            lease.port.deadline,
         )
     }
 
-    fn close(
-        lease: Lease<'app, 'port, 'd, I, T, ID>,
-        closing: impl Fiber<'d, Output = Result<(), Error<'d, ID>>>,
-    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
+    fn close(self, verb: Quoted) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
+        let closing = self.dispatch(verb);
+        let lease = self.lease;
         dope_fiber::fiber!('d => async move {
             closing.await?;
             lease.settle();
             Ok(())
         })
     }
+}
 
+impl<'d, I: Instance<Queries: 'd>, T, const ID: u8> Named<'_, '_, 'd, I, T, ID, true>
+where
+    T: Target<'d, ID> + Route<'d, ID>,
+{
     pub fn channel(&self) -> &str {
         &self.name
     }
 
     pub fn unlisten(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        let closing = self.dispatch(Quoted::Unlisten.request(&self.name));
-        Self::close(self.lease, closing)
+        self.close(Quoted::Unlisten)
     }
 }
 
-impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
-    Guard<Held<'app, 'port, 'd, I, ID>, crate::Identifier>
+impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8>
+    Guard<Held<'_, 'port, 'd, I, ID>, Identifier>
 {
     pub fn name(&self) -> &str {
         &self.name
     }
 
     pub fn release(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        let closing = self.dispatch(Quoted::ReleaseSavepoint.request(&self.name));
-        Self::close(self.lease, closing)
+        self.close(Quoted::ReleaseSavepoint)
     }
 
     pub fn rollback(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        let rollback = self.dispatch(Quoted::RollbackToSavepoint.request(&self.name));
+        let rollback = self.dispatch(Quoted::RollbackToSavepoint);
         dope_fiber::fiber!('d => async move {
             rollback.await?;
-            self.dispatch(Quoted::ReleaseSavepoint.request(&self.name)).await?;
+            self.dispatch(Quoted::ReleaseSavepoint).await?;
             self.lease.settle();
             Ok(())
         })
@@ -308,34 +309,18 @@ impl<'app, 'port: 'app, 'd: 'port, I: Instance<Queries: 'd>, const ID: u8>
 
     pub fn savepoint<'parent>(
         &'parent mut self,
-        name: crate::Identifier,
-    ) -> impl Fiber<
-        'd,
-        Output = Result<Guard<Held<'parent, 'port, 'd, I, ID>, crate::Identifier>, Error<'d, ID>>,
-    > {
-        let port = self.lease.port;
-        let bound = self.lease.bound.borrow();
-        let target = self.lease.target();
-        let request = Quoted::Savepoint.request(&name);
-        let opening = task::raw::request::<I, _, api::ExtractUnit<ID>, true, ID>(
-            port,
-            bound,
-            target,
-            request,
-            (),
-            port.deadline,
-        );
-        dope_fiber::fiber!('d => async move {
-            let target = target.pin(opening.await?);
-            Ok(Guard::named(Lease::new(port, bound, target), name))
-        })
+        name: Identifier,
+    ) -> impl Fiber<'d, Output = Result<Guard<Held<'parent, 'port, 'd, I, ID>, Identifier>, Error<'d, ID>>>
+    {
+        let client = api::Client::from(&*self);
+        let opening = opening::<_, _, false, ID>(client, &name);
+        opened(client, name, opening)
     }
 }
 
-mod finish;
-use finish::finish;
+mod sealed;
+use sealed::finish;
 
-pub(in crate::api) enum End {
-    Commit,
-    Rollback,
-}
+type End<'d> = (NonEmpty<&'d [u8]>, Boundary);
+const COMMIT: &End<'_> = &(NonEmpty::fixed(bind::COMMIT), Boundary::Commit);
+const ROLLBACK: &End<'_> = &(NonEmpty::fixed(bind::ROLLBACK), Boundary::Close);

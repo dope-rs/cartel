@@ -8,7 +8,7 @@ use cartel_core::{
     reply::{self, order::Depth, usage::Counted},
 };
 use client::{ops::scripts::Invocation, plan::Error, settings};
-use dope::core::executor::task::wait;
+use dope::core::{client::provider, executor::task::wait};
 use dope::{
     core::driver::{self, route},
     manifold::{
@@ -30,28 +30,30 @@ use dope::{
 };
 use o3::{
     base::cell::region,
-    depot::{self, capacity::Physical, queue::indexed::shared},
+    buffer::{resident, storage::Shared},
+    depot::queue::indexed::shared,
 };
 use parser::{frame, storage};
 
 use crate::{
     client,
-    client::conn::Connection,
     protocol::{self, parser},
 };
 
 mod activity;
 pub(crate) mod app;
 pub(crate) mod command;
-mod failures;
 mod requests;
 pub(crate) mod routes;
+mod sealed;
+pub(crate) mod submit;
 
 pub(crate) use activity::Activity;
 use requests::Pools;
 use routes::{Bind, Closing, Routes, slot};
+use sealed::failures::Failures;
 
-pub(crate) type Pool<'port, 'd, const ID: u8, App, E> = Machine<
+type Pool<'port, 'd, const ID: u8, App, E> = Machine<
     'port,
     'd,
     route::KeyTag<ID>,
@@ -67,8 +69,11 @@ pub(crate) type Pool<'port, 'd, const ID: u8, App, E> = Machine<
     >,
     E,
 >;
+type Stored<'s, 'd> = crate::value::Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>;
+type Replies<'s, 'd> = reply::raw::Arena<'d, Stored<'s, 'd>, Counted, client::Failure, (), true, 0>;
+type Admitted<'app, 's, 'd, const N: usize = 0> = reply::raw::Receiver<&'app Replies<'s, 'd>, N>;
 type Lane<'a, 's, 'd> =
-    reply::raw::Lane<'a, 'd, frame::Stored<'s, 'd>, Counted, client::Failure<'d>, (), true, 0>;
+    reply::raw::Lane<'a, 'd, Stored<'s, 'd>, Counted, client::Failure, (), true, 0>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Stop<'d, const ID: u8> {
@@ -81,7 +86,7 @@ pub(super) enum Stop<'d, const ID: u8> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Stop<'static, 17>>() <= mem::size_of::<client::Failure<'static>>());
+    assert!(mem::size_of::<Stop<'static, 17>>() <= mem::size_of::<client::Failure>());
     assert!(mem::size_of::<Option<Stop<'static, 17>>>() == mem::size_of::<Stop<'static, 17>>());
 };
 
@@ -92,8 +97,7 @@ pub struct Port<'s, 'd, const ID: u8 = 0> {
     pub(super) deadline: deadline::Source<'d>,
     pub(super) codec: protocol::Codec<'s, 'd>,
     pub(super) requests: Pools,
-    pub(super) responses:
-        reply::raw::Arena<'d, frame::Stored<'s, 'd>, Counted, client::Failure<'d>, (), true, 0>,
+    pub(super) responses: Replies<'s, 'd>,
 }
 
 impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
@@ -109,12 +113,12 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         *parser = storage::Storage::try_new(config.parser())?;
         let proof = driver.region_token().proof();
         let replies = reply::raw::Storage::try_new(config.arena(), proof)?
-            .try_arena::<client::Failure<'d>, ()>()?;
+            .try_arena::<client::Failure, ()>()?;
         let capacity = config.waiters();
         let send = wait::Notifier::new(driver.driver_ref(), capacity);
         let lease = wait::Notifier::new(driver.driver_ref(), capacity);
         let requests = Pools::try_new(config)?;
-        let failures = failures::Failures::try_new(replies.capacity())?;
+        let failures = Failures::try_new(replies.capacity())?;
         let routes = Routes::try_new(config.connections())?;
         let queue = queue::Arena::try_new(config.queue(), driver.region_token())?
             .try_bind(replies.capacity())
@@ -138,19 +142,12 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     pub(super) fn fail(
         &self,
         token: conn::Id<'d, route::KeyTag<ID>>,
-        err: client::Failure<'d>,
+        err: impl Into<client::Recorded<'d>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        if let Some(conn) = self.withdraw(token, Closing::Failure(&err), region) {
-            let owner = region.borrow_mut(&self.activity.failures);
-            // SAFETY: this Port's routes returned the admitted id before this projection.
-            let physical = unsafe {
-                depot::raw::Proof::<_, Physical>::new((
-                    owner,
-                    reply::raw::LaneIndex::from_conn(conn.lane()),
-                ))
-            };
-            drop(failures::Failures::record(physical, err));
+        let err = err.into();
+        if let Some(lane) = self.withdraw(token, Closing::Failure(&err), region) {
+            region.borrow_mut(&self.activity.failures).record(lane, err);
             self.activity.wake_all();
         }
     }
@@ -171,7 +168,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         config: &settings::Config,
         init: frame::Plan<I, EXPECTED, COUNT>,
         plan: plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>,
-        set: client::Snapshot<E>,
+        set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>, creation::Error>
     where
@@ -189,26 +186,21 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         Ok(pool)
     }
 
-    pub(crate) fn activate<R>(
-        &self,
-        act: &Activation<'_, 'd, route::KeyTag<ID>, R>,
-    ) -> Result<(), close::Directive> {
+    pub(crate) fn activate<R>(&self, act: &Activation<'_, 'd, route::KeyTag<ID>, R>) -> Admission {
         let token = act.connection();
         let ready = act.ready();
-        let lane = act.lane();
-        let Some(conn) = self.routes.get(lane.slot().index().into_usize()) else {
-            return Err(activation_rejected());
-        };
-        let index = reply::raw::LaneIndex::from_conn(lane);
-        let response = self
-            .responses
-            .try_lane(index)
-            .map_err(|_| activation_rejected())?;
-        if matches!(conn.bind(token, ready), Bind::Occupied) {
-            return Err(activation_rejected());
+        let index = reply::raw::LaneIndex::from_conn(act.lane());
+        if let Some(conn) = self.routes.get(index.get())
+            && let Ok(response) = self.responses.try_lane(index)
+            && matches!(conn.bind(token, ready), Bind::Bound)
+        {
+            response.bind_retire(ready);
+            Admission::Attached
+        } else {
+            let reason = close::Reason::Local(close::LocalOrigin::ResourceFailure);
+            self.activity.record_stop(Stop::Closed(reason));
+            Admission::Rejected(close::Directive::cut_final(reason))
         }
-        response.bind_retire(ready);
-        Ok(())
     }
 
     pub(crate) fn mark_ready(
@@ -221,17 +213,9 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         };
         let id = conn.connection();
         let reps = self.lane(id);
-        let lane = self.request_lane(id);
+        let lane = sealed::requests(self, reps.index());
         publish(&conn, reps.depth(region), lane, region);
-        let owner = region.borrow_mut(&self.activity.failures);
-        // SAFETY: this Port admitted the id against responses; failures has that same extent.
-        let physical = unsafe {
-            depot::raw::Proof::<_, Physical>::new((
-                owner,
-                reply::raw::LaneIndex::from_conn(id.lane()),
-            ))
-        };
-        drop(failures::Failures::clear(physical));
+        region.borrow_mut(&self.activity.failures).clear(reps);
         self.activity.wake_all();
         Ready::Committed
     }
@@ -244,13 +228,13 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     pub(crate) fn withdraw(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
-        cause: Closing<&client::Failure<'d>>,
+        cause: Closing<&client::Recorded<'d>>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Id<'d, route::KeyTag<ID>>> {
+    ) -> Option<Lane<'_, 's, 'd>> {
         let conn = self.routes.close(token, cause)?;
-        let id = conn.connection();
-        conn.withdraw(self.lane(id), region);
-        Some(id)
+        let lane = self.lane(conn.connection());
+        conn.withdraw(lane, region);
+        Some(lane)
     }
 
     pub(crate) fn reconnect(
@@ -263,58 +247,42 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         }
     }
 
-    pub(crate) fn try_lease<'app, B: ?Sized>(
-        &'app self,
-        redis: client::Redis<'app, 's, 'd, B, ID>,
+    pub(crate) fn try_lease(
+        &self,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Connection<'app, 's, 'd, B, ID>> {
+    ) -> Option<slot::Bound<'_, 'd, ID>> {
         slot::refresh(self, region);
         for _ in 0..self.routes.len() {
             let conn = self.routes.pop::<0>()?;
-            let Some(id) = conn.lease::<true>(conn.connection()) else {
+            let Some(id) = conn.acquire() else {
                 continue;
             };
             self.lane(id).deactivate(region);
-            return Some(Connection::new(redis, conn));
+            return Some(conn);
         }
         None
     }
 
-    pub(super) fn release(&self, conn: &slot::Bound<'_, 'd, ID>) {
-        if conn.lease::<false>(conn.connection()).is_some() {
-            conn.schedule::<1>();
+    pub(super) fn cancel(&self, id: Id<'d, route::KeyTag<ID>>) {
+        if self.routes.close(id, Closing::Cancel).is_some() {
             self.activity.wake_all();
         }
     }
 
     pub(crate) fn lane(&self, id: Id<'d, route::KeyTag<ID>>) -> Lane<'_, 's, 'd> {
-        // SAFETY: this Port's routes yield only IDs admitted by activate into these responses.
-        let physical = unsafe {
-            depot::raw::Proof::<_, Physical>::new((
-                &self.responses,
-                reply::raw::LaneIndex::from_conn(id.lane()),
-            ))
-        };
-        reply::raw::Arena::lane(physical)
+        sealed::responses(self, reply::raw::LaneIndex::from_conn(id.lane()))
     }
 
     pub(crate) fn request_lane(
         &self,
         id: Id<'d, route::KeyTag<ID>>,
-    ) -> queue::Lane<'_, 'd, Buffer, ()> {
-        // SAFETY: this same Port binds this queue extent once; the ID came from its admitted routes.
-        let physical = unsafe {
-            depot::raw::Proof::<_, Physical>::new((
-                &self.queue,
-                reply::raw::LaneIndex::from_conn(id.lane()),
-            ))
-        };
-        queue::Arena::from_source(physical)
+    ) -> queue::raw::Lane<'_, 'd, Buffer, ()> {
+        sealed::requests(self, reply::raw::LaneIndex::from_conn(id.lane()))
     }
 
     pub(crate) fn fail_reply(
         &self,
-        cause: client::Failure<'d>,
+        cause: client::Failure,
         id: conn::Id<'d, route::KeyTag<ID>>,
         state: &protocol::ConnState,
         close: &impl close::Request,
@@ -328,6 +296,38 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         };
         close.request(close::Directive::with_policy(cause.close_reason(), policy));
         self.fail(id, cause, driver.region_token());
+    }
+}
+
+impl<'storage, 'd: 'storage, const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize>
+    provider::Bind<'d, client::Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>>
+    for Port<'storage, 'd, ID>
+where
+    E: env::Spec<Wire = Identity> + 'd,
+    <E::Transport as net::Transport>::Addr: Eq,
+    I: Invocation + Unpin + 'd,
+{
+    type Error = creation::Error;
+    type Root<'port>
+        = Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>
+    where
+        Self: 'port,
+        'd: 'port;
+
+    fn bind<'port>(
+        &'port self,
+        client::Node {
+            config,
+            set,
+            plan,
+            init,
+        }: client::Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Self::Root<'port>, Self::Error>
+    where
+        'd: 'port,
+    {
+        self.try_bind(&config, init, plan, set, driver)
     }
 }
 
@@ -353,14 +353,10 @@ pub(crate) enum Link {
     Added,
 }
 
-fn activation_rejected() -> close::Directive {
-    close::Directive::cut_final(close::Reason::Local(close::LocalOrigin::ResourceFailure))
-}
-
 pub(crate) fn publish<'d, const ID: u8>(
     conn: &slot::Bound<'_, 'd, ID>,
     depth: Depth,
-    reqs: queue::Lane<'_, 'd, Buffer, ()>,
+    reqs: queue::raw::Lane<'_, 'd, Buffer, ()>,
     region: &mut region::Token<region::Identity<'d>>,
 ) -> Link {
     if depth != Depth::ZERO || !reqs.is_empty(region) {
@@ -373,8 +369,8 @@ pub(crate) fn publish<'d, const ID: u8>(
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     I: Invocation + Unpin + 'r,
     W,
     const ID: u8,
@@ -382,19 +378,10 @@ impl<
     const COUNT: usize,
 > Connected<'w, 'd, W, route::KeyTag<ID>> for frame::Plan<I, EXPECTED, COUNT, &'r Port<'s, 'd, ID>>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
 {
     fn register(&self, entry: &conn::Activation<'_, 'd, route::KeyTag<ID>>) -> Admission {
-        let port = self.root;
-        match port.activate(entry) {
-            Ok(()) => Admission::Attached,
-            Err(reason) => {
-                port.activity.record_stop(Stop::Closed(reason.reason()));
-                Admission::Rejected(reason)
-            }
-        }
+        self.root.activate(entry)
     }
 
     fn connect(
@@ -420,8 +407,8 @@ where
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     I: Invocation + Unpin + 'r,
     W,
     const ID: u8,
@@ -429,8 +416,6 @@ impl<
     const COUNT: usize,
 > Exhausted<'w, 'd, W, route::KeyTag<ID>> for frame::Plan<I, EXPECTED, COUNT, &'r Port<'s, 'd, ID>>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
 {
     fn exhaust(

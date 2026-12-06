@@ -13,19 +13,29 @@ use dope::{
     },
     net::link::egress,
 };
-use o3::buffer::{hold, resident, storage::Shared, write::consume::scope};
+use o3::buffer::{hold, resident, storage::Shared};
 
 use crate::{init, protocol, protocol::parser::limit, request};
 
-pub(crate) enum Failure<'d> {
-    Input(scope::Error),
+pub(crate) enum Recorded<'d> {
+    Reply(Failure),
+    Handshake(init::Failure<Shared<resident::State<'d>>>),
+}
+
+impl From<Failure> for Recorded<'_> {
+    fn from(cause: Failure) -> Self {
+        Self::Reply(cause)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Failure {
     Closed(close::Reason),
     Receive(Errno),
     Transmit(Transmit),
     Timeout(deadline::Kind),
     RequestTimeout(Elapsed),
     Protocol(protocol::Error),
-    Handshake(init::Failure<Shared<resident::State<'d>>>),
     InitReply(init::Mismatch),
     UnexpectedResponse,
     ResponseCapacity(usage::Capacity),
@@ -38,7 +48,7 @@ pub(crate) enum Failure<'d> {
     ResponseValueCapacity(limit::Exceeded<limit::Value>),
 }
 
-impl<'d> Failure<'d> {
+impl Failure {
     pub(crate) const fn protocol(error: protocol::Failure) -> Self {
         match error {
             protocol::Failure::Invalid(error) => Self::Protocol(error),
@@ -68,9 +78,7 @@ impl<'d> Failure<'d> {
             Self::Transmit(Transmit::Io(_) | Transmit::Invalid(_)) => close::Reason::Transport,
             Self::Timeout(kind) => close::Reason::Timeout(*kind),
             Self::RequestTimeout(_) => close::Reason::Timeout(deadline::Kind::Inbound),
-            Self::Input(_)
-            | Self::Protocol(_)
-            | Self::Handshake(_)
+            Self::Protocol(_)
             | Self::InitReply(_)
             | Self::UnexpectedResponse
             | Self::ResponseFront(_) => close::Reason::Protocol,
@@ -106,9 +114,7 @@ impl<'d> Failure<'d> {
                 _ => close::Policy::Reconnect,
             },
             Self::Request(request::Error::Entries { .. }) => close::Policy::Reconnect,
-            Self::Input(_)
-            | Self::Protocol(_)
-            | Self::Handshake(_)
+            Self::Protocol(_)
             | Self::InitReply(_)
             | Self::UnexpectedResponse
             | Self::Request(_)
@@ -138,47 +144,14 @@ impl<'d> Failure<'d> {
     }
 }
 
-impl usage::Footprint for Failure<'_> {
-    type Amount = usage::Usage;
-
-    fn footprint(&self) -> usage::Usage {
-        match self {
-            Self::Handshake(error) => match &error.frame {
-                Ok(frame) => usage::Usage::new(usage::Bytes::new(frame.len()), 0),
-                Err(_) => usage::Usage::ZERO,
-            },
-            _ => usage::Usage::ZERO,
-        }
-    }
-}
-
-impl<'d> From<&Failure<'d>> for Failure<'d> {
-    fn from(cause: &Failure<'d>) -> Self {
-        match cause {
-            Self::Input(error) => Self::Input(*error),
-            Self::Closed(reason) => Self::Closed(*reason),
-            Self::Receive(error) => Self::Receive(*error),
-            Self::Transmit(error) => Self::Transmit(*error),
-            Self::Timeout(kind) => Self::Timeout(*kind),
-            Self::RequestTimeout(error) => Self::RequestTimeout(*error),
-            Self::Protocol(error) => Self::Protocol(*error),
-            Self::Handshake(error) => Self::Handshake(error.observe()),
-            Self::InitReply(error) => Self::InitReply(*error),
-            Self::UnexpectedResponse => Self::UnexpectedResponse,
-            Self::ResponseCapacity(error) => Self::ResponseCapacity(*error),
-            Self::ResponseFront(error) => Self::ResponseFront(*error),
-            Self::Request(error) => Self::Request(*error),
-            Self::RequestEgress(error) => Self::RequestEgress(*error),
-            Self::RequestReserve(error) => Self::RequestReserve(*error),
-            Self::ResponseFrameCapacity(error) => Self::ResponseFrameCapacity(*error),
-            Self::ResponseRetention(error) => Self::ResponseRetention(*error),
-            Self::ResponseValueCapacity(error) => Self::ResponseValueCapacity(*error),
-        }
+impl From<&Self> for Failure {
+    fn from(cause: &Self) -> Self {
+        *cause
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<egress::Rejection>() == 7 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Failure<'_>>() == mem::size_of::<egress::Rejection>());
-    assert!(mem::size_of::<Option<Failure<'_>>>() == mem::size_of::<Failure<'_>>());
+    assert!(mem::size_of::<Failure>() == mem::size_of::<egress::Rejection>());
+    assert!(mem::size_of::<Option<Recorded<'_>>>() == mem::size_of::<Failure>());
 };

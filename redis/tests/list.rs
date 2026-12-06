@@ -1,7 +1,4 @@
-use cartel_redis::protocol::parser::{
-    frame::{Groups, Maybe, Tail},
-    storage,
-};
+use cartel_redis::protocol::parser::{frame::Tail, storage};
 use std::convert::Infallible;
 use std::{mem::MaybeUninit, time::Duration};
 
@@ -12,7 +9,7 @@ use cartel_redis::{
         reply,
     },
 };
-use common::{command::list::*, topology};
+use common::{command::list::*, session::held::Socket as _, topology};
 use dope_test::harness::peer::TcpScript;
 
 pub mod common;
@@ -39,10 +36,9 @@ fn array() {
                 .read_wait(Some(Duration::from_secs(1)))
                 .expect("read timeout");
             for (request, reply) in replies {
-                let mut received = vec![0_u8; request.len()];
-                socket.read_exact(&mut received).expect("Redis request");
-                assert_eq!(received, request);
-                socket.write_all(reply).expect("Redis response");
+                socket
+                    .exchange(&mut vec![0; request.len()], request, reply)
+                    .expect("Redis command");
             }
         },
         |server| {
@@ -55,10 +51,7 @@ fn array() {
                     {
                         let fields = [b"a".as_slice(), b"b".as_slice()];
                         let values = runtime
-                            .drive(redis.slices::<Groups<'_, '_, '_, 1, Maybe>, _>(
-                                &[b"HMGET", b"hash"],
-                                fields,
-                            ))
+                            .drive(redis.hmget(b"hash", &fields))
                             .expect("optional operation")
                             .ok()
                             .expect("optional reply");
@@ -88,9 +81,7 @@ fn array() {
 
                     {
                         let values = runtime
-                            .drive(
-                                redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                            )
+                            .drive(redis.smembers(b"set"))
                             .expect("array operation")
                             .ok()
                             .expect("array reply");
@@ -123,9 +114,7 @@ fn array() {
 
                     {
                         let values = runtime
-                            .drive(
-                                redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                            )
+                            .drive(redis.smembers(b"set"))
                             .expect("chunk operation")
                             .ok()
                             .expect("chunk reply");
@@ -158,9 +147,7 @@ fn array() {
 
                     {
                         let values = runtime
-                            .drive(
-                                redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                            )
+                            .drive(redis.smembers(b"set"))
                             .expect("empty operation")
                             .ok()
                             .expect("empty reply");
@@ -185,9 +172,7 @@ fn array() {
 
                     {
                         let error = runtime
-                            .drive(
-                                redis.command::<Groups<'_, '_, '_, 1>, _>(&[b"SMEMBERS", b"set"]),
-                            )
+                            .drive(redis.smembers(b"set"))
                             .expect("late operation")
                             .err()
                             .expect("late status was accepted as a bulk string");
@@ -203,7 +188,7 @@ fn array() {
                     }
 
                     let result = runtime
-                        .drive(redis.command::<Groups<'_, '_, '_, 2>, _>(&[b"HGETALL", b"hash"]))
+                        .drive(redis.hgetall(b"hash"))
                         .expect("odd pair operation");
                     assert!(
                         matches!(

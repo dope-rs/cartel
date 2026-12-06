@@ -3,26 +3,29 @@
 //! Driver storage cannot mint a client before attachment:
 //!
 
-use std::{mem, num::NonZero};
+use std::{convert::Infallible, mem, num::NonZero};
 
-use dope::{
-    core::{client, executor::task::Fiber},
-    manifold::{app::env, service},
-    net,
-};
+use dope::core::{client, driver::route::KeyTag, executor::task::Fiber};
+use dope::manifold::client::conn::Id;
 use o3::{
     buffer::pool,
     mem::{Lease, Return, lease},
 };
 
+use crate::protocol::parser::frame::rows;
+use crate::request::batch::{self, Program};
 use crate::{
     api,
-    port::command::Command,
+    port::command::{
+        Command,
+        sessions::{Change, Conditional, Token},
+    },
     request::{self, encode},
-    value::{self, reply},
+    value::reply,
 };
 use conn::acquire;
-use ops::scripts;
+use conn::tx;
+use ops::scripts::{self, Frame as _};
 
 pub mod conn;
 pub mod connect;
@@ -33,26 +36,44 @@ pub mod ops;
 pub mod plan;
 pub mod settings;
 
-pub(crate) use failure::Failure;
+pub(crate) use failure::{Failure, Recorded};
 pub use node::Node;
 
 pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
 
-pub(crate) type Snapshot<E> = service::Snapshot<
-    service::Endpoint<
-        <<E as env::Spec>::Transport as net::Transport>::Addr,
-        <<E as env::Spec>::Transport as net::Transport>::Addr,
-    >,
+type Response<'app, 's, 'd, T, R, const ID: u8, L = Infallible, K = Id<'d, KeyTag<ID>>> =
+    Command<'app, 's, 'd, T, Result<R, crate::ReplyFailure<'app, 'd, ID>>, ID, L, K>;
+
+type RawTarget<T> = Change<T, false, Conditional<true>>;
+type RawResponse<'app, 's, 'd, T, R, const ID: u8> =
+    Response<'app, 's, 'd, RawTarget<T>, R, ID, Infallible, Token<'app, 's, 'd, ID>>;
+type Outcome<'s, 'app, 'd, S, F, const ID: u8> = Result<
+    Option<rows::Executed<'s, 'app, 'd, S, F>>,
+    tx::Error<crate::ReplyFailure<'app, 'd, ID>>,
 >;
 
-type Response<'app, 's, 'd, T, R, const ID: u8> = Command<
-    'app,
-    's,
-    'd,
-    T,
-    Result<R, reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>>,
-    ID,
->;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct GeoUnit<'a>(&'a [u8]);
+
+impl<'a> GeoUnit<'a> {
+    pub const METERS: Self = Self(b"m");
+    pub const KILOMETERS: Self = Self(b"km");
+    pub const MILES: Self = Self(b"mi");
+    pub const FEET: Self = Self(b"ft");
+
+    pub const fn from_bytes(value: &'a [u8]) -> Self {
+        Self(value)
+    }
+}
+
+impl AsRef<[u8]> for GeoUnit<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+const _: () = assert!(size_of::<Option<GeoUnit<'_>>>() == size_of::<&[u8]>());
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct GeoCoord {
@@ -82,9 +103,7 @@ impl<B: ?Sized, const ID: u8> Clone for Redis<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> AsRef<crate::Port<'s, 'd, ID>>
-    for Redis<'app, 's, 'd, B, ID>
-{
+impl<'s, 'd, B: ?Sized, const ID: u8> AsRef<crate::Port<'s, 'd, ID>> for Redis<'_, 's, 'd, B, ID> {
     fn as_ref(&self) -> &crate::Port<'s, 'd, ID> {
         &self.port
     }
@@ -99,39 +118,29 @@ impl<B: ?Sized, const ID: u8> Return for Redis<'_, '_, '_, B, ID> {
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> {
-    pub fn command<R, const N: usize>(
-        self,
-        args: &[&[u8]; N],
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
-        let out = match self.port.requests.frame() {
-            Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
-        };
-        Command::new(self, out.command(args), self.port.deadline)
+    pub fn cmd<R>(self, args: &[&[u8]]) -> RawResponse<'app, 's, 'd, Self, R, ID> {
+        self.slices::<R, false, _>(&[], args)
     }
 
-    pub fn slices<'a, R, const N: usize>(
+    pub fn slices<'a, R, const SECRET: bool, const N: usize>(
         self,
         prefix: &[&[u8]; N],
         tail: impl AsRef<[&'a [u8]]>,
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
+    ) -> RawResponse<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
+            Err(error) => {
+                return Command::rejected(Conditional::<true>::change(self, false), error);
+            }
         };
-        Command::new(self, out.slices(prefix, tail), self.port.deadline)
-    }
-
-    pub fn secret<'a, R, const N: usize>(
-        self,
-        prefix: &[&[u8]; N],
-        tail: impl AsRef<[&'a [u8]]>,
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
-        let out = match self.port.requests.frame() {
-            Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
-        };
-        Command::new(self, out.secret(prefix, tail), self.port.deadline)
+        let tail = tail.as_ref();
+        let target =
+            Conditional::<true>::change(self, !ops::reusable(prefix.iter().chain(tail).copied()));
+        Command::new(
+            target,
+            out.slices::<SECRET, N>(prefix, tail),
+            self.port.deadline,
+        )
     }
 
     pub fn sequence<R, const N: usize, const W: usize>(
@@ -139,124 +148,33 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         prefix: &[&[u8]; N],
         declared: usize,
         items: impl Iterator<Item = [impl AsRef<[u8]>; W]> + Clone,
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
+    ) -> RawResponse<'app, 's, 'd, Self, R, ID> {
         let out = match self.port.requests.frame() {
             Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
+            Err(error) => {
+                return Command::rejected(Conditional::<true>::change(self, false), error);
+            }
         };
         Command::new(
-            self,
+            Conditional::<true>::change(self, !ops::reusable(prefix.iter().copied())),
             out.sequence(prefix, declared, items),
             self.port.deadline,
         )
     }
 
-    pub fn range<R, const N: usize>(
-        self,
-        verb: &[u8],
-        suffix: &[&[u8]; N],
-        key: &[u8],
-        start: i64,
-        stop: i64,
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
-        let out = match self.port.requests.frame() {
-            Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
-        };
-        Command::new(
-            self,
-            out.range(verb, suffix, key, start, stop),
-            self.port.deadline,
-        )
-    }
-
-    pub fn scan<R, const N: usize>(
-        self,
-        prefix: &[&[u8]; N],
-        cursor: u64,
-        pattern: Option<&[u8]>,
-        count: Option<NonZero<u64>>,
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
-        let out = match self.port.requests.frame() {
-            Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
-        };
-        Command::new(
-            self,
-            out.scan(prefix, cursor, pattern, count),
-            self.port.deadline,
-        )
-    }
-
-    pub fn float<R, const EXISTS: bool>(
-        self,
-        verb: &[u8],
-        key: &[u8],
-        value: f64,
-        member: &[u8],
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
-        let out = match self.port.requests.frame() {
-            Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
-        };
-        Command::new(
-            self,
-            out.float::<EXISTS>(verb, key, value, member),
-            self.port.deadline,
-        )
-    }
-
-    pub fn set_ttl<R>(
-        self,
-        key: &[u8],
-        value: &[u8],
-        unit: &[u8],
-        ttl: NonZero<u64>,
-    ) -> Response<'app, 's, 'd, Self, R, ID> {
-        let out = match self.port.requests.frame() {
-            Ok(frame) => encode::Encoder::new(frame),
-            Err(error) => return Command::rejected(self, error),
-        };
-        Command::new(
-            self,
-            out.set_ttl(key, value, unit, ttl.get()),
-            self.port.deadline,
-        )
-    }
-
     pub fn eval<R>(self, call: &impl scripts::Invocation) -> Response<'app, 's, 'd, Self, R, ID> {
-        let (source, keys, args) = (call.script(), call.keys(), call.arguments());
-        let length = match encode::Length::eval(source, keys, args) {
-            Ok(length) => length,
-            Err(error) => return Command::rejected(self, error),
-        };
-        self.eval_sized(scripts::Prepared {
-            source,
-            keys,
-            args,
-            length,
-        })
+        scripts::Prepared::issue(call, self, self.as_ref(), self.port.deadline)
     }
 
     pub fn eval_sized<O>(
         self,
         call: scripts::Prepared<'_, impl AsRef<[u8]>, impl request::Bulk>,
     ) -> Command<'app, 's, 'd, Self, O, ID> {
-        let scripts::Prepared {
-            source,
-            keys,
-            args,
-            length,
-        } = call;
-        let out = match self.port.requests.sized(length) {
+        let out = match self.as_ref().sized(call.length) {
             Ok(out) => out,
             Err(error) => return Command::rejected(self, error),
         };
-        Command::new(
-            self,
-            encode::Writer::new(out).eval(source, keys, args),
-            self.port.deadline,
-        )
+        Command::new(self, call.write(out), self.port.deadline)
     }
 
     pub fn acquire(
@@ -299,7 +217,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
         'd,
         Output = Result<
             Command<'app, 's, 'd, Self, O, ID>,
-            reply::Failure<crate::Error<'d, ID>, value::Bytes<'app, 'd>>,
+            reply::Failure<crate::Error<'d, ID>, crate::Bytes<'app, 'd>>,
         >,
     > {
         dope_fiber::fiber!('d => async move {
@@ -307,23 +225,13 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID>
             if prepared.wire_len().get() <= DIRECT {
                 return Ok(self.eval_sized(prepared));
             }
-            let scripts::Prepared {
-                source,
-                keys,
-                args,
-                length,
-            } = prepared;
             let bound = self
                 .port
                 .requests
-                .bind_bulk(length)
+                .bind_bulk(prepared.wire_len())
                 .map_err(crate::Error::Request)?;
             let api::Acquired { frame, deadline } = acquire::Frame::new(self, bound).await?;
-            Ok(Command::new(
-                self,
-                encode::Writer::new(frame).eval(source, keys, args),
-                deadline,
-            ))
+            Ok(Command::new(self, prepared.write(frame), deadline))
         })
     }
 
@@ -340,3 +248,15 @@ const _: () = {
     assert!(mem::size_of::<Option<Redis<'_, '_, '_, ()>>>() == word);
     assert!(!mem::needs_drop::<Redis<'_, '_, '_, ()>>());
 };
+
+impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> {
+    pub fn transaction<const N: usize, P: Program, F: rows::Rows<P::Shape>>(
+        self,
+        program: batch::Plan<P, F, N>,
+    ) -> impl Fiber<'d, Output = Outcome<'s, 'app, 'd, P::Shape, F, ID>> {
+        dope_fiber::fiber!('d => async move {
+            let conn = self.connection().await.map_err(|cause| tx::Error::Begin(cause.into()))?;
+            conn.transaction(program).await
+        })
+    }
+}

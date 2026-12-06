@@ -1,9 +1,7 @@
 use crate::{
-    port::{notify, sessions::peers::Status},
+    port::sessions::peers::Status,
     protocol::{Length, Offset, Reason, Text, TextError, Wire, messages, scram},
-    reply,
 };
-use o3::{base::cell::region, buffer::resident};
 
 pub(super) fn ready_status(bytes: Wire<'_>) -> Result<Status, crate::Error> {
     match bytes.as_slice() {
@@ -213,31 +211,13 @@ impl<'a> AuthRequest<'a> {
     }
 }
 
-pub(super) fn notification<'d>(
-    bytes: Wire<'_>,
-    budget: &resident::Budget<'d>,
-    queue: &notify::Queue<'d>,
-    token: &mut region::Token<region::Identity<'d>>,
-) -> Result<(), crate::Error> {
-    let Some((pid, body)) = bytes.split_array::<4>() else {
-        return Err(crate::Error::Protocol(Reason::NotificationTruncated {
-            actual: bytes.length(),
-        }));
-    };
-    let pid = u32::from_be_bytes(*pid);
+pub(super) fn channel_len(body: Wire<'_>) -> Result<usize, crate::Error> {
     let (name, rest) = cstr(body).map_err(|error| error.into_note(0))?;
-    let start = bytes.len() - rest.len();
-    let (data, tail) = cstr(rest).map_err(|error| error.into_note(1))?;
+    let (_, tail) = cstr(rest).map_err(|error| error.into_note(1))?;
     if !tail.is_empty() {
         return Err(crate::Error::Protocol(Reason::NotificationTrailing {
             actual: tail.length(),
         }));
     }
-    let first = 4 + name.bytes().len();
-    let last = start + data.bytes().len();
-    let ranges = [4..first, start..last];
-    // SAFETY: parsing proves ordered in-bounds UTF-8 ranges, and the source
-    // admitted frame length bounds every endpoint and their combined length.
-    let fields = unsafe { reply::raw::Fields::new(bytes.as_slice(), ranges) };
-    queue.try_push(fields, pid, budget, token)
+    Ok(name.as_str().len())
 }

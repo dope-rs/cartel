@@ -1,5 +1,6 @@
 use crate::common::postgres::{
     Error, Frame, SELECT_ONE_IDLE, SettleError, read_empty,
+    retire::BEGUN,
     startup::{self, Stream as _},
 };
 use crate::common::wire::{
@@ -110,10 +111,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         Database::start(&stream).map_err(SettleError::Startup)?;
         read_empty(&stream, b'S').map_err(SettleError::Begin)?;
         stream
-            .write_all(&Frame::batch([
-                Frame::new(b'C', b"BEGIN\0"),
-                Frame::new(b'Z', b"T"),
-            ]))
+            .write_all(BEGUN)
             .map_err(Error::Io)
             .map_err(SettleError::Begin)?;
 
@@ -147,10 +145,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         let mut stream = self.accept_in(Some(Duration::from_secs(1)))?;
         stream.try_start(None)?;
         read_empty(&stream, b'S')?;
-        stream.write_all(&Frame::batch([
-            Frame::new(b'C', b"BEGIN\0"),
-            Frame::new(b'Z', b"T"),
-        ]))?;
+        stream.write_all(BEGUN)?;
         read_empty(&stream, b'S')?;
         stream.write_all(&Frame::batch([
             Frame::new(b'E', b"SERROR\0VERROR\0C23505\0Mfinish rejected\0\0"),

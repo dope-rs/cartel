@@ -1,5 +1,5 @@
 use crate::port::Disposition;
-use crate::protocol::{Offset, Reason, Text};
+use crate::protocol::{Offset, Reason, Text, Wire};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Code<'a>(&'a str);
@@ -10,7 +10,7 @@ impl<'a> Code<'a> {
     }
 
     pub(crate) fn try_new(value: Text<'a>) -> Result<Self, Reason> {
-        let mut bytes = value.bytes();
+        let mut bytes = Wire::from(value);
         let actual = bytes.length();
         while let Some((byte, tail)) = bytes.split_first() {
             if !byte.is_ascii_uppercase() && !byte.is_ascii_digit() {

@@ -1,7 +1,6 @@
 use crate::common::postgres::startup;
 use crate::common::postgres::{Frame, read_empty, startup::Stream};
-use cartel_pg::api::tx::Builder;
-use cartel_pg::{api, api::tx::control::error::Kind, port};
+use cartel_pg::{api, api::tx::control::error::Kind};
 use common::{port::*, topology};
 use dope::core::platform::thread;
 use dope::manifold::{client::side, network::conn::oneshot, timing::Throughput};
@@ -26,7 +25,8 @@ fn rejects_second_key() {
                 socket.read_closed()
             },
             |server| {
-                let error = Queries::startup(server.addr(), Queries::capacity())
+                let error = Queries::startup(server.addr(), Queries::CAPACITY)
+                    .expect("PostgreSQL topology")
                     .expect("PostgreSQL driver");
                 assert!(match error {
                     Some(Protocol(Reason::BackendKeyWidth { actual })) =>
@@ -45,12 +45,14 @@ fn rejects_second_key() {
 fn closes_before_send() {
     use cartel_pg::protocol::encode::Error::Capacity;
 
-    let mut capacity = Queries::capacity();
+    let mut capacity = Queries::CAPACITY;
     capacity.requests.frame_bytes = 1;
     peer::TcpScript::with(
         |socket| socket.read_closed(),
         |server| {
-            let error = Queries::startup(server.addr(), capacity).expect("PostgreSQL driver");
+            let error = Queries::startup(server.addr(), capacity)
+                .expect("PostgreSQL topology")
+                .expect("PostgreSQL driver");
             assert!(
                 matches!(error, Some(cartel_pg::Error::Request(Capacity { required, capacity: 1 }))
                 if required.get() == 4)
@@ -62,10 +64,10 @@ fn closes_before_send() {
 }
 
 #[test]
-fn cancel_errno() {
+fn cancel_errno() -> Result<(), topology::Failure> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
-    thread::Join::scope(
+    let (result, ()) = thread::Join::scope(
         move || {
             let listener =
                 peer::TcpAcceptor::try_adopt(listener.into()).expect("listener admission");
@@ -94,17 +96,14 @@ fn cancel_errno() {
         },
         process::STACK,
         |join| {
-            {
-                let plan = port::Port::<Queries>::plan(
-                    Queries::try_config().expect("database config"),
-                    Queries::try_cancel().expect("cancel config"),
-                );
-                topology::run(plan, addr, (1, 1_024), Throughput, |runtime| {
+            let result = {
+                let plan = try_plan::<Queries>(Queries::CAPACITY).expect("cancel config");
+                topology::try_run(plan, addr, (1, 1_024), Throughput, |runtime| {
                     let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                     assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                     let tx = runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("runtime")
                         .ok()
                         .expect("tx");
@@ -121,10 +120,11 @@ fn cancel_errno() {
                         "exact cancellation target and native refusal"
                     );
                     assert!(matches!(runtime.drive(tx.rollback()), Ok(Ok(()))));
-                });
-            }
-            ((), join.finish())
+                })
+            };
+            (result, join.finish())
         },
     )
     .expect("server start and join");
+    result
 }

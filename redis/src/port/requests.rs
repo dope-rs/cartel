@@ -1,6 +1,5 @@
 use std::num;
 
-use cartel_core::frame::Sensitivity;
 use o3::{alloc, buffer::pool};
 
 use crate::port::app::Root;
@@ -35,70 +34,50 @@ impl Pools {
     }
 
     pub(crate) fn frame(&self) -> Result<pool::Span, Error> {
-        let buf = self.direct.acquire().ok_or(Error::Entries {
-            required: num::NonZero::<usize>::MIN,
-        })?;
-        Ok(buf)
+        self.direct.acquire().ok_or(Error::NO_FRAME)
     }
 
     pub(crate) fn bulk(&self, required: num::NonZero<usize>) -> Result<&pool::Pool, Error> {
+        Ok(self.bind_bulk(required)?.into_parts().0)
+    }
+
+    pub(crate) fn bind_bulk(
+        &self,
+        required: num::NonZero<usize>,
+    ) -> Result<pool::Limit<&pool::Pool, ()>, Error> {
         use o3::buffer::write::consume;
 
         let pool = self
             .bulk
             .as_ref()
             .ok_or_else(|| Error::Capacity(consume::Error::empty(required)))?;
-        consume::Error::check(required.get(), pool.capacity().get() as usize)
-            .map_err(Error::Capacity)?;
-        Ok(pool)
+        Self::limit(pool, required)
     }
 
-    pub(crate) fn bind_bulk(
+    pub(crate) fn bind(
         &self,
         length: encode::Length,
-    ) -> Result<pool::Limit<&pool::Pool, Sensitivity>, Error> {
-        use o3::buffer::write::consume;
-
-        let pool = self
-            .bulk
-            .as_ref()
-            .ok_or_else(|| Error::Capacity(consume::Error::empty(length.nonzero())))?;
-        pool::Limit::try_bind(pool, length.get(), Sensitivity::Plain)
-            .map_err(|failure| Error::Capacity(failure.1))
-    }
-
-    pub(crate) fn sized(
-        &self,
-        length: encode::Length,
-    ) -> Result<pool::Limit<pool::Span, Sensitivity>, Error> {
-        match Self::acquire(&self.direct, length) {
-            Err(Error::Capacity(error)) => match self.bulk.as_ref() {
-                Some(pool) => Self::acquire(pool, length),
-                None => Err(Error::Capacity(error)),
-            },
-            result => result,
+    ) -> Result<pool::Limit<&pool::Pool, ()>, Error> {
+        match (Self::limit(&self.direct, length.nonzero()), &self.bulk) {
+            (Err(_), Some(pool)) => Self::limit(pool, length.nonzero()),
+            (direct, _) => direct,
         }
     }
 
-    fn acquire(
+    fn limit(
         pool: &pool::Pool,
-        length: encode::Length,
-    ) -> Result<pool::Limit<pool::Span, Sensitivity>, Error> {
-        match pool::Limit::try_acquire(pool, length.get(), Sensitivity::Plain) {
-            Ok(frame) => Ok(frame),
-            Err((_, pool::Error::Capacity(cause))) => Err(Error::Capacity(cause)),
-            Err((_, pool::Error::Empty)) => Err(Error::Entries {
-                required: num::NonZero::<usize>::MIN,
-            }),
-        }
+        required: num::NonZero<usize>,
+    ) -> Result<pool::Limit<&pool::Pool, ()>, Error> {
+        pool::Limit::try_bind(pool, required.get(), ())
+            .map_err(|((), cause)| Error::Capacity(cause))
     }
 }
 
 impl<
     'w,
     'r: 'w,
-    's,
-    'd: 'w,
+    's: 'r,
+    'd: 's,
     P: 'r,
     I: Invocation + Unpin + 'r,
     W,
@@ -107,8 +86,6 @@ impl<
     const COUNT: usize,
 > app::Requests<'w, 'd, W, route::KeyTag<ID>> for Plan<I, EXPECTED, COUNT, &'r P>
 where
-    'd: 's,
-    's: 'r,
     W: wire::Spec + 'd,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {

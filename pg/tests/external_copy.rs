@@ -1,19 +1,20 @@
-use crate::common::external::Db;
 use crate::common::external::runtime::Limits;
+use crate::common::external::{Db, runtime};
 use crate::common::postgres::{Error, Frame, SELECT_ONE_IDLE, read_empty, startup::Stream as _};
-use cartel_pg::api::traits::{Sink as _, Stream as _};
-use common::env;
+use cartel_pg::api::{
+    results::owned::Convert as _,
+    traits::{Sink as _, Stream as _},
+};
 use dope::core::executor::task::PollFn;
 use dope_test::harness::peer;
 use std::array;
-use std::env::var_os;
 use std::{num::NonZero, task::Poll, thread, time::Duration};
 
 use crate::common::{port::Queries, postgres::accept::Listener as _};
 use cartel_pg::reply;
 use o3::base::time::Positive;
 
-use crate::common::external::{own, own::Convert as _, row::Copy, user::Lookup};
+use crate::common::external::{row::Copy, user::Lookup};
 
 pub mod common;
 
@@ -40,12 +41,12 @@ fn copy_out_done_ends_data() {
                 socket.read_closed()
             },
             |server| {
-                Limits::new(NonZero::<usize>::MIN)
-                    .run::<Queries>(
+                Limits::default()
+                    .try_run::<Queries>(
                         "PostgreSQL runtime",
                         server.addr(),
                         Queries::try_config().expect("database config"),
-                        "public".to_owned(),
+                        "public",
                         false,
                         |rt, client| {
                             let mut copy = client.copy_out("COPY items TO STDOUT");
@@ -62,7 +63,7 @@ fn copy_out_done_ends_data() {
                             Ok(())
                         },
                     )
-                    .assert_ok();
+                    .expect("PostgreSQL runtime");
                 server.finish().expect("COPY peer").expect("COPY protocol");
             },
         )
@@ -97,12 +98,12 @@ fn finish_at_capacity() {
             socket.read_closed()
         },
         |server| {
-            Limits::new(NonZero::<usize>::MIN)
-                .run::<Queries>(
+            Limits::default()
+                .try_run::<Queries>(
                     "PostgreSQL runtime",
                     server.addr(),
                     Queries::try_config().expect("database config"),
-                    "public".to_owned(),
+                    "public",
                     false,
                     |rt, client| {
                         assert!(rt.drive(client.wait_ready())?.is_ok());
@@ -147,7 +148,7 @@ fn finish_at_capacity() {
                         Ok(())
                     },
                 )
-                .assert_ok();
+                .expect("PostgreSQL runtime");
             server.finish().expect("COPY peer").expect("COPY protocol");
         },
     )
@@ -159,11 +160,11 @@ fn copy_cancel_reconnect() {
     peer::AcceptScript::with(
         |listener| listener.copy_recover(),
         |server| {
-            Limits::new(NonZero::<usize>::MIN)
-                .run::<Queries>(
+            Limits::default()
+                .try_run::<Queries>(
                     "PostgreSQL runtime",                     server.addr(),
                     Queries::try_config().expect("database config"),
-                    "public".to_owned(),
+                    "public",
                     false,
                     |rt, client| {
                         assert!(rt.drive(client.wait_ready())?.is_ok());
@@ -194,7 +195,7 @@ fn copy_cancel_reconnect() {
                         Ok(())
                     },
                 )
-                .assert_ok();
+                .expect("PostgreSQL runtime");
             server
                 .finish()
                 .expect("COPY peer")
@@ -206,13 +207,12 @@ fn copy_cancel_reconnect() {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn copy_in_binary() {
-    Db::run(env::NAMES.map(var_os), Default::default(), |rt, client| {
-        let result = rt.drive(dope_fiber::fiber!('_ => async move {
+fn copy_in_binary() -> Result<(), runtime::Error> {
+    Db::try_run(Default::default(), |rt, client| {
+        rt.drive(dope_fiber::fiber!('_ => async move {
             client
                 .command("DELETE FROM cartel_pg_copy")
-                .await
-                .try_own()?;
+                .await?;
 
             let mut buf = Vec::new();
             buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
@@ -229,33 +229,29 @@ fn copy_in_binary() {
 
             client
                 .copy_in("COPY cartel_pg_copy (id, label) FROM STDIN BINARY", &buf)
-                .await
-                .map_err(own::Error::Query)?;
+                .await?;
 
             let n = Copy::count_all(client)
                 .await
                 .try_own()?;
             ::core::assert_eq!(n, 3);
-            Ok::<(), own::Error<'_>>(())
-        }))?;
-        assert!(result.is_ok(), "binary COPY IN must preserve rows");
-        Ok(())
-    });
+            Ok(())
+        }))?
+    })
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn copy_out_deadline() {
-    Db::run(
-        env::NAMES.map(var_os),
+fn copy_out_deadline() -> Result<(), runtime::Error> {
+    Db::try_run(
         Limits {
             window: Some(Positive::from_millis::<100>()),
             ..Limits::default()
         },
         |rt, client| {
             let mut stream = client.copy_out("COPY cartel_pg_users TO STDOUT BINARY");
-            let first = rt.drive(stream.next())?;
-            ::core::assert!(matches!(first, Ok(Some(_))), "first chunk must arrive");
+            let first = rt.drive(stream.next())??;
+            ::core::assert!(first.is_some(), "first chunk must arrive");
             thread::sleep(Duration::from_millis(150));
             let failure = rt.drive(stream.next())?;
             ::core::assert!(
@@ -268,14 +264,13 @@ fn copy_out_deadline() {
             );
             Ok(())
         },
-    );
+    )
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn copy_in_deadline() {
-    Db::run(
-        env::NAMES.map(var_os),
+fn copy_in_deadline() -> Result<(), runtime::Error> {
+    Db::try_run(
         Limits {
             window: Some(Positive::from_millis::<100>()),
             ..Limits::default()
@@ -286,7 +281,7 @@ fn copy_in_deadline() {
             header.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
             header.extend_from_slice(&0i32.to_be_bytes());
             header.extend_from_slice(&0i32.to_be_bytes());
-            assert!(rt.drive(copy.write(&header))?.is_ok(), "COPY IN header");
+            rt.drive(copy.write(&header))??;
             thread::sleep(Duration::from_millis(150));
             let failure = rt.drive(copy.finish())?;
             ::core::assert!(failure.as_ref().is_err_and(|error| ::core::matches!(
@@ -296,31 +291,29 @@ fn copy_in_deadline() {
             )));
             Ok(())
         },
-    );
+    )
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn stream_chunks_at_limit() {
-    Db::run(
-        env::NAMES.map(var_os),
+fn stream_chunks_at_limit() -> Result<(), runtime::Error> {
+    Db::try_run(
         Limits {
             inflight: Some(NonZero::<usize>::MIN),
             ..Limits::default()
         },
         |rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+            rt.drive(dope_fiber::fiber!('_ => async move {
                 client
                     .command("DELETE FROM cartel_pg_copy")
-                    .await
-                    .map_err(own::Error::Query)?;
+                    .await?;
                 let mut guard = client
                     .copy_stream("COPY cartel_pg_copy (id, label) FROM STDIN BINARY");
                 let mut header = Vec::new();
                 header.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
                 header.extend_from_slice(&0i32.to_be_bytes());
                 header.extend_from_slice(&0i32.to_be_bytes());
-                guard.write(&header).await.map_err(own::Error::Query)?;
+                guard.write(&header).await?;
                 for (id, label) in [(50i64, "p"), (51, "q")] {
                     let mut row = Vec::new();
                     row.extend_from_slice(&2i16.to_be_bytes());
@@ -328,31 +321,28 @@ fn stream_chunks_at_limit() {
                     row.extend_from_slice(&id.to_be_bytes());
                     row.extend_from_slice(&(label.len() as i32).to_be_bytes());
                     row.extend_from_slice(label.as_bytes());
-                    guard.write(&row).await.map_err(own::Error::Query)?;
+                    guard.write(&row).await?;
                 }
                 let mut trailer = Vec::new();
                 trailer.extend_from_slice(&(-1i16).to_be_bytes());
-                guard.write(&trailer).await.map_err(own::Error::Query)?;
-                guard.finish().await.map_err(own::Error::Query)?;
-                Ok::<(), own::Error<'_>>(())
-            }))?;
-            assert!(result.is_ok(), "streamed COPY IN must complete");
-            Ok(())
+                guard.write(&trailer).await?;
+                guard.finish().await?;
+                Ok(())
+            }))?
         },
-    );
+    )
 }
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn cancel_reconnects() {
-    Db::run(
-        env::NAMES.map(var_os),
+fn cancel_reconnects() -> Result<(), runtime::Error> {
+    Db::try_run(
         Limits {
             inflight: Some(NonZero::<usize>::MIN),
             ..Limits::default()
         },
         |rt, client| {
-            let result = rt.drive(dope_fiber::fiber!('_ => async move {
+            rt.drive(dope_fiber::fiber!('_ => async move {
                 client
                     .copy_stream("COPY cartel_pg_copy (id, label) FROM STDIN BINARY")
                     .cancel();
@@ -370,7 +360,7 @@ fn cancel_reconnects() {
                 header.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
                 header.extend_from_slice(&0i32.to_be_bytes());
                 header.extend_from_slice(&0i32.to_be_bytes());
-                guard.write(&header).await.map_err(own::Error::Query)?;
+                guard.write(&header).await?;
                 guard.cancel();
 
                 ::core::assert_eq!(
@@ -380,10 +370,8 @@ fn cancel_reconnects() {
                         .name,
                     "alice"
                 );
-                Ok::<(), own::Error<'_>>(())
-            }))?;
-            assert!(result.is_ok(), "cancelled COPY must release the connection");
-            Ok(())
+                Ok(())
+            }))?
         },
-    );
+    )
 }

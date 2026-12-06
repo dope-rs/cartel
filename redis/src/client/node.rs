@@ -26,7 +26,7 @@ pub struct Node<
     Init = frame::Plan,
 > {
     pub config: Config,
-    pub set: client::Snapshot<E>,
+    pub set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
     pub plan: plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>,
     pub init: Init,
 }
@@ -34,37 +34,6 @@ pub struct Node<
 impl<const ID: u8, E: env::Spec, Init> settings::Resource for Node<ID, E, Init> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         self.plan.include_in(needs)
-    }
-}
-
-impl<'storage, 'd: 'storage, const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize>
-    provider::Bind<'d, Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>> for Port<'storage, 'd, ID>
-where
-    E: env::Spec<Wire = Identity> + 'd,
-    <E::Transport as net::Transport>::Addr: Eq,
-    I: Invocation + Unpin + 'd,
-{
-    type Error = creation::Error;
-    type Root<'port>
-        = crate::port::Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>
-    where
-        Self: 'port,
-        'd: 'port;
-
-    fn bind<'port>(
-        &'port self,
-        Node {
-            config,
-            set,
-            plan,
-            init,
-        }: Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Self::Root<'port>, Self::Error>
-    where
-        'd: 'port,
-    {
-        self.try_bind(&config, init, plan, set, driver)
     }
 }
 

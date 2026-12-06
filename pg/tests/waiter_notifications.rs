@@ -5,12 +5,13 @@ use common::{
     postgres::{notice, startup::Stream},
     topology,
 };
+use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::Build as _;
 use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::manifold;
 use dope::{
     core::driver::route::Id,
-    core::executor::session::Session,
+    core::executor::session::PROPAGATE,
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
@@ -20,7 +21,6 @@ use dope_test::{
     harness::{GUARD, peer::AcceptScript},
     reclaim::Reports,
 };
-use std::pin::pin;
 use std::{cell::Cell, time::Duration};
 
 pub mod common;
@@ -54,20 +54,14 @@ fn finishes_each_wake() {
                 (),
                 &mut reports,
                 |(), _, stage| {
-                    let node = prepared.1;
-                    let port::Node { settings, set, plan } = node;
-                    let (port, logic, ingress) = settings.prepare(stage.driver())
+                    let (port, pending) = prepared.1.prepare(&mut (), stage.driver())
                         .map_err(manifold::BuildError::Factory)?;
-                    let port = pin!(port);
-                    let port = port.as_ref().get_ref();
                     let host = port
-                        .try_bind::<Bundle<Tcp, Identity, Throughput>>(
-                            logic, ingress, plan, set, stage.driver(),
-                        )
+                        .bind(pending, stage.driver())
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
-                        Session::run_for(stage, host, GUARD, |runtime| {
+                        PROPAGATE.run_for(stage, host, GUARD, |runtime| {
                             let client = runtime.root_client();
                             assert!(matches!(fibers::TEST.try_run(runtime, client.wait_ready()), Ok(Ok(()))));
                             let polls = [Cell::new(0), Cell::new(0), Cell::new(0)];

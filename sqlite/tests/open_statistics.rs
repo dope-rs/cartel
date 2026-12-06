@@ -3,14 +3,13 @@ use cartel_sqlite::{Error, Progress, open};
 use common::catalog::{LIMITS, MEMORY, Stable};
 use common::plan;
 use dope_test::harness::support::file::Directory;
-use std::{num::NonZero, path::Path};
+use std::num::NonZero;
 
 pub mod common;
 
 #[test]
 fn statistics_exhaust_open() -> Result<(), plan::Error> {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = Directory::try_with(base, "cartel-sqlite-open-statistics", |removed| {
+    let dir = Directory::try_new("cartel-sqlite-open-statistics", |removed| {
         removed.expect("temporary directory cleanup")
     })
     .expect("temporary directory");
@@ -30,14 +29,14 @@ fn statistics_exhaust_open() -> Result<(), plan::Error> {
         .map_err(plan::Error::Runtime)?;
     let mut limits = LIMITS;
     limits.work.open.progress = Progress::new(NonZero::<u64>::MIN);
-    let result = plan::Plan::<Stable>::try_file(runtime, &path, limits, MEMORY)?.try_install();
+    let result = plan::Plan::<Stable>::try_file(runtime, &path, &[], limits, MEMORY)?.try_install();
     assert!(matches!(
         result,
         Err(plan::Failure::Install(open::Error::Step(
             Error::WorkExhausted
         )))
     ));
-    let count = plan::Plan::try_file(runtime, &path, LIMITS, MEMORY)?
+    let count = plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
         .try_count(Stable::COUNT)
         .expect("statistics database reopens")?;
     assert_eq!(count, 1);

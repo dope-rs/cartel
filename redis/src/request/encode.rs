@@ -1,11 +1,18 @@
-use std::{fmt, mem::ManuallyDrop, num};
+use std::{fmt, mem::MaybeUninit, num};
 
 use cartel_core::frame::{Buffer, Sensitivity};
 use dope::manifold::network::conn::egress::NonEmpty;
 use dope::net::link::egress::Geometry;
-use o3::buffer::{pool, write::Sink as _};
+use o3::buffer::{
+    pool,
+    write::{Sink as _, consume},
+};
 
-use crate::request;
+use crate::request::{
+    self,
+    batch::{self, Decimal, Part, Program},
+    sequence::Items,
+};
 
 pub struct Encoder {
     frame: pool::Span,
@@ -13,31 +20,33 @@ pub struct Encoder {
 
 pub struct Complete(NonEmpty<Buffer>);
 
+pub(crate) const EXEC: &[u8; 14] = b"*1\r\n$4\r\nEXEC\r\n";
+pub(crate) const EVAL: &[u8; 12] = b"\r\n$4\r\nEVAL\r\n";
+
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Length(num::NonZero<usize>);
 
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct Keyword<T>(pub(crate) T);
+
 pub struct Writer {
-    out: ManuallyDrop<pool::Limit<pool::Span, Sensitivity>>,
+    out: pool::Limit<pool::Span, ()>,
 }
 
-#[derive(Clone, Copy)]
-struct Number(u64);
-
-impl Number {
-    fn new(value: usize) -> Result<Self, request::Error> {
-        if value > i64::MAX as usize {
-            return Err(request::Error::Length {
-                actual: value,
-                maximum: i64::MAX as usize,
-            });
-        }
-        Ok(Self(value as u64))
+fn length_digits(value: usize) -> Result<usize, request::Error> {
+    if value > i64::MAX as usize {
+        return Err(request::Error::Length {
+            actual: value,
+            maximum: i64::MAX as usize,
+        });
     }
+    Ok(digits(value as u64))
+}
 
-    fn digits(self) -> usize {
-        self.0.checked_ilog10().unwrap_or(0) as usize + 1
-    }
+pub(super) fn digits(value: u64) -> usize {
+    value.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 impl Encoder {
@@ -49,23 +58,7 @@ impl Encoder {
         self,
         args: &[&[u8]; N],
     ) -> Result<Complete, request::Error> {
-        self.encode(args, [], Sensitivity::Plain)
-    }
-
-    pub(crate) fn secret<'a, const N: usize>(
-        self,
-        prefix: &[&[u8]; N],
-        tail: impl AsRef<[&'a [u8]]>,
-    ) -> Result<Complete, request::Error> {
-        self.encode(prefix, tail, Sensitivity::Secret)
-    }
-
-    pub(crate) fn slices<'a, const N: usize>(
-        self,
-        prefix: &[&[u8]; N],
-        tail: impl AsRef<[&'a [u8]]>,
-    ) -> Result<Complete, request::Error> {
-        self.encode(prefix, tail, Sensitivity::Plain)
+        self.slices::<false, N>(args, [])
     }
 
     pub(crate) fn range<const N: usize>(
@@ -76,18 +69,17 @@ impl Encoder {
         start: i64,
         stop: i64,
     ) -> Result<Complete, request::Error> {
-        let mut head = fmt::NumBuffer::new();
-        let start = start.format_into(&mut head).as_bytes();
-        let mut tail = fmt::NumBuffer::new();
-        let stop = stop.format_into(&mut tail).as_bytes();
-        self.slices(&[verb, key, start, stop], suffix)
+        let mut head = MaybeUninit::uninit();
+        let start = start.format(&mut head);
+        let mut tail = MaybeUninit::uninit();
+        let stop = stop.format(&mut tail);
+        self.slices::<false, _>(&[verb, key, start, stop], suffix)
     }
 
-    fn encode<'a, const N: usize>(
+    pub(crate) fn slices<'a, const SECRET: bool, const N: usize>(
         self,
         prefix: &[&[u8]; N],
         tail: impl AsRef<[&'a [u8]]>,
-        kind: Sensitivity,
     ) -> Result<Complete, request::Error> {
         let tail = tail.as_ref();
         let count = add_count(N, tail.len())?;
@@ -95,12 +87,9 @@ impl Encoder {
         for argument in prefix.iter().chain(tail) {
             length = length.bulk(argument.len())?;
         }
-        let mut out = self.admit(length, kind)?;
-        out.header(b'*', count)?;
-        for argument in prefix.iter().chain(tail) {
-            out.bulk(*argument)?;
-        }
-        out.finish()
+        let mut out = Writer::try_new(self.frame, length)?;
+        let written = out.prefix(count, prefix.iter().chain(tail).copied());
+        out.finish(batch::sensitivity(SECRET), written)
     }
 
     pub(crate) fn sequence<const P: usize, const W: usize>(
@@ -109,43 +98,16 @@ impl Encoder {
         declared: usize,
         items: impl Iterator<Item = [impl AsRef<[u8]>; W]> + Clone,
     ) -> Result<Complete, request::Error> {
-        let count = declared.checked_mul(W).ok_or(request::Error::Mul {
-            left: declared,
-            right: W,
-        })?;
-        let count = add_count(P, count)?;
+        let count = sequence_count::<W>(P, declared)?;
         let mut length = Length::array(count)?;
         for value in prefix {
             length = length.bulk(value.len())?;
         }
-        let mut actual = 0;
-        for item in items.clone() {
-            actual = next_item(declared, actual)?;
-            for value in item.each_ref().map(AsRef::<[u8]>::as_ref) {
-                length = length.bulk(value.len())?;
-            }
-        }
-        check_items(declared, actual)?;
-        let mut out = self.admit(length, Sensitivity::Plain)?;
-        out.header(b'*', count)?;
-        for value in prefix {
-            out.bulk(*value)?;
-        }
-        let mut actual = 0;
-        for item in items {
-            actual = next_item(declared, actual)?;
-            for value in item.each_ref().map(AsRef::<[u8]>::as_ref) {
-                out.bulk(value)?;
-            }
-        }
-        check_items(declared, actual)?;
-        out.finish()
-    }
-
-    pub(crate) fn admit(self, length: Length, kind: Sensitivity) -> Result<Writer, request::Error> {
-        let out = pool::Limit::try_from(self.frame, length.get(), kind)
-            .map_err(|(_, _, cause)| request::Error::Capacity(cause))?;
-        Ok(Writer::new(out))
+        let rows = Items::<_, W, _>::new(declared, items);
+        let mut out = Writer::try_new(self.frame, rows.length(length)?)?;
+        out.prefix(count, prefix.iter().copied())?;
+        let written = rows.write(&mut out);
+        out.finish(Sensitivity::Plain, written)
     }
 
     pub(crate) fn scan<const N: usize>(
@@ -155,40 +117,18 @@ impl Encoder {
         pattern: Option<&[u8]>,
         count: Option<num::NonZero<u64>>,
     ) -> Result<Complete, request::Error> {
-        let mut wire = fmt::NumBuffer::new();
-        let cursor = cursor.format_into(&mut wire).as_bytes();
-        let mut buf = fmt::NumBuffer::new();
-        let count = count.map(|value| value.get().format_into(&mut buf).as_bytes());
+        let mut wire = MaybeUninit::uninit();
+        let cursor = cursor.format(&mut wire);
+        let mut buf = MaybeUninit::uninit();
+        let count = count.map(|value| value.format(&mut buf));
         match (pattern, count) {
-            (None, None) => self.slices(prefix, [cursor]),
-            (Some(pattern), None) => self.slices(prefix, [cursor, b"MATCH", pattern]),
-            (None, Some(count)) => self.slices(prefix, [cursor, b"COUNT", count]),
+            (None, None) => self.slices::<false, N>(prefix, [cursor]),
+            (Some(pattern), None) => self.slices::<false, N>(prefix, [cursor, b"MATCH", pattern]),
+            (None, Some(count)) => self.slices::<false, N>(prefix, [cursor, b"COUNT", count]),
             (Some(pattern), Some(count)) => {
-                self.slices(prefix, [cursor, b"MATCH", pattern, b"COUNT", count])
+                self.slices::<false, N>(prefix, [cursor, b"MATCH", pattern, b"COUNT", count])
             }
         }
-    }
-
-    pub(crate) fn auth(self, password: &[u8]) -> Result<Complete, request::Error> {
-        self.secret(&[b"AUTH", password], [])
-    }
-
-    pub(crate) fn auth_user(
-        self,
-        username: &[u8],
-        password: &[u8],
-    ) -> Result<Complete, request::Error> {
-        self.secret(&[b"AUTH", username, password], [])
-    }
-
-    pub(crate) fn select(self, database: u32) -> Result<Complete, request::Error> {
-        let mut buffer = fmt::NumBuffer::new();
-        let database = database.format_into(&mut buffer).as_bytes();
-        self.command(&[b"SELECT", database])
-    }
-
-    pub(crate) fn set_name(self, name: &[u8]) -> Result<Complete, request::Error> {
-        self.command(&[b"CLIENT", b"SETNAME", name])
     }
 
     pub(crate) fn set_ttl(
@@ -196,10 +136,10 @@ impl Encoder {
         key: &[u8],
         value: &[u8],
         unit: &[u8],
-        ttl: u64,
+        ttl: num::NonZero<u64>,
     ) -> Result<Complete, request::Error> {
-        let mut buffer = fmt::NumBuffer::new();
-        let ttl = ttl.format_into(&mut buffer).as_bytes();
+        let mut buffer = MaybeUninit::uninit();
+        let ttl = ttl.format(&mut buffer);
         self.command(&[b"SET", key, value, unit, ttl])
     }
 
@@ -210,16 +150,8 @@ impl Encoder {
         value: f64,
         member: &[u8],
     ) -> Result<Complete, request::Error> {
-        let mut buffer = ryu::Buffer::new();
-        let value: &[u8] = if value == 0.0 {
-            b"0"
-        } else if value.is_nan() {
-            b"nan"
-        } else if value.is_infinite() {
-            if value > 0.0 { b"inf" } else { b"-inf" }
-        } else {
-            buffer.format_finite(value).as_bytes()
-        };
+        let mut buffer = MaybeUninit::uninit();
+        let value = value.format(&mut buffer);
         if EXISTS {
             self.command(&[verb, key, b"XX", value, member])
         } else {
@@ -229,18 +161,42 @@ impl Encoder {
 }
 
 impl Writer {
-    pub(crate) const fn new(out: pool::Limit<pool::Span, Sensitivity>) -> Self {
-        Self {
-            out: ManuallyDrop::new(out),
+    pub(crate) const fn new(out: pool::Limit<pool::Span, ()>) -> Self {
+        Self { out }
+    }
+
+    pub(crate) fn fixed(mut self, wire: &[u8]) -> Result<Complete, request::Error> {
+        let written = self.extend(wire);
+        self.finish(Sensitivity::Plain, written)
+    }
+
+    pub(crate) fn transaction<P: Program>(
+        mut self,
+        program: P,
+        measured: P::Measured<'_>,
+    ) -> Result<Complete, request::Error> {
+        let written = program
+            .write(&mut self, measured)
+            .and_then(|()| self.extend(EXEC));
+        self.finish(batch::sensitivity(P::SECRET), written)
+    }
+
+    pub(super) fn try_new(frame: pool::Span, length: Length) -> Result<Self, request::Error> {
+        match pool::Limit::try_from(frame, length.get(), ()) {
+            Ok(out) => Ok(Self::new(out)),
+            Err((_, (), cause)) => Err(request::Error::Capacity(cause)),
         }
     }
 
-    pub(crate) fn finish(self) -> Result<Complete, request::Error> {
-        let mut this = ManuallyDrop::new(self);
-        let rest = this.out.remaining();
-        // SAFETY: consuming finish suppresses Writer Drop and takes its sole live owner once.
-        let (span, kind) = unsafe { ManuallyDrop::take(&mut this.out) }.into_parts();
+    pub(crate) fn finish(
+        self,
+        kind: Sensitivity,
+        written: Result<(), request::Error>,
+    ) -> Result<Complete, request::Error> {
+        let rest = self.out.remaining();
+        let (span, ()) = self.out.into_parts();
         let frame = Buffer::new(span, kind);
+        written?;
         if let Some(rest) = num::NonZero::new(rest) {
             return Err(request::Error::Incomplete { remaining: rest });
         }
@@ -250,24 +206,70 @@ impl Writer {
         }
     }
 
-    fn extend(&mut self, bytes: &[u8]) -> Result<(), request::Error> {
+    pub(super) fn extend(&mut self, bytes: &[u8]) -> Result<(), request::Error> {
         self.out.write_slice(bytes).map_err(request::Error::Write)
     }
 
-    fn header(&mut self, marker: u8, count: usize) -> Result<(), request::Error> {
+    pub(crate) fn header<const N: usize>(
+        &mut self,
+        marker: u8,
+        count: usize,
+        end: &[u8; N],
+    ) -> Result<(), request::Error> {
         let mut digits = fmt::NumBuffer::new();
         self.out
-            .write_slices([
-                &[marker],
-                count.format_into(&mut digits).as_bytes(),
-                b"\r\n",
-            ])
+            .write_slices([&[marker], count.format_into(&mut digits).as_bytes(), end])
             .map_err(request::Error::Write)
     }
 
-    fn bulk(&mut self, payload: &(impl request::Bulk + ?Sized)) -> Result<(), request::Error> {
+    pub(super) fn prefix<'a>(
+        &mut self,
+        count: usize,
+        args: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<(), request::Error> {
+        self.header(b'*', count, b"\r\n")?;
+        self.bulks(args)
+    }
+
+    pub(super) fn bulks<'a>(
+        &mut self,
+        args: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<(), request::Error> {
+        for arg in args {
+            self.bytes(arg)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), request::Error> {
+        let mut digits = fmt::NumBuffer::new();
+        let len = value.len().format_into(&mut digits).as_bytes();
+        self.field(len, value)
+    }
+
+    pub(super) fn field(&mut self, len: &[u8], value: &[u8]) -> Result<(), request::Error> {
+        self.out
+            .write_slices([b"$", len, b"\r\n", value, b"\r\n"])
+            .map_err(|cause| Self::bulk_error(cause, 3 + len.len(), value.len()))
+    }
+
+    fn bulk_error(cause: consume::Error, header: usize, body: usize) -> request::Error {
+        let mut room = cause.into_parts().1;
+        for chunk in [header, body, 2] {
+            if let Err(error) = consume::Error::check(chunk, room) {
+                return request::Error::Write(error);
+            }
+            room -= chunk;
+        }
+        request::Error::Write(cause)
+    }
+
+    pub(crate) fn bulk(
+        &mut self,
+        payload: &(impl request::Bulk + ?Sized),
+    ) -> Result<(), request::Error> {
         let declared = payload.len();
-        self.header(b'$', declared)?;
+        self.header(b'$', declared, b"\r\n")?;
         let mut actual = 0usize;
         for chunk in payload.chunks() {
             actual = actual.checked_add(chunk.len()).ok_or(request::Error::Add {
@@ -284,40 +286,6 @@ impl Writer {
         }
         self.extend(b"\r\n")
     }
-
-    pub(crate) fn eval<K, A>(
-        mut self,
-        source: &[u8],
-        keys: &[K],
-        args: &[A],
-    ) -> Result<Complete, request::Error>
-    where
-        K: AsRef<[u8]>,
-        A: request::Bulk,
-    {
-        let count = eval_count(keys.len(), args.len())?;
-        let mut wire = fmt::NumBuffer::new();
-        let arity = (keys.len() as u64).format_into(&mut wire).as_bytes();
-        self.header(b'*', count)?;
-        self.bulk(b"EVAL")?;
-        self.bulk(source)?;
-        self.bulk(arity)?;
-        for key in keys {
-            self.bulk(key.as_ref())?;
-        }
-        for arg in args {
-            self.bulk(arg)?;
-        }
-        self.finish()
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        // SAFETY: only finish consumes out, and it suppresses this destructor.
-        let (span, kind) = unsafe { ManuallyDrop::take(&mut self.out) }.into_parts();
-        drop(Buffer::new(span, kind));
-    }
 }
 
 impl From<Complete> for NonEmpty<Buffer> {
@@ -327,19 +295,28 @@ impl From<Complete> for NonEmpty<Buffer> {
 }
 
 impl Length {
-    fn array(count: usize) -> Result<Self, request::Error> {
-        let count = Number::new(count)?;
-        Ok(Self(
-            num::NonZero::<usize>::MIN.saturating_add(2 + count.digits()),
-        ))
+    pub(crate) const fn literal<const N: usize>(_: &[u8; N]) -> Self {
+        Self::known::<N>()
     }
 
-    fn bulk(self, len: usize) -> Result<Self, request::Error> {
-        let length = Number::new(len)?;
-        self.add(5)?.add(length.digits())?.add(len)
+    pub(crate) const fn known<const N: usize>() -> Self {
+        const {
+            assert!(N > 0);
+            Self(num::NonZero::<usize>::MIN.saturating_add(N - 1))
+        }
     }
 
-    fn add(self, amount: usize) -> Result<Self, request::Error> {
+    pub(super) fn array(count: usize) -> Result<Self, request::Error> {
+        let width = length_digits(count)?;
+        Ok(Self(num::NonZero::<usize>::MIN.saturating_add(2 + width)))
+    }
+
+    pub(super) fn bulk(self, len: usize) -> Result<Self, request::Error> {
+        let width = length_digits(len)?;
+        self.add(5)?.add(width)?.add(len)
+    }
+
+    pub(super) fn add(self, amount: usize) -> Result<Self, request::Error> {
         self.0
             .checked_add(amount)
             .map(Self)
@@ -387,9 +364,9 @@ impl Length {
 
     fn start(source: &[u8], keys: usize, args: usize) -> Result<Self, request::Error> {
         Self::array(eval_count(keys, args)?)?
-            .bulk(b"EVAL".len())?
+            .add(EVAL.len() - 2)?
             .bulk(source.len())?
-            .bulk(Number(keys as u64).digits())
+            .bulk(digits(keys as u64))
     }
 
     fn lengths(
@@ -407,9 +384,43 @@ impl Length {
     }
 }
 
+impl<T: AsRef<[u8]>> Part for Keyword<T> {
+    fn length(&self, len: Length) -> Result<Length, request::Error> {
+        let bytes = self.0.as_ref().len();
+        let width = digits(bytes as u64);
+        match len.0.checked_add(5 + width + bytes) {
+            Some(total) => Ok(Length(total)),
+            None => len.add(5)?.add(width)?.add(bytes),
+        }
+    }
+
+    fn emit(&self, out: &mut Writer) -> Result<(), request::Error> {
+        let value = self.0.as_ref();
+        if value.len() < 10 {
+            let header = [b'$', b'0' + value.len() as u8, b'\r', b'\n'];
+            out.out
+                .write_slices([&header, value, b"\r\n"])
+                .map_err(|cause| Writer::bulk_error(cause, header.len(), value.len()))
+        } else {
+            out.bytes(value)
+        }
+    }
+}
+
 fn eval_count(keys: usize, args: usize) -> Result<usize, request::Error> {
     let variable = add_count(keys, args)?;
     add_count(3, variable)
+}
+
+pub(crate) fn sequence_count<const WIDTH: usize>(
+    base: usize,
+    items: usize,
+) -> Result<usize, request::Error> {
+    let count = items.checked_mul(WIDTH).ok_or(request::Error::Mul {
+        left: items,
+        right: WIDTH,
+    })?;
+    add_count(base, count)
 }
 
 fn add_count(base: usize, len: usize) -> Result<usize, request::Error> {
@@ -419,7 +430,7 @@ fn add_count(base: usize, len: usize) -> Result<usize, request::Error> {
     })
 }
 
-fn next_item(declared: usize, actual: usize) -> Result<usize, request::Error> {
+pub(super) fn next_item(declared: usize, actual: usize) -> Result<usize, request::Error> {
     let actual = add_count(actual, 1)?;
     if actual > declared {
         return Err(request::Error::Items { declared, actual });
@@ -427,7 +438,7 @@ fn next_item(declared: usize, actual: usize) -> Result<usize, request::Error> {
     Ok(actual)
 }
 
-fn check_items(declared: usize, actual: usize) -> Result<(), request::Error> {
+pub(super) fn check_items(declared: usize, actual: usize) -> Result<(), request::Error> {
     if actual != declared {
         return Err(request::Error::Items { declared, actual });
     }

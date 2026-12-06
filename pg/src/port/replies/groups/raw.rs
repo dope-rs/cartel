@@ -1,23 +1,31 @@
 use crate::{
     api::results::group::{Diagnostic, Position},
     port::{
-        Build, Orders,
+        self, Build, Orders, Responses,
         replies::{
-            Kind, Tag,
+            Batch, Edge, Kind, State, Tag, Watch,
             groups::{Ledger, Plan},
         },
+        requests::Boundary,
     },
     reply::{self, server},
 };
-use cartel_core::reply::usage;
+use cartel_core::reply::{
+    recv::{Accepted, attach},
+    usage,
+};
+use dope_fiber::reply::{recv::groups::Members, retain};
 use o3::{
     alloc::array,
     base::cell::region,
     buffer::pool::{Frozen, Owned, Pool, Span, owners},
-    depot::arena::pool::{self, recycle, shared},
+    depot::{
+        self,
+        arena::pool::{self, recycle, shared},
+    },
 };
 use std::{
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::{self, ManuallyDrop, MaybeUninit},
     num::NonZero,
     ptr::{self, NonNull},
     slice,
@@ -130,10 +138,69 @@ pub(crate) struct Collector {
     active: Option<Active>,
 }
 
-pub(crate) type State<'d> = region::Value<region::Identity<'d, 1>, Collector>;
-pub(crate) type Owner<'a, 'd> = pool::raw::Shared<'a, State<'d>>;
-pub(crate) type Writer<'a, 'd> =
-    pool::raw::Unique<'a, shared::Resident<State<'d>>, (), shared::Initialized>;
+#[repr(transparent)]
+pub(crate) struct Owner<'a, 'd>(pool::raw::Shared<'a, State<'d>>);
+
+#[repr(transparent)]
+pub(crate) struct Writer<'a, 'd>(
+    pool::raw::Unique<'a, shared::Resident<State<'d>>, (), shared::Initialized>,
+);
+
+#[derive(Clone, Copy)]
+struct Commands<'d, const N: usize> {
+    batch: Batch,
+    group: NonNull<State<'d>>,
+}
+
+impl<'d, const N: usize> From<(Commands<'d, N>, usize)> for Tag<'d> {
+    fn from((source, index): (Commands<'d, N>, usize)) -> Self {
+        Self {
+            batch: source.batch,
+            kind: if index + 1 == N {
+                Kind::Last(index as u32, source.group)
+            } else {
+                Kind::Group(index as u32, source.group)
+            },
+        }
+    }
+}
+
+impl<'p, 'd: 'p, const N: usize> port::raw::Mode<'p, 'd, N> for Writer<'p, 'd> {
+    type Observer = [Owner<'p, 'd>; 1];
+    type Credit = retain::Reservation<'p, 'd>;
+    const ACCEPTED: Accepted = Accepted::Unit;
+    fn boundary(&self) -> Boundary {
+        Boundary::Group
+    }
+    fn credit(&mut self, lane: Orders<'p, 'd>) -> Result<Self::Credit, attach::Error> {
+        retain::Reservation::try_new(lane, self.0.get_mut().usage()).map_err(attach::Error::Payload)
+    }
+    fn publish(
+        self,
+        credit: Self::Credit,
+        observer: &mut MaybeUninit<Self::Observer>,
+        batch: Batch,
+        _: Boundary,
+    ) -> (
+        Members<impl DoubleEndedIterator<Item = Tag<'d>>, N>,
+        Tag<'d>,
+    ) {
+        let commands = Commands::<N> {
+            batch,
+            group: NonNull::from(&*self.0),
+        };
+        let (observed, owner) = self.0.freeze_pair();
+        observer.write([Owner(observed)]);
+        mem::forget(credit);
+        (
+            Members::indexed(commands),
+            Tag {
+                batch,
+                kind: Kind::Sync(owner.into_raw()),
+            },
+        )
+    }
+}
 
 impl<'d> Access<'d> {
     pub(crate) fn try_new(layout: Plan, region: region::Identity<'d, 1>) -> Result<Self, Build> {
@@ -165,6 +232,22 @@ impl<'d> Access<'d> {
         })
     }
 
+    pub(in crate::port) fn drain(&self, replies: &mut Responses<'d>) {
+        for index in 0..replies.capacity().get() {
+            // SAFETY: this exclusive owner enumerates its own initialized lanes.
+            let index = unsafe { depot::raw::Compact::from_raw(index) };
+            while let Some(tag) =
+                Responses::pop_tag(unsafe { depot::raw::Proof::new((&mut *replies, index)) })
+            {
+                if let Some(owner) = tag.and_then(Release::take) {
+                    let lane =
+                        Responses::lane(unsafe { depot::raw::Proof::new((&*replies, index)) });
+                    owner.settle(lane);
+                }
+            }
+        }
+    }
+
     pub(crate) fn prepare(&self) -> Result<Writer<'_, 'd>, crate::Error> {
         let owner = self
             .owners
@@ -183,18 +266,18 @@ impl<'d> Access<'d> {
         let slot = records.get_mut().get_mut();
         slot.len = 0;
         slot.unknown = None;
-        Ok(owner.reserve().begin(self.region.bind(Collector {
+        Ok(Writer(owner.reserve().begin(self.region.bind(Collector {
             limits: self.limits,
             active: Some(Active {
                 records: records.into_raw(),
                 bytes,
             }),
-        })))
+        }))))
     }
 }
 
 impl Collector {
-    pub(crate) fn usage(&self) -> usage::Usage {
+    fn usage(&self) -> usage::Usage {
         usage::Usage::new(usage::Bytes::new(self.limits.1.get()), self.limits.0.get())
     }
 
@@ -250,7 +333,7 @@ impl Collector {
         owner: &Owner<'a, 'd>,
         lane: Orders<'a, 'd>,
     ) -> Ledger<'a> {
-        let state = token.borrow_mut(owner);
+        let state = token.borrow_mut(&owner.0);
         let Some(active) = state.active.take() else {
             return Ledger::empty();
         };
@@ -275,7 +358,7 @@ impl Collector {
     /// # Safety
     /// This lane must own the reservation paired with the releasing observer or Sync tag.
     pub(crate) unsafe fn release<'a, 'd>(owner: Owner<'a, 'd>, lane: Orders<'a, 'd>) {
-        let Some(mut owner) = owner.into_unique() else {
+        let Some(mut owner) = owner.0.into_unique() else {
             return;
         };
         let state = owner.get_mut();
@@ -300,14 +383,36 @@ impl Collector {
                     Position::Sync,
                 ))
             }
-            Kind::Command | Kind::Ready | Kind::Required | Kind::Begin | Kind::Commit => None,
+            _ => None,
+        }
+    }
+}
+
+pub(in crate::port::replies) enum Release<'d> {
+    Sync(Edge<'d>),
+    Each(Watch<'d>),
+}
+
+impl<'d> Release<'d> {
+    pub(in crate::port::replies) fn take(tag: Tag<'d>) -> Option<Self> {
+        match tag.kind {
+            Kind::Sync(edge) => Some(Self::Sync(edge)),
+            Kind::Each(node) | Kind::EachRequired(node) => Some(Self::Each(node)),
+            _ => None,
         }
     }
 
-    pub(crate) fn release_tag<'a, 'd>(tag: Tag<'d>, lane: Orders<'a, 'd>) {
-        if let Kind::Sync(edge) = tag.kind {
-            // SAFETY: this exact Sync transfers its one live counted edge back to its original Access.
-            unsafe { Self::release(pool::raw::Shared::from_raw(edge), lane) };
+    pub(in crate::port::replies) fn settle(self, lane: Orders<'_, 'd>) {
+        match self {
+            Self::Sync(edge) => {
+                // SAFETY: this exact Sync transfers its live counted edge to its original Access.
+                unsafe { Collector::release(Owner(pool::raw::Shared::from_raw(edge)), lane) };
+            }
+            Self::Each(node) => {
+                use crate::port::replies::raw::Notice;
+                // SAFETY: the receiver synchronously unlinks this pinned notice before cancellation.
+                unsafe { Notice::publish(node) };
+            }
         }
     }
 }

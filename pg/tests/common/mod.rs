@@ -30,7 +30,7 @@ type Connector<'port, 'd, I, const ID: u8, E> = Machine<
         discover::Silent<{ u32::MAX as usize }>,
     >,
     E,
-    side::Enabled<&'port registry::Registry<'d, Payload, KeyTag<ID>>>,
+    side::Enabled<&'port registry::Table<'d, Payload, KeyTag<ID>>>,
 >;
 
 type Runtime<'app, 'life, 'port, 'd, I, Timing = Throughput> = session::App<

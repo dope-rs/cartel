@@ -1,7 +1,6 @@
 use crate::common::postgres::retire;
+use cartel_pg::api::Client;
 use cartel_pg::api::results::Row;
-use cartel_pg::api::tx::Builder;
-use cartel_pg::port::ready::RoundRobin;
 use dope::core::platform::thread;
 use dope::runtime::process;
 use std::mem::MaybeUninit;
@@ -40,10 +39,10 @@ use dope_test::harness::peer;
 pub mod common;
 
 #[test]
-fn keeps_healthy_connection() {
+fn keeps_healthy_connection() -> Result<(), topology::Failure> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
-    let ((), peer) = thread::Join::scope(
+    let (result, peer) = thread::Join::scope(
         move || {
             let listener = peer::TcpAcceptor::try_adopt(listener.into())?;
             let mut first = listener.accept_in(Some(GUARD))?;
@@ -57,10 +56,8 @@ fn keeps_healthy_connection() {
         },
         process::STACK,
         |join| {
-            {
-                let mut capacity = Queries::try_reply()
-                    .expect("PostgreSQL capacity")
-                    .capacities();
+            let result = {
+                let mut capacity = Queries::REPLY_CAPACITY;
                 capacity.connections = 2;
                 let config: config::Config =
                     config::Config::new(capacity).expect("two connection capacity");
@@ -68,7 +65,7 @@ fn keeps_healthy_connection() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::run(plan, addr, (1, 1_000), Throughput, |runtime| {
+                topology::try_run(plan, addr, (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     fibers::TEST
                         .try_run(
@@ -114,17 +111,19 @@ fn keeps_healthy_connection() {
                             ..
                         }))) if errno.is_refused()
                     ));
-                });
-            }
-            ((), join.finish())
+                })
+            };
+            (result, join.finish())
         },
     )
     .expect("PostgreSQL peer start and join");
+    result?;
     peer.expect("partial pool");
+    Ok(())
 }
 
 #[test]
-fn reconnects_stalled_input() {
+fn reconnects_stalled_input() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |listener| {
             let mut socket = listener.accept()?;
@@ -140,18 +139,14 @@ fn reconnects_stalled_input() {
             socket.read_closed()
         },
         |server| {
-            let config: config::Config = config::Config::with_window(
-                Queries::try_reply()
-                    .expect("PostgreSQL capacity")
-                    .capacities(),
-                Positive::from_secs::<2>(),
-            )
-            .expect("PostgreSQL admission deadline");
+            let config: config::Config =
+                config::Config::with_window(Queries::REPLY_CAPACITY, Positive::from_secs::<2>())
+                    .expect("PostgreSQL admission deadline");
             let plan = port::Port::<Queries>::plan(
                 Queries::try_config().expect("database config"),
                 config,
             );
-            topology::run(
+            topology::try_run(
                 plan,
                 server.addr(),
                 (1, 1_000),
@@ -165,22 +160,21 @@ fn reconnects_stalled_input() {
                         ));
                     }
                 },
-            );
+            )?;
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),
                 "PostgreSQL peer completion"
             );
+            Ok(())
         },
     )
-    .expect("spawn PostgreSQL peer");
+    .expect("spawn PostgreSQL peer")
 }
 
 #[test]
-fn rejects_unsolicited_tail() {
+fn rejects_unsolicited_tail() -> Result<(), topology::Failure> {
     for limited in [false, true] {
-        let mut capacity = Queries::try_reply()
-            .expect("PostgreSQL capacity")
-            .capacities();
+        let mut capacity = Queries::REPLY_CAPACITY;
         capacity.inflight = 1;
         let config: config::Config =
             config::Config::with_window(capacity, Positive::from_millis::<100>())
@@ -200,7 +194,7 @@ fn rejects_unsolicited_tail() {
             },
             |server| {
                 let plan = port::Port::<Queries>::plan(Queries::try_config().expect("database config"), config);
-                topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+                topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                     let client = runtime.root_client();
                     assert!(matches!(
                         runtime.drive(client.wait_ready()),
@@ -231,31 +225,30 @@ fn rejects_unsolicited_tail() {
                         ),
                         "an unsolicited partial response must not admit the next request; limited={limited}"
                     );
-                });
+                })?;
                 assert!(
                     matches!(server.finish(), Ok(Ok(()))),
                     "PostgreSQL peer completion"
                 );
-            },
+                Ok(())
+},
         )
-        .expect("spawn PostgreSQL peer");
+        .expect("spawn PostgreSQL peer")?;
     }
+    Ok(())
 }
 
 #[test]
-fn resumes_pinned_request() {
+fn resumes_pinned_request() -> Result<(), topology::Failure> {
     use dope::core::driver::route::table::conn::Capacity;
     use postgres::{
         retire,
         startup::{self, Request},
     };
 
-    let plan = port::Port::<Queries>::plan(
-        Queries::try_config().expect("database config"),
-        Queries::try_reply().expect("PostgreSQL capacity"),
-    );
+    let plan = try_plan::<Queries>(Queries::REPLY_CAPACITY).expect("PostgreSQL capacity");
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    peer.run(plan, Duration::from_secs(1), |runtime| {
+    peer.try_run(plan, Duration::from_secs(1), |runtime| {
         let peer = runtime.inspect().listener().handle();
         let client = runtime.client(topology::App::connector);
         let mut io = fibers::TEST
@@ -277,14 +270,14 @@ fn resumes_pinned_request() {
             assert!(peer.write_all(retire::ASYNCHRONOUS_PARTIAL[0].0).await.is_ok());
         });
         let (tx, ()) = fibers::TEST
-            .try_run(runtime, Join::new(Builder::new(client).begin(), exchange))
+            .try_run(runtime, Join::new(client.begin(), exchange))
             .expect("begin driver");
         let tx = tx.ok().expect("transaction");
         for (index, (_, tail)) in retire::ASYNCHRONOUS_PARTIAL.into_iter().enumerate() {
             fibers::TEST
                 .try_pause(runtime, Duration::from_millis(20))
                 .expect("process asynchronous prefix");
-            let mut command = pin!(Task::new(tx.query().command("SELECT 1")));
+            let mut command = pin!(Task::new(Client::from(&tx).command("SELECT 1")));
             assert!(matches!(
                 runtime.drive(fibers::TEST.poll_once(command.as_mut())),
                 Ok(None)
@@ -324,11 +317,11 @@ fn resumes_pinned_request() {
             .try_run(runtime, Join::new(tx.commit(), exchange))
             .expect("commit driver");
         assert!(matches!(result, Ok(())));
-    });
+    })
 }
 
 #[test]
-fn keeps_pipelined_request() {
+fn keeps_pipelined_request() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |peer| {
             let mut socket = peer.accept()?;
@@ -351,11 +344,8 @@ fn keeps_pipelined_request() {
             socket.read_closed()
         },
         |server| {
-            let plan = port::Port::<Queries>::plan(
-                Queries::try_config().expect("database config"),
-                Queries::try_reply().expect("PostgreSQL capacity"),
-            );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let plan = try_plan::<Queries>(Queries::REPLY_CAPACITY).expect("PostgreSQL capacity");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                 assert!(matches!(
@@ -369,18 +359,19 @@ fn keeps_pipelined_request() {
                     runtime.drive(client.command("SELECT 2")),
                     Ok(Ok(()))
                 ));
-            });
+            })?;
             assert!(
                 matches!(server.finish(), Ok(Ok(()))),
                 "PostgreSQL peer completion"
             );
+            Ok(())
         },
     )
-    .expect("spawn PostgreSQL peer");
+    .expect("spawn PostgreSQL peer")
 }
 
 #[test]
-fn pending_ready_settles() {
+fn pending_ready_settles() -> Result<(), topology::Failure> {
     const COMMANDS: usize = LIMIT + 1;
     const CAPACITY: usize = COMMANDS + 4;
     AcceptScript::with(
@@ -416,7 +407,7 @@ fn pending_ready_settles() {
             .expect("group configuration");
             let plan =
                 port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-            topology::run(plan, address, (1, 1_000), Throughput, |runtime| {
+            topology::try_run(plan, address, (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 runtime
                     .drive(client.wait_ready())
@@ -425,7 +416,7 @@ fn pending_ready_settles() {
                     .expect("ready PostgreSQL");
                 let mut tx = Some(
                     runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("begin driver")
                         .ok()
                         .expect("transaction"),
@@ -433,9 +424,7 @@ fn pending_ready_settles() {
                 let tx_ptr: *mut Option<_> = &mut tx;
                 let mut out = MaybeUninit::uninit();
                 let query = Box::pin(Task::new(
-                    tx.as_ref()
-                        .expect("transaction")
-                        .query()
+                    Client::from(tx.as_ref().expect("transaction"))
                         .run_group::<TextQuery, _, _, COMMANDS>([(); COMMANDS], &mut out),
                 ));
                 runtime
@@ -474,20 +463,21 @@ fn pending_ready_settles() {
                     .expect("replacement command driver")
                     .ok()
                     .expect("replacement command");
-            });
+            })?;
             server
                 .take()
                 .expect("settlement peer")
                 .finish()
                 .expect("settlement peer lifecycle")
                 .expect("settlement peer");
+            Ok(())
         },
     )
-    .expect("settlement peer spawn");
+    .expect("settlement peer spawn")
 }
 
 #[test]
-fn late_error_keeps_batch() {
+fn late_error_keeps_batch() -> Result<(), topology::Failure> {
     use cartel_core::reply::usage::{Capacity, Resource};
     use common::wire::checked::MixedRow;
 
@@ -528,11 +518,8 @@ fn late_error_keeps_batch() {
             next.read_closed()
         },
         |server| {
-            let plan = port::Port::<Database>::plan(
-                Queries::try_config().expect("database config"),
-                Queries::try_reply().expect("two reply values"),
-            );
-            topology::run(plan,server.addr(),(1, 1_024),Throughput,|runtime| {
+            let plan = try_plan::<Database>(Queries::REPLY_CAPACITY).expect("two reply values");
+            topology::try_run(plan,server.addr(),(1, 1_024),Throughput,|runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                 let query = runtime
@@ -564,18 +551,19 @@ fn late_error_keeps_batch() {
                     assert_eq!(row.decode().expect("replacement row").name, "replacement");
                 });
                 runtime.drive(exchange).expect("late error driver");
-            });
+            })?;
             server
                 .finish()
                 .expect("server")
                 .expect("late Sync error peer");
-        },
+            Ok(())
+},
     )
-    .expect("late Sync peer spawn");
+    .expect("late Sync peer spawn")
 }
 
 #[test]
-fn keeps_completed_rows() {
+fn keeps_completed_rows() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |listener| {
             let first = listener.accept_in(Some(Duration::from_secs(1)))?;
@@ -613,19 +601,14 @@ fn keeps_completed_rows() {
             next.read_closed()
         },
         |server| {
-            let mut caps = Database::config()
-                .expect("PostgreSQL capacity")
-                .capacities();
+            let mut caps = Database::CAPACITY;
             caps.inflight = 2;
             caps.requests.frames = 2;
             caps.responses.items = 2;
             caps.responses.bytes = 128;
             caps.responses.frame_bytes = 128;
-            let plan = port::Port::<Database>::plan(
-                Queries::try_config().expect("database config"),
-                config::Config::<RoundRobin>::new(caps).expect("two retained values"),
-            );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let plan = try_plan::<Database>(caps).expect("two retained values");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 runtime
                     .drive(client.wait_ready())
@@ -685,44 +668,29 @@ fn keeps_completed_rows() {
                     let row = row.expect("replacement row");
                     assert_eq!((row.lease, row.name), expected);
                 }
-            });
+            })?;
             server
                 .finish()
                 .expect("peer lifecycle")
                 .expect("replacement peer");
+            Ok(())
         },
     )
-    .expect("replacement peer startup");
+    .expect("replacement peer startup")
 }
 
 #[test]
-fn response_reconnects() {
+fn response_reconnects() -> Result<(), topology::Failure> {
     for (idle, held) in [(true, false), (false, false), (false, true)] {
         AcceptScript::with(
             move |listener| listener.recovery(idle, held),
             |server| {
                 let addr = server.addr();
-                let capacity = config::Capacities {
-                    connections: 1,
-                    inflight: 1,
-                    admission_waiters: 2,
-                    requests: config::Request {
-                        frames: 1,
-                        frame_bytes: 512,
-                    },
-                    responses: config::Response {
-                        items: 1,
-                        bytes: 128,
-                        frame_bytes: 128,
-                    },
-                    notifications: config::Notification {
-                        items: 1,
-                        bytes: 128,
-                    },
-                };
                 let config = if held {
-                    Queries::try_reply()
+                    <config::Config>::new(Queries::REPLY_CAPACITY)
                 } else {
+                    let mut capacity = Queries::ONE_INFLIGHT;
+                    capacity.requests.frame_bytes = 512;
                     config::Config::with_window(capacity, Positive::from_millis::<50>())
                 };
                 let config = config.expect("valid pg configuration");
@@ -731,7 +699,7 @@ fn response_reconnects() {
                         Queries::try_config().expect("database config"),
                         config,
                     );
-                    topology::run(plan,addr,(1, 1_024),Throughput,|runtime| {
+                    topology::try_run(plan,addr,(1, 1_024),Throughput,|runtime| {
                         let client: api::Client<'_, '_, '_, _> =
                             runtime.root_client();
                         assert!(
@@ -786,11 +754,13 @@ fn response_reconnects() {
                                 "previous generation retains its unconsumed server error"
                             );
                         }
-                    });
+                    })?;
                 }
                 server.finish().expect("server").expect("recovery peer");
-            },
+                Ok(())
+},
         )
-        .expect("recovery peer spawn");
+        .expect("recovery peer spawn")?;
     }
+    Ok(())
 }

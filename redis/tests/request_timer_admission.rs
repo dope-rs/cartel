@@ -9,7 +9,7 @@ use dope::core::executor::Build as _;
 use dope::manifold;
 use dope::{
     core::driver::{route::Id, schedule::clock::timer::Exhausted},
-    core::executor::session::Session,
+    core::executor::session::PROPAGATE,
     manifold::network::wire::Identity,
     manifold::{app::env::Bundle, timing::Throughput},
     net::tcp::Tcp,
@@ -56,12 +56,27 @@ fn encoding_precedes_timer() {
                 .map_err(manifold::BuildError::Create)?;
             Ok::<_, manifold::BuildError<plan::Error>>({
                 let timer = core.driver().driver_ref().timer();
-                Session::run_for(core, host, GUARD, |runtime| {
+                PROPAGATE.run_for(core, host, GUARD, |runtime| {
                     let redis = runtime.root_client();
                     let mut alarms = Vec::new();
                     while let Ok(alarm) = timer.try_alarm() {
                         alarms.push(alarm);
                     }
+                    assert!(matches!(runtime.drive(redis.del(&[])), Ok(Ok(0))));
+                    assert!(matches!(runtime.drive(redis.mset(&[])), Ok(Ok(()))));
+                    let empty = runtime
+                        .drive(redis.hmget(b"key", &[]))
+                        .expect("driver")
+                        .ok()
+                        .expect("empty fields");
+                    assert_eq!(empty.iter().next(), None);
+                    assert!(matches!(
+                        empty.try_array::<1>(),
+                        Err(cartel_redis::value::reply::Decode::ArrayLength {
+                            expected: 1,
+                            actual: 0
+                        })
+                    ));
                     let invalid = redis.sequence::<u64, _, 2>(
                         &[b"HSET", b"key"],
                         2,

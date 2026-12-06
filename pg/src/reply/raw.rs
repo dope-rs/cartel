@@ -1,6 +1,7 @@
 use crate::reply::{self, owned, server};
-use o3::buffer::{self, resident, storage, storage::alloc};
-use o3::mem::credit;
+use cartel_core::memory;
+use o3::buffer::{self, hold, resident, storage, storage::alloc};
+use o3::mem::{credit, slot};
 use std::{mem::MaybeUninit, num::NonZero, ops::Range, str};
 
 /// The two validated notification fields in their original source.
@@ -62,6 +63,39 @@ impl<'input> Fields<'input> {
 
 const _: () = assert!(size_of::<Fields<'_>>() == 5 * size_of::<usize>());
 
+pub(crate) fn try_build<'out, 'd, S: hold::raw::Retain<'d> + ?Sized>(
+    plan: reply::Plan<'_, S>,
+    budget: &resident::Budget<'d>,
+    output: &'out mut MaybeUninit<server::Diagnostic<'d>>,
+) -> Result<slot::Occupied<'out, server::Diagnostic<'d>>, crate::Error> {
+    let source = plan.payload.into_inner();
+    // SAFETY: this is the sole field of the uninitialized caller-owned diagnostic.
+    let place = unsafe {
+        &mut *(&raw mut (*output.as_mut_ptr()).payload)
+            .cast::<MaybeUninit<storage::Shared<resident::State<'d>>>>()
+    };
+    if memory::RETENTION.can_share(source.len(), &source) {
+        S::try_retain(source, budget, place)
+    } else {
+        S::try_copy(source, budget, place)
+    }
+    .map_err(crate::Error::ResponseRetention)?;
+    // SAFETY: Retain initialized the complete diagnostic on success only.
+    Ok(unsafe { slot::raw::Vacant::new(output).assume_init() })
+}
+
+pub(super) fn notice<'a>(notice: &'a reply::Notice<'_>) -> (&'a str, &'a str) {
+    let text = notice.text.as_str();
+    let cut = notice.cut as usize;
+    // SAFETY: compaction joins two valid strings at this byte boundary.
+    unsafe { (text.get_unchecked(..cut), text.get_unchecked(cut..)) }
+}
+
+pub(super) fn primary<'a>(value: &'a server::Diagnostic<'_>) -> server::Fields<'a, ()> {
+    // SAFETY: the retained diagnostic owns the unchanged, admitted payload.
+    unsafe { scan(value.payload.as_ref(), None) }
+}
+
 pub(super) fn diagnostic<'a>(value: &'a server::Diagnostic<'_>) -> server::Fields<'a> {
     // SAFETY: the retained diagnostic owns the unchanged, admitted payload.
     unsafe { server_fields(value.payload.as_ref()) }
@@ -81,7 +115,7 @@ pub(crate) unsafe fn server_fields(payload: &[u8]) -> server::Fields<'_> {
         code,
         message,
         ..
-    } = unsafe { primary(payload, Some(&mut context)) };
+    } = unsafe { scan(payload, Some(&mut context)) };
     server::Fields {
         severity,
         code,
@@ -92,7 +126,7 @@ pub(crate) unsafe fn server_fields(payload: &[u8]) -> server::Fields<'_> {
 
 /// # Safety
 /// The original payload must have passed diagnostic classification.
-pub(super) unsafe fn primary<'a>(
+unsafe fn scan<'a>(
     payload: &'a [u8],
     mut context: Option<&mut reply::Context<'a>>,
 ) -> server::Fields<'a, ()> {

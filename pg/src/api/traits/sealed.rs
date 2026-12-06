@@ -7,5 +7,5 @@ pub trait Sealed {}
 impl Sealed for () {}
 impl Sealed for pool::Span {}
 impl Sealed for &[u8] {}
-impl<'d, const ID: u8> Sealed for conn::Id<'d, KeyTag<ID>> {}
-impl<'d, const ID: u8> Sealed for Transaction<'d, ID> {}
+impl<const ID: u8> Sealed for conn::Id<'_, KeyTag<ID>> {}
+impl<const ID: u8> Sealed for Transaction<'_, ID> {}

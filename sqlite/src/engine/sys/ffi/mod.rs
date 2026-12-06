@@ -4,7 +4,7 @@ use std::{mem, path, ptr};
 use sys::{Action, Failure, Fault, Sql, Step};
 
 mod stmts;
-pub(crate) use stmts::{Binder, Statement};
+pub(crate) use stmts::{Binder, Ending, Statement};
 
 pub(crate) struct Connection {
     raw: ptr::NonNull<libsqlite3_sys::sqlite3>,
@@ -160,24 +160,27 @@ impl Connection {
             .map_err(|error| sys::failed(work, error.into(), None))
     }
 
-    pub(crate) fn exec(&self, work: &work::Work, sql: &str) -> Result<(), Failure> {
-        let sql = Sql::new(sql).map_err(|error| sys::failed(work, error.into(), None))?;
-        self.drain(work, sql)
-    }
-
     pub(crate) fn execute(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
         let stmt = self.transient(work, sql)?;
-        sys::end::<false>(work, stmt)
+        if let Err(error) = stmt.shape(0, 0) {
+            return Err(sys::reject(work, stmt, error.into()));
+        }
+        sys::complete::<false>(work, stmt)
     }
 
-    pub(crate) fn pragma(&self, work: &work::Work, name: &str, value: i64) -> Result<(), Failure> {
+    pub(crate) fn pragma(
+        &self,
+        work: &work::Work,
+        name: &std::ffi::CStr,
+        value: i64,
+    ) -> Result<(), Failure> {
         let mut buffer = [mem::MaybeUninit::uninit(); _];
         let sql = Sql::pragma(&mut buffer, name, value)
             .map_err(|error| sys::failed(work, error.into(), None))?;
-        self.drain(work, sql)
+        self.exec(work, sql)
     }
 
-    fn drain(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
+    pub(crate) fn exec(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
         let mut stmt = self.transient(work, sql)?;
         loop {
             match stmt.step() {
@@ -194,26 +197,20 @@ impl Connection {
         }
     }
 
-    pub(crate) fn query_i64(&self, work: &work::Work, sql: &str) -> Result<i64, Failure> {
-        let sql = Sql::new(sql).map_err(|error| sys::failed(work, error.into(), None))?;
+    pub(crate) fn integer(&self, work: &work::Work, sql: Sql<'_>) -> Result<i64, Failure> {
         let mut stmt = self.transient(work, sql)?;
-        let value = match stmt.integer() {
-            Ok(value) => value,
-            Err(error) => return Err(sys::reject(work, stmt, error)),
-        };
-        sys::end::<true>(work, stmt)?;
-        Ok(value)
+        let value = stmt.integer();
+        sys::end(work, stmt, value)
     }
 
-    pub(crate) fn journal(&self, work: &work::Work, sql: &str) -> Result<journal::Mode, Failure> {
-        let sql = Sql::new(sql).map_err(|error| sys::failed(work, error.into(), None))?;
+    pub(crate) fn journal(
+        &self,
+        work: &work::Work,
+        sql: Sql<'_>,
+    ) -> Result<journal::Mode, Failure> {
         let mut stmt = self.transient(work, sql)?;
-        let value = match stmt.journal() {
-            Ok(value) => value,
-            Err(error) => return Err(sys::reject(work, stmt, error)),
-        };
-        sys::end::<true>(work, stmt)?;
-        Ok(value)
+        let value = stmt.journal();
+        sys::end(work, stmt, value)
     }
 }
 

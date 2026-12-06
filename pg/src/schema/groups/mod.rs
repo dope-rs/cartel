@@ -216,7 +216,11 @@ pub(super) struct Lengths {
     wire: usize,
 }
 
-const fn add(scope: encode::Scope, current: usize, added: usize) -> Result<usize, encode::Error> {
+pub(super) const fn add(
+    scope: encode::Scope,
+    current: usize,
+    added: usize,
+) -> Result<usize, encode::Error> {
     match current.checked_add(added) {
         Some(total) => Ok(total),
         None => Err(encode::Error::LengthOverflow {

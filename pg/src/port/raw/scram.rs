@@ -113,15 +113,9 @@ impl<'d, const ID: u8> Scram<'d, ID> {
         Ok(waiter.index())
     }
 
-    fn waiter(
-        source: depot::raw::Proof<(&Self, links::Index), capacity::Physical>,
-    ) -> (&Self, Waiter<'_, 'd, ID>) {
-        let (runtime, slot) = source.into_inner();
-        // SAFETY: the supplied slot was admitted by this runtime's waiter storage.
-        (
-            runtime,
-            values::Values::slot(unsafe { depot::raw::Proof::new((&runtime.waiters, slot)) }),
-        )
+    fn waiter(&self, slot: links::Index) -> Waiter<'_, 'd, ID> {
+        // SAFETY: poll takes the resident handshake's slot and cancel consumes its physical proof.
+        values::Values::slot(unsafe { depot::raw::Proof::new((&self.waiters, slot)) })
     }
 
     fn front(&self, index: Option<Index>) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
@@ -131,14 +125,14 @@ impl<'d, const ID: u8> Scram<'d, ID> {
             .map(|front| front.1.owner)
     }
 
-    pub(crate) fn poll<'r, P: ready::Policy>(
-        source: depot::raw::Proof<(&'r Self, links::Index), capacity::Physical>,
+    pub(in crate::port) fn poll<'r, P: ready::Policy>(
+        shared: &'r Shared<'d, ID, P>,
+        session: &scram::Scram,
         key: &KdfKey,
-        password: &[u8],
         token: &'r mut region::Token<region::Identity<'d>>,
-        shared: &Shared<'d, ID, P>,
     ) -> Option<&'r scram::Keys> {
-        let (runtime, waiter) = Self::waiter(source);
+        let runtime = &shared.scram;
+        let waiter = runtime.waiter(session.slot);
         let mut member = waiter.get()?;
         let state = token.borrow_mut(&runtime.state);
         let (index, was_head) = match member.job {
@@ -146,7 +140,8 @@ impl<'d, const ID: u8> Scram<'d, ID> {
             None => {
                 let front = runtime.front(None);
                 let first = front == Some(member.owner);
-                let allowed = (front.is_none() || first).then_some(password);
+                let allowed =
+                    (front.is_none() || first).then_some(shared.database.password().as_bytes());
                 let Some(index) = state.select(key, allowed) else {
                     // SAFETY: get retained this member, and selection leaves the waiter storage untouched.
                     unsafe {
@@ -210,7 +205,8 @@ impl<'d, const ID: u8> Scram<'d, ID> {
         source: depot::raw::Proof<(&Self, links::Index), capacity::Physical>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
-        let (runtime, waiter) = Self::waiter(source);
+        let (runtime, slot) = source.into_inner();
+        let waiter = runtime.waiter(slot);
         let member = waiter.get()?;
         let front = runtime.front(member.job) == Some(member.owner);
         let state = token.borrow_mut(&runtime.state);

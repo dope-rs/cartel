@@ -19,7 +19,7 @@ use std::{
 
 type Command<'p, 'd, T> = Outcome<Row<'p, 'd, T>, ReplyFailure<'d>>;
 type Receiver<'p, 'd> = reply::raw::Receiver<
-    &'p reply::raw::Arena<'d, replies::Row<'d>, Counted, ReplyFailure<'d>, replies::Tag<'d>>,
+    &'p reply::raw::Arena<'d, crate::ReplyRow<'d>, Counted, ReplyFailure<'d>, replies::Tag<'d>>,
 >;
 // SAFETY: both views retain their non-padding bytes when a failure is moved.
 #[repr(C)]

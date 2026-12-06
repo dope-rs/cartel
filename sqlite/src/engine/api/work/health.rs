@@ -56,7 +56,7 @@ impl Health {
         }
     }
 
-    pub(super) fn fail(&self) {
+    pub(in crate::engine) fn fail(&self) {
         match self.mode.get() {
             Mode::Healthy => self.mode.set(Mode::CleanupFirst),
             Mode::Recoverable => self.mode.set(Mode::NativeFirst),
@@ -69,23 +69,22 @@ impl Health {
         self.cleanup.set(Some(error));
     }
 
-    pub(crate) fn complete(&self, output: &mut Option<(crate::Error, Option<crate::Error>)>) {
+    pub(crate) fn complete(&self, output: &mut crate::open::Completion) {
         let (first, second) = match self.mode.replace(Mode::NativeFirst) {
             Mode::Healthy => return,
             Mode::Recoverable | Mode::NativeFirst => (&self.native, &self.cleanup),
             Mode::CleanupFirst => (&self.cleanup, &self.native),
         };
-        match first.take() {
-            Some(first) => {
-                let output = output.insert((first, None));
-                output.1 = second.take();
-            }
+        let errors = match first.take() {
+            Some(first) => (first, second.take()),
             None => match second.take() {
-                Some(second) => {
-                    let _ = output.insert((second, None));
-                }
-                None => *output = None,
+                Some(only) => (only, None),
+                None => return,
             },
+        };
+        match &mut output.failure {
+            Some(crate::open::Failure::Interrupted { cleanup, .. }) => *cleanup = Some(errors),
+            slot => *slot = Some(crate::open::Failure::Cleanup(errors.0, errors.1)),
         }
     }
 

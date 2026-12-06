@@ -1,199 +1,232 @@
-use crate::conn::opening::{Opening, Progress};
-use crate::{catalogs, conn, database, runtime::local, sys};
-use dope_core::executor::boot;
-use std::{marker, pin, ptr, task};
+use crate::api::work::{Permission, Work};
+use crate::{Installation, Schema, catalogs, config, conn, retry::Slot, sys};
+use dope_core::{
+    driver::schedule::clock,
+    executor::{boot, root},
+};
+use std::task;
 
-pub(crate) enum Open<'local, 'd: 'local, I: catalogs::Catalog> {
-    Input {
-        local: pin::Pin<&'local local::State<'d, I>>,
-        report: &'local mut crate::open::Completion,
-    },
-    Active(
-        crate::Installed<'local, 'd, I, true>,
-        ptr::NonNull<sys::Connection>,
-        Phase<'d>,
-    ),
+pub(crate) enum Open<
+    'local,
+    'd: 'local,
+    I: catalogs::Catalog,
+    const DECLARED: bool,
+    const MANUAL: bool = false,
+> {
+    Starting(super::Start<'local, 'd, I>),
+    Active(Installation<'local, 'd, I>, Phase<'d>),
 }
 
-pub(crate) enum Phase<'d> {
-    Configure(Opening, sys::Commands<'d>),
-    Commands(sys::Commands<'d>),
+pub(crate) enum Phase<'sql> {
+    Version,
+    Migrate(sys::Commands<'sql>),
+    Commands,
     Prepare(usize),
-    Failing(crate::Error),
+    Commit,
+    Failing,
 }
 
-impl<'local, 'd: 'local, I: catalogs::Catalog> boot::Root<'d> for Open<'local, 'd, I> {
+impl Phase<'_> {
+    fn failing(report: &mut crate::open::Completion, error: crate::Error) -> Self {
+        report.failure = Some(crate::open::Failure::Interrupted {
+            cause: error,
+            cleanup: None,
+        });
+        Self::Failing
+    }
+}
+
+pub(super) fn retry<'d>(
+    error: sys::Failure,
+    safe: bool,
+    work: &Work,
+    slot: &mut Slot<'d>,
+    config: &config::Config,
+    budget: root::Budget<'_, 'd>,
+    now: clock::Moment<'d>,
+) -> Result<(), crate::Error> {
+    match error {
+        sys::Failure::Native(fault) if safe && fault.is_busy() && work.has_budget() => slot.defer(
+            &config.work.open.contention,
+            now,
+            fault,
+            budget.target().into(),
+        ),
+        error => Err(error.finish()),
+    }
+}
+
+impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool> boot::Root<'d>
+    for Open<'local, 'd, I, DECLARED, MANUAL>
+{
     type Output = Result<crate::Installed<'local, 'd, I>, crate::open::Error>;
 
     fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         let (budget, clock) = context.into_poll();
         let now = clock.now();
         let source = match &self {
-            Self::Input { local, .. } => local.get_ref(),
-            Self::Active(owner, ..) => owner.source,
+            Self::Starting(start) => start.source(),
+            Self::Active(install, _) => install.owner.source,
         };
         let work = &source.work;
+        let _scope = work.heap.enter();
         let config = &source.settings.config;
-        let local;
-        let scope;
-        let (owner, db, mut phase) = match self {
-            Self::Input { report, .. } => {
-                let report = match report.admit() {
-                    Ok(report) => report,
-                    Err(error) => return boot::Poll::Ready(Err(error)),
-                };
-                let target = match source.database.take() {
-                    Some(target) => target,
-                    None => return boot::Poll::Ready(Err(crate::open::Error::AlreadyStarted)),
-                };
-                // SAFETY: successful Target consumption grants the sole native installation.
-                local = unsafe { &mut *source.execution.get() };
-                scope = work.heap.enter();
-                let (location, options, commands) = target.into_parts();
-                let storage = location.kind();
-                let opened = match &location {
-                    database::Location::File(path) => {
-                        sys::Connection::open(&path.0, options.flags())
+        let schema = I::SCHEMA;
+        let atomic = const { MANUAL || I::SCHEMA.is_some() };
+        let (mut install, mut phase) = match self {
+            Self::Starting(start) => {
+                let install = match start.advance(
+                    atomic.then_some(if DECLARED || MANUAL {
+                        sys::Sql::IMMEDIATE
+                    } else {
+                        sys::Sql::BEGIN
+                    }),
+                    budget,
+                    now,
+                ) {
+                    boot::Poll::Pending(start) => {
+                        return boot::Poll::Pending(Self::Starting(start));
                     }
-                    database::Location::Memory => sys::Connection::open(
-                        c":memory:",
-                        libsqlite3_sys::SQLITE_OPEN_READWRITE | libsqlite3_sys::SQLITE_OPEN_CREATE,
-                    ),
+                    boot::Poll::Ready(Err(error)) => return boot::Poll::Ready(Err(error)),
+                    boot::Poll::Ready(Ok(install)) => install,
                 };
-                let db = match opened {
-                    Ok(db) => db,
-                    Err(error) => {
-                        local.retry.finish();
-                        work.health.complete(&mut report.errors);
-                        return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
-                    }
+                let phase = if schema.is_some() {
+                    Phase::Version
+                } else {
+                    Phase::Commands
                 };
-                if let Err(error) = work.admit(config.work.open.progress) {
-                    drop(db);
-                    local.retry.finish();
-                    work.health.complete(&mut report.errors);
-                    return boot::Poll::Ready(Err(error.into()));
+                if budget.try_continue().is_none() {
+                    return boot::Poll::Pending(Self::Active(install, phase));
                 }
-                conn::ffi::progress(work, &db);
-                // SAFETY: the same consumed admission owns this vacant connection field.
-                let db = ptr::NonNull::from(unsafe { &mut *source.connection.as_ptr() }.insert(db));
-                let owner = crate::Installed {
-                    source,
-                    report,
-                    pinned: marker::PhantomPinned,
-                };
-                (
-                    owner,
-                    db,
-                    Phase::Configure(Opening::new(storage, options), commands),
-                )
+                (install, phase)
             }
-            Self::Active(owner, db, mut phase) => {
-                // SAFETY: this sole admitted owner has not published any client.
-                local = unsafe { &mut *source.execution.get() };
-                if !matches!(phase, Phase::Failing(_)) {
-                    match local.retry.poll(now, budget.target().into()) {
+            Self::Active(install, mut phase) => {
+                // SAFETY: the sole installation has not published any client.
+                let slot = unsafe { &mut (*source.execution.get()).retry };
+                if !matches!(phase, Phase::Failing) {
+                    match slot.poll(now, budget.target().into()) {
                         task::Poll::Pending => {
-                            return boot::Poll::Pending(Self::Active(owner, db, phase));
+                            return boot::Poll::Pending(Self::Active(install, phase));
                         }
                         task::Poll::Ready(Ok(())) => {}
-                        task::Poll::Ready(Err(error)) => match phase {
-                            Phase::Configure(..) | Phase::Commands(_) => {
-                                return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
-                            }
-                            _ => phase = Phase::Failing(error),
-                        },
+                        task::Poll::Ready(Err(error)) => {
+                            phase = Phase::failing(install.owner.report, error);
+                        }
                     }
                 }
-                scope = work.heap.enter();
-                (owner, db, phase)
+                (install, phase)
             }
         };
-        // SAFETY: the native object remains in the original State through owner reclamation.
-        let native = unsafe { db.as_ref() };
-        let local::Execution {
-            statements: slots,
-            retry,
-        } = local;
-        let phase = 'turn: loop {
-            'advanced: {
-                let failure = match phase {
-                    Phase::Configure(mut opening, commands) => {
-                        let result = opening.advance(native, source);
-                        if let Ok(Progress::Ready) = result {
-                            conn::ffi::authorizer(work, native);
-                            phase = Phase::Commands(commands);
-                            break 'advanced;
+        // SAFETY: the pinned storage retains the native database and its sole unpublished catalog.
+        let native = unsafe { install.db.as_ref() };
+        let local = unsafe { &mut *source.execution.get() };
+        loop {
+            let outcome = match phase {
+                Phase::Version | Phase::Migrate(_) => {
+                    let Some(schema) = schema else {
+                        unreachable!("schema")
+                    };
+                    if let Phase::Migrate(ddl) = phase {
+                        match ddl.split_first() {
+                            Some((sql, rest)) => {
+                                native.execute(work, sql).map(|()| Phase::Migrate(rest))
+                            }
+                            None => {
+                                let _grant = work.grant(Permission::Schema);
+                                native
+                                    .execute(work, schema.stamp())
+                                    .map(|()| Phase::Commands)
+                            }
                         }
-                        phase = Phase::Configure(opening, commands);
-                        match result {
-                            Ok(_) => break 'advanced,
-                            Err(failure) => failure,
+                    } else {
+                        let _grant = work.grant(Permission::Schema);
+                        match native.integer(work, Schema::READ) {
+                            Ok(0) if DECLARED => Ok(Phase::Migrate(schema.ddl)),
+                            Ok(value) if value == i64::from(schema.version.get()) => {
+                                Ok(Phase::Commands)
+                            }
+                            Ok(actual) => {
+                                return boot::Poll::Ready(Err(
+                                    crate::open::Error::UnsupportedVersion { actual },
+                                ));
+                            }
+                            Err(error) => Err(error),
                         }
                     }
-                    Phase::Commands(ref mut commands) => {
-                        let Some((sql, tail)) = commands.split_first() else {
+                }
+                Phase::Commands => {
+                    let (result, rest) = match install.commands.split_first() {
+                        Some((sql, rest)) => (native.execute(work, sql), rest),
+                        None => (Ok(()), install.commands),
+                    };
+                    result.map(|()| {
+                        if rest.is_empty() {
                             native.limit(
                                 libsqlite3_sys::SQLITE_LIMIT_VARIABLE_NUMBER,
                                 config.param_limit(),
                             );
-                            phase = Phase::Prepare(0);
-                            break 'advanced;
-                        };
-                        match native.execute(work, sql) {
-                            Ok(()) => {
-                                *commands = tail;
-                                break 'advanced;
-                            }
-                            Err(failure) => failure,
-                        }
-                    }
-                    Phase::Prepare(ref mut used) => {
-                        match slots.prepare(native, work, config, used) {
-                            Ok(true) => {
-                                work.finish(retry);
-                                return boot::Poll::Ready(Ok(conn::ffi::ready(owner)));
-                            }
-                            Ok(false) => break 'advanced,
-                            Err(failure) => failure,
-                        }
-                    }
-                    Phase::Failing(error) => {
-                        if let Some(last) = slots.last()
-                            && last.retire(work) != 0
-                        {
-                            phase = Phase::Failing(error);
-                            break 'advanced;
-                        }
-                        return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
-                    }
-                };
-                let error = match failure {
-                    sys::Failure::Native(fault) if fault.is_busy() => {
-                        let wake = budget.target().into();
-                        if work.meter.has_budget() {
-                            match retry.defer(&config.work.open.contention, now, fault, wake) {
-                                task::Poll::Pending => break 'turn phase,
-                                task::Poll::Ready(Ok(())) => break 'advanced,
-                                task::Poll::Ready(Err(error)) => error,
-                            }
+                            Phase::Prepare(0)
                         } else {
-                            fault.busy()
+                            install.commands = rest;
+                            Phase::Commands
+                        }
+                    })
+                }
+                Phase::Prepare(mut used) => {
+                    match local.statements.prepare(native, work, config, &mut used) {
+                        Ok(true) if atomic => Ok(Phase::Commit),
+                        Ok(true) => break,
+                        Ok(false) => Ok(Phase::Prepare(used)),
+                        Err(error) => Err(error),
+                    }
+                }
+                Phase::Commit => match work.charge().output(()).and_then(|()| {
+                    local
+                        .statements
+                        .control::<1>(work)
+                        .map_err(|fault| sys::Failure::Native(fault.charged(work)))
+                }) {
+                    Ok(()) => break,
+                    Err(error) => Err(error),
+                },
+                Phase::Failing => {
+                    if !local
+                        .statements
+                        .last()
+                        .is_some_and(|last| last.retire(work) != 0)
+                    {
+                        let Some(crate::open::Failure::Interrupted { cause, .. }) =
+                            install.owner.report.failure.take()
+                        else {
+                            unreachable!("failure")
+                        };
+                        return boot::Poll::Ready(Err(cause.into()));
+                    }
+                    if budget.try_continue().is_none() {
+                        return boot::Poll::Pending(Self::Active(install, phase));
+                    }
+                    continue;
+                }
+            };
+            match outcome {
+                Ok(next) => phase = next,
+                Err(error) => {
+                    let safe = !atomic
+                        || matches!(phase, Phase::Version | Phase::Prepare(_) | Phase::Commit);
+                    match retry(error, safe, work, &mut local.retry, config, budget, now) {
+                        Ok(()) => return boot::Poll::Pending(Self::Active(install, phase)),
+                        Err(error) => {
+                            phase = Phase::failing(install.owner.report, error);
+                            continue;
                         }
                     }
-                    error => error.finish(),
-                };
-                if matches!(phase, Phase::Prepare(_)) {
-                    phase = Phase::Failing(error);
-                    continue 'turn;
                 }
-                return boot::Poll::Ready(Err(crate::open::Error::Step(error)));
             }
             if budget.try_continue().is_none() {
-                break phase;
+                return boot::Poll::Pending(Self::Active(install, phase));
             }
-        };
-        drop(scope);
-        boot::Poll::Pending(Self::Active(owner, db, phase))
+        }
+        work.finish(&mut local.retry);
+        boot::Poll::Ready(Ok(conn::ffi::ready(install.owner)))
     }
 }

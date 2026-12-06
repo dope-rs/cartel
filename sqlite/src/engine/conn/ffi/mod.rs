@@ -1,9 +1,13 @@
 mod open;
+mod start;
 
 pub(crate) use open::Open;
+pub use start::Installation;
+pub(crate) use start::Start;
 
+use crate::api::work::{Permission, Work};
 use crate::{
-    api::{exec, stmt, work::Work},
+    api::{exec, stmt},
     catalogs,
     conn::{Borrow, Native},
     retry, row,
@@ -44,7 +48,7 @@ pub struct Installed<'local, 'd: 'local, I: catalogs::Catalog, const OPEN: bool 
     pinned: marker::PhantomPinned,
 }
 
-impl<'local, 'd: 'local, I: catalogs::Catalog> client::Provider<'d> for Installed<'local, 'd, I> {
+impl<'local, 'd, I: catalogs::Catalog> client::Provider<'d> for Installed<'local, 'd, I> {
     type Client<'app>
         = Result<Connection<'app, 'local, 'd, I>, crate::Error>
     where
@@ -73,9 +77,7 @@ impl<'local, 'd: 'local, I: catalogs::Catalog> client::Provider<'d> for Installe
     }
 }
 
-impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::Layout<'d>
-    for Installed<'local, 'd, I>
-{
+impl<'d, I: catalogs::Catalog> executor::raw::Layout<'d> for Installed<'_, 'd, I> {
     type Scope = Infallible;
     type ParkPlan = ();
 }
@@ -98,7 +100,7 @@ pub(in crate::engine) fn transaction<I: catalogs::Catalog>(
     slots.select::<Control<1>>().transaction()
 }
 
-impl<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog> Connection<'app, 'local, 'd, I> {
+impl<'d, I: catalogs::Catalog> Connection<'_, '_, 'd, I> {
     pub fn split(&mut self) -> (Native<'_, 'd, I>, row::Arena<'_>) {
         let source = *self.app;
         // SAFETY: this connection grant exclusively owns the rows field. Native below
@@ -122,12 +124,30 @@ impl<I: catalogs::Catalog, const OPEN: bool> Drop for Installed<'_, '_, I, OPEN>
         let local = unsafe { &mut *self.source.execution.get() };
         let _scope = work.heap.enter();
         local.statements.retire_all::<false>(work);
+        let db = self.source.connection.take();
         if OPEN {
-            work.meter.finish();
+            work.end();
+            if let Some(db) = &db
+                // SAFETY: this sole opening owner retains the live native database.
+                && unsafe { libsqlite3_sys::sqlite3_get_autocommit(db.as_ptr()) } == 0
+            {
+                let cleanup = work
+                    .begin(self.source.settings.config.work.cleanup)
+                    .and_then(|()| {
+                        let _grant = work.grant(Permission::Control);
+                        db.exec(work, sys::Sql::ROLLBACK)
+                            .map_err(sys::Failure::finish)
+                    });
+                if let Err(error) = cleanup {
+                    work.health.fail();
+                    work.health.cleanup(error);
+                }
+                work.end();
+            }
         }
         local.retry.finish();
-        drop(self.source.connection.take());
-        work.health.complete(&mut self.report.errors);
+        drop(db);
+        work.health.complete(self.report);
     }
 }
 
@@ -147,14 +167,9 @@ pub(in crate::engine) fn ready<'local, 'd, I: catalogs::Catalog>(
 
 // SAFETY: SQL/VFS finish synchronously. Only the resident retry alarm is asynchronous.
 // State owns native resources and allocator backing until release and finish.
-unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> lending::raw::Resume<'d>
-    for Installed<'local, 'd, I>
-{
-}
+unsafe impl<'d, I: catalogs::Catalog> lending::raw::Resume<'d> for Installed<'_, 'd, I> {}
 
-unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
-    for Installed<'local, 'd, I>
-{
+unsafe impl<'d, I: catalogs::Catalog> executor::raw::App<'d> for Installed<'_, 'd, I> {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = 1;
     const PARK: bool = true;
@@ -187,7 +202,7 @@ unsafe impl<'local, 'd: 'local, I: catalogs::Catalog> executor::raw::App<'d>
         if finish.is_forced() {
             let source = app.source;
             source.borrow.set(Borrow::Retiring);
-            source.work.meter.reset();
+            source.work.end();
             let _scope = source.work.heap.enter();
             // SAFETY: Core ended all dependent clients before this terminal access.
             unsafe { &mut *source.execution.get() }
@@ -302,21 +317,33 @@ fn authorizer(work: &Work, db: &sys::Connection) {
 
 unsafe extern "C" fn tick(context: *mut std::ffi::c_void) -> std::ffi::c_int {
     let work = unsafe { &*context.cast::<Work>() };
-    i32::from(work.meter.tick().is_break())
+    i32::from(work.tick().is_break())
 }
 
 unsafe extern "C" fn authorize(
     context: *mut std::ffi::c_void,
     action: std::ffi::c_int,
-    _: *const std::ffi::c_char,
+    first: *const std::ffi::c_char,
     second: *const std::ffi::c_char,
-    _: *const std::ffi::c_char,
+    database: *const std::ffi::c_char,
     _: *const std::ffi::c_char,
 ) -> std::ffi::c_int {
     let work = unsafe { &*context.cast::<Work>() };
     let denied = match action {
-        libsqlite3_sys::SQLITE_PRAGMA
-        | libsqlite3_sys::SQLITE_ATTACH
+        libsqlite3_sys::SQLITE_PRAGMA => {
+            if !work.allows(Permission::Schema) || first.is_null() {
+                true
+            } else {
+                let name = unsafe { std::ffi::CStr::from_ptr(first) }.to_bytes();
+                !(name.eq_ignore_ascii_case(b"table_info")
+                    || name.eq_ignore_ascii_case(b"user_version")
+                        && (database.is_null()
+                            || unsafe { std::ffi::CStr::from_ptr(database) }
+                                .to_bytes()
+                                .eq_ignore_ascii_case(b"main")))
+            }
+        }
+        libsqlite3_sys::SQLITE_ATTACH
         | libsqlite3_sys::SQLITE_DETACH
         | libsqlite3_sys::SQLITE_CREATE_VTABLE
         | libsqlite3_sys::SQLITE_DROP_VTABLE => true,
@@ -327,7 +354,7 @@ unsafe extern "C" fn authorize(
                     .eq_ignore_ascii_case(b"load_extension")
         }
         libsqlite3_sys::SQLITE_TRANSACTION | libsqlite3_sys::SQLITE_SAVEPOINT => {
-            work.meter.is_denied()
+            !work.allows(Permission::Control)
         }
         action => !(libsqlite3_sys::SQLITE_CREATE_INDEX..=libsqlite3_sys::SQLITE_RECURSIVE)
             .contains(&action),

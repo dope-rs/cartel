@@ -6,6 +6,9 @@ pub enum Error {
     Unobserved,
     /// This local storage's database target has already been consumed.
     AlreadyStarted,
+    UnsupportedVersion {
+        actual: i64,
+    },
     Step(crate::Error),
 }
 

@@ -3,9 +3,9 @@ use crate::port::replies::groups;
 use crate::port::{self, Instance};
 use crate::protocol::encode::{
     self,
-    bind::{unnamed, write},
+    bind::{BEGIN, UNNAMED_EXECUTE, owned},
 };
-use crate::schema::{self, groups::List};
+use crate::schema::TypedQuery;
 use dope::manifold::network::conn::egress::NonEmpty;
 use o3::buffer::{
     pool::{Pool, Span},
@@ -36,7 +36,7 @@ enum Sql<'a> {
     Begin {
         isolation: tx::Isolation,
         access: tx::AccessMode,
-        deferral: tx::Deferral,
+        deferrable: bool,
     },
     StatementTimeout(sql::Timeout),
     Quoted(Quoted, &'a str),
@@ -48,7 +48,7 @@ impl Sql<'_> {
             Self::Begin {
                 isolation: level,
                 access,
-                deferral,
+                deferrable: deferred,
             } => {
                 out.write_slice(b"BEGIN")?;
                 match level {
@@ -68,9 +68,8 @@ impl Sql<'_> {
                     tx::AccessMode::ReadWrite => out.write_slice(b" READ WRITE")?,
                     tx::AccessMode::ReadOnly => out.write_slice(b" READ ONLY")?,
                 }
-                match deferral {
-                    tx::Deferral::Default => {}
-                    tx::Deferral::Deferred => out.write_slice(b" DEFERRABLE")?,
+                if deferred {
+                    out.write_slice(b" DEFERRABLE")?;
                 }
             }
             Self::Raw(sql) => {
@@ -84,26 +83,14 @@ impl Sql<'_> {
                 out.write_u32(timeout.milliseconds())?;
             }
             Self::Quoted(cmd, name) => {
-                match cmd {
-                    Quoted::Savepoint => out.write_slice(b"SAVEPOINT \"")?,
-                    Quoted::ReleaseSavepoint => {
-                        out.write_slice(b"RELEASE SAVEPOINT \"")?;
-                    }
-                    Quoted::RollbackToSavepoint => {
-                        out.write_slice(b"ROLLBACK TO SAVEPOINT \"")?;
-                    }
-                    Quoted::Listen => out.write_slice(b"LISTEN \"")?,
-                    Quoted::Unlisten => out.write_slice(b"UNLISTEN \"")?,
-                }
-                let mut parts = name.split('"');
-                if let Some(first) = parts.next() {
-                    out.write_slice(first.as_bytes())?;
-                }
-                for part in parts.by_ref() {
-                    out.write_slice(b"\"\"")?;
-                    out.write_slice(part.as_bytes())?;
-                }
-                out.write_byte(b'"')?;
+                let prefix: &[u8] = match cmd {
+                    Quoted::Savepoint => b"SAVEPOINT \"",
+                    Quoted::ReleaseSavepoint => b"RELEASE SAVEPOINT \"",
+                    Quoted::RollbackToSavepoint => b"ROLLBACK TO SAVEPOINT \"",
+                    Quoted::Listen => b"LISTEN \"",
+                    Quoted::Unlisten => b"UNLISTEN \"",
+                };
+                out.quoted(prefix, name, b"\"")?;
             }
         }
         Ok(())
@@ -117,19 +104,29 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn begin(
-        level: tx::Isolation,
-        access: tx::AccessMode,
-        deferral: tx::Deferral,
-    ) -> Self {
+    pub(super) fn begin<const DEFAULT: bool>(
+        pool: &Pool,
+        options: tx::Options,
+    ) -> Result<NonEmpty<Span>, crate::Error> {
+        let mut span = pool.acquire().ok_or(crate::Error::RequestCapacity)?;
+        if DEFAULT && let Ok(append) = span.try_append(BEGIN) {
+            append.commit();
+            return NonEmpty::try_new(span).map_err(Into::into);
+        }
+        let options = if DEFAULT {
+            tx::Options::DEFAULT
+        } else {
+            options
+        };
         Self {
             sql: Sql::Begin {
-                isolation: level,
-                access,
-                deferral,
+                isolation: options.isolation,
+                access: options.access_mode,
+                deferrable: options.deferrable,
             },
             extra: Extra::Plain,
         }
+        .encode_in(span)
     }
 
     pub(super) fn raw(sql: &'a str) -> Self {
@@ -155,12 +152,15 @@ impl<'a> Request<'a> {
         pool: &Pool,
         frame: impl api::Frame,
     ) -> Result<NonEmpty<Span>, crate::Error> {
-        let mut span = frame.try_acquire(pool)?;
+        self.encode_in(frame.try_acquire(pool)?)
+    }
+
+    fn encode_in(self, mut span: Span) -> Result<NonEmpty<Span>, crate::Error> {
         let mut out = encode::Writer(span.spare());
         let result = self.write(&mut out);
         Commit::commit(out.0);
         result?;
-        NonEmpty::try_new(span).map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))
+        NonEmpty::try_new(span).map_err(Into::into)
     }
 
     fn write(self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
@@ -170,7 +170,7 @@ impl<'a> Request<'a> {
         let result = self.sql.write(&mut sql);
         sql.parsed(prefix, result)?;
         edit.commit();
-        unnamed(out)?;
+        out.write_slice(UNNAMED_EXECUTE)?;
         match self.extra {
             Extra::Plain => {}
             Extra::CopyIn { data } => {
@@ -190,33 +190,16 @@ pub(super) enum Extra<'a> {
     CopyInOpen,
 }
 
-pub(in crate::api) fn group<
-    'port,
-    'd: 'port,
-    Q,
-    I,
-    GroupPath,
-    ItemPath,
-    const ID: u8,
-    const N: usize,
->(
+pub(super) fn group<'port, 'd, Q: TypedQuery, I: Instance, const ID: u8, const N: usize>(
     port: &'port port::Port<'d, I, ID>,
     params: [Q::Params<'_>; N],
     frame: impl api::Frame,
-) -> Result<(NonEmpty<Span>, groups::raw::Writer<'port, 'd>), crate::Error>
-where
-    Q: schema::TypedQuery,
-    I: Instance,
-    <I::Queries as schema::QuerySet>::Groups: List<(Q, GroupPath, ItemPath)>,
-{
+) -> Result<(NonEmpty<Span>, groups::raw::Writer<'port, 'd>), crate::Error> {
     let collect = port
         .diagnostics
         .as_ref()
         .ok_or(crate::Error::GroupDisabled)?
         .prepare()?;
-    let mut span = frame.try_acquire(&port.requests.frames)?;
-    write::<Q, _, true, N>(&mut span, params)?;
-    let frame = NonEmpty::try_new(span)
-        .map_err(|rejected| crate::Error::RequestLoad(rejected.discard()))?;
-    Ok((frame, collect))
+    let span = frame.try_acquire(&port.requests.frames)?;
+    Ok((owned::<Q, true, N>(span, params)?, collect))
 }

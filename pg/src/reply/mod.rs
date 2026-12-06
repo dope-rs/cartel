@@ -1,4 +1,4 @@
-use crate::api;
+use crate::{api, port::Disposition, protocol::frame::Payload};
 use cartel_core::reply::{self, layout, recv::attach};
 use dope::core::executor::task::wait;
 use dope::{
@@ -6,22 +6,88 @@ use dope::{
     manifold::client::{attempt, conn, conn::open},
 };
 use o3::{
+    buffer::{resident, storage, storage::alloc},
     depot::capacity,
-    mem::{credit::fair, rc},
+    mem::{
+        credit::{self, fair},
+        rc,
+    },
 };
 
 pub use code::Code;
 pub use context::Context;
-pub use notice::Notice;
-pub(crate) use plan::{Plan, Scope};
 
 mod code;
 mod context;
-mod notice;
 pub mod owned;
-mod plan;
 pub(crate) mod raw;
 pub mod server;
+
+pub(crate) struct Plan<'input, S: ?Sized> {
+    payload: Payload<'input, S>,
+}
+
+impl<'input, S: ?Sized> Plan<'input, S> {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.payload.as_slice()
+    }
+
+    pub(crate) fn parse(
+        payload: Payload<'input, S>,
+    ) -> Result<(Self, Scope, Disposition), crate::Error> {
+        let (scope, effect) = server::Fields::try_classify(crate::protocol::Wire::from(&payload))
+            .map_err(crate::Error::Protocol)?;
+        Ok((Self { payload }, scope, effect))
+    }
+}
+
+/// One PostgreSQL notification retained in one exact domain allocation.
+#[repr(C)]
+pub struct Notice<'d> {
+    text: storage::Str<resident::Exact<'d>>,
+    cut: u32,
+    pid: u32,
+}
+
+impl<'d> Notice<'d> {
+    pub(crate) fn try_new(
+        fields: raw::Fields<'_>,
+        pid: u32,
+        budget: &resident::Budget<'d>,
+    ) -> Result<Self, alloc::Error<credit::Error>> {
+        let cut = fields.channel_len();
+        let text = fields.try_compact(budget)?;
+        Ok(Self { text, cut, pid })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn channel(&self) -> &str {
+        raw::notice(self).0
+    }
+
+    pub fn payload(&self) -> &str {
+        raw::notice(self).1
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.text.len()
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Notice<'_>>() == 2 * size_of::<usize>());
+    assert!(align_of::<Notice<'_>>() == align_of::<usize>());
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    Command,
+    Connection,
+    Unknown,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Pressure {
@@ -168,6 +234,6 @@ const _: () = {
 
 impl<const ID: u8> From<rc::Error> for Error<'_, ID> {
     fn from(cause: rc::Error) -> Self {
-        Self::Driver(crate::Error::ResponseRetain(cause))
+        Self::Driver(cause.into())
     }
 }

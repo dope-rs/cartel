@@ -22,7 +22,7 @@ pub mod common;
 /// Two initial requests expose stale singleton membership; three expose clamped ranks
 /// after one completes. Both cases leave loads 4 and 2 on the respective lanes.
 #[test]
-fn least_inflight_selects() {
+fn least_inflight_selects() -> Result<(), topology::Failure> {
     for initial in [2, 3] {
         AcceptScript::with(
             move |listener| -> Result<(), Error> {
@@ -59,7 +59,7 @@ fn least_inflight_selects() {
                         Queries::try_config().expect("database config"),
                         config,
                     );
-                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client = runtime.root_client();
 
                         let deadline = Instant::now() + Duration::from_secs(1);
@@ -118,11 +118,13 @@ fn least_inflight_selects() {
                             matches!(runtime.drive(client.command("SELECT 1")), Ok(Ok(()))),
                             "least-inflight command"
                         );
-                    });
+                    })?;
                 }
                 server.finish().expect("server").expect("selection peer");
+                Ok(())
             },
         )
-        .expect("selection listener");
+        .expect("selection listener")?;
     }
+    Ok(())
 }

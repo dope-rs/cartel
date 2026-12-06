@@ -40,7 +40,10 @@ impl Retained {
 
 impl Drop for Retained {
     fn drop(&mut self) {
-        drop(super::Owner(self.0).with_state(|_, state| state.release()));
+        // SAFETY: this counted runtime owner keeps the arena live until release.
+        // The worker cannot reenter the allocator during the reference decrement.
+        let state = unsafe { &mut *self.0.as_ref().state.get() };
+        drop(state.release());
     }
 }
 

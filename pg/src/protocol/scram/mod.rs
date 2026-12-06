@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose;
 use dope::core::{Backend, dope_sys::thread::Thread as _};
 use o3::buffer::write::Sink as _;
-use o3::{buffer::bytes::bounded, depot::queue::links};
+use o3::depot::queue::links;
 use sha2::block_api::compress256;
 use std::{iter, mem, slice};
 use subtle::ConstantTimeEq as _;
@@ -136,38 +136,12 @@ impl Scram {
         let State::AwaitServerFirst(expected) = &self.state else {
             return Err(crate::Error::Protocol(Reason::DuplicateServerFirst));
         };
-        let parsed = parser::Parser::new(bytes)
-            .server_first()
-            .map_err(crate::Error::ServerFirst)?;
-        let (parsed, nonce, salt, count) = parsed.into_parts();
-        if nonce.len() <= expected.len() {
-            return Err(crate::Error::ServerFirst(Reason::NonceLength {
-                actual: nonce.length(),
-                minimum: Length::from_u32(CLIENT_NONCE_BYTES as u32 + 1),
-            }));
-        }
-        if let Some((offset, (actual, expected))) = (0u32..)
-            .zip(
-                nonce
-                    .as_slice()
-                    .iter()
-                    .copied()
-                    .zip(expected.iter().copied()),
-            )
-            .find(|item| item.1.0 != item.1.1)
-        {
-            return Err(crate::Error::ServerFirst(Reason::NonceByte {
-                offset: Offset::from_u32(offset),
-                actual,
-                expected,
-            }));
-        }
-
+        let parsed = parser::server_first(bytes, expected).map_err(crate::Error::ServerFirst)?;
         let mut first = Sha256::new(64);
         let mut outer = Zeroizing::new(IV);
         hmac(password, &mut first.state, &mut outer);
-        decode_base64(salt, &mut first)?;
-        let rounds = kdf::try_iterations(count)?;
+        decode_base64(parsed.salt, &mut first)?;
+        let rounds = kdf::try_iterations(parsed.iterations)?;
         let message = parsed.try_retain()?;
         let mut key = kdf::KdfKey {
             first: Secret32::new([0; 32]),
@@ -197,10 +171,7 @@ impl Scram {
         let State::AwaitServerFinal(Signature(expected)) = &self.state else {
             return Err(crate::Error::Protocol(Reason::FinalState));
         };
-        let encoded = match parser::Parser::new(bytes)
-            .server_final()
-            .map_err(crate::Error::ServerFinal)?
-        {
+        let encoded = match parser::server_final(bytes).map_err(crate::Error::ServerFinal)? {
             parser::ServerFinal::Error(error) => {
                 return Err(crate::Error::Scram(error));
             }
@@ -211,12 +182,8 @@ impl Scram {
             .decode_slice(encoded.as_slice(), &mut actual[..])
             .map_err(|error| crate::Error::ServerFinalBase64(error.into()))?;
         if len != expected.as_array().len() {
-            // SAFETY: successful slice decoding returns an initialized prefix
-            // of the fixed 33-byte output, which also retains the u32 bound.
-            let bytes =
-                Wire::from_raw(unsafe { bounded::raw::Input::new(actual.get_unchecked(..len)) });
             return Err(crate::Error::ServerFinal(Reason::SignatureLength {
-                actual: bytes.length(),
+                actual: Length::from_u32(len as u32),
                 expected: Length::from_u32(32),
             }));
         }
@@ -245,19 +212,9 @@ impl Deriving {
         keys: &Keys,
         out: &mut encode::Writer,
     ) -> Result<Signature, encode::Error> {
-        let first = &self.server_first;
-        let nonce = first.nonce();
-        // SAFETY: Deriving is constructed only after validating this immutable
-        // retained nonce's length and equality with the client's fixed prefix.
-        let client = unsafe { &*nonce.as_ptr().cast::<[u8; CLIENT_NONCE_BYTES]>() };
+        let (first, nonce, client) = self.server_first.parts();
         let mut proof = Secret32::new([0; 32]);
-        hmac_auth_message(
-            keys.stored.as_array(),
-            client,
-            first.as_slice(),
-            nonce,
-            &mut proof,
-        );
+        hmac_auth_message(keys.stored.as_array(), client, first, nonce, &mut proof);
         for (left, right) in iter::zip(proof.as_array_mut(), keys.client.as_array()) {
             *left ^= *right;
         }
@@ -265,13 +222,7 @@ impl Deriving {
         general_purpose::STANDARD
             .internal_encode(proof.as_array(), &mut encoded[..PROOF_BYTES - 1]);
         let mut expected = Secret32::new([0; 32]);
-        hmac_auth_message(
-            keys.server.as_array(),
-            client,
-            first.as_slice(),
-            nonce,
-            &mut expected,
-        );
+        hmac_auth_message(keys.server.as_array(), client, first, nonce, &mut expected);
 
         out.write_slice(b"c=biws,r=")?;
         out.write_slice(nonce)?;
@@ -285,9 +236,9 @@ fn decode_base64(encoded: Wire<'_>, hash: &mut Sha256) -> Result<(), crate::Erro
     let mut chunks = (0u32..).zip(encoded.as_slice().chunks(4)).peekable();
     while let Some((index, chunk)) = chunks.next() {
         if chunks.peek().is_some()
-            && let Some((position, _)) = (0u32..).zip(chunk).find(|(_, byte)| **byte == b'=')
+            && let Some(position) = chunk.iter().position(|byte| *byte == b'=')
         {
-            let offset = index * 4 + position;
+            let offset = index * 4 + position as u32;
             return Err(crate::Error::ServerFirst(Reason::SaltPadding {
                 offset: Offset::from_u32(offset),
             }));
@@ -409,7 +360,7 @@ fn write_state(state: &[u32; 8], output: &mut [u8; 32]) {
 
 fn hmac_auth_message(
     key: &[u8; 32],
-    client: &[u8; CLIENT_NONCE_BYTES],
+    client: &[u8],
     first: &[u8],
     server: &[u8],
     output: &mut Secret32,

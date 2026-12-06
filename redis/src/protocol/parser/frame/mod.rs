@@ -1,13 +1,12 @@
-use crate::protocol::parser::{self, Key, Occupied};
 use crate::protocol::{
     self,
-    parser::{Kind, Span, storage},
+    parser::{self, Key, Kind, Occupied, Span},
 };
 use crate::value::{
     self,
     list::{bulks, pair},
+    numeric::Numeric as _,
     reply::Expectation,
-    scalar,
 };
 use cartel_core::reply::{retain, usage};
 use groups::fault::Fault;
@@ -19,19 +18,49 @@ use o3::{
     },
     mem::{Rejected, slot},
 };
+use reply::sealed::actual;
 use std::{marker, mem, num, ops::ControlFlow, ptr::NonNull};
 
 mod groups;
 mod iter;
+mod members;
 mod plan;
 pub mod raw;
 mod reply;
+pub mod rows;
 pub(super) mod start;
 
 pub use groups::Groups;
 pub use iter::Iter;
 pub use plan::Plan;
 pub use reply::Reply;
+
+pub struct Response<'s, 'a, 'd, const ID: u8 = 0>(Reply<'s, 'a, 'd, ID>);
+
+impl<'s, 'a, 'd: 'a, const ID: u8> TryFrom<Reply<'s, 'a, 'd, ID>> for Response<'s, 'a, 'd, ID> {
+    type Error = crate::ReplyFailure<'a, 'd, ID>;
+
+    fn try_from(wire: Reply<'s, 'a, 'd, ID>) -> Result<Self, Self::Error> {
+        if matches!(wire.value(), value::Event::Error(_)) {
+            return Err(actual(wire, Expectation::Status));
+        }
+        Ok(Self(wire))
+    }
+}
+
+impl<'s, 'a, 'd, const ID: u8> Response<'s, 'a, 'd, ID> {
+    pub fn value(&self) -> &value::Event<impl AsRef<[u8]>, Array<'s, 'd>> {
+        self.0.value()
+    }
+
+    pub fn decode<R>(self) -> Result<R, crate::ReplyFailure<'a, 'd, ID>>
+    where
+        R: TryFrom<Reply<'s, 'a, 'd, ID>>,
+        R::Error: Into<crate::ReplyFailure<'a, 'd, ID>>,
+    {
+        self.0.decode()
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -51,7 +80,7 @@ pub enum Step {
 pub enum Bulk<const W: usize> {}
 
 #[derive(Clone, Copy)]
-pub enum Maybe {}
+pub struct Maybe;
 
 #[derive(Clone, Copy)]
 pub enum Scored<const TEXT: bool = false> {}
@@ -70,7 +99,7 @@ pub struct Exact<'s, 'arena, 'region, const N: usize> {
 /// The current row and destruction authority for its unchanged reply.
 pub struct Row<'p, 's, 'arena, 'region, const W: usize> {
     owner: slot::Occupied<'p, Groups<'s, 'arena, 'region, W>>,
-    cursor: storage::Cursor<Bulk<W>>,
+    cursor: parser::Cursor<Bulk<W>>,
     spans: [Span; W],
 }
 
@@ -101,7 +130,6 @@ pub struct PendingRow<'a, 'p, 's, 'arena, 'region, E> {
     spans: [Span; 2],
 }
 
-pub(crate) type Stored<'s, 'd> = value::Event<Shared<resident::State<'d>>, Array<'s, 'd>>;
 type ArrayNode<'s, 'arena, 'd> = raw::Batch<'s, 'arena, 'd, NonNull<Array<'s, 'd>>>;
 enum Aggregate<'s, 'arena, 'd, const ID: u8> {
     Array(ArrayNode<'s, 'arena, 'd>),
@@ -111,14 +139,14 @@ enum Aggregate<'s, 'arena, 'd, const ID: u8> {
 type ReplyNode<'s, 'arena, 'region> = retain::raw::Node<
     'arena,
     'region,
-    Stored<'s, 'region>,
+    value::Event<Shared<resident::State<'region>>, Array<'s, 'region>>,
     usage::Counted,
     retain::Held<'arena, 'region>,
 >;
 
 pub struct Array<'s, 'd> {
     frame: Shared<resident::State<'d>>,
-    nodes: storage::Tape<'s>,
+    nodes: parser::Tape<'s>,
     len: u32,
 }
 
@@ -138,9 +166,10 @@ impl Array<'_, '_> {
 const _: [(); 2 * mem::size_of::<usize>()] = [(); mem::size_of::<Reader<'_, '_, '_>>()];
 
 /// A borrowed cursor over the validated children of one array.
+#[derive(Clone, Copy)]
 pub struct Reader<'a, 's, 'd> {
     source: &'a Array<'s, 'd>,
-    cursor: storage::Cursor,
+    cursor: parser::Cursor,
 }
 
 impl<'a> Reader<'a, '_, '_> {
@@ -185,33 +214,37 @@ fn take<'arena, 'region>(
     stored: Array<'_, 'region>,
     keep: retain::Held<'arena, 'region>,
     span: Span,
-) -> value::Bytes<'arena, 'region> {
+) -> crate::Bytes<'arena, 'region> {
     let Array { frame, nodes, .. } = stored;
-    let frame = raw::project(frame, span);
-    let value = value::Bytes::new(frame, keep.into_parts().0);
+    let value = raw::project(crate::Bytes::new(frame, keep.into_parts().0), span);
     drop(nodes);
     value
 }
 
-impl<'s, 'region> Array<'s, 'region> {
+impl Array<'_, '_> {
     fn slice(&self, span: Span) -> &[u8] {
         raw::bytes(self.frame.as_ref(), span)
     }
 
+    fn optionals<const N: usize>(&self, next: &mut Key<Occupied>) -> [Option<&[u8]>; N] {
+        [(); N].map(|()| {
+            let node = self.nodes.advance(next);
+            if node.is_nil() {
+                None
+            } else {
+                Some(self.slice(Span(node.payload())))
+            }
+        })
+    }
+
     fn number(&self, value: Kind) -> Result<f64, Fault> {
         match value {
-            Kind::Bulk(span) | Kind::Status(span) => scalar::parse_float(self.slice(span))
-                .map_err(|reason| Fault::Float { span, reason }),
+            Kind::Bulk(span) | Kind::Status(span) => {
+                f64::parse(self.slice(span)).map_err(|reason| Fault::Float { span, reason })
+            }
             Kind::Integer(value) => Ok(value as f64),
             actual => Err(Fault::expected(Expectation::Float, actual)),
         }
-    }
-
-    fn number_next(&self, key: Key<Occupied>) -> Result<Key<Occupied>, Fault> {
-        let node = self.nodes.read(key);
-        let value = self.number(node.kind())?;
-        self.nodes.write(key, node.with_float(value));
-        Ok(node.next())
     }
 }
 
@@ -221,7 +254,7 @@ impl<const N: usize> Selected<'_, N> {
     }
 }
 
-impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
+impl<const N: usize> Exact<'_, '_, '_, N> {
     pub fn as_array(&self) -> [&[u8]; N] {
         let stored = self.batch.get();
         let mut next = self.first;
@@ -245,7 +278,7 @@ impl<'p, 's, 'arena, 'region, const W: usize> Row<'p, 's, 'arena, 'region, W> {
     pub fn fail<E, D>(
         self,
         error: bulks::Select<E, D, W>,
-    ) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
+    ) -> pair::VisitError<crate::Bytes<'arena, 'region>, E, D> {
         let spans = self.spans;
         let (stored, keep) = raw::take_row(self);
         failure(stored, keep, spans, error)
@@ -254,14 +287,11 @@ impl<'p, 's, 'arena, 'region, const W: usize> Row<'p, 's, 'arena, 'region, W> {
 
 impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
     pub fn into_bulks(self) -> Groups<'s, 'arena, 'region, 1> {
-        Groups {
-            batch: self.batch.retained(),
-            cursor: storage::Cursor {
-                next: mem::MaybeUninit::new(self.first),
-                remaining: N as u32,
-                state: marker::PhantomData,
-            },
-        }
+        self.batch.groups(parser::Cursor {
+            next: mem::MaybeUninit::new(self.first),
+            remaining: N as u32,
+            state: marker::PhantomData,
+        })
     }
 
     pub fn select<const W: usize, const NEXT: usize>(
@@ -294,7 +324,7 @@ impl<'s, 'arena, 'region, const N: usize, const W: usize, const NEXT: usize>
     pub fn fail<E, D>(
         self,
         error: bulks::Select<E, D, W>,
-    ) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
+    ) -> pair::VisitError<crate::Bytes<'arena, 'region>, E, D> {
         let (stored, keep) = self.owner.batch.into_parts();
         failure(stored, keep, self.spans, error)
     }
@@ -312,8 +342,8 @@ impl<R: Count> Count for (R,) {
     const LEN: usize = R::LEN + 1;
 }
 
-impl<'s, 'arena, 'region, const N: usize> ExactRow<'s, 'arena, 'region, N, 1, 1> {
-    pub fn take<E>(self, error: E) -> Rejected<value::Bytes<'arena, 'region>, E> {
+impl<'arena, 'region, const N: usize> ExactRow<'_, 'arena, 'region, N, 1, 1> {
+    pub fn take<E>(self, error: E) -> Rejected<crate::Bytes<'arena, 'region>, E> {
         let [span] = self.spans;
         let (stored, keep) = self.owner.batch.into_parts();
         Rejected::new(take(stored, keep, span), error)
@@ -368,7 +398,7 @@ fn failure<'arena, 'region, E, D, const W: usize>(
     keep: retain::Held<'arena, 'region>,
     mut spans: [parser::Span; W],
     error: bulks::Select<E, D, W>,
-) -> pair::VisitError<value::Bytes<'arena, 'region>, E, D> {
+) -> pair::VisitError<crate::Bytes<'arena, 'region>, E, D> {
     match error.0 {
         bulks::Selection::Value { index, error } => pair::VisitError::Value {
             value: take(stored, keep, *index.get_mut(&mut spans)),

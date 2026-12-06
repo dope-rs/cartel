@@ -1,5 +1,6 @@
+use cartel_pg::api::Client;
 use cartel_pg::api::traits::Stream as _;
-use cartel_pg::api::tx::Builder;
+use cartel_pg::schema::TypedQuery as _;
 use dope::core::Backend;
 use dope::core::Errno;
 use dope::core::executor::task::PollFn;
@@ -7,17 +8,17 @@ use dope_test::harness::peer;
 use std::{pin::pin, task::Poll, time::Duration};
 
 use cartel_pg::{
-    api::tx::FinishError,
     port,
     port::{
         config,
         ready::{LeastLoad, Policy, RoundRobin},
     },
     reply,
+    sql::FinishError,
 };
 use common::{
     port::*,
-    postgres::{Frame, accept::Listener, read_empty, startup::Stream},
+    postgres::{Frame, accept::Listener, read_empty, retire, startup::Stream},
     topology,
     wire::checked::{Database, TextQuery},
 };
@@ -29,14 +30,14 @@ use o3::base::time::Positive;
 pub mod common;
 
 #[test]
-fn isolates_open_stream() {
-    fn run<P: Policy>() {
+fn isolates_open_stream() -> Result<(), topology::Failure> {
+    fn run<P: Policy>() -> Result<(), topology::Failure> {
         peer::AcceptScript::with(Database::streamed, |server| {
             let plan = port::Port::<Database>::plan(
                 Queries::try_config().expect("database config"),
-                config::Config::<P>::new(Queries::capacity()).expect("two in-flight replies"),
+                config::Config::<P>::new(Queries::CAPACITY).expect("two in-flight replies"),
             );
-            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(
                     runtime.drive(client.wait_ready()),
@@ -44,38 +45,36 @@ fn isolates_open_stream() {
                 ));
                 runtime
                     .drive(dope_fiber::fiber!('_ => async move {
-                        let mut stream = client.run_stream::<TextQuery, _, _>(());
+                        let mut stream = TextQuery::stream(client, ());
                         ::core::assert!(
                             fibers::TEST.poll_once(stream.next()).await.is_none()
                         );
-                        let tx = Builder::new(client).begin().await.ok().expect("independent transaction");
+                        let tx = client.begin().await.ok().expect("independent transaction");
                         let error = stream.next().await.err().expect("stream error");
                         ::core::assert!(tx.rollback().await.is_ok());
                         let fields = error.as_server().expect("retained stream error").fields();
                         ::core::assert_eq!((fields.code().as_str(), fields.message()), ("23505", "duplicate"));
                     }))
                     .expect("stream and transaction driver");
-            });
+            })?;
             assert!(matches!(server.finish(), Ok(Ok(()))), "stream transaction peer");
-        })
-        .expect("spawn transaction peer");
+            Ok(())
+})
+        .expect("spawn transaction peer")
     }
-    run::<RoundRobin>();
-    run::<LeastLoad>();
+    run::<RoundRobin>()?;
+    run::<LeastLoad>()
 }
 
 #[test]
-fn isolates_throttled_query() {
+fn isolates_throttled_query() -> Result<(), topology::Failure> {
     peer::AcceptScript::with(Database::throttled, |server| {
-        let mut capacity = Queries::try_cancel().expect("PG capacity").capacities();
+        let mut capacity = Queries::CAPACITY;
         capacity.inflight = 1;
         capacity.requests.frames = 3;
         capacity.admission_waiters = 1;
-        let plan = port::Port::<Queries>::plan(
-            Queries::try_config().expect("database config"),
-            config::Config::<RoundRobin>::new(capacity).expect("single reply"),
-        );
-        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+        let plan = try_plan::<Queries>(capacity).expect("single reply");
+        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
             let client = runtime.root_client();
             assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
             let mut first = pin!(Task::new(client.command("SELECT 1")));
@@ -85,7 +84,7 @@ fn isolates_throttled_query() {
                     ::core::assert!(fibers::TEST.poll_once(first.as_mut()).await.is_none());
                     ::core::assert!(fibers::TEST.poll_once(waiting.as_mut()).await.is_none());
                     ::core::assert!(matches!(first.as_mut().await, Ok(())));
-                    let tx = Builder::new(client).begin().await
+                    let tx = client.begin().await
                         .ok().expect("exclusive transaction");
                     ::core::assert!(matches!(
                         waiting.as_mut().await,
@@ -96,14 +95,15 @@ fn isolates_throttled_query() {
                     ::core::assert!(matches!(client.command("SELECT 1").await, Ok(())));
                 }))
                 .expect("throttled transaction driver");
-        });
+        })?;
         assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
+        Ok(())
     })
-    .expect("spawn transaction peer");
+    .expect("spawn transaction peer")
 }
 
 #[test]
-fn pinned_queries_wait() {
+fn pinned_queries_wait() -> Result<(), topology::Failure> {
     use dope::core::dope_sys::io::poll::{Entry, Poll as _};
     use dope::core::executor::task::Join;
     use std::os::fd::AsFd as _;
@@ -127,80 +127,55 @@ fn pinned_queries_wait() {
                 .expect("transaction request");
             let socket = &sockets[lane];
             read_empty(socket, b'S').expect("begin");
-            socket
-                .write_all(
-                    &[
-                        Frame::new(b'C', b"BEGIN\0").encode(),
-                        Frame::new(b'Z', b"T").encode(),
-                    ]
-                    .concat(),
-                )
-                .expect("begin response");
+            socket.write_all(retire::BEGUN).expect("begin response");
             for _ in 0..2 {
                 read_empty(socket, b'S').expect("pipelined request");
                 socket
-                    .write_all(
-                        &[
-                            Frame::new(b'C', b"SELECT 1\0").encode(),
-                            Frame::new(b'Z', b"T").encode(),
-                        ]
-                        .concat(),
-                    )
+                    .write_all(retire::TRANSACTION_SELECT)
                     .expect("query response");
             }
             read_empty(socket, b'S').expect("commit");
             socket
-                .write_all(
-                    &[
-                        Frame::new(b'C', b"COMMIT\0").encode(),
-                        Frame::new(b'Z', b"I").encode(),
-                    ]
-                    .concat(),
-                )
+                .write_all(retire::COMMITTED)
                 .expect("commit response");
             for socket in &sockets {
                 socket.read_closed().expect("closed");
             }
         },
         |server| {
-            let mut capacity = Queries::try_cancel().expect("PG capacity").capacities();
+            let mut capacity = Queries::CAPACITY;
             capacity.connections = 2;
-            let plan = port::Port::<Queries>::plan(
-                Queries::try_config().expect("database config"),
-                config::Config::<RoundRobin>::new(capacity).expect("one request slot per lane"),
-            );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let plan = try_plan::<Queries>(capacity).expect("one request slot per lane");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                 runtime
                     .drive(dope_fiber::fiber!('_ => async move {
-                    let tx = Builder::new(client).begin().await.ok().expect("transaction");
+                    let tx = client.begin().await.ok().expect("transaction");
                     let (first, second) = Join::new(
-                    tx.query().command("SELECT 1"),
-                    tx.query().command("SELECT 1"),
+                    Client::from(&tx).command("SELECT 1"),
+                    Client::from(&tx).command("SELECT 1"),
                     ).await;
                     assert!(first.is_ok() && second.is_ok());
                     assert!(tx.commit().await.is_ok());
                     }))
                     .expect("pipelined transaction driver");
-            });
+            })?;
             server.finish().expect("transaction peer");
+            Ok(())
         },
     )
-    .expect("spawn transaction peer");
+    .expect("spawn transaction peer")
 }
 
 #[test]
-fn rejects_stale_guard() {
+fn rejects_stale_guard() -> Result<(), topology::Failure> {
     for (invalid, external) in [(false, false), (true, false), (false, true)] {
         peer::AcceptScript::with(
             move |listener| Database::ended(listener, invalid, external),
             |server| {
-                let plan = port::Port::<Queries>::plan(
-                    Queries::try_config().expect("database config"),
-                    Queries::try_cancel().expect("two in-flight replies"),
-                );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                let plan = try_plan::<Queries>(Queries::CAPACITY).expect("two in-flight replies");
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                     assert!(matches!(
@@ -211,9 +186,7 @@ fn rejects_stale_guard() {
                         }))),
                         Ok(None)
                     ));
-                    let started = runtime
-                        .drive(Builder::new(client).begin())
-                        .expect("begin driver");
+                    let started = runtime.drive(client.begin()).expect("begin driver");
                     let stale = if invalid || external {
                         assert!(matches!(
                             started,
@@ -225,13 +198,13 @@ fn rejects_stale_guard() {
                     } else {
                         let tx = started.ok().expect("pipelined transaction");
                         assert!(matches!(
-                            runtime.drive(tx.query().command("ROLLBACK")),
+                            runtime.drive(Client::from(&tx).command("ROLLBACK")),
                             Ok(Err(reply::Error::Driver(cartel_pg::Error::Protocol(
                                 cartel_pg::protocol::Reason::TransactionLease
                             ))))
                         ));
                         assert!(matches!(
-                            runtime.drive(tx.query().command("SELECT 1")),
+                            runtime.drive(Client::from(&tx).command("SELECT 1")),
                             Ok(Err(reply::Error::Pinned(_)))
                         ));
                         Some(tx)
@@ -245,28 +218,27 @@ fn rejects_stale_guard() {
                         runtime.drive(client.command("SELECT 1")),
                         Ok(Ok(()))
                     ));
-                });
+                })?;
                 assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
+                Ok(())
             },
         )
-        .expect("spawn transaction peer");
+        .expect("spawn transaction peer")?;
     }
+    Ok(())
 }
 
 #[test]
-fn keeps_finalizer_error() {
+fn keeps_finalizer_error() -> Result<(), topology::Failure> {
     for rejected in [false, true] {
         peer::AcceptScript::with(
             move |listener| Database::unfinished(listener, rejected),
             |server| {
-                let plan = port::Port::<Queries>::plan(
-                    Queries::try_config().expect("database config"),
-                    Queries::try_cancel().expect("transaction capacity"),
-                );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                let plan = try_plan::<Queries>(Queries::CAPACITY).expect("transaction capacity");
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     let tx = runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("begin driver")
                         .ok()
                         .expect("transaction");
@@ -294,23 +266,23 @@ fn keeps_finalizer_error() {
                         runtime.drive(client.command("SELECT 1")),
                         Ok(Ok(()))
                     ));
-                });
+                })?;
                 assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
+                Ok(())
             },
         )
-        .expect("spawn transaction peer");
+        .expect("spawn transaction peer")?;
     }
+    Ok(())
 }
 
 #[test]
-fn finalizer_keeps_error() {
+fn finalizer_keeps_error() -> Result<(), topology::Failure> {
     for reject in [false, true] {
         peer::AcceptScript::with(
             |listener| listener.finalizer(),
             |server| {
-                let mut capacity = Queries::try_cancel()
-                    .expect("bounded PostgreSQL config")
-                    .capacities();
+                let mut capacity = Queries::CAPACITY;
                 capacity.inflight = 1;
                 let config: config::Config =
                     config::Config::with_window(capacity, Positive::from_millis::<100>())
@@ -319,7 +291,7 @@ fn finalizer_keeps_error() {
                     Queries::try_config().expect("database config"),
                     config,
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     runtime
                         .drive(client.wait_ready())
@@ -327,7 +299,7 @@ fn finalizer_keeps_error() {
                         .ok()
                         .expect("PostgreSQL ready");
                     let tx = runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("begin driver")
                         .ok()
                         .expect("transaction");
@@ -386,28 +358,28 @@ fn finalizer_keeps_error() {
                         (fields.code().as_str(), fields.message()),
                         ("23505", "finish rejected")
                     );
-                });
+                })?;
                 server
                     .finish()
                     .expect("finalizer peer")
                     .expect("finalizer protocol");
+                Ok(())
             },
         )
-        .expect("finalizer listener");
+        .expect("finalizer listener")?;
     }
+    Ok(())
 }
 
 #[test]
-fn keeps_next_transaction() {
+fn keeps_next_transaction() -> Result<(), topology::Failure> {
     peer::AcceptScript::with(Database::throttled, |server| {
-        let config: config::Config = config::Config::with_window(
-            Queries::try_cancel().expect("PG capacity").capacities(),
-            Positive::from_millis::<100>(),
-        )
-        .expect("response deadline");
+        let config: config::Config =
+            config::Config::with_window(Queries::CAPACITY, Positive::from_millis::<100>())
+                .expect("response deadline");
         let plan =
             port::Port::<Queries>::plan(Queries::try_config().expect("database config"), config);
-        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
             let client = runtime.root_client();
             assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
             let mut old = pin!(Task::new(client.command("SELECT 1")));
@@ -418,7 +390,7 @@ fn keeps_next_transaction() {
                     .is_none()
             );
             let next = runtime
-                .drive(Builder::new(client).begin())
+                .drive(client.begin())
                 .expect("begin driver")
                 .ok()
                 .expect("transaction after old ReadyForQuery");
@@ -438,14 +410,15 @@ fn keeps_next_transaction() {
                 runtime.drive(client.command("SELECT 1")),
                 Ok(Ok(()))
             ));
-        });
+        })?;
         assert!(matches!(server.finish(), Ok(Ok(()))), "transaction peer");
+        Ok(())
     })
-    .expect("spawn transaction peer");
+    .expect("spawn transaction peer")
 }
 
 #[test]
-fn retains_next_owner() {
+fn retains_next_owner() -> Result<(), topology::Failure> {
     peer::AcceptScript::with(
         |listener| {
             let mut socket = listener.accept_in(Some(Duration::from_secs(1)))?;
@@ -464,16 +437,14 @@ fn retains_next_owner() {
             socket.read_closed()
         },
         |server| {
-            let plan = port::Port::<Queries>::plan(
-                Queries::try_config().expect("database config"),
-                Queries::try_cancel().expect("two in-flight replies on one connection"),
-            );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let plan = try_plan::<Queries>(Queries::CAPACITY)
+                .expect("two in-flight replies on one connection");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
                 let next = {
                     let tx = runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("begin driver")
                         .ok()
                         .expect("first transaction");
@@ -485,37 +456,45 @@ fn retains_next_owner() {
                             .is_none()
                     );
                     runtime
-                        .drive(Builder::new(client).begin())
+                        .drive(client.begin())
                         .expect("next begin driver")
                         .ok()
                         .expect("next transaction after ReadyForQuery")
                 };
                 let result = runtime
-                    .drive(next.query().command("SELECT 1"))
+                    .drive(Client::from(&next).command("SELECT 1"))
                     .expect("query driver");
                 assert!(
                     result.is_ok(),
                     "late finalizer closed the new transaction: {:?}",
                     result.as_ref().err().map(Reply::from)
                 );
+                let _frames = [(); Queries::CAPACITY.requests.frames].map(|()| {
+                    runtime
+                        .drive(client.acquire())
+                        .expect("frame driver")
+                        .ok()
+                        .expect("request frame")
+                });
                 let result = runtime.drive(next.commit()).expect("commit driver");
                 assert!(
                     result.is_ok(),
                     "new transaction commit: {:?}",
                     result.as_ref().err().map(Reply::from)
                 );
-            });
+            })?;
             server
                 .finish()
                 .expect("finalizer peer")
                 .expect("finalizer protocol");
+            Ok(())
         },
     )
-    .expect("finalizer listener");
+    .expect("finalizer listener")
 }
 
 #[test]
-fn transaction_frees_slot() {
+fn transaction_frees_slot() -> Result<(), topology::Failure> {
     use common::postgres::startup::{self, Request};
     use dope::core::driver::route::table::conn::Capacity;
     use dope::core::executor::task::Join;
@@ -524,21 +503,7 @@ fn transaction_frees_slot() {
         let config = config::Config::<LeastLoad>::with_window(
             config::Capacities {
                 connections: 2,
-                inflight: 2,
-                admission_waiters: 2,
-                requests: config::Request {
-                    frames: 2,
-                    frame_bytes: 512,
-                },
-                responses: config::Response {
-                    items: 2,
-                    bytes: 256,
-                    frame_bytes: 128,
-                },
-                notifications: config::Notification {
-                    items: 1,
-                    bytes: 128,
-                },
+                ..Queries::CAPACITY
             },
             Positive::from_millis::<100>(),
         )
@@ -546,7 +511,7 @@ fn transaction_frees_slot() {
         let plan =
             port::Port::<Queries>::plan(Queries::try_config().expect("database config"), config);
         let peer = topology::Peer::try_bind(Capacity::fixed::<2>()).expect("peer listener");
-        peer.run(plan, Duration::from_millis(1_024), |runtime| {
+        peer.try_run(plan, Duration::from_millis(1_024), |runtime| {
             let peer = runtime.inspect().listener().handle();
             let client = runtime.client(topology::App::connector);
             let mut io = fibers::TEST
@@ -584,7 +549,7 @@ fn transaction_frees_slot() {
             );
             assert!(
                 matches!(
-                    runtime.drive(Builder::new(client).begin()),
+                    runtime.drive(client.begin()),
                     Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(timeout))))
                         if timeout.phase() == cartel_pg::RequestPhase::Admission
                 ),
@@ -653,16 +618,16 @@ fn transaction_frees_slot() {
             let peer = &mut io;
             let exchange = dope_fiber::fiber!('_ => async move {
                 Request::Sync.try_read(peer).await.expect("extended query Sync");
-                assert!(peer.write_all(b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T").await.is_ok());
+                assert!(peer.write_all(retire::BEGUN).await.is_ok());
             });
             let (result, ()) = fibers::TEST
-                .try_run(runtime, Join::new(Builder::new(client).begin(), exchange))
+                .try_run(runtime, Join::new(client.begin(), exchange))
                 .expect("least-inflight transaction driver");
             let tx = result.ok().expect("skip the retained completed response");
             let peer = &mut io;
             let exchange = dope_fiber::fiber!('_ => async move {
                 Request::Sync.try_read(peer).await.expect("extended query Sync");
-                assert!(peer.write_all(b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I").await.is_ok());
+                assert!(peer.write_all(retire::COMMITTED).await.is_ok());
             });
             let (result, ()) = fibers::TEST
                 .try_run(runtime, Join::new(tx.commit(), exchange))
@@ -680,6 +645,7 @@ fn transaction_frees_slot() {
                 matches!(result, Ok(())),
                 "same connection generation remained reusable"
             );
-        });
+        })?;
     }
+    Ok(())
 }

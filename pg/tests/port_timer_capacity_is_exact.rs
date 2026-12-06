@@ -1,11 +1,12 @@
 use cartel_pg::api::results::Row;
 use cartel_pg::api::traits::{Sink as _, Stream as _};
-use cartel_pg::api::tx::Builder;
+use cartel_pg::schema::TypedQuery as _;
 use cartel_pg::{api, port, port::config, protocol::encode, reply};
 use common::wire::checked::{Database, TextQuery};
 use common::{port::*, topology};
+use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::task::{PollFn, Task, context::PollResult};
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope::manifold;
 use dope::{
     core::driver::route::Id, core::driver::schedule::clock::timer::Exhausted,
@@ -26,22 +27,8 @@ pub mod common;
 #[test]
 fn timer_capacity_is_exact() {
     let capacity = config::Capacities {
-        connections: 1,
-        inflight: 1,
         admission_waiters: 1,
-        requests: config::Request {
-            frames: 1,
-            frame_bytes: 128,
-        },
-        responses: config::Response {
-            items: 1,
-            bytes: 128,
-            frame_bytes: 128,
-        },
-        notifications: config::Notification {
-            items: 1,
-            bytes: 128,
-        },
+        ..Queries::ONE_INFLIGHT
     };
     let config: config::Config = config::Config::new(capacity).expect("valid pg configuration");
     let ((), events) = {
@@ -61,22 +48,15 @@ fn timer_capacity_is_exact() {
             |(), _, stage| {
                 let node = prepared.1;
                 {
-                    let port::Node {
-                        settings,
-                        set,
-                        plan,
-                    } = node;
-                    let (port, logic, ingress) = settings
-                        .prepare(stage.driver())
+                    let (port, pending) = node
+                        .prepare(&mut (), stage.driver())
                         .map_err(manifold::BuildError::Factory)?;
-                    let port = pin!(port);
-                    let port = port.as_ref().get_ref();
                     let host = port
-                        .try_bind::<Env>(logic, ingress, plan, set, stage.driver())
+                        .bind(pending, stage.driver())
                         .map_err(manifold::BuildError::Create)?;
                     Ok::<_, manifold::BuildError<port::Build>>({
                         let timer = stage.driver().driver_ref().timer();
-                        Session::run_for(stage, host, GUARD, |runtime| {
+                        PROPAGATE.run_for(stage, host, GUARD, |runtime| {
                             let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
                             let mut alarms = Vec::new();
@@ -92,7 +72,7 @@ fn timer_capacity_is_exact() {
                                 .drive(client.command(bad_sql))
                                 .expect("invalid query driver");
                             let pending = client.command("SELECT 1");
-                            let begin = Builder::new(client).begin();
+                            let begin = client.begin();
                             assert!(matches!(
                                 runtime.drive(client.command("SELECT 1")),
                                 Ok(Err(reply::Error::Driver(cartel_pg::Error::Deadline(
@@ -138,7 +118,7 @@ fn timer_capacity_is_exact() {
                             ));
                             drop(alarms.pop().expect("available timer"));
                             let live = client.copy_stream("COPY items FROM STDIN");
-                            let blocked = Builder::new(client).begin();
+                            let blocked = client.begin();
                             let free = timer.try_alarm().expect("rejected BEGIN leaves timer free");
                             assert!(matches!(
                                 runtime.drive(blocked),
@@ -189,7 +169,10 @@ fn typed_queries_free_timer() {
             let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
                 .expect("database credentials");
             let prepared = topology::try_new::<_, Env>(
-                port::Port::<Database>::plan(login, Database::config().expect("database config")),
+                port::Port::<Database>::plan(
+                    login,
+                    <config::Config>::new(Database::CAPACITY).expect("database config"),
+                ),
                 server.addr(),
                 Duration::from_millis(1),
                 Duration::from_secs(1),
@@ -204,22 +187,15 @@ fn typed_queries_free_timer() {
                 |(), _, stage| {
                     let node = prepared.1;
                     {
-                        let port::Node {
-                            settings,
-                            set,
-                            plan,
-                        } = node;
-                        let (port, logic, ingress) = settings
-                            .prepare(stage.driver())
+                        let (port, pending) = node
+                            .prepare(&mut (), stage.driver())
                             .map_err(manifold::BuildError::Factory)?;
-                        let port = pin!(port);
-                        let port = port.as_ref().get_ref();
                         let host = port
-                            .try_bind::<Env>(logic, ingress, plan, set, stage.driver())
+                            .bind(pending, stage.driver())
                             .map_err(manifold::BuildError::Create)?;
                         Ok::<_, manifold::BuildError<port::Build>>({
                             let timer = stage.driver().driver_ref().timer();
-                            Session::run_for(stage, host, GUARD, |runtime| {
+                            PROPAGATE.run_for(stage, host, GUARD, |runtime| {
                                 let client = runtime.root_client();
                                 runtime
                                     .drive(client.wait_ready())
@@ -245,7 +221,7 @@ fn typed_queries_free_timer() {
                                     .expect("request frame");
                                 drop(invalid);
                                 assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
-                                let mut stream = acquired.run_stream::<TextQuery, _, _>(());
+                                let mut stream = TextQuery::stream(acquired, ());
                                 drop(timer.try_alarm().expect("stream releases acquired timer"));
                                 {
                                     assert!(matches!(

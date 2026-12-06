@@ -1,6 +1,9 @@
 use crate::{
     protocol::{Length, Reason, Text, Wire},
-    schema::{Field, Row, array},
+    schema::{
+        Field, Row,
+        array::{self, Element as _},
+    },
 };
 use std::{mem, ops};
 
@@ -174,12 +177,14 @@ impl<'row> Column<'row> {
         Ok(*head)
     }
 
-    fn array_header(&mut self, want: ArrayElement) -> Result<usize, Reason> {
+    pub(crate) fn array<T: array::Kind>(
+        mut self,
+    ) -> Result<array::Array<'row, T::View<'row>>, Reason> {
         let [a, b, c, d, e, f, g, h, i, j, k, l] = self.take_fixed::<12>()?;
         let ndim = i32::from_be_bytes([a, b, c, d]);
         let nulls = i32::from_be_bytes([e, f, g, h]);
         let oid = u32::from_be_bytes([i, j, k, l]);
-        match want {
+        match T::ELEMENT {
             ArrayElement::Exact(want) if oid != want => {
                 return Err(Reason::ArrayOid {
                     column: self.index,
@@ -195,14 +200,14 @@ impl<'row> Column<'row> {
             }
             ArrayElement::Exact(_) | ArrayElement::String => {}
         }
-        if nulls != 0 {
+        if nulls.cast_unsigned() > u32::from(T::View::<'row>::NULL.is_ok()) {
             return Err(Reason::ArrayNulls {
                 column: self.index,
                 actual: nulls,
             });
         }
         if ndim == 0 {
-            return Ok(0);
+            return Ok(array::Array::new(self.buf, 0));
         }
         if ndim != 1 {
             return Err(Reason::ArrayDimensions {
@@ -226,15 +231,7 @@ impl<'row> Column<'row> {
                 actual: self.buf.length(),
             });
         }
-        Ok(dim as usize)
-    }
-
-    pub(crate) fn array<T: array::Element<'row>>(
-        mut self,
-        want: ArrayElement,
-    ) -> Result<array::Array<'row, T>, Reason> {
-        let len = self.array_header(want)?;
-        Ok(array::Array::new(self.buf, len))
+        Ok(array::Array::new(self.buf, dim as usize))
     }
 
     pub(crate) fn bytes(self) -> &'row [u8] {

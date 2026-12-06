@@ -1,8 +1,10 @@
-use crate::common::topology::{self, Error};
+use crate::common::topology;
+use cartel_pg::port::config::setup::Plan;
 use cartel_pg::port::{self, ready::RoundRobin};
 use cartel_pg::{port::config, reply, schema};
-use dope::core::executor::task::wait;
+use dope::core::{BranchError, executor::task::wait};
 use dope::{core::executor::drive, manifold::timing::Throughput};
+use o3::base::time::Positive;
 use std::net::SocketAddr;
 use std::num::NonZero;
 
@@ -33,6 +35,16 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
 pub struct Queries;
 
 type Startup = Result<Option<cartel_pg::Error>, drive::Error>;
+type PlanError = BranchError<cartel_pg::ConfigError, config::Error>;
+
+pub(crate) fn try_plan<Q: schema::QuerySet>(
+    capacity: config::Capacities,
+) -> Result<Plan<(Q, RoundRobin)>, PlanError> {
+    Ok(port::Port::<Q>::plan(
+        Queries::try_config().map_err(BranchError::First)?,
+        <config::Config>::new(capacity).map_err(BranchError::Second)?,
+    ))
+}
 
 impl schema::QuerySet for Queries {
     type Groups = ();
@@ -43,6 +55,60 @@ impl schema::QuerySet for Queries {
 }
 
 impl Queries {
+    pub const CAPACITY: config::Capacities = config::Capacities {
+        connections: 1,
+        inflight: 2,
+        admission_waiters: 2,
+        requests: config::Request {
+            frames: 2,
+            frame_bytes: 512,
+        },
+        responses: config::Response {
+            items: 2,
+            bytes: 256,
+            frame_bytes: 128,
+        },
+        notifications: config::Notification {
+            items: 1,
+            bytes: 128,
+        },
+    };
+
+    pub const ONE_INFLIGHT: config::Capacities = config::Capacities {
+        inflight: 1,
+        requests: config::Request {
+            frames: 1,
+            frame_bytes: 128,
+        },
+        responses: config::Response {
+            items: 1,
+            bytes: 128,
+            ..Self::CAPACITY.responses
+        },
+        ..Self::CAPACITY
+    };
+
+    pub const REPLY_CAPACITY: config::Capacities = config::Capacities {
+        responses: config::Response {
+            bytes: 2_048,
+            frame_bytes: 1_024,
+            ..Self::CAPACITY.responses
+        },
+        ..Self::CAPACITY
+    };
+
+    pub const MIN_GROUPS: config::Groups = config::Groups {
+        active: NonZero::<usize>::MIN,
+        records: NonZero::<usize>::MIN,
+        bytes: NonZero::<usize>::MIN,
+    };
+
+    pub const GROUPS: config::Groups = config::Groups {
+        records: NonZero::<usize>::MIN.saturating_add(2),
+        bytes: NonZero::<usize>::MIN.saturating_add(255),
+        ..Self::MIN_GROUPS
+    };
+
     pub fn try_config() -> Result<cartel_pg::Config, cartel_pg::ConfigError> {
         cartel_pg::Config::new(
             String::from("user"),
@@ -51,99 +117,42 @@ impl Queries {
         )
     }
 
-    pub fn try_cancel() -> Result<config::Config, config::Error> {
-        config::Config::new(Self::capacity())
-    }
-
-    pub fn capacity() -> config::Capacities {
-        config::Capacities {
-            connections: 1,
-            inflight: 2,
-            admission_waiters: 2,
-            requests: config::Request {
-                frames: 2,
-                frame_bytes: 512,
-            },
-            responses: config::Response {
-                items: 2,
-                bytes: 256,
-                frame_bytes: 128,
-            },
-            notifications: config::Notification {
-                items: 1,
-                bytes: 128,
-            },
-        }
-    }
-
     pub fn try_groups(
-        records: NonZero<usize>,
-        bytes: NonZero<usize>,
+        limits: config::Groups,
+        window: Positive,
     ) -> Result<config::Config, config::Error> {
-        let config = config::Config::new(config::Capacities {
-            connections: 1,
-            inflight: 8,
-            admission_waiters: 2,
-            requests: config::Request {
-                frames: 8,
-                frame_bytes: 1024,
+        config::Config::with_window(
+            config::Capacities {
+                inflight: 8,
+                requests: config::Request {
+                    frames: 8,
+                    frame_bytes: 1024,
+                },
+                responses: config::Response {
+                    items: 16,
+                    bytes: 4096,
+                    frame_bytes: 1024,
+                },
+                ..Self::CAPACITY
             },
-            responses: config::Response {
-                items: 16,
-                bytes: 4096,
-                frame_bytes: 1024,
-            },
-            notifications: config::Notification {
-                items: 1,
-                bytes: 128,
-            },
-        })?;
-        config.with_groups(config::Groups {
-            active: NonZero::<usize>::MIN,
-            records,
-            bytes,
-        })
+            window,
+        )?
+        .with_groups(limits)
     }
 
-    pub fn try_reply() -> Result<config::Config, config::Error> {
-        config::Config::new(config::Capacities {
-            connections: 1,
-            inflight: 2,
-            admission_waiters: 2,
-            requests: config::Request {
-                frames: 2,
-                frame_bytes: 512,
-            },
-            responses: config::Response {
-                items: 2,
-                bytes: 2_048,
-                frame_bytes: 1_024,
-            },
-            notifications: config::Notification {
-                items: 1,
-                bytes: 128,
-            },
-        })
-    }
-}
-
-impl Queries {
     #[track_caller]
-    pub fn startup(address: SocketAddr, capacity: config::Capacities) -> Startup {
-        let plan = port::Port::<Queries>::plan(
-            Queries::try_config()
-                .map_err(Error::Credentials)
-                .expect("PostgreSQL topology"),
-            config::Config::<RoundRobin>::new(capacity)
-                .map_err(Error::Config)
-                .expect("PostgreSQL topology"),
-        );
-        topology::run(plan, address, (1, 1_000), Throughput, |runtime| {
+    pub fn startup(
+        address: SocketAddr,
+        capacity: config::Capacities,
+    ) -> Result<Startup, BranchError<PlanError, topology::Failure>> {
+        let plan = try_plan::<Self>(capacity).map_err(BranchError::First)?;
+        topology::try_run(plan, address, (1, 1_000), Throughput, |runtime| {
             let client = runtime.root_client();
             match runtime.drive(client.wait_ready())? {
                 Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
                 _ => Ok(None),
             }
         })
+        .map_err(BranchError::Second)
     }
 }

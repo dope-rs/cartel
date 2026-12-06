@@ -1,10 +1,10 @@
 use crate::common::topology;
 use cartel_pg::api::results::Row;
 use cartel_pg::api::traits::Stream as _;
-use cartel_pg::port::config;
-use cartel_pg::{port, reply::owned};
+use cartel_pg::reply::owned;
+use cartel_pg::schema::TypedQuery as _;
 use cartel_pg::{reply, reply::server::Fields};
-use common::port::Queries;
+use common::port::{Queries, try_plan};
 use common::postgres::{Error, Frame, SettleError, accept, read_empty, startup::Stream as _};
 use common::wire::checked::Database;
 use dope::core::executor::task::PollFn;
@@ -29,16 +29,12 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn startup_closes_live() {
+fn startup_closes_live() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| socket.reject(),
         |server| {
-            let plan = port::Port::<Queries>::plan(
-                cartel_pg::Config::new("user".into(), "password".into(), "database".into())
-                    .expect("database configuration"),
-                Queries::try_reply().expect("port configuration"),
-            );
-            topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+            let plan = try_plan::<Queries>(Queries::REPLY_CAPACITY).expect("port configuration");
+            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                 let client = runtime.root_client();
                 let first = runtime.drive(client.wait_ready()).expect("startup driver");
                 assert!(matches!(
@@ -69,18 +65,19 @@ fn startup_closes_live() {
                         if error.fields().code().as_str() == "23505"
                             && error.fields().message() == "duplicate key"
                 ));
-            });
+            })?;
             server
                 .finish()
                 .expect("startup peer execution")
                 .expect("startup peer protocol");
+            Ok(())
         },
     )
-    .expect("startup peer");
+    .expect("startup peer")
 }
 
 #[test]
-fn request_errors() {
+fn request_errors() -> Result<(), topology::Failure> {
     for (frame, expected) in accept::REPLIES {
         let (reply, alloc) = TcpScript::with(
             move |socket| {
@@ -90,12 +87,10 @@ fn request_errors() {
                 socket.read_closed()
             },
             |server| {
-                let plan = port::Port::<Queries>::plan(
-                    Queries::try_config().expect("database configuration"),
-                    Queries::try_reply().expect("test configuration"),
-                );
+                let plan =
+                    try_plan::<Queries>(Queries::REPLY_CAPACITY).expect("test configuration");
                 let result =
-                    topology::run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client = runtime.root_client();
                         assert!(
                             matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
@@ -112,15 +107,15 @@ fn request_errors() {
                                 .ok()
                                 .expect("escape server reply")
                         })
-                    });
+                    })?;
                 server
                     .finish()
                     .expect("reply server")
                     .expect("reply protocol");
-                result
+                Ok(result)
             },
         )
-        .expect("reply peer");
+        .expect("reply peer")?;
         match expected {
             Some(expected) => {
                 let actual = match &reply {
@@ -161,15 +156,16 @@ fn request_errors() {
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn reconnects_with_error() {
-    pending_diagnostic(b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0", true, "FATAL", true);
+fn reconnects_with_error() -> Result<(), topology::Failure> {
+    pending_diagnostic(b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0", true, "FATAL", true)
 }
 
 #[test]
-fn keeps_pending_errors() {
+fn keeps_pending_errors() -> Result<(), topology::Failure> {
     for (detail, buffered, severity) in [
         (
             b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0".as_slice(),
@@ -182,11 +178,17 @@ fn keeps_pending_errors() {
             "PANIC",
         ),
     ] {
-        pending_diagnostic(detail, buffered, severity, false);
+        pending_diagnostic(detail, buffered, severity, false)?;
     }
+    Ok(())
 }
 
-fn pending_diagnostic(detail: &[u8], buffered: bool, severity: &str, detached: bool) {
+fn pending_diagnostic(
+    detail: &[u8],
+    buffered: bool,
+    severity: &str,
+    detached: bool,
+) -> Result<(), topology::Failure> {
     use common::wire::checked::TextQuery;
 
     AcceptScript::with(
@@ -226,21 +228,18 @@ fn pending_diagnostic(detail: &[u8], buffered: bool, severity: &str, detached: b
             Ok::<_, SettleError>(())
         },
         |server| {
-            let mut caps = Queries::try_reply().expect("reply capacity").capacities();
+            let mut caps = Queries::REPLY_CAPACITY;
             caps.inflight = 1;
             caps.responses.items = 1;
-            let plan = port::Port::<Database>::plan(
-                Queries::try_config().expect("database configuration"),
-                <config::Config>::new(caps).expect("one retained value"),
-            );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let plan = try_plan::<Database>(caps).expect("one retained value");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 runtime
                     .drive(client.wait_ready())
                     .expect("ready driver")
                     .ok()
                     .expect("ready PostgreSQL");
-                let mut rows = client.run_stream::<TextQuery, _, _>(());
+                let mut rows = TextQuery::stream(client, ());
                 if buffered {
                     let row = runtime
                         .drive(rows.next())
@@ -295,12 +294,13 @@ fn pending_diagnostic(detail: &[u8], buffered: bool, severity: &str, detached: b
                     "unexpected fatal diagnostic {kind:?}"
                 );
                 assert!(client.live_count() == 0);
-            });
+            })?;
             server
                 .finish()
                 .expect("fatal peer")
                 .expect("fatal protocol");
+            Ok(())
         },
     )
-    .expect("fatal peer startup");
+    .expect("fatal peer startup")
 }

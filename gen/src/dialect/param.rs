@@ -8,6 +8,7 @@ struct Param<'a>(&'a syn::Lifetime, Option<&'a syn::Lifetime>);
 pub(super) fn inputs<'a>(
     params: &mut [(syn::Ident, syn::Type)],
     lifetime: &'a syn::Lifetime,
+    packed: Option<&syn::Ident>,
 ) -> (TokenStream, TokenStream, Option<&'a syn::Lifetime>) {
     let mut param = Param(lifetime, None);
     for slot in &mut *params {
@@ -15,12 +16,12 @@ pub(super) fn inputs<'a>(
     }
     let ids = params.iter().map(|slot| &slot.0);
     let types = params.iter().map(|slot| &slot.1);
-    let values = quote!(#(#ids),*);
     let shape = quote!(#(#types),*);
     if params.len() == 1 {
-        (shape, values, param.1)
+        (shape, quote!(#(#ids)*), param.1)
     } else {
-        (quote!((#shape)), quote!((#values)), param.1)
+        let values = packed.map_or_else(|| quote!((#(#ids),*)), quote::ToTokens::to_token_stream);
+        (quote!((#shape)), values, param.1)
     }
 }
 

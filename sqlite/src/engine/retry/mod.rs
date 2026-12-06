@@ -1,3 +1,3 @@
-pub(crate) use slot::{Slot, Wait};
+pub(crate) use slot::Slot;
 
 mod slot;

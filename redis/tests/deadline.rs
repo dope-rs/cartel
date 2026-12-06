@@ -1,6 +1,6 @@
 use crate::common::connect::Request;
 use cartel_redis::value::reply;
-use std::{net::SocketAddr, pin::pin, time::Duration};
+use std::{net::SocketAddr, num::NonZero, pin::pin, time::Duration};
 
 use cartel_redis::client::settings::{self, Builder};
 use common::{
@@ -35,7 +35,7 @@ fn waits_expire() {
             let redis = runtime.root_client();
 
             assert!(matches!(
-                runtime.drive(redis.command::<(), _>(&[b"PING"])),
+                runtime.drive(redis.set_ttl::<()>(b"k", b"v", b"EX", NonZero::<u64>::MIN)),
                 Ok(Err(reply::Failure::Control(
                     cartel_redis::Error::RequestTimeout(timeout)
                 )))

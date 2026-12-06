@@ -1,17 +1,16 @@
+use cartel_pg::api::Client;
 use cartel_pg::api::traits::Stream as _;
-use cartel_pg::api::tx::Builder;
+use cartel_pg::schema::TypedQuery as _;
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
 use std::{num::NonZero, pin::pin, time::Duration};
 
 use cartel_pg::{
-    api::{
-        results::group::{Outcome, Position},
-        tx::FinishError,
-    },
+    api::results::group::{Outcome, Position},
     port,
-    port::config,
+    port::config::DEFAULT_OPERATION_WINDOW,
     reply,
+    sql::FinishError,
 };
 use common::{
     port::{Queries, Reply},
@@ -34,7 +33,7 @@ pub mod common;
 const RECOVERY_ERROR: &[u8] = b"SERROR\0VERROR\0CXX000\0Mrecovery\0\0";
 
 #[test]
-fn deadline_keeps_results() {
+fn deadline_keeps_results() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| {
             Database::begin(socket)?;
@@ -45,17 +44,10 @@ fn deadline_keeps_results() {
             socket.read_closed()
         },
         |server| {
-            let config: config::Config = Queries::try_groups(
-                NonZero::new(3).expect("records"),
-                NonZero::new(256).expect("bytes"),
-            )
-            .expect("bounded group config");
-            let config: config::Config =
-                config::Config::with_window(config.capacities(), Positive::from_millis::<50>())
-                    .and_then(|timed| timed.with_groups(config.groups().expect("group limits")))
-                    .expect("bounded group deadline");
+            let config = Queries::try_groups(Queries::GROUPS, Positive::from_millis::<50>())
+                .expect("bounded group deadline");
             let plan = port::Port::<Database>::plan(Queries::try_config().expect("credentials"), config);
-            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").ok().expect("ready PostgreSQL");
                 let mut out = MaybeUninit::uninit();
@@ -69,32 +61,30 @@ fn deadline_keeps_results() {
                 assert!(matches!([0, 1, 2].map(|i| failure.outcome(i).expect("command")), [Outcome::Completed(row), Outcome::Server, Outcome::Skipped] if row.decode().expect("completed row").lease == 3));
                 assert_eq!(failure.diagnostic(1).expect("command error").code().as_str(), "23505");
                 assert!(matches!(failure.cause(), Some(reply::Error::Driver(cartel_pg::Error::RequestTimeout(elapsed))) if elapsed.phase() == cartel_pg::RequestPhase::Response));
-            });
+            })?;
             server
                 .finish()
                 .expect("group peer execution")
                 .expect("group peer protocol");
-        },
+            Ok(())
+},
     )
-    .expect("group peer");
+    .expect("group peer")
 }
 
 #[test]
-fn rows_outlive_group() {
+fn rows_outlive_group() -> Result<(), topology::Failure> {
     use common::postgres::startup::Request;
     use dope::core::driver::route::table::conn::Capacity;
     use dope::core::executor::task::Join;
 
     let plan = port::Port::<Database>::plan(
         Queries::try_config().expect("credentials"),
-        Queries::try_groups(
-            NonZero::new(3).expect("records"),
-            NonZero::new(256).expect("bytes"),
-        )
-        .expect("bounded group config"),
+        Queries::try_groups(Queries::GROUPS, DEFAULT_OPERATION_WINDOW)
+            .expect("bounded group config"),
     );
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    peer.run(plan, Duration::from_secs(1), |runtime| {
+    peer.try_run(plan, Duration::from_secs(1), |runtime| {
         let peer = runtime.inspect().listener().handle();
         let client = runtime.client(topology::App::connector);
         let mut io = fibers::TEST
@@ -111,7 +101,7 @@ fn rows_outlive_group() {
                 }),
             )
             .expect("startup driver");
-        let mut stream = client.run_stream::<TextQuery, _, _>(());
+        let mut stream = TextQuery::stream(client, ());
         let mut out = MaybeUninit::uninit();
         let mut group = pin!(Task::new(
             client.run_group::<TextQuery, _, _, 2>([(); 2], &mut out)
@@ -156,11 +146,11 @@ fn rows_outlive_group() {
         assert_eq!(rows[0].decode().expect("retained first").name, "first");
         assert_eq!(rows[1].decode().expect("retained second").lease, 7);
         assert_eq!(next[0].decode().expect("next row").lease, 11);
-    });
+    })
 }
 
 #[test]
-fn errors_survive_finish() {
+fn errors_survive_finish() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| {
             Database::begin(socket)?;
@@ -179,18 +169,15 @@ fn errors_survive_finish() {
         |server| {
             let plan = port::Port::<Database>::plan(
                 Queries::try_config().expect("credentials"),
-                Queries::try_groups(
-                    NonZero::new(3).expect("records"),
-                    NonZero::new(256).expect("bytes"),
-                )
+                Queries::try_groups(Queries::GROUPS, DEFAULT_OPERATION_WINDOW)
                 .expect("bounded group config"),
             );
-            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").ok().expect("ready PostgreSQL");
-                let tx = runtime.drive(Builder::new(client).begin()).expect("begin driver").ok().expect("transaction");
+                let tx = runtime.drive(client.begin()).expect("begin driver").ok().expect("transaction");
                 let mut out = MaybeUninit::uninit();
-                let outcome = runtime.drive(tx.query().run_group::<TextQuery, _, _, 3>([(); 3], &mut out)).expect("group driver");
+                let outcome = runtime.drive(Client::from(&tx).run_group::<TextQuery, _, _, 3>([(); 3], &mut out)).expect("group driver");
                 let result = runtime.drive(tx.finish(outcome)).expect("finish driver");
                 let error = result.err().expect("group failure");
                 let failure = match error {
@@ -206,18 +193,19 @@ fn errors_survive_finish() {
                 assert_eq!(details, [(Position::Command(1), "23505", "duplicate"), (Position::Recovery, "XX000", "recovery")]);
                 assert!(failure.diagnostic(2).is_none());
                 assert!(failure.diagnostic(usize::MAX).is_none());
-            });
+            })?;
             server
                 .finish()
                 .expect("group peer execution")
                 .expect("group peer protocol");
-        },
+            Ok(())
+},
     )
-    .expect("group peer");
+    .expect("group peer")
 }
 
 #[test]
-fn sync_keeps_commands() {
+fn sync_keeps_commands() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| {
             Database::begin(socket)?;
@@ -237,13 +225,10 @@ fn sync_keeps_commands() {
         |server| {
             let plan = port::Port::<Database>::plan(
                 Queries::try_config().expect("credentials"),
-                Queries::try_groups(
-                    NonZero::new(3).expect("records"),
-                    NonZero::new(256).expect("bytes"),
-                )
+                Queries::try_groups(Queries::GROUPS, DEFAULT_OPERATION_WINDOW)
                 .expect("bounded group config"),
             );
-            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver").ok().expect("ready PostgreSQL");
                 let mut out = MaybeUninit::uninit();
@@ -252,18 +237,19 @@ fn sync_keeps_commands() {
                 assert!(matches!([0, 1].map(|i| failure.outcome(i).expect("command")), [Outcome::Completed(first), Outcome::Completed(second)] if first.decode().expect("first row").lease == 3 && second.decode().expect("second row").lease == 7));
                 let detail = failure.diagnostics().iter().next().expect("Sync diagnostic");
                 assert_eq!((detail.position, detail.fields.code().as_str()), (Position::Sync, "23505"));
-            });
+            })?;
             server
                 .finish()
                 .expect("group peer execution")
                 .expect("group peer protocol");
-        },
+            Ok(())
+},
     )
-    .expect("group peer");
+    .expect("group peer")
 }
 
 #[test]
-fn classify_error_scope() {
+fn classify_error_scope() -> Result<(), topology::Failure> {
     for (detail, ready, position) in group::SCOPES {
         TcpScript::with(
             |socket| {
@@ -279,13 +265,10 @@ fn classify_error_scope() {
             |server| {
                 let plan = port::Port::<Database>::plan(
                     Queries::try_config().expect("credentials"),
-                    Queries::try_groups(
-                        NonZero::new(3).expect("records"),
-                        NonZero::new(256).expect("bytes"),
-                    )
-                    .expect("bounded group config"),
+                    Queries::try_groups(Queries::GROUPS, DEFAULT_OPERATION_WINDOW)
+                        .expect("bounded group config"),
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     runtime
                         .drive(client.wait_ready())
@@ -317,19 +300,21 @@ fn classify_error_scope() {
                             [Outcome::Interrupted(_), Outcome::Interrupted(_)]
                         ));
                     }
-                });
+                })?;
                 server
                     .finish()
                     .expect("group peer execution")
                     .expect("group peer protocol");
+                Ok(())
             },
         )
-        .expect("group peer");
+        .expect("group peer")?;
     }
+    Ok(())
 }
 
 #[test]
-fn capacity_keeps_error() {
+fn capacity_keeps_error() -> Result<(), topology::Failure> {
     for records in [true, false] {
         TcpScript::with(
             |socket| {
@@ -339,20 +324,18 @@ fn capacity_keeps_error() {
                 socket.read_closed()
             },
             |server| {
-                let (count, bytes) = if records {
-                    (1, 256)
+                let mut limits = Queries::GROUPS;
+                if records {
+                    limits.records = NonZero::<usize>::MIN;
                 } else {
-                    (3, COMMAND_ERROR.len())
-                };
+                    limits.bytes = NonZero::new(COMMAND_ERROR.len()).expect("bytes");
+                }
                 let plan = port::Port::<Database>::plan(
                     Queries::try_config().expect("credentials"),
-                    Queries::try_groups(
-                        NonZero::new(count).expect("records"),
-                        NonZero::new(bytes).expect("bytes"),
-                    )
-                    .expect("bounded group config"),
+                    Queries::try_groups(limits, DEFAULT_OPERATION_WINDOW)
+                        .expect("bounded group config"),
                 );
-                topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                     let client = runtime.root_client();
                     runtime
                         .drive(client.wait_ready())
@@ -384,13 +367,15 @@ fn capacity_keeps_error() {
                         ))) if !records => true,
                         _ => false,
                     });
-                });
+                })?;
                 server
                     .finish()
                     .expect("group peer execution")
                     .expect("group peer protocol");
+                Ok(())
             },
         )
-        .expect("group peer");
+        .expect("group peer")?;
     }
+    Ok(())
 }

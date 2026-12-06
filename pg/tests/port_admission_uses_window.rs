@@ -10,9 +10,9 @@ use common::{
     port::*,
     postgres::startup::Stream as _,
     topology,
-    wire::checked::{Bind, CountedBind},
+    wire::checked::{Bind, CountedBind, Database, MixedRow},
 };
-use dope::core::executor::task::{PollFn, Task};
+use dope::core::executor::task::{PollFn, Task, wait};
 use dope::manifold::timing::Throughput;
 use dope_test::{fibers, harness::peer::AcceptScript};
 use o3::base::time::Positive;
@@ -20,7 +20,27 @@ use o3::base::time::Positive;
 pub mod common;
 
 #[test]
-fn startup_at_capacity() {
+fn rejects_reversed_backoff() {
+    use dope::core::driver::route::table::conn::Capacity;
+    use dope::manifold::service::health;
+
+    let plan = || try_plan::<Queries>(Queries::CAPACITY).expect("port configuration");
+    let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
+    let address = ([127, 0, 0, 1], 0).into();
+    let mut entered = false;
+    let direct = topology::try_run(plan(), address, (1, 0), Throughput, |_| entered = true);
+    let paired = peer.try_run(plan(), Duration::ZERO, |_| entered = true);
+    for result in [direct, paired] {
+        assert!(
+            matches!(result, Err(topology::Failure::Health(health::Error::Order { base, maximum }))
+            if base == Duration::from_millis(1) && maximum.is_zero())
+        );
+    }
+    assert!(!entered);
+}
+
+#[test]
+fn startup_at_capacity() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |listener| {
             let mut socket = listener.accept()?;
@@ -28,14 +48,11 @@ fn startup_at_capacity() {
             socket.recover()
         },
         |server| {
-            let mut capacity = Queries::try_cancel().expect("PG capacity").capacities();
+            let mut capacity = Queries::CAPACITY;
             capacity.inflight = 1;
             capacity.requests.frames = 1;
-            let plan = port::Port::<Queries>::plan(
-                Queries::try_config().expect("database config"),
-                <config::Config>::new(capacity).expect("single request frame"),
-            );
-            topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            let plan = try_plan::<Queries>(capacity).expect("single request frame");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = runtime.root_client();
                 let query = client.command("SELECT 1");
                 let result = fibers::TEST
@@ -46,44 +63,59 @@ fn startup_at_capacity() {
                     "startup with full request pool: {:?}",
                     result.as_ref().err().map(reply::Error::kind)
                 );
-            });
+            })?;
             server
                 .finish()
                 .expect("PG peer worker")
                 .expect("startup and query wire");
+            Ok(())
         },
     )
-    .expect("PG peer");
+    .expect("PG peer")
 }
 
 #[test]
-fn admission_uses_window() {
+fn batch_waiter_capacity() -> Result<(), topology::Failure> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
+    let capacity = config::Capacities {
+        admission_waiters: 1,
+        ..Queries::CAPACITY
+    };
+    let config = <config::Config>::with_window(capacity, Positive::from_millis::<100>())
+        .expect("request window");
+    let plan = port::Port::<Database>::plan(Queries::try_config().expect("database"), config);
+    topology::try_run(
+        plan,
+        listener.local_addr().expect("address"),
+        (1, 1_024),
+        Throughput,
+        |runtime| {
+            let client: api::Client<'_, '_, '_, _> = runtime.root_client();
+            let mut results = runtime
+                .drive(MixedRow::all_rows_each(client, &[(), ()]))
+                .expect("batch");
+            assert!(
+                matches!(results.next(), Some(Err(reply::Error::Driver(cartel_pg::Error::RequestTimeout(elapsed))))
+            if elapsed.phase() == cartel_pg::RequestPhase::Admission)
+            );
+            assert!(matches!(
+                results.next(),
+                Some(Err(reply::Error::Wait(wait::Error::QueueFull { capacity, .. }))) if capacity.get() == 1
+            ));
+        },
+    )
+}
+
+#[test]
+fn admission_uses_window() -> Result<(), topology::Failure> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
-    let capacity = config::Capacities {
-        connections: 1,
-        inflight: 1,
-        admission_waiters: 2,
-        requests: config::Request {
-            frames: 1,
-            frame_bytes: 128,
-        },
-        responses: config::Response {
-            items: 1,
-            bytes: 128,
-            frame_bytes: 128,
-        },
-        notifications: config::Notification {
-            items: 1,
-            bytes: 128,
-        },
-    };
-    let config = <config::Config>::with_window(capacity, Positive::from_millis::<5>())
+    let config = <config::Config>::with_window(Queries::ONE_INFLIGHT, Positive::from_millis::<5>())
         .expect("valid pg configuration");
     {
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database config"), config);
-        topology::run(plan, addr, (1, 1_024), Throughput, |runtime| {
+        topology::try_run(plan, addr, (1, 1_024), Throughput, |runtime| {
             let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
             let mut held = Some(client.command("SELECT 1"));
@@ -147,6 +179,7 @@ fn admission_uses_window() {
                     cartel_pg::protocol::encode::Error::StatementSqlNul { position: 6 }
                 ))))
             ));
-        });
+        })?;
     }
+    Ok(())
 }

@@ -1,20 +1,20 @@
 use cartel_pg::api::results::Row;
-use cartel_pg::port::{config, ready::RoundRobin};
+use cartel_pg::port::config;
 use cartel_pg::{
     port,
     protocol::{self, Codec, Wire, encode},
     reply,
 };
 use common::{
-    port::Queries,
+    port::{Queries, try_plan},
     postgres::Frame,
     topology,
     wire::checked::{Bind, CountedBind, Database, OVERSIZED},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
+use std::cell::Cell;
 use std::mem::MaybeUninit;
-use std::{cell::Cell, num::NonZero};
 
 pub mod common;
 
@@ -39,6 +39,36 @@ fn header_rejects_oversize() {
 }
 
 #[test]
+fn begin_capacity() -> Result<(), topology::Failure> {
+    for (bytes, expected) in [
+        (1, (4, 0)),
+        (5, (1, 0)),
+        (8, (5, 2)),
+        (11, (1, 0)),
+        (13, (2, 1)),
+        (40, (27, 26)),
+        (41, (1, 0)),
+        (45, (4, 3)),
+    ] {
+        let mut capacity = Database::CAPACITY;
+        capacity.requests.frame_bytes = bytes;
+        let plan = try_plan::<Bind>(capacity).expect("valid capacity");
+        topology::try_run(
+            plan,
+            ([127, 0, 0, 1], 0).into(),
+            (1, 1_000),
+            Throughput,
+            |runtime| {
+                let client = runtime.root_client();
+                let failure = runtime.drive(client.begin()).expect("begin driver").err();
+                assert_capacity(failure.as_ref(), expected);
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn bounds_collected_rows() {
     let first = Frame::new(b'D', &[0, 1, 0xff, 0xff, 0xff, 0xff]).encode();
     let second = Frame::new(b'D', &[0, 1, 0, 0, 0, 0]).encode();
@@ -58,7 +88,7 @@ fn bounds_collected_rows() {
 }
 
 #[test]
-fn reports_prefix_capacity() {
+fn reports_prefix_capacity() -> Result<(), topology::Failure> {
     let cases = [
         (8, Some(false), (48, 8)),
         (16, None, (12, 11)),
@@ -66,13 +96,10 @@ fn reports_prefix_capacity() {
         (47, Some(true), (48, 47)),
     ];
     for (bytes, project, expected) in cases {
-        let mut capacity = Database::config().expect("database capacity").capacities();
+        let mut capacity = Database::CAPACITY;
         capacity.requests.frame_bytes = bytes;
-        let plan = port::Port::<Bind>::plan(
-            Queries::try_config().expect("database credentials"),
-            config::Config::<RoundRobin>::new(capacity).expect("prefix capacity"),
-        );
-        topology::run(
+        let plan = try_plan::<Bind>(capacity).expect("prefix capacity");
+        topology::try_run(
             plan,
             ([127, 0, 0, 1], 0).into(),
             (1, 1_000),
@@ -101,25 +128,20 @@ fn reports_prefix_capacity() {
                     assert_capacity(failure.as_ref(), expected);
                 }
             },
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[test]
-fn bind_failures_recover() {
+fn bind_failures_recover() -> Result<(), topology::Failure> {
     TcpScript::with(Bind::serve, |server| {
-        let config = Database::config()
-            .and_then(|config| {
-                config.with_groups(config::Groups {
-                    active: NonZero::<usize>::MIN,
-                    records: NonZero::<usize>::MIN,
-                    bytes: NonZero::<usize>::MIN,
-                })
-            })
+        let config = <config::Config>::new(Database::CAPACITY)
+            .and_then(|config| config.with_groups(Queries::MIN_GROUPS))
             .expect("one request frame and group");
         let plan =
             port::Port::<Bind>::plan(Queries::try_config().expect("database credentials"), config);
-        topology::run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
             let client = runtime.root_client();
             runtime
                 .drive(client.wait_ready())
@@ -196,7 +218,7 @@ fn bind_failures_recover() {
                 .as_ref()
                 .map_err(reply::Error::kind)
                 .expect("reused request frame");
-        });
+        })?;
         let wire = server
             .finish()
             .expect("script execution")
@@ -209,6 +231,7 @@ fn bind_failures_recover() {
                 Bind::BODY
             ]
         );
+        Ok(())
     })
-    .expect("script listener");
+    .expect("script listener")
 }

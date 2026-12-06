@@ -7,7 +7,7 @@ pub struct Coordinates<'s, 'arena, 'region> {
     pub(crate) _values: Option<retain::Values<'arena, 'region>>,
 }
 
-impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
+impl<'s> Coordinates<'s, '_, '_> {
     pub fn len(&self) -> usize {
         self.coordinates.len()
     }
@@ -21,7 +21,7 @@ impl<'s, 'arena, 'region> Coordinates<'s, 'arena, 'region> {
     }
 }
 
-impl<'a, 's, 'arena, 'region> IntoIterator for &'a Coordinates<'s, 'arena, 'region> {
+impl<'a, 's> IntoIterator for &'a Coordinates<'s, '_, '_> {
     type Item = Option<GeoCoord>;
     type IntoIter = storage::Iter<'a, 's>;
 

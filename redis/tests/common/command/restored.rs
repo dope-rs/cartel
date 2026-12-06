@@ -1,4 +1,4 @@
-pub const SCRIPT: [(&[u8], &[u8]); 30] = [
+pub const SCRIPT: &[(&[u8], &[u8])] = &[
     (
         b"*5\r\n$3\r\nSET\r\n$3\r\nkey\r\n$3\r\nval\r\n$2\r\nPX\r\n$4\r\n1250\r\n",
         b"+OK\r\n",
@@ -25,10 +25,18 @@ pub const SCRIPT: [(&[u8], &[u8]); 30] = [
         b"*4\r\n$6\r\nLRANGE\r\n$4\r\nlist\r\n$1\r\n0\r\n$2\r\n-1\r\n",
         b"*2\r\n$1\r\na\r\n$1\r\nb\r\n",
     ),
+    (
+        b"*5\r\n$6\r\nGEOADD\r\n$3\r\nmap\r\n$4\r\n1.25\r\n$4\r\n-2.5\r\n$1\r\na\r\n",
+        b":1\r\n",
+    ),
     (b"*4\r\n$7\r\nGEODIST\r\n$3\r\nmap\r\n$1\r\na\r\n$1\r\nb\r\n", b"$-1\r\n"),
     (
         b"*5\r\n$7\r\nGEODIST\r\n$3\r\nmap\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nm\r\n",
         b"$4\r\n4.25\r\n",
+    ),
+    (
+        b"*5\r\n$7\r\nGEODIST\r\n$3\r\nmap\r\n$1\r\na\r\n$1\r\nb\r\n$5\r\nyards\r\n",
+        b"-ERR unsupported unit\r\n",
     ),
     (
         b"*4\r\n$6\r\nGEOPOS\r\n$3\r\nmap\r\n$1\r\na\r\n$1\r\nb\r\n",
@@ -53,6 +61,7 @@ pub const SCRIPT: [(&[u8], &[u8]); 30] = [
     (b"*2\r\n$6\r\nGEOPOS\r\n$3\r\nmap\r\n", b"*0\r\n"),
     (b"*2\r\n$4\r\nTYPE\r\n$3\r\nkey\r\n", b"+string\r\n"),
     (b"*2\r\n$4\r\nTYPE\r\n$3\r\nkey\r\n", b"+OK\r\n"),
+    (b"*3\r\n$5\r\nDEBUG\r\n$6\r\nOBJECT\r\n$3\r\nkey\r\n", b"+OK\r\n"),
     (
         b"*6\r\n$4\r\nSCAN\r\n$2\r\n17\r\n$5\r\nMATCH\r\n$2\r\na*\r\n$5\r\nCOUNT\r\n$3\r\n100\r\n",
         b"*2\r\n$1\r\n0\r\n*0\r\n",
@@ -80,6 +89,10 @@ pub const SCRIPT: [(&[u8], &[u8]); 30] = [
         b":2\r\n",
     ),
     (
+        b"*5\r\n$4\r\nXACK\r\n$3\r\nkey\r\n$5\r\ngroup\r\n$3\r\n1-0\r\n$3\r\n2-0\r\n",
+        b":2\r\n",
+    ),
+    (
         b"*5\r\n$4\r\nZADD\r\n$5\r\nboard\r\n$2\r\nXX\r\n$1\r\n0\r\n$7\r\nmissing\r\n",
         b":0\r\n",
     ),
@@ -91,5 +104,22 @@ pub const SCRIPT: [(&[u8], &[u8]); 30] = [
     (
         b"*5\r\n$3\r\nACL\r\n$7\r\nSETUSER\r\n$4\r\nuser\r\n$2\r\non\r\n$3\r\n>s\0\r\n",
         b"-ERR invalid ACL rule\r\n",
+    ),
+    (b"*1\r\n$4\r\nINFO\r\n", b"$3\r\nall\r\n"),
+    (
+        b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n0\r\n",
+        b"-ERR syntax error\r\n",
+    ),
+    (
+        b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nEX\r\n$1\r\n1\r\n",
+        b"+OK\r\n",
+    ),
+    (
+        b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nPX\r\n$20\r\n18446744073709551615\r\n",
+        b"-ERR value is not an integer or out of range\r\n",
+    ),
+    (
+        b"*5\r\n$5\r\nBITOP\r\n$3\r\nXOR\r\n$1\r\nd\r\n$1\r\na\r\n$1\r\nb\r\n",
+        b":8\r\n",
     ),
 ];

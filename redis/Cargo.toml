@@ -13,6 +13,7 @@ o3.workspace = true
 dope.workspace = true
 dope-fiber.workspace = true
 cartel-core.workspace = true
+cartel-gen.workspace = true
 ryu.workspace = true
 pin-project.workspace = true
 zeroize = "1.9.1"
@@ -22,4 +23,5 @@ test = false
 doctest = false
 
 [dev-dependencies]
+clap.workspace = true
 dope-test.workspace = true

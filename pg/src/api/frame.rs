@@ -1,6 +1,5 @@
 use crate::{
     api::{Wire, traits::Sealed},
-    port::requests,
     protocol::encode::bind::owned,
     schema,
 };
@@ -24,7 +23,7 @@ impl Frame for () {
     type Body<'d, Q: schema::TypedQuery> = Q::Wire<'d>;
 
     fn try_acquire(self, pool: &pool::Pool) -> Result<pool::Span, crate::Error> {
-        requests::try_acquire(pool)
+        pool.acquire().ok_or(crate::Error::RequestCapacity)
     }
 
     fn typed<'d, 'p, Q: schema::TypedQuery, P: Borrow<Q::Params<'p>>, const CLOSE: bool>(
@@ -48,6 +47,6 @@ impl Frame for pool::Span {
         _: &pool::Pool,
         params: P,
     ) -> Result<NonEmpty<Self::Body<'d, Q>>, crate::Error> {
-        owned::<Q, P, CLOSE>(self, params)
+        owned::<Q, CLOSE, 1>(self, [params])
     }
 }

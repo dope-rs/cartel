@@ -37,12 +37,18 @@ impl<I: catalogs::Catalog> Storage<I> {
     ) -> Result<bool, sys::Failure> {
         let index = self.len();
         let stmt = if let Some(sql) = control::SQL.get(index) {
-            let _grant = work.meter.grant();
-            stmt::persistent(db, work, sql, 0, 0)?
+            let _grant = work.grant(work::Permission::Control);
+            stmt::persistent(db, work, stmt::CatalogSql(sql), 0, 0)?
         } else {
             // SAFETY: this sole opening owner retains the next vacant catalog slot.
             let meta = unsafe { I::STATEMENTS.get_unchecked(index - control::SQL.len()) };
-            stmt::persistent(db, work, meta.sql, meta.parameters, meta.columns)?
+            stmt::persistent(
+                db,
+                work,
+                stmt::CatalogSql(meta.sql),
+                meta.parameters,
+                meta.columns,
+            )?
         };
         let required = *used + stmt.statement.bytes();
         let limit = config.stmt_bytes();
@@ -69,11 +75,13 @@ impl<I: catalogs::Catalog> Storage<I> {
         unsafe { &mut *entries(&self.count).add(C::SLOT) }
     }
 
-    pub(in crate::engine::api) fn rollback(&mut self, work: &work::Work) -> Result<(), sys::Fault> {
-        let _grant = work.meter.grant();
-        let stmt = self.select::<control::Control<2>>();
-        stmt.step::<I, control::Control<2>, 0>(exec::Tx::NONE, work)?;
-        stmt.reset::<I, control::Control<2>, 0>(exec::Tx::NONE, work)
+    pub(in crate::engine) fn control<const SLOT: usize>(
+        &mut self,
+        work: &work::Work,
+    ) -> Result<(), sys::Fault> {
+        let stmt = self.select::<control::Control<SLOT>>();
+        stmt.step::<I, control::Control<SLOT>, 0>(exec::Tx::NONE, work)?;
+        stmt.reset::<I, control::Control<SLOT>, 0>(exec::Tx::NONE, work)
     }
 
     fn len(&self) -> usize {

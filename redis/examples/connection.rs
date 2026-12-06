@@ -1,5 +1,5 @@
 use std::{
-    env, fmt,
+    fmt,
     io::{self, Write as _},
     net::SocketAddr,
     process::ExitCode,
@@ -8,12 +8,14 @@ use std::{
 
 use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
+    client::conn::tx,
     client::{
-        Node, plan,
+        GeoUnit, Node, plan,
         settings::{self, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM},
     },
-    value::{Bytes, reply},
+    transaction,
 };
+use clap::{Command, arg, error::ErrorKind, value_parser};
 use dope::{
     core::{
         client::provider,
@@ -26,7 +28,10 @@ use dope::{
 struct Diagnostic(ExitCode);
 
 impl Diagnostic {
-    fn finish(&mut self, result: provider::Finished<'_, impl fmt::Debug, ExitCode>) -> ExitCode {
+    fn finish(
+        &mut self,
+        result: Result<ExitCode, provider::Diagnostic<'_, impl fmt::Debug, ExitCode>>,
+    ) -> ExitCode {
         let code = match result {
             Ok(code) => code,
             Err(error) => {
@@ -69,14 +74,78 @@ fn fail(message: fmt::Arguments<'_>) -> ExitCode {
     }
 }
 
+struct Near {
+    key: String,
+    lon: f64,
+    lat: f64,
+    radius: f64,
+}
+
+fn input() -> Result<(SocketAddr, Option<Near>), clap::Error> {
+    let mut args = Command::new("connection")
+        .arg(
+            arg!(--addr <ADDR>)
+                .env("REDIS_ADDR")
+                .default_value("127.0.0.1:6379")
+                .value_parser(value_parser!(SocketAddr)),
+        )
+        .subcommand(
+            Command::new("near").args([
+                arg!(<KEY>),
+                arg!(<LONGITUDE>)
+                    .allow_negative_numbers(true)
+                    .value_parser(value_parser!(f64)),
+                arg!(<LATITUDE>)
+                    .allow_negative_numbers(true)
+                    .value_parser(value_parser!(f64)),
+                arg!(<RADIUS_KM>).value_parser(value_parser!(f64)),
+            ]),
+        )
+        .try_get_matches()?;
+    let Some(addr) = args.remove_one("addr") else {
+        return Err(clap::Error::raw(
+            ErrorKind::MissingRequiredArgument,
+            "Redis address",
+        ));
+    };
+    let Some((_, mut args)) = args.remove_subcommand() else {
+        return Ok((addr, None));
+    };
+    let (Some(key), Some(lon), Some(lat), Some(radius)) = (
+        args.remove_one("KEY"),
+        args.remove_one("LONGITUDE"),
+        args.remove_one("LATITUDE"),
+        args.remove_one("RADIUS_KM"),
+    ) else {
+        return Err(clap::Error::raw(
+            ErrorKind::MissingRequiredArgument,
+            "near coordinates",
+        ));
+    };
+    Ok((
+        addr,
+        Some(Near {
+            key,
+            lon,
+            lat,
+            radius,
+        }),
+    ))
+}
+
+transaction! {
+    fn server_info(section: &[u8]) { (client_id(), info(section)) }
+}
+
 fn main() -> ExitCode {
-    let addr: SocketAddr = match env::var("REDIS_ADDR") {
-        Ok(value) => match value.parse() {
-            Ok(addr) => addr,
-            Err(error) => return fail(format_args!("REDIS_ADDR {value:?}: {error}")),
-        },
-        Err(env::VarError::NotPresent) => SocketAddr::from(([127, 0, 0, 1], 6379)),
-        Err(error) => return fail(format_args!("REDIS_ADDR: {error:?}")),
+    let (addr, command) = match input() {
+        Ok(input) => input,
+        Err(error) => {
+            return match error.print() {
+                Ok(()) => ExitCode::from(u8::from(error.use_stderr())),
+                Err(_) => ExitCode::from(2),
+            };
+        }
     };
 
     let config = match settings::Builder::new(settings::Capacities {
@@ -108,57 +177,53 @@ fn main() -> ExitCode {
         Err(cause) => return fail(format_args!("Redis topology: {cause:?}")),
     };
     let mut report = Diagnostic(ExitCode::SUCCESS);
-    dope_fiber::fiber!((plan, &mut report, Diagnostic::finish) => |app| {
-            let redis = app.root_client();
-            let probe = dope_fiber::fiber!('_ => async move {
-                redis.wait_active().await.map_err(Error::Ready)?;
-                let () = redis.command(&[b"PING"]).await.map_err(Error::Ping)?;
-                let id: u64 = {
-                    let mut conn = redis.connection().await.map_err(Error::Acquire)?;
-                    conn.command(&[b"CLIENT", b"ID"]).await.map_err(Error::Identity)?
-                };
-                redis.command(&[b"INFO", b"server"]).await
-                    .map(|info| (id, info)).map_err(Error::Info)
-            });
-            app.drive(probe).map(|result| match result {
-                Ok((id, info)) => {
-                    let text = match str::from_utf8(Bytes::as_ref(&info)) {
-                        Ok(text) => text,
-                        Err(error) => return fail(format_args!("Redis INFO UTF-8: {error}")),
-                    };
-                    let ver = text.lines()
-                        .find(|line| line.starts_with("redis_version:"))
-                        .unwrap_or("redis_version: unknown");
-                    match writeln!(io::stdout().lock(), "client_id={id} {ver}") {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(error) => fail(format_args!("Redis probe output: {error}")),
-                    }
+    dope_fiber::fiber!((plan, &mut report, Diagnostic::finish) => async move |redis| {
+        if let Err(error) = redis.wait_active().await {
+            return fail(format_args!("Redis connection failed {:?}", error.diagnostic()));
+        }
+        if let Some(Near { key, lon, lat, radius }) = command {
+            let members = match redis.geo_search_radius(
+                key.as_bytes(), lon, lat, radius, GeoUnit::KILOMETERS,
+            ).await {
+                Ok(members) => members,
+                Err(error) => return fail(format_args!("GEOSEARCH failed {:?}", error.diagnostic())),
+            };
+            let mut output = io::stdout().lock();
+            for [member] in &members {
+                if let Err(error) = output.write_all(member).and_then(|()| output.write_all(b"\n")) {
+                    return fail(format_args!("output failed {error}"));
                 }
-                Err(error) => fail(format_args!("Redis probe: {:?}", error.diagnostic())),
-            })
+            }
+            return ExitCode::SUCCESS;
         }
-    )
-}
-
-#[derive(Debug)]
-enum Error<D, E> {
-    Ready(D),
-    Ping(E),
-    Acquire(D),
-    Identity(E),
-    Info(E),
-}
-
-impl<'app, 'd>
-    Error<cartel_redis::Error<'d>, reply::Failure<cartel_redis::Error<'d>, Bytes<'app, 'd>>>
-{
-    fn diagnostic(&self) -> impl fmt::Debug + '_ {
-        match self {
-            Self::Ready(error) => Error::Ready(error.diagnostic()),
-            Self::Ping(error) => Error::Ping(error.diagnostic()),
-            Self::Acquire(error) => Error::Acquire(error.diagnostic()),
-            Self::Identity(error) => Error::Identity(error.diagnostic()),
-            Self::Info(error) => Error::Info(error.diagnostic()),
+        if let Err(error) = redis.ping().await {
+            return fail(format_args!("PING failed {:?}", error.diagnostic()));
         }
-    }
+        let replies = match redis.transaction(server_info(b"server")).await {
+            Ok(Some(replies)) => replies,
+            Ok(None) => return fail(format_args!("EXEC aborted")),
+            Err(tx::Error::Begin(error)) => return fail(format_args!("MULTI failed {:?}", error.diagnostic())),
+            Err(tx::Error::Queued { index, cause }) => return fail(format_args!("command {index} failed {:?}", cause.diagnostic())),
+            Err(tx::Error::Exec(error)) => return fail(format_args!("EXEC failed {:?}", error.diagnostic())),
+        };
+        let (id, info) = replies.decode();
+        let id = match id {
+            Ok(id) => id,
+            Err(error) => return fail(format_args!("CLIENT ID failed {error:?}")),
+        };
+        let info = match info {
+            Ok(info) => info,
+            Err(error) => return fail(format_args!("INFO failed {error:?}")),
+        };
+        let text = match str::from_utf8(info) {
+            Ok(text) => text,
+            Err(error) => return fail(format_args!("invalid INFO encoding {error}")),
+        };
+        let version = text.lines().find(|line| line.starts_with("redis_version:"))
+            .unwrap_or("redis_version: unknown");
+        match writeln!(io::stdout().lock(), "client_id={id} {version}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(format_args!("output failed {error}")),
+        }
+    })
 }

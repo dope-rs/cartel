@@ -1,28 +1,21 @@
 use crate::{
     port::{
-        Instance, config,
+        Instance,
         replies::{self, Kind, Tag},
     },
     protocol::{
         Length, Reason, frame,
-        logic::{Pending, Session, State, drain, payloads, startup, state},
+        logic::{Pending, Session, State, drain, sealed, startup, state},
         messages,
     },
 };
-use cartel_core::reply::{self, input::Target, order::Front, usage};
-use dope::manifold::network::conn::egress::metadata::Queue;
+use cartel_core::reply::{self, input::Target, order::Front};
 use dope::{
-    core::{
-        driver::{
-            self,
-            route::KeyTag,
-            schedule::{app::Work, ready},
-        },
-        io::transfer,
-    },
+    core::driver::{self, route::KeyTag, schedule::app::Work},
     manifold::{
         app::receive,
         client::{
+            Destination,
             close::{self, Request as _},
             conn,
             session::{
@@ -33,11 +26,7 @@ use dope::{
         network::{conn::egress, wire},
     },
 };
-use o3::{
-    base::cell::region,
-    buffer::{self, resident},
-};
-use std::num;
+use o3::{base::cell::region, buffer::resident};
 
 impl<'port, 'w, 'd: 'port + 'w, I: Instance, W, const ID: u8> session::Parser<'w, 'd, W, KeyTag<ID>>
     for Session<'port, 'd, I, ID>
@@ -91,16 +80,13 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
-        (id, _, sink): (
-            conn::Id<'d, KeyTag<ID>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, KeyTag<ID>>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        let id = output.id();
         if !conn.next(work, false)? {
             return Ok(false);
         }
@@ -111,31 +97,10 @@ where
             use state::Phase;
 
             let (source, _, state, pending) = conn.parts();
-            let bytes = source.as_ref();
-            let len = match frame::Codec::required(codec.max_frame_bytes, bytes) {
-                Ok(len) => len as usize,
-                Err((reason, discard)) => {
-                    let selected =
-                        match buffer::raw::Input::from(source)
-                            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(
-                                0,
-                                num::NonZero::<usize>::MIN.saturating_add(discard - 1),
-                            ) {
-                            Ok(selected) => selected,
-                            Err(error) => {
-                                state.fail(
-                                    &port.shared,
-                                    id,
-                                    driver.region_token(),
-                                    crate::Error::Input(error),
-                                );
-                                close.request(close::Directive::with_policy(
-                                    close::Reason::Protocol,
-                                    close::Policy::Reconnect,
-                                ));
-                                return Ok(false);
-                            }
-                        };
+            let (typ, selected) = match sealed::read(codec, source) {
+                Ok(sealed::Read::Frame(tag, selected)) => (tag, selected),
+                Ok(sealed::Read::Wait(count)) => return conn.wait(Some(count)),
+                Ok(sealed::Read::Discard(reason, selected)) => {
                     state.fail(
                         &port.shared,
                         id,
@@ -145,13 +110,20 @@ where
                     selected.commit();
                     break 'parse;
                 }
+                Err(error) => {
+                    state.fail(
+                        &port.shared,
+                        id,
+                        driver.region_token(),
+                        crate::Error::Input(error),
+                    );
+                    close.request(close::Directive::with_policy(
+                        close::Reason::Protocol,
+                        close::Policy::Reconnect,
+                    ));
+                    return Ok(false);
+                }
             };
-            if len > bytes.len() {
-                return conn.wait(Some(len));
-            }
-            // SAFETY: the configured frame limit fits one native transfer; required
-            // admitted its full header and the length check covers this same source.
-            let (typ, selected) = unsafe { frame::raw::complete(source, len) };
             let (selected, result) = match (typ, &state.phase) {
                 (Be::DATA_ROW, Phase::Ready(entry))
                 | (Be::COPY_DATA, Phase::CopyOutActive(entry))
@@ -175,98 +147,22 @@ where
                         }
                         Ok(Some(_)) => match current.input() {
                             Ok(Target::Collected(target)) => {
-                                let (selected, rows) = frame::raw::collected(
+                                break 'row sealed::collect(
+                                    target,
                                     selected,
-                                    codec.max_frame_bytes,
+                                    codec,
                                     typ == Be::DATA_ROW,
+                                    budget,
+                                    port.retention_headroom,
                                 );
-                                let payload = selected.view();
-                                let bytes = (payload.len()
-                                    - rows.get() as usize * config::FRAME_HEADER_BYTES)
-                                    as u32;
-                                let result = match target.reserve(usage::Counted::new(bytes, rows))
-                                {
-                                    Ok(mut slot) => match replies::Row::try_retain::<_, true>(
-                                        slot.get_mut(),
-                                        payload,
-                                        budget,
-                                        bytes,
-                                        port.retention_headroom,
-                                    ) {
-                                        Ok(()) => {
-                                            // SAFETY: the initialized row retains these complete frames.
-                                            // The slot owns their admitted body bytes and row count.
-                                            unsafe { slot.assume_init() };
-                                            Ok(())
-                                        }
-                                        Err(error) => Err(crate::Error::ResponseRetention(error)),
-                                    },
-                                    Err(usage::Acquire::Backpressure(cause)) => {
-                                        Err(crate::Error::ReplyCapacity(
-                                            usage::Capacity::Unavailable(cause),
-                                        ))
-                                    }
-                                    Err(usage::Acquire::Capacity(cause)) => {
-                                        Err(crate::Error::ReplyCapacity(cause))
-                                    }
-                                };
-                                break 'row (selected, result);
                             }
-                            Ok(Target::Single(target)) => {
-                                let payload = selected.view();
-                                let bytes = payload.len() as u32;
-                                let amount = usage::Counted::new(bytes, num::NonZero::<u32>::MIN);
-                                let reserved = target.reserve(amount);
-                                let result = match reserved {
-                                    Ok(mut slot) => match replies::Row::try_retain::<_, false>(
-                                        slot.get_mut(),
-                                        payload,
-                                        budget,
-                                        bytes,
-                                        port.retention_headroom,
-                                    ) {
-                                        Ok(()) => {
-                                            // SAFETY: the initialized row retains this one admitted body;
-                                            // the slot owns its exact byte count and one row.
-                                            unsafe { slot.assume_init() };
-                                            Ok(())
-                                        }
-                                        Err(error) => Err(crate::Error::ResponseRetention(error)),
-                                    },
-                                    Err(usage::Acquire::Backpressure(_)) => {
-                                        drop(reserved);
-                                        match Pending::try_retain(
-                                            pending.clear(),
-                                            payload,
-                                            budget,
-                                            bytes,
-                                            port.retention_headroom,
-                                        ) {
-                                            Ok(()) => {
-                                                selected.commit();
-                                                // SAFETY: retention initialized the final Idle P.
-                                                // Input cleanup leaves that initialized field unchanged.
-                                                unsafe { conn.direct().assume_block() };
-                                            }
-                                            Err(error) => {
-                                                state.fail(
-                                                    &port.shared,
-                                                    id,
-                                                    driver.region_token(),
-                                                    crate::Error::ResponseRetention(error),
-                                                );
-                                                selected.commit();
-                                                conn.direct();
-                                            }
-                                        }
-                                        return Ok(true);
-                                    }
-                                    Err(usage::Acquire::Capacity(cause)) => {
-                                        Err(crate::Error::ReplyCapacity(cause))
-                                    }
-                                };
-                                break 'row (selected, result);
-                            }
+                            Ok(Target::Single(target)) => sealed::single(
+                                target,
+                                &selected,
+                                pending,
+                                budget,
+                                port.retention_headroom,
+                            ),
                             Ok(Target::Discard) => Ok(()),
                             Err(front) => match front {
                                 Front::Detached => Ok(()),
@@ -291,7 +187,7 @@ where
                                 port,
                                 id,
                                 driver.region_token(),
-                                frame::Payload(selected.view()).wire(),
+                                crate::protocol::Wire::from(&frame::Payload(selected.view())),
                                 entry,
                             );
                             let status = match status {
@@ -327,8 +223,8 @@ where
                         (
                             Be::NOTIFICATION_RESPONSE,
                             Phase::Ready(_) | Phase::CopyInActive(_) | Phase::CopyOutActive(_),
-                        ) => payloads::notification(
-                            frame::Payload(selected.view()).wire(),
+                        ) => sealed::notification(
+                            crate::protocol::Wire::from(&frame::Payload(selected.view())),
                             budget,
                             &port.shared.notifications,
                             driver.region_token(),
@@ -338,10 +234,10 @@ where
                                 state,
                                 port,
                                 id,
-                                sink,
+                                output.queue(),
                                 driver,
                                 typ,
-                                frame::Payload(selected.view()).wire(),
+                                crate::protocol::Wire::from(&frame::Payload(selected.view())),
                             );
                             Ok(())
                         }
@@ -361,11 +257,7 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, KeyTag<ID>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, KeyTag<ID>>,
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &impl close::Request,
@@ -390,7 +282,7 @@ where
                     crate::Error::Protocol(reason)
                 }
             };
-            state.fail(&self.port.shared, id, driver.region_token(), error);
+            state.fail(&self.port.shared, output.id(), driver.region_token(), error);
         }
         *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)

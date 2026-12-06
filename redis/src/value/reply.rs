@@ -1,8 +1,9 @@
-use crate::value;
 use std::{convert::Infallible, num::ParseFloatError};
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Expectation {
+    Status,
+    Queued,
     Boolean,
     Bulk,
     BulkOrNil,
@@ -164,9 +165,7 @@ impl<C, B> From<Decode<B>> for Failure<C, B> {
     }
 }
 
-impl<'arena, 'region, const ID: u8>
-    Failure<crate::Error<'region, ID>, value::Bytes<'arena, 'region>>
-{
+impl<'region, const ID: u8> Failure<crate::Error<'region, ID>, crate::Bytes<'_, 'region>> {
     pub fn kind(&self) -> Kind {
         match self {
             Self::Control(_) => Kind::Control,

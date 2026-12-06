@@ -25,11 +25,6 @@ struct Budget<'d> {
     remaining: u32,
 }
 
-pub(crate) enum Wait {
-    Ready,
-    Pending,
-}
-
 impl<'d> Slot<'d> {
     pub(crate) const fn yielding() -> Self {
         Self {
@@ -51,26 +46,23 @@ impl<'d> Slot<'d> {
         now: clock::Moment<'d>,
         fault: sys::Fault,
         wake: wake::Waker<'d>,
-    ) -> task::Poll<Result<(), crate::Error>> {
+    ) -> Result<(), crate::Error> {
         let mut budget = match self.state {
             State::Idle => Budget {
                 deadline: now.clamp_add(limits.window),
                 fault,
                 remaining: limits.retries.get(),
             },
-            State::Ready(mut budget) => {
-                self.state = State::Idle;
-                budget.fault = fault;
-                budget
+            State::Ready(budget) | State::PendingYield(budget) | State::PendingSleep(budget) => {
+                Budget { fault, ..budget }
             }
-            State::PendingYield(_) | State::PendingSleep(_) => return self.poll(now, wake),
         };
         let Some(left) = budget.remaining.checked_sub(1) else {
-            return task::Poll::Ready(Err(fault.busy()));
+            return Err(fault.busy());
         };
         budget.remaining = left;
         if budget.deadline.is_due(now) {
-            return task::Poll::Ready(Err(fault.timeout()));
+            return Err(fault.timeout());
         }
         if let Some(alarm) = &self.alarm
             && let config::Delay::Sleep(interval) = limits.delay()
@@ -82,14 +74,11 @@ impl<'d> Slot<'d> {
             self.state = State::PendingYield(budget);
             wake.wake();
         }
-        task::Poll::Pending
+        Ok(())
     }
 
-    pub(crate) const fn wait(&self) -> Wait {
-        match &self.state {
-            State::Idle | State::Ready(_) => Wait::Ready,
-            State::PendingYield(_) | State::PendingSleep(_) => Wait::Pending,
-        }
+    pub(crate) const fn is_pending(&self) -> bool {
+        matches!(self.state, State::PendingYield(_) | State::PendingSleep(_))
     }
 
     pub(crate) fn poll(
@@ -120,7 +109,9 @@ impl<'d> Slot<'d> {
     }
 
     pub(crate) fn finish(&mut self) {
-        if let Some(alarm) = &self.alarm {
+        if matches!(self.state, State::PendingSleep(_))
+            && let Some(alarm) = &self.alarm
+        {
             alarm.clear();
         }
         self.state = State::Idle;

@@ -20,7 +20,7 @@ use dope::{
         driver::route::{Id, KeyTag},
         executor::{
             Build as _,
-            session::{self, Session},
+            session::{self, PROPAGATE},
         },
     },
     manifold::{
@@ -141,9 +141,9 @@ impl Prepared {
                 let host = root
                     .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
                     .map_err(manifold::BuildError::Create)?;
-                Ok::<_, manifold::BuildError<plan::Error>>(Session::run_for(
-                    core, host, GUARD, test,
-                ))
+                Ok::<_, manifold::BuildError<plan::Error>>(
+                    PROPAGATE.run_for(core, host, GUARD, test),
+                )
             },
             |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis session {result:?}"),
         );

@@ -11,7 +11,7 @@ pub trait Root<'d, const ID: u8> {
     fn retired(&self, reason: close::Reason);
 }
 
-impl<'s, 'd, const ID: u8> Root<'d, ID> for Port<'s, 'd, ID> {
+impl<'d, const ID: u8> Root<'d, ID> for Port<'_, 'd, ID> {
     type Port = Self;
     type Failure = failure::Controlled;
 

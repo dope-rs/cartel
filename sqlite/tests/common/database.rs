@@ -14,17 +14,16 @@ cartel_sqlite::sqlite_database! {
 
     impl UserQuery {
         pub(crate) fn by_id(id: i64) -> Self {
-            Self::filter(|user| user.id.eq(id)).one()
+            Self::filter(|user| user.id == id).one()
         }
 
-        pub(crate) fn peer_ids(min_age: i32, min_peer_id: i64) -> Vec<(i64, i64)> {
+        pub(crate) fn peer_ids(min_age: i32, min_peer_id: i64, pattern: &str) -> Vec<(i64, i64)> {
             Self::join::<UserQuery>(|left, right| {
-                left.id.lt(right.id).and(left.active.eq(right.active))
+                left.id < right.id && left.active == right.active
             })
             .filter(|pair| {
-                pair.1.id.ge(min_peer_id)
-                    .and(pair.0.age.ge(min_age).or(pair.1.age.ge(min_age)))
-                    .and(pair.0.nickname.is_not_null())
+                pair.1.id >= min_peer_id && (pair.0.age >= min_age || pair.1.age >= min_age)
+                    && pair.0.nickname.is_not_null() && pair.0.name.glob(pattern)
             })
             .select(|pair| (pair.0.id, pair.1.id))
             .all()

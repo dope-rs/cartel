@@ -34,15 +34,6 @@ impl<const N: usize> Tx<'_, N> {
         }
     }
 
-    pub(crate) fn rollback(self) -> result::Result<(), crate::Error> {
-        if let Some(fault) = self.0.first().copied().and_then(cell::Cell::get)
-            && fault.is_aborted()
-        {
-            return Err(fault.error());
-        }
-        Ok(())
-    }
-
     /// Retains native failures and the rollback owed by an invalid control scope.
     pub(crate) fn failure<I: catalogs::Catalog, C: Program<I>>(
         self,

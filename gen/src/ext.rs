@@ -21,6 +21,57 @@ pub(super) fn is_plain(name: &syn::PatIdent) -> bool {
         && name.subpat.is_none()
 }
 
+pub(super) fn expr_ident(expr: &syn::Expr) -> Option<&syn::Ident> {
+    match expr {
+        syn::Expr::Path(path) if path.qself.is_none() && path.attrs.is_empty() => {
+            path.path.get_ident()
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn referent(ty: &syn::Type) -> &syn::Type {
+    match ty {
+        syn::Type::Reference(borrow) => &borrow.elem,
+        ty => ty,
+    }
+}
+
 pub(super) fn list<T: ToTokens>(items: impl DoubleEndedIterator<Item = T>) -> TokenStream {
     items.rfold(quote!(()), |tail, item| quote!((#item, #tail)))
+}
+
+pub(super) fn members(input: TokenStream) -> Option<TokenStream> {
+    use proc_macro2::{Group, Ident, TokenTree};
+    let mut stream = input.into_iter().peekable();
+    let mut output = TokenStream::new();
+    let mut changed = false;
+    while let Some(token) = stream.next() {
+        match token {
+            TokenTree::Group(group) => {
+                let Some(inner) = members(group.stream()) else {
+                    output.extend([TokenTree::Group(group)]);
+                    continue;
+                };
+                let mut fixed = Group::new(group.delimiter(), inner);
+                fixed.set_span(group.span());
+                output.extend([TokenTree::Group(fixed)]);
+                changed = true;
+            }
+            TokenTree::Punct(dot)
+                if dot.as_char() == '.'
+                    && !matches!(
+                        stream.peek(),
+                        Some(TokenTree::Ident(_) | TokenTree::Literal(_))
+                    )
+                    && !matches!(stream.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '.') =>
+            {
+                let field = Ident::new("__cartel_member", dot.span());
+                output.extend([TokenTree::Punct(dot), TokenTree::Ident(field)]);
+                changed = true;
+            }
+            other => output.extend([other]),
+        }
+    }
+    changed.then_some(output)
 }

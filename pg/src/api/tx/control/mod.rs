@@ -24,7 +24,7 @@ pub struct CancelToken<'tx, 'd: 'tx, const ID: u8 = 0> {
     pub(super) wake: ready::Target<'d>,
 }
 
-impl<'tx, 'd: 'tx, const ID: u8> CancelToken<'tx, 'd, ID> {
+impl<'tx, 'd, const ID: u8> CancelToken<'tx, 'd, ID> {
     pub fn target(&self) -> conn::Id<'d, KeyTag<ID>> {
         self.backend.target()
     }
@@ -55,7 +55,7 @@ pub struct Cancel<'tx, 'd: 'tx, const ID: u8 = 0> {
 
 impl<const ID: u8> Unpin for Cancel<'_, '_, ID> {}
 
-impl<'tx, 'd: 'tx, const ID: u8> Fiber<'d> for Cancel<'tx, 'd, ID> {
+impl<'tx, 'd, const ID: u8> Fiber<'d> for Cancel<'tx, 'd, ID> {
     type Output = Result<(), Error<'tx, 'd, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {

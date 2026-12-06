@@ -23,5 +23,7 @@ pub const ASYNCHRONOUS_PARTIAL: [(&[u8], &[u8]); 3] = [
         b"ent_encoding\0UTF8\0",
     ),
 ];
+pub const BEGUN: &[u8] = b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T";
 pub const TRANSACTION_SELECT: &[u8] = b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05T";
 pub const COMMITTED: &[u8] = b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I";
+pub const ROLLED_BACK: &[u8] = b"C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I";

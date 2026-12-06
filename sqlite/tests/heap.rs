@@ -4,12 +4,13 @@ use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Command, Error, Memory, Progress, Value, open};
 use common::engine::heap::*;
 use dope_core::{
-    executor::{Build as _, session::Session},
+    executor::{Build as _, session::PROPAGATE},
     platform::thread,
 };
+use dope_fiber::{dope, fiber};
 use dope_runtime::process::{self, control};
 use dope_test::fibers;
-use std::{env, num::NonZero, time::Duration};
+use std::{num::NonZero, time::Duration};
 
 pub mod common;
 
@@ -31,7 +32,7 @@ fn nested_heaps(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
     use common::catalog::{STABLE_COMMANDS, Stable};
     use dope_test::harness::support::file::Directory;
 
-    let dir = Directory::try_with(&env::temp_dir(), "cartel-sqlite-heaps", |removed| {
+    let dir = Directory::try_new("cartel-sqlite-heaps", |removed| {
         removed.expect("remove databases")
     })
     .expect("database directory");
@@ -79,7 +80,7 @@ fn realloc_recovers(runtime: Runtime, memory: Memory) -> Result<(), plan::Error>
         |driver, mut database| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, _) = database.split();
                     for rows in [16_i64, 256, 16] {
                         let result = Db::GROW.run::<Value<i64>, _>(&mut native, (), (rows, ())).await;
@@ -108,7 +109,7 @@ fn column_reset_recovery(runtime: Runtime, memory: Memory) -> Result<(), plan::E
         |driver, mut database| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, _) = database.split();
                     Db::INSERT_SMALL.run::<Command, _>(&mut native, (), ()).await?;
                     let mut txn = native.transaction().await?;
@@ -119,14 +120,15 @@ fn column_reset_recovery(runtime: Runtime, memory: Memory) -> Result<(), plan::E
                         }) if code.primary() == 7),
                         "blob materialization: {result:?}"
                     );
-                    let result = Db::CHECK.run::<Value<i64>, _>(&mut txn, (), ()).await;
-                    assert!(
-                        matches!(&result, Err(Error::TransactionAborted {
-                            action: Action::Reset, code,
-                        }) if code.primary() == 7),
-                        "aborted transaction: {result:?}"
-                    );
-                    drop(txn);
+                    let query = Db::CHECK.run::<Value<i64>, _>(&mut txn, (), ()).await;
+                    for result in [query.map(drop), txn.rollback().await] {
+                        assert!(
+                            matches!(&result, Err(Error::TransactionAborted {
+                                action: Action::Reset, code,
+                            }) if code.primary() == 7),
+                            "aborted transaction: {result:?}"
+                        );
+                    }
                     let result = Db::CHECK.run::<Value<i64>, _>(&mut native, (), ()).await;
                     assert!(
                         matches!(&result, Err(Error::Sqlite {
@@ -146,13 +148,13 @@ fn column_reset_recovery(runtime: Runtime, memory: Memory) -> Result<(), plan::E
 
 fn failed_query_keeps_reset(runtime: Runtime, memory: Memory) -> Result<(), plan::Error> {
     let limits = LIMITS;
-    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.run_observed(
+    plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.observe(
         |driver| {
             let mut database = driver.root_client().map_err(plan::Error::Client)?;
             fibers::TEST
                 .try_run(
                     driver,
-                    dope_fiber::fiber!('_ => async move {
+                    fiber!('_ => async move {
                         let (mut native, _) = database.split();
                         Db::INSERT_SMALL.run::<Command, _>(&mut native, (), ()).await?;
                         let mut txn = native.transaction().await?;
@@ -164,15 +166,17 @@ fn failed_query_keeps_reset(runtime: Runtime, memory: Memory) -> Result<(), plan
                 .map_err(plan::Error::Call)
         },
         &mut Shutdown,
-    );
-    assert!(
-        matches!(&result, (
-            Ok(Ok(Err(plan::Error::Call(Error::Sqlite {
-                action: Action::ColumnBlob, code: primary,
-            })))),
-            Err((Error::Sqlite { action: Action::Reset, code: reset }, None)),
-        ) if primary.primary() == 7 && reset.primary() == 7),
-        "query and reset failures: {result:?}"
+        |result| {
+            assert!(
+                matches!(&result, Ok((
+                    Ok(Err(plan::Error::Call(Error::Sqlite {
+                        action: Action::ColumnBlob, code: primary,
+                    }))),
+                    Err(open::Failure::Cleanup(Error::Sqlite { action: Action::Reset, code: reset }, None)),
+                )) if primary.primary() == 7 && reset.primary() == 7),
+                "query and reset failures: {result:?}"
+            );
+        },
     );
     Ok(())
 }
@@ -196,7 +200,7 @@ fn reset_cleanup_receipts(runtime: Runtime, memory: Memory) -> Result<(), plan::
                 fibers::TEST
                     .try_run(
                         driver,
-                        dope_fiber::fiber!('_ => async move {
+                        fiber!('_ => async move {
                             let (mut native, _) = conn.split();
                             let mut txn = native.transaction().await?;
                             let result = Db::LOCAL_BLOB.run::<Value<i64>, _>(&mut txn, (), ()).await;
@@ -283,21 +287,22 @@ fn heaps_are_isolated(runtime: Runtime, memory: Memory) -> Result<(), plan::Erro
                                     .drive(storage.pinned().install(&mut cleanup))
                                     .expect("worker installation driver")
                                     .expect("worker database");
-                                let (spent, stopped) = Session::run(core, live, |app| {
-                                    let mut conn = app.root_client().expect("worker client");
-                                    let (mut native, _) = conn.split();
-                                    let spent = fibers::TEST.try_run(
-                                        app,
-                                        Db::GROW.run::<Value<i64>, _>(
-                                            &mut native,
-                                            (),
-                                            (256_i64, ()),
-                                        ),
-                                    );
-                                    let stopped = app.run(Duration::from_secs(5)).map(|_| ());
-                                    (spent, stopped)
-                                })
-                                .expect("worker session");
+                                let (spent, stopped) = PROPAGATE
+                                    .run(core, live, |app| {
+                                        let mut conn = app.root_client().expect("worker client");
+                                        let (mut native, _) = conn.split();
+                                        let spent = fibers::TEST.try_run(
+                                            app,
+                                            Db::GROW.run::<Value<i64>, _>(
+                                                &mut native,
+                                                (),
+                                                (256_i64, ()),
+                                            ),
+                                        );
+                                        let stopped = app.run(Duration::from_secs(5)).map(|_| ());
+                                        (spent, stopped)
+                                    })
+                                    .expect("worker session");
                                 assert!(matches!(spent, Ok(Err(Error::Sqlite {
                                 action: Action::Step, code,
                             })) if code.primary() == libsqlite3_sys::SQLITE_NOMEM));

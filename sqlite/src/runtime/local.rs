@@ -17,7 +17,7 @@ pub struct State<'d, I: catalogs::Catalog> {
     pub(crate) rows: cell::UnsafeCell<runtime::raw::Span>,
     pub(crate) borrow: cell::Cell<conn::Borrow>,
     proof: marker::PhantomData<(cell::Cell<&'d I>, marker::PhantomPinned)>,
-    pub(crate) database: cell::Cell<Option<database::Target<'d>>>,
+    pub(crate) database: cell::Cell<Option<database::Input<'d>>>,
 }
 
 pub(crate) struct Execution<'d, I: catalogs::Catalog> {
@@ -68,9 +68,31 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
     pub fn install<'local>(
         self: pin::Pin<&'local Self>,
         report: &'local mut open::Completion,
-    ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>>
-    + use<'local, 'd, I> {
-        conn::ffi::Open::Input {
+    ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>> {
+        conn::ffi::Open::<I, true>::Starting(conn::ffi::Start::Input {
+            local: self,
+            report,
+        })
+    }
+
+    /// Prepares this catalog on an externally provisioned database.
+    pub fn open<'local>(
+        self: pin::Pin<&'local Self>,
+        report: &'local mut open::Completion,
+    ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>> {
+        conn::ffi::Open::<I, false>::Starting(conn::ffi::Start::Input {
+            local: self,
+            report,
+        })
+    }
+
+    /// Begins an exclusive installation whose caller chooses the schema operations.
+    pub fn begin<'local>(
+        self: pin::Pin<&'local Self>,
+        report: &'local mut open::Completion,
+    ) -> impl boot::Root<'d, Output = Result<crate::Installation<'local, 'd, I>, open::Error>> {
+        const { assert!(I::SCHEMA.is_none(), "declared schemas use install") };
+        conn::ffi::Start::Input {
             local: self,
             report,
         }

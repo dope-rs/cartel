@@ -1,11 +1,11 @@
-use cartel_pg::{port, protocol::Reason, reply, schema::TypedQuery as _};
+use cartel_pg::{protocol::Reason, reply, schema::TypedQuery as _};
 use dope::core::executor::task::{Join, Task};
 use dope::manifold::timing::Throughput;
 use dope_test::{fibers, harness::peer::TcpScript};
 use std::pin::pin;
 
 use common::{
-    port::Queries,
+    port::{Queries, try_plan},
     required::{Case, Database, Item, ItemRename},
     topology,
 };
@@ -13,7 +13,7 @@ use common::{
 pub mod common;
 
 #[test]
-fn required_update() {
+fn required_update() -> Result<(), topology::Failure> {
     assert_eq!(ItemRename::N_RESULT_COLS, 0);
     assert_eq!(
         ItemRename::SQL,
@@ -21,11 +21,8 @@ fn required_update() {
     );
     for case in [Case::Settle, Case::Malformed, Case::Empty] {
         TcpScript::with(move |listener| case.serve(listener), |server| {
-            let plan = port::Port::<Database>::plan(
-                Queries::try_config().expect("credentials"),
-                Queries::try_cancel().expect("capacity"),
-            );
-            topology::run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
+            let plan = try_plan::<Database>(Queries::CAPACITY).expect("capacity");
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
                 let client = runtime.root_client();
                 runtime.drive(client.wait_ready()).expect("ready driver")
                     .as_ref().map_err(reply::Error::kind).expect("PostgreSQL ready");
@@ -68,8 +65,10 @@ fn required_update() {
                         _ => false,
                     });
                 }
-            });
+            })?;
             server.finish().expect("peer lifecycle").expect("peer protocol");
-        }).expect("peer");
+            Ok(())
+}).expect("peer")?;
     }
+    Ok(())
 }

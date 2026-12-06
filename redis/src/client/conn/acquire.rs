@@ -2,10 +2,7 @@ use crate::{
     api,
     client::{self, conn},
 };
-use cartel_core::{
-    deadline::{self, Start as _},
-    frame::Sensitivity,
-};
+use cartel_core::deadline::{self, Start as _};
 use dope::core::driver::schedule::clock::timer;
 use dope::core::executor::task::{self, context::PollCall, wait};
 use o3::{
@@ -22,7 +19,7 @@ pub(in crate::client) struct Acquire<'app, 's, 'd: 'app, B: ?Sized, const ID: u8
     waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Acquire<'app, 's, 'd, B, ID> {
+impl<'app, 's, 'd, B: ?Sized, const ID: u8> Acquire<'app, 's, 'd, B, ID> {
     pub(in crate::client) fn new(redis: client::Redis<'app, 's, 'd, B, ID>) -> Self {
         Self {
             redis,
@@ -32,7 +29,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Acquire<'app, 's, 'd, B, ID> {
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> task::Fiber<'d> for Acquire<'app, 's, 'd, B, ID> {
+impl<'app, 's, 'd, B: ?Sized, const ID: u8> task::Fiber<'d> for Acquire<'app, 's, 'd, B, ID> {
     type Output = Result<conn::Connection<'app, 's, 'd, B, ID>, crate::Error<'d, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
@@ -49,8 +46,8 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> task::Fiber<'d> for Acquire<'a
                 deadline::Elapsed::new(deadline::RequestPhase::Lease).into()
             ));
         }
-        let result = if let Some(permit) = redis.port.try_lease(redis, cx.region_token()) {
-            Ok(permit)
+        let result = if let Some(slot) = redis.port.try_lease(cx.region_token()) {
+            Ok(conn::Connection::new(redis, slot))
         } else if !redis.port.is_active()
             && let Some(cause) = redis.port.activity.fatal_cause(cx.region_token())
         {
@@ -80,8 +77,8 @@ impl<C: Return<Item = pool::Span>> Source<C> for &pool::Pool {
     }
 }
 
-impl<C> Source<C> for pool::Limit<&pool::Pool, Sensitivity> {
-    type Frame = pool::Limit<pool::Span, Sensitivity>;
+impl<C> Source<C> for pool::Limit<&pool::Pool, ()> {
+    type Frame = pool::Limit<pool::Span, ()>;
 
     fn acquire(&self, _client: C) -> Option<Self::Frame> {
         pool::Limit::acquire(self)
@@ -97,7 +94,7 @@ pub(in crate::client) struct Frame<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u
     clock: Option<Result<timer::Alarm<'d>, timer::Exhausted>>,
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> Frame<'app, 's, 'd, B, P, ID> {
+impl<'app, 's, 'd, B: ?Sized, P, const ID: u8> Frame<'app, 's, 'd, B, P, ID> {
     pub(in crate::client) fn new(redis: client::Redis<'app, 's, 'd, B, ID>, pool: P) -> Self {
         Self {
             redis,
@@ -108,8 +105,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> Frame<'app, 's, 'd, B, P, I
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u8> task::Fiber<'d>
-    for Frame<'app, 's, 'd, B, P, ID>
+impl<'app, 's, 'd, B: ?Sized, P, const ID: u8> task::Fiber<'d> for Frame<'app, 's, 'd, B, P, ID>
 where
     P: Source<client::Redis<'app, 's, 'd, B, ID>>,
 {
@@ -168,7 +164,7 @@ pub(in crate::client) struct Ready<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> 
     waiter: wait::Waiter<'app, 'd>,
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Ready<'app, 's, 'd, B, ID> {
+impl<'app, 's, 'd, B: ?Sized, const ID: u8> Ready<'app, 's, 'd, B, ID> {
     pub(in crate::client) const fn new(redis: client::Redis<'app, 's, 'd, B, ID>) -> Self {
         Self {
             redis,
@@ -177,7 +173,7 @@ impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> Ready<'app, 's, 'd, B, ID> {
     }
 }
 
-impl<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> task::Fiber<'d> for Ready<'app, 's, 'd, B, ID> {
+impl<'d, B: ?Sized, const ID: u8> task::Fiber<'d> for Ready<'_, '_, 'd, B, ID> {
     type Output = Result<(), crate::Error<'d, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {

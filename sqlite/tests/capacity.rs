@@ -4,6 +4,7 @@ use cartel_sqlite::{
     Action, Collect, Command, Error, First, OpenOptions, Progress, Static, Value, open,
 };
 use common::engine::capacity::*;
+use dope_fiber::{dope, fiber};
 use dope_test::fibers;
 use std::{mem, num::NonZero};
 
@@ -30,7 +31,7 @@ fn collect_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, MEMORY)?
         .try_run(
             |driver, mut conn| {
-                fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+                fibers::TEST.try_run(driver, fiber!('_ => async move {
                 let (mut native, mut arena) = conn.split();
                 for (id, name) in [Static("a"), Static("b"), Static("c")].into_iter().enumerate() {
                     Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (id as i64, (name, ()))).await?;
@@ -60,7 +61,7 @@ fn collect_text_storage(runtime: Runtime) -> Result<(), plan::Error> {
             |driver, mut conn| {
                 fibers::TEST.try_run(
                     driver,
-                    dope_fiber::fiber!('_ => async move {
+                    fiber!('_ => async move {
                         let (mut native, mut arena) = conn.split();
                         for (id, name) in ["a".repeat(600), "b".repeat(600)].iter().enumerate() {
                             Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (id as i64, (name, ()))).await?;
@@ -83,7 +84,7 @@ fn scan_row_limit(runtime: Runtime) -> Result<(), plan::Error> {
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, LIMITS, MEMORY)?
         .try_run(
             |driver, mut conn| {
-                fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+                fibers::TEST.try_run(driver, fiber!('_ => async move {
                 let (mut native, mut arena) = conn.split();
                 for (id, name) in [Static("a"), Static("b"), Static("c")].into_iter().enumerate() {
                     Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (id as i64, (name, ()))).await?;
@@ -107,7 +108,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
     limits.parameters.bytes = 64;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, MEMORY)?
         .try_run(|driver, mut conn| {
-            fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+            fibers::TEST.try_run(driver, fiber!('_ => async move {
                 let (mut native, _) = conn.split();
                 Db::INSERT_ENTRY.run::<Command, _>(&mut native, (), (0_i64, (Static("small"), ()))).await?;
                 assert!(matches!(
@@ -145,7 +146,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
     plan::Plan::<Native>::try_new(target, limits, MEMORY)?
         .try_run(
             |driver, mut conn| {
-                fibers::TEST.try_run(driver, dope_fiber::fiber!('_ => async move {
+                fibers::TEST.try_run(driver, fiber!('_ => async move {
                 let (mut native, mut arena) = conn.split();
                 assert!(matches!(
                     Native::VALUE.run::<Value<i64>, _>(&mut native, (), ()).await,
@@ -187,7 +188,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
         .try_run(|driver, mut conn| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, mut arena) = conn.split();
                     let row = Db::EXACT_ROW.run::<First<(i64, String)>, _>(
                         &mut native, arena.reborrow(), (),
@@ -203,7 +204,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
         .try_run(|driver, mut conn| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, mut arena) = conn.split();
                     assert!(matches!(
                         Db::EXACT_ROW.run::<First<(i64, String)>, _>(
@@ -229,7 +230,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
         .try_run(|driver, mut conn| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, mut arena) = conn.split();
                     assert!(matches!(
                         Db::RECURSIVE_SUM.run::<Value<(i64, i64)>, _>(&mut native, (), ()).await,
@@ -257,7 +258,7 @@ fn vm_work_is_interrupted(runtime: Runtime) -> Result<(), plan::Error> {
         .try_run(|driver, mut conn| {
             fibers::TEST.try_run(
                 driver,
-                dope_fiber::fiber!('_ => async move {
+                fiber!('_ => async move {
                     let (mut native, _) = conn.split();
                     assert!(matches!(
                         Db::RECURSIVE_SUM.run::<Value<i64>, _>(&mut native, (), ()).await,
