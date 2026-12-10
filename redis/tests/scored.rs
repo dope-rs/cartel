@@ -1,136 +1,126 @@
-use cartel_redis::{value, value::reply};
-use common::{command::scored::*, session::held::Socket as _, topology};
-use dope_test::harness::peer::TcpScript;
-use std::time::Duration;
+use cartel_redis::value::reply::{
+    Actual, Decode, Expectation, Failure, Float, Invalid, Kind, Number,
+};
+use common::{command::scored::*, topology::Prepared};
 
 pub mod common;
 
 #[test]
 fn scored_reply_contracts() {
-    for case in [
-        Scored::Valid,
-        Scored::Odd,
-        Scored::Member,
-        Scored::Score,
-        Scored::ScoreEncoding,
-        Scored::Text,
-    ] {
-        let reply = case.reply();
-        TcpScript::with(
-            move |socket| {
-                (socket.read_wait(Some(Duration::from_secs(1)))).expect("read timeout");
-                socket.exchange(&mut [0; REQUEST.len()], REQUEST, reply).expect("ZREVRANGE");
-            },
-            |server| {
-                let addr = server.addr();
-
-                {
-                    let reports = topology::Prepared::try_commands(1, addr)
-                        .expect("Redis topology")
-                        .run(
-                            |runtime| {
-                                let redis = runtime.root_client();
-
-                                assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
-                                let result = runtime
-                                    .drive(redis.zrev_range_with_scores(b"board", 0, -1))
-                                    .expect("drive scored reply");
-                                match case {
-                                    Scored::Valid => {
-                                        let values = result
-                                            .map_err(|error| format!("{:?}", error.diagnostic()))
-                                            .expect("valid scored reply");
-                                        let mut iter = values.iter();
-                                        assert_eq!(iter.size_hint(), (2, Some(2)));
-                                        assert_eq!(iter.next(), Some((&b"alice"[..], 42.5)));
-                                        assert_eq!(iter.size_hint(), (1, Some(1)));
-                                        assert_eq!(iter.next(), Some((&b"bob"[..], -7.0)));
-                                        assert_eq!(iter.size_hint(), (0, Some(0)));
-                                        assert_eq!(iter.next(), None);
-                                        assert_eq!(iter.size_hint(), (0, Some(0)));
-                                        assert_eq!(iter.next(), None);
-                                        assert_eq!(iter.size_hint(), (0, Some(0)));
-
-                                        let text = values
-                                            .try_text()
-                                            .map_err(|error| error.into_parts().1)
-                                            .expect("valid member text");
-                                        assert!(text.iter().eq([("alice", 42.5), ("bob", -7.0)]));
-                                    },
-                                    Scored::Odd => {
-                                        assert!(matches!(
-                                            result,
-                                            Err(reply::Failure::Decode(
-                                                value::reply::Decode::ArrayMultiple {
-                                                    width: 2,
-                                                    actual: 3,
-                                                }
-                                            ))
-                                        ));
-                                    },
-                                    Scored::Member => {
-                                        let error = result.err().expect("status member was accepted");
-                                        assert!(
-                                            matches!(&error,
-                                                reply::Failure::Decode(value::reply::Decode::Expected {
-                                                    expected: value::reply::Expectation::Bulk,
-                                                    actual: value::reply::Actual::Status(bytes),
-                                                }) if bytes.as_ref() == b"alice"
-                                            ),
-                                            "wrong member failure"
-                                        );
-                                    },
-                                    Scored::Score => {
-                                        let error = result.err().expect("invalid score was accepted");
-                                        assert_eq!(error.kind(), reply::Kind::Number);
-                                        assert!(
-                                            matches!(&error,
-                                                reply::Failure::Number(value::reply::Number::Float {
-                                                    value: bytes,
-                                                    cause: reply::Float::Parse {
-                                                        error,
-                                                        cause: Some(value::reply::Invalid::Byte {
-                                                            offset: 0,
-                                                            actual: b'x',
-                                                        }),
-                                                    },
-                                                }) if bytes.as_ref() == b"x.y"
-                                                    && "x.y".parse::<f64>().as_ref().err() == Some(error)
-                                            ),
-                                            "wrong score failure"
-                                        );
-                                    },
-                                    Scored::ScoreEncoding => {
-                                        assert!(matches!(
-                                            result,
-                                            Err(reply::Failure::Number(reply::Number::Float {
-                                                value,
-                                                cause: reply::Float::Invalid(reply::Invalid::Byte { offset: 1, actual: 0xff }),
-                                            })) if value.as_ref() == b"+\xff"
-                                        ));
-                                    },
-                                    Scored::Text => {
-                                        let values = result
-                                            .map_err(|error| format!("{:?}", error.diagnostic()))
-                                            .expect("valid binary scored reply");
-                                        let before = values.iter().nth(1).expect("second member").0.as_ptr();
-                                        let (values, (index, error)) = values.try_text().err().expect("invalid member text").into_parts();
-                                        assert_eq!(index, 1);
-                                        assert_eq!(error.valid_up_to(), 0);
-                                        let mut iter = values.iter();
-                                        assert_eq!(iter.next(), Some((&b"alice"[..], 42.5)));
-                                        let (member, score) = iter.next().expect("unchanged invalid member");
-                                        assert_eq!((member, score), (&b"\xff"[..], -7.0));
-                                        assert_eq!(member.as_ptr(), before);
-                                    },
-                                }
-                            },
+    use Scored::*;
+    let cases = [
+        Valid, Nested, Short, Odd, Member, Score, Prefix, Suffix, Encoding, Text,
+    ];
+    Prepared::replies(
+        1,
+        &cases.map(|case| (REQUEST, case.reply())),
+        |runtime, redis| {
+            for case in cases {
+                let result = runtime
+                    .drive((), redis.zrev_range_with_scores(b"board", 0, -1))
+                    .expect("ZREVRANGE");
+                match (case, result) {
+                    (Valid | Nested, Ok(values)) => {
+                        let expected = [("alice", 42.5), ("bob", -7.0)];
+                        let mut iter = values.iter();
+                        for (index, (name, score)) in expected.into_iter().enumerate() {
+                            let left = expected.len() - index;
+                            assert_eq!(iter.size_hint(), (left, Some(left)));
+                            assert_eq!(iter.next(), Some((name.as_bytes(), score)));
+                        }
+                        for _ in 0..2 {
+                            assert_eq!(iter.size_hint(), (0, Some(0)));
+                            assert_eq!(iter.next(), None);
+                        }
+                        let text = values
+                            .try_text()
+                            .map_err(|e| e.into_parts().1)
+                            .expect("valid member text");
+                        assert!(text.iter().eq(expected));
+                    }
+                    (
+                        Odd,
+                        Err(Failure::Decode(Decode::ArrayMultiple {
+                            width: 2,
+                            actual: 3,
+                        })),
+                    ) => {}
+                    (
+                        Short,
+                        Err(Failure::Decode(Decode::ArrayLength {
+                            expected: 2,
+                            actual: 1,
+                        })),
+                    ) => {}
+                    (
+                        Member,
+                        Err(Failure::Decode(Decode::Expected {
+                            expected: Expectation::Bulk,
+                            actual: Actual::Status(bytes),
+                        })),
+                    ) => {
+                        assert_eq!(bytes.as_ref(), b"alice");
+                    }
+                    (Score | Prefix | Suffix, Err(failure)) => {
+                        assert_eq!(failure.kind(), Kind::Number);
+                        let Failure::Number(Number::Float {
+                            value,
+                            cause:
+                                Float::Parse {
+                                    error,
+                                    cause: Some(cause),
+                                },
+                        }) = failure
+                        else {
+                            panic!("invalid score cause")
+                        };
+                        let at = match cause {
+                            Invalid::Missing { offset } => (offset, None),
+                            Invalid::Byte { offset, actual } => (offset, Some(actual)),
+                            _ => panic!("score cause"),
+                        };
+                        let (text, expected) = match case {
+                            Score => ("x.y", (0, Some(b'x'))),
+                            Prefix => ("-iNfi", (5, None)),
+                            _ => ("+NaN!", (4, Some(b'!'))),
+                        };
+                        assert_eq!(at, expected);
+                        assert_eq!(value.as_ref(), text.as_bytes());
+                        assert_eq!(Some(error), text.parse::<f64>().err());
+                    }
+                    (
+                        Encoding,
+                        Err(Failure::Number(Number::Float {
+                            value,
+                            cause:
+                                Float::Invalid(Invalid::Byte {
+                                    offset: 1,
+                                    actual: 0xff,
+                                }),
+                        })),
+                    ) => {
+                        assert_eq!(value.as_ref(), b"+\xff");
+                    }
+                    (Text, Ok(values)) => {
+                        let before = values.iter().nth(1).expect("second member").0.as_ptr();
+                        let (values, (index, error)) = values
+                            .try_text()
+                            .err()
+                            .expect("invalid member text")
+                            .into_parts();
+                        assert_eq!((index, error.valid_up_to()), (1, 0));
+                        let mut iter = values.iter();
+                        assert_eq!(iter.next(), Some((b"alice".as_slice(), 42.5)));
+                        let (member, score) = iter.next().expect("unchanged invalid member");
+                        assert_eq!(
+                            (member, score, member.as_ptr()),
+                            (b"\xff".as_slice(), -7.0, before)
                         );
-                    reports.events().expect("valid reclaim observations");
-                };
-                assert!(server.finish().is_ok(), "finish Redis peer");
-            },
-        )
-        .expect("spawn Redis peer");
-    }
+                    }
+                    _ => panic!("unexpected scored reply"),
+                }
+            }
+        },
+    )
+    .expect("Redis peer");
 }

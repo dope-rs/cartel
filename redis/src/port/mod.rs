@@ -1,5 +1,4 @@
-use dope::manifold::network::conn::egress::metadata::Queue;
-use std::{cell, mem};
+use std::{cell, time};
 
 use cartel_core::{
     deadline::{self, Elapsed, RequestPhase},
@@ -7,21 +6,27 @@ use cartel_core::{
     queue,
     reply::{self, order::Depth, usage::Counted},
 };
-use client::{ops::scripts::Invocation, plan::Error, settings};
-use dope::core::{client::provider, executor::task::wait};
+use client::{ops::scripts::Initial, plan::Error, settings};
+use dope::core::{
+    client::{Context, Provider, provider},
+    executor::task::wait,
+};
 use dope::{
-    core::driver::{self, route},
+    core::driver::{
+        self, route,
+        schedule::{clock::timer, ready},
+    },
     manifold::{
         app::{Maintain, Park, creation, env},
         client::{
-            app::{Admission, Connected, Exhausted},
+            app::Admission,
             attempt, close,
             conn::{self, Activation, Id, engine::Machine, open::Exhaustion},
-            session::ingress,
         },
         network::{
             client::topology::plan,
-            wire::{self, Identity},
+            conn::{egress, identity::Bind},
+            wire::Identity,
         },
         service::{self, bindings::failures::Root, discover, health, sync},
     },
@@ -30,17 +35,19 @@ use dope::{
 };
 use o3::{
     base::cell::region,
-    buffer::{resident, storage::Shared},
-    depot::queue::indexed::shared,
+    depot::queue::indexed::{fifo::store, shared},
+    mem,
 };
 use parser::{frame, storage};
 
 use crate::{
-    client,
+    Lane, Stored, client,
     protocol::{self, parser},
 };
 
 mod activity;
+mod listen;
+pub(crate) use listen::Listen;
 pub(crate) mod app;
 pub(crate) mod command;
 mod requests;
@@ -49,9 +56,10 @@ mod sealed;
 pub(crate) mod submit;
 
 pub(crate) use activity::Activity;
-use requests::Pools;
-use routes::{Bind, Closing, Routes, slot};
+pub(crate) use requests::Pools;
+use routes::{Closing, Routes, State, slot::Slot};
 use sealed::failures::Failures;
+use submit::Queued;
 
 type Pool<'port, 'd, const ID: u8, App, E> = Machine<
     'port,
@@ -69,11 +77,13 @@ type Pool<'port, 'd, const ID: u8, App, E> = Machine<
     >,
     E,
 >;
-type Stored<'s, 'd> = crate::value::Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>;
-type Replies<'s, 'd> = reply::raw::Arena<'d, Stored<'s, 'd>, Counted, client::Failure, (), true, 0>;
+type Pending<'d> = (egress::NonEmpty<Buffer>, timer::Alarm<'d>);
+type Store<'d, const ID: u8> = store::Store<(), routes::Conn<'d, ID>, 1, ()>;
+type Entry<'a, 'd, const ID: u8> = store::Entry<'a, (), routes::Conn<'d, ID>, 1, ()>;
+type Input<'i, 'd> = mem::raw::Occupied<'i, Pending<'d>>;
+type Replies<'s, 'd> =
+    reply::raw::Arena<'d, Stored<'s, 'd>, Counted, client::Failure, Option<Queued>, true, 0>;
 type Admitted<'app, 's, 'd, const N: usize = 0> = reply::raw::Receiver<&'app Replies<'s, 'd>, N>;
-type Lane<'a, 's, 'd> =
-    reply::raw::Lane<'a, 'd, Stored<'s, 'd>, Counted, client::Failure, (), true, 0>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Stop<'d, const ID: u8> {
@@ -86,8 +96,8 @@ pub(super) enum Stop<'d, const ID: u8> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Stop<'static, 17>>() <= mem::size_of::<client::Failure>());
-    assert!(mem::size_of::<Option<Stop<'static, 17>>>() == mem::size_of::<Stop<'static, 17>>());
+    assert!(size_of::<Stop<'static, 17>>() <= size_of::<client::Failure>());
+    assert!(size_of::<Option<Stop<'static, 17>>>() == size_of::<Stop<'static, 17>>());
 };
 
 pub struct Port<'s, 'd, const ID: u8 = 0> {
@@ -101,8 +111,28 @@ pub struct Port<'s, 'd, const ID: u8 = 0> {
 }
 
 impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
-    pub(super) fn is_active(&self) -> bool {
-        self.routes.is_active()
+    fn retire(
+        &self,
+        reply: Admitted<'_, 's, 'd>,
+        region: &mut region::Token<region::Identity<'d>>,
+    ) {
+        if reply.retire_in(region).is_some() {
+            self.activity.wake_all();
+        }
+    }
+
+    pub fn plan(
+        config: &settings::Config,
+        base: time::Duration,
+        max: time::Duration,
+    ) -> Result<plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>, Error> {
+        plan::Plan::new(
+            config.connections(),
+            plan::Spec::new(base, max)
+                .map_err(Error::Retry)?
+                .with_egress(config.memory_bound().egress),
+        )
+        .map_err(Error::Connector)
     }
 
     pub fn try_new(
@@ -113,13 +143,13 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         *parser = storage::Storage::try_new(config.parser())?;
         let proof = driver.region_token().proof();
         let replies = reply::raw::Storage::try_new(config.arena(), proof)?
-            .try_arena::<client::Failure, ()>()?;
+            .try_arena::<client::Failure, Option<Queued>>()?;
         let capacity = config.waiters();
         let send = wait::Notifier::new(driver.driver_ref(), capacity);
         let lease = wait::Notifier::new(driver.driver_ref(), capacity);
         let requests = Pools::try_new(config)?;
         let failures = Failures::try_new(replies.capacity())?;
-        let routes = Routes::try_new(config.connections())?;
+        let routes = Routes::try_new(&replies)?;
         let queue = queue::Arena::try_new(config.queue(), driver.region_token())?
             .try_bind(replies.capacity())
             .map_err(Error::Queue)?;
@@ -157,13 +187,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         self.activity.wake_send();
     }
 
-    pub fn try_bind<
-        'port,
-        E,
-        I: Invocation + Unpin + 'port,
-        const EXPECTED: i64,
-        const COUNT: usize,
-    >(
+    pub fn try_bind<'port, E, I: Initial + Unpin + 'port, const EXPECTED: i64, const COUNT: usize>(
         &'port self,
         config: &settings::Config,
         init: frame::Plan<I, EXPECTED, COUNT>,
@@ -175,9 +199,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         E: env::Spec<Wire = Identity> + 'd,
         <E::Transport as net::Transport>::Addr: Eq,
     {
-        let memory = config.memory_bound().ingress;
-        let ingress =
-            ingress::Plan::local(ingress::Bytes::from_limit(memory.retained), memory.owners);
+        let ingress = config.memory_bound().ingress.plan();
         let app = init.bind(self);
         let hash = random::HashState::new(driver, health::Domain::for_id(ID));
         let pool = plan
@@ -189,12 +211,11 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     pub(crate) fn activate<R>(&self, act: &Activation<'_, 'd, route::KeyTag<ID>, R>) -> Admission {
         let token = act.connection();
         let ready = act.ready();
-        let index = reply::raw::LaneIndex::from_conn(act.lane());
+        let index = reply::raw::LaneIndex::from_conn(token.lane());
         if let Some(conn) = self.routes.get(index.get())
-            && let Ok(response) = self.responses.try_lane(index)
-            && matches!(conn.bind(token, ready), Bind::Bound)
+            && conn.bind(token, ready) == Bind::Bound
         {
-            response.bind_retire(ready);
+            sealed::responses(self, index).bind_retire(ready);
             Admission::Attached
         } else {
             let reason = close::Reason::Local(close::LocalOrigin::ResourceFailure);
@@ -207,22 +228,13 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         &self,
         token: Id<'d, route::KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) -> Ready {
-        let Some(conn) = self.routes.mark_ready(token) else {
-            return Ready::Rejected;
-        };
-        let id = conn.connection();
-        let reps = self.lane(id);
-        let lane = sealed::requests(self, reps.index());
-        publish(&conn, reps.depth(region), lane, region);
-        region.borrow_mut(&self.activity.failures).clear(reps);
+    ) -> Option<Lane<'_, 's, 'd>> {
+        let index = self.routes.mark_ready(token)?;
+        let lane = sealed::responses(self, index);
+        lane.activate();
+        region.borrow_mut(&self.activity.failures).clear(lane);
         self.activity.wake_all();
-        Ready::Committed
-    }
-
-    pub(crate) fn responses(&self, token: Id<'d, route::KeyTag<ID>>) -> Option<Lane<'_, 's, 'd>> {
-        let conn = self.routes.bound(token)?.0;
-        Some(self.lane(conn.connection()))
+        Some(lane)
     }
 
     pub(crate) fn withdraw(
@@ -231,34 +243,42 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         cause: Closing<&client::Recorded<'d>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Option<Lane<'_, 's, 'd>> {
-        let conn = self.routes.close(token, cause)?;
-        let lane = self.lane(conn.connection());
-        conn.withdraw(lane, region);
+        let index = self.routes.close(token, cause)?;
+        let lane = sealed::responses(self, index);
+        lane.deactivate(region);
         Some(lane)
     }
 
-    pub(crate) fn reconnect(
+    fn expire(
         &self,
+        reply: Admitted<'_, 's, 'd>,
         token: Id<'d, route::KeyTag<ID>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        if self.withdraw(token, Closing::Timeout, region).is_some() {
+        if matches!(reply.retire_order(region), reply::order::State::Linked)
+            && self.withdraw(token, Closing::Timeout, region).is_some()
+        {
             self.activity.wake_all();
         }
     }
 
     pub(crate) fn try_lease(
         &self,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<slot::Bound<'_, 'd, ID>> {
-        slot::refresh(self, region);
-        for _ in 0..self.routes.len() {
-            let conn = self.routes.pop::<0>()?;
-            let Some(id) = conn.acquire() else {
-                continue;
-            };
-            self.lane(id).deactivate(region);
-            return Some(conn);
+        region: &region::Token<region::Identity<'d>>,
+    ) -> Option<(Slot<'_, 'd, ID>, ready::Target<'d>)> {
+        while let Some((conn, target)) = sealed::pop(&self.routes) {
+            let reps = self.lane(conn.connection());
+            if matches!(conn.phase.get(), State::Shared)
+                || is_drained(
+                    reps.depth(region),
+                    sealed::requests(self, reps.index()),
+                    region,
+                )
+            {
+                conn.phase.set(State::Exclusive);
+                reps.suspend();
+                return Some((conn, target));
+            }
         }
         None
     }
@@ -280,21 +300,16 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         sealed::requests(self, reply::raw::LaneIndex::from_conn(id.lane()))
     }
 
+    #[cold]
     pub(crate) fn fail_reply(
         &self,
         cause: client::Failure,
         id: conn::Id<'d, route::KeyTag<ID>>,
-        state: &protocol::ConnState,
+        rule: close::Directive,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) {
-        let policy = match state.phase() {
-            protocol::Phase::Init(_)
-            | protocol::Phase::Advance(_)
-            | protocol::Phase::Unsolicited => cause.start_policy(),
-            protocol::Phase::Offline | protocol::Phase::Ready => close::Policy::Reconnect,
-        };
-        close.request(close::Directive::with_policy(cause.close_reason(), policy));
+        close.request(rule);
         self.fail(id, cause, driver.region_token());
     }
 }
@@ -305,7 +320,7 @@ impl<'storage, 'd: 'storage, const ID: u8, E, I, const EXPECTED: i64, const COUN
 where
     E: env::Spec<Wire = Identity> + 'd,
     <E::Transport as net::Transport>::Addr: Eq,
-    I: Invocation + Unpin + 'd,
+    I: Initial + Unpin + 'd,
 {
     type Error = creation::Error;
     type Root<'port>
@@ -341,93 +356,33 @@ impl<'d, const ID: u8> Maintain<'d> for &Port<'_, 'd, ID> {
 }
 
 pub(crate) const RESPONSE_TIMEOUT: Elapsed = Elapsed::new(RequestPhase::Response);
+const ADMISSION_TIMEOUT: Elapsed = Elapsed::new(RequestPhase::Admission);
 
-#[derive(Clone, Copy)]
-pub(crate) enum Ready {
-    Committed,
-    Rejected,
-}
-
-pub(crate) enum Link {
-    Unchanged,
-    Added,
-}
-
-pub(crate) fn publish<'d, const ID: u8>(
-    conn: &slot::Bound<'_, 'd, ID>,
+pub(crate) fn is_drained<'d>(
     depth: Depth,
     reqs: queue::raw::Lane<'_, 'd, Buffer, ()>,
-    region: &mut region::Token<region::Identity<'d>>,
-) -> Link {
-    if depth != Depth::ZERO || !reqs.is_empty(region) {
-        return Link::Unchanged;
-    }
-    conn.schedule::<0>();
-    Link::Added
+    region: &region::Token<region::Identity<'d>>,
+) -> bool {
+    depth == Depth::ZERO && reqs.is_empty(region)
 }
 
-impl<
-    'w,
-    'r: 'w,
-    's: 'r,
-    'd: 's,
-    I: Invocation + Unpin + 'r,
-    W,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> Connected<'w, 'd, W, route::KeyTag<ID>> for frame::Plan<I, EXPECTED, COUNT, &'r Port<'s, 'd, ID>>
-where
-    W: wire::Spec + 'd,
+impl<'life, 's, 'd: 'life, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    Provider<'d> for frame::Plan<I, EXPECTED, COUNT, &'life Port<'s, 'd, ID>>
 {
-    fn register(&self, entry: &conn::Activation<'_, 'd, route::KeyTag<ID>>) -> Admission {
-        self.root.activate(entry)
-    }
+    type Client<'app>
+        = client::Redis<'app, 's, 'd, Self, ID>
+    where
+        Self: 'app,
+        'd: 'app;
 
-    fn connect(
-        &mut self,
-        entry: conn::Activation<'_, 'd, route::KeyTag<ID>>,
-        state: &mut Self::ConnState,
-        close: &conn::Closing,
-        queue: Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let (_, _, lifetime, _) = entry.into_parts();
-        self.start(
-            self.root,
-            lifetime.connection(),
-            state,
-            close,
-            queue,
-            driver,
-        );
-    }
-}
-
-impl<
-    'w,
-    'r: 'w,
-    's: 'r,
-    'd: 's,
-    I: Invocation + Unpin + 'r,
-    W,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> Exhausted<'w, 'd, W, route::KeyTag<ID>> for frame::Plan<I, EXPECTED, COUNT, &'r Port<'s, 'd, ID>>
-where
-    W: wire::Spec + 'd,
-{
-    fn exhaust(
-        &mut self,
-        key: attempt::Completion<'_, 'd, route::KeyTag<ID>>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        let port = self.root;
-        port.activity.record_stop(Stop::Exhausted {
-            key: key.id(),
-            cause,
-        });
+    fn provide<'app>(context: Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
+    where
+        Self: 'app,
+        'd: 'app,
+    {
+        let (source, bound) = context.into_parts();
+        client::Redis {
+            port: bound.bind(source.get_ref().root),
+        }
     }
 }

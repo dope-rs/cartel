@@ -3,9 +3,9 @@ use o3::buffer::resident;
 use std::{mem, num};
 
 use crate::protocol::parser::frame::Step;
-use cartel_core::memory;
+use cartel_core::{memory, reply::order::Cutoff};
 use codec::staging::{Buffered, Policy};
-use dope::manifold::client::session::codec;
+use dope::manifold::client::{close, session::codec};
 
 pub mod parser;
 use parser::{limit, storage::Storage};
@@ -25,6 +25,30 @@ pub enum Line {
     Integer,
     Bulk,
     Array,
+    Null,
+    Boolean,
+    Double,
+    BigNumber,
+    BlobError,
+    Verbatim,
+    Map,
+    Set,
+    Attribute,
+    Push,
+}
+
+impl Line {
+    pub(crate) fn is_raw(self) -> bool {
+        matches!(
+            self,
+            Self::Status
+                | Self::Server
+                | Self::Null
+                | Self::Boolean
+                | Self::Double
+                | Self::BigNumber
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +78,10 @@ pub enum Error {
     Length {
         line: Line,
         actual: i64,
+    },
+    Scalar {
+        line: Line,
+        offset: u32,
     },
     Marker {
         offset: u32,
@@ -93,25 +121,41 @@ const _: [(); 16] = [(); mem::size_of::<Error>()];
 const _: [(); 24] = [(); mem::size_of::<Failure>()];
 
 #[derive(Clone, Copy, Default)]
-pub(crate) enum Phase {
+pub(crate) enum Phase<'a, 's, 'd> {
     #[default]
     Offline,
     Init(Step),
     Advance(Step),
     Unsolicited,
-    Ready,
+    Ready(crate::Lane<'a, 's, 'd>),
+}
+
+impl Phase<'_, '_, '_> {
+    pub(crate) fn on_invalid(self) -> close::Policy {
+        match self {
+            Self::Init(_) | Self::Advance(_) | Self::Unsolicited => close::Policy::Permanent,
+            Self::Offline | Self::Ready(_) => close::Policy::Reconnect,
+        }
+    }
 }
 
 #[derive(Default)]
-pub struct ConnState {
-    phase: Phase,
+pub struct ConnState<'a, 's, 'd> {
+    cutoff: Cutoff,
+    phase: Phase<'a, 's, 'd>,
+    pub(crate) sideband: Sideband,
+    admitted: bool,
 }
 
-impl ConnState {
-    pub(crate) fn reset(&mut self) {
-        self.phase = Phase::Offline;
-    }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Sideband {
+    #[default]
+    Reply,
+    Ignore,
+    Push,
+}
 
+impl<'a, 's, 'd> ConnState<'a, 's, 'd> {
     pub(crate) fn begin_init(&mut self, step: Step) {
         self.phase = Phase::Init(step);
     }
@@ -120,24 +164,26 @@ impl ConnState {
         self.phase = Phase::Advance(step);
     }
 
-    pub(crate) fn received(&mut self, step: Option<Step>, prefix: bool) {
-        if !prefix
-            && match self.phase {
-                Phase::Init(expected) => step != Some(expected),
-                Phase::Advance(_) => true,
-                Phase::Offline | Phase::Unsolicited | Phase::Ready => false,
-            }
-        {
-            self.phase = Phase::Unsolicited;
-        }
+    pub(crate) fn frontier(&self) -> Option<Cutoff> {
+        self.admitted.then_some(self.cutoff)
     }
 
-    pub(crate) const fn phase(&self) -> Phase {
+    pub(crate) fn advance(&mut self) {
+        self.admitted = !self.cutoff.is_empty();
+    }
+
+    pub(crate) fn clear_cutoff(&mut self) {
+        self.cutoff = Cutoff::EMPTY;
+        self.admitted = false;
+    }
+
+    pub(crate) const fn phase(&self) -> Phase<'a, 's, 'd> {
         self.phase
     }
 
-    pub(crate) fn mark_ready(&mut self) {
-        self.phase = Phase::Ready;
+    pub(crate) fn mark_ready(&mut self, lane: crate::Lane<'a, 's, 'd>) {
+        self.clear_cutoff();
+        self.phase = Phase::Ready(lane);
     }
 }
 

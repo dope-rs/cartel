@@ -7,7 +7,7 @@ use o3::{
     buffer::{hold, resident, storage, write::consume},
     mem::rc,
 };
-use std::borrow::Borrow;
+use std::{borrow::Borrow, fmt};
 
 use crate::{client::Failure, init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
@@ -34,7 +34,7 @@ pub enum Error<'d, const ID: u8 = 0> {
     Timeout(deadline::Kind),
     RequestTimeout(Elapsed),
     Protocol(protocol::Error),
-    Allocation,
+    Allocation(alloc::Error),
     Exhausted(alloc::Exhausted),
     Handshake(init::Failure<Shared<resident::State<'d>>>),
     InitReply(init::Mismatch),
@@ -59,6 +59,12 @@ pub enum Error<'d, const ID: u8 = 0> {
     ResponseValueCapacity(limit::Exceeded<limit::Value>),
 }
 
+impl<const ID: u8> fmt::Debug for Error<'_, ID> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.diagnostic().fmt(f)
+    }
+}
+
 impl<'d, const ID: u8> Error<'d, ID> {
     pub fn diagnostic(&self) -> Diagnostic<'_, 'd, ID> {
         match self {
@@ -74,7 +80,7 @@ impl<'d, const ID: u8> Error<'d, ID> {
             Self::Timeout(error) => Diagnostic::Timeout(error),
             Self::RequestTimeout(error) => Diagnostic::RequestTimeout(error),
             Self::Protocol(error) => Diagnostic::Protocol(error),
-            Self::Allocation => Diagnostic::Allocation,
+            Self::Allocation(error) => Diagnostic::Allocation(error),
             Self::Exhausted(error) => Diagnostic::Exhausted(error),
             Self::Handshake(error) => Diagnostic::Handshake(error.as_ref()),
             Self::InitReply(error) => Diagnostic::InitReply(error),

@@ -1,21 +1,23 @@
 use crate::{
     Port,
-    client::{self, ops::scripts::Invocation},
-    port::{app::Root, routes},
+    client::{self, ops::scripts::Initial},
+    port::{Stop, app::Root, routes},
     protocol::{
         self, Phase,
         parser::frame::{
             Error, Step,
-            start::{Auth, Command, begin, fail, try_secret},
+            start::{Auth, Command, begin, try_secret},
         },
     },
 };
-use cartel_core::{frame::Buffer, reply::order::Cutoff};
+use cartel_core::{
+    frame::Buffer,
+    reply::order::{Cutoff, Depth},
+};
 use dope::manifold::app::Maintain;
 use dope::{
     core::{
         Errno,
-        client::{Context, Provider},
         driver::{
             self, route,
             schedule::{self, app::Work, clock},
@@ -23,9 +25,13 @@ use dope::{
     },
     manifold::{
         client::{
-            app::{self, SendEvents, connect::Full, request, resume::Retained},
-            close::{self, Request as _},
-            conn, session,
+            app::{
+                self, Admission, Connected, Exhausted, SendEvents, connect::Full, request,
+                resume::Retained,
+            },
+            attempt, close,
+            conn::{self, open::Exhaustion},
+            session,
         },
         network::{
             conn::egress::{self, metadata::Queue},
@@ -42,10 +48,13 @@ use o3::{
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
+mod prepare;
+
 /// State replayed on every physical Redis connection before pool admission.
 pub struct Plan<I: Unpin = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0, P = ()> {
     pub(crate) root: P,
     auth: Option<Auth>,
+    resp3: bool,
     database: Option<u32>,
     client_name: Option<Shared>,
     eval: [I; COUNT],
@@ -62,6 +71,7 @@ impl Plan {
         Self {
             root: (),
             auth: None,
+            resp3: false,
             database: None,
             client_name: None,
             eval: [],
@@ -69,10 +79,11 @@ impl Plan {
     }
 
     /// Requires this EVAL integer reply before each physical connection is admitted.
-    pub fn eval<const EXPECTED: i64, I: Invocation + Unpin>(self, call: I) -> Plan<I, EXPECTED, 1> {
+    pub fn eval<const EXPECTED: i64, I: Initial + Unpin>(self, call: I) -> Plan<I, EXPECTED, 1> {
         Plan {
             root: self.root,
             auth: self.auth,
+            resp3: self.resp3,
             database: self.database,
             client_name: self.client_name,
             eval: [call],
@@ -81,6 +92,11 @@ impl Plan {
 }
 
 impl<I: Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT> {
+    pub const fn resp3(mut self) -> Self {
+        self.resp3 = true;
+        self
+    }
+
     pub fn password(mut self, password: impl AsRef<[u8]>) -> Result<Self, alloc::Error> {
         self.auth = Some(Auth::Password(try_secret(password.as_ref())?));
         Ok(self)
@@ -112,6 +128,7 @@ impl<I: Unpin, const EXPECTED: i64, const COUNT: usize> Plan<I, EXPECTED, COUNT>
         Plan {
             root,
             auth: self.auth,
+            resp3: self.resp3,
             database: self.database,
             client_name: self.client_name,
             eval: self.eval,
@@ -128,19 +145,12 @@ impl<I: Unpin, const EXPECTED: i64, const COUNT: usize, P> Plan<I, EXPECTED, COU
         self.client_name.as_ref().map(AsRef::as_ref)
     }
 
-    fn first(&self) -> Option<Either<Command<'_>, &I>> {
-        self.auth
-            .as_ref()
-            .map(|auth| Either::Left(Command::Authenticate(auth)))
-            .or_else(|| self.next(Step::Authenticate))
-    }
-
     fn next(&self, step: Step) -> Option<Either<Command<'_>, &I>> {
         let command = match step {
-            Step::Authenticate => match self.database {
-                Some(database) => Some(Command::Select(database)),
-                None => self.client_name().map(Command::Name),
-            },
+            Step::Authenticate | Step::Hello => self
+                .database
+                .map(Command::Select)
+                .or_else(|| self.client_name().map(Command::Name)),
             Step::Select => self.client_name().map(Command::Name),
             Step::SetClientName => None,
             Step::Eval => return None,
@@ -151,65 +161,132 @@ impl<I: Unpin, const EXPECTED: i64, const COUNT: usize, P> Plan<I, EXPECTED, COU
     }
 }
 
-impl<I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize, P>
-    Plan<I, EXPECTED, COUNT, P>
+impl<
+    'w,
+    'r: 'w,
+    's: 'r,
+    'd: 's,
+    I: Initial + Unpin + 'r,
+    P: 'r,
+    W,
+    const ID: u8,
+    const EXPECTED: i64,
+    const COUNT: usize,
+> Connected<'w, 'd, W, route::KeyTag<ID>, P::Receipt<'r>> for Plan<I, EXPECTED, COUNT, &'r P>
+where
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
+    W: wire::Spec + 'd,
 {
-    pub(crate) fn start<'s, 'd, const ID: u8>(
+    fn register(
         &self,
-        port: &crate::Port<'s, 'd, ID>,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-        state: &mut protocol::ConnState,
+        entry: &conn::Activation<'_, 'd, route::KeyTag<ID>, P::Receipt<'r>>,
+    ) -> Admission {
+        let status = self.root.port().activate(entry);
+        if let Admission::Rejected(_) = status {
+            self.root.settle(entry.completion(), Ok(()));
+        }
+        status
+    }
+
+    fn connect(
+        &mut self,
+        entry: conn::Activation<'_, 'd, route::KeyTag<ID>, P::Receipt<'r>>,
+        state: &mut Self::ConnState,
         close: &conn::Closing,
-        queue: Queue<'_, 'd, Buffer>,
+        queue: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
-        state.reset();
-        begin(port, self.first(), id, state, close, queue, driver);
+        let first = if self.resp3 {
+            Some(Either::Left(Command::Hello(self.auth.as_ref())))
+        } else {
+            self.auth
+                .as_ref()
+                .map(|auth| Either::Left(Command::Authenticate(auth)))
+                .or_else(|| self.next(Step::Authenticate))
+        };
+        begin(
+            self.root.port(),
+            first,
+            entry.connection(),
+            state,
+            close,
+            queue,
+            driver,
+        );
+        self.root.settle(entry.completion(), Ok(()));
+    }
+}
+
+impl<
+    'w,
+    'r: 'w,
+    's: 'r,
+    'd: 's,
+    I: Initial + Unpin + 'r,
+    P: 'r,
+    W,
+    const ID: u8,
+    const EXPECTED: i64,
+    const COUNT: usize,
+> Exhausted<'w, 'd, W, route::KeyTag<ID>, P::Receipt<'r>> for Plan<I, EXPECTED, COUNT, &'r P>
+where
+    P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
+    W: wire::Spec + 'd,
+{
+    fn exhaust(
+        &mut self,
+        key: attempt::Completion<'_, 'd, route::KeyTag<ID>, P::Receipt<'r>>,
+        cause: Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.root.port().activity.record_stop(Stop::Exhausted {
+            key: key.id(),
+            cause,
+        });
+        self.root.settle(&key, Ok(()));
     }
 }
 
 impl<'r, 's: 'r, 'd: 's, P, I, const ID: u8, const EXPECTED: i64, const COUNT: usize>
-    session::Observation<'d, Self, protocol::ConnState, route::KeyTag<ID>>
+    session::Observation<'d, Self, protocol::ConnState<'r, 's, 'd>, route::KeyTag<ID>>
     for Plan<I, EXPECTED, COUNT, &'r P>
 where
-    I: Invocation + Unpin + 'r,
+    I: Initial + Unpin + 'r,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>> + 'r,
 {
     type Receipt = (Option<Step>, Cutoff);
 
     fn receipt(
-        app: &Self,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-        state: &protocol::ConnState,
+        _: &Self,
+        _: conn::Id<'d, route::KeyTag<ID>>,
+        state: &protocol::ConnState<'r, 's, 'd>,
         region: &region::Token<region::Identity<'d>>,
     ) -> Self::Receipt {
-        let step = match state.phase() {
-            Phase::Init(step) => Some(step),
-            _ => None,
-        };
-        let cutoff = app
-            .root
-            .port()
-            .responses(id)
-            .map_or(Cutoff::EMPTY, |lane| lane.cutoff(region));
-        (step, cutoff)
+        match state.phase() {
+            Phase::Init(step) => (Some(step), Cutoff::EMPTY),
+            Phase::Ready(lane) => (None, lane.cutoff(region)),
+            _ => (None, Cutoff::EMPTY),
+        }
     }
 
     fn inbound(
-        app: &Self,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-        state: &protocol::ConnState,
+        _: &Self,
+        _: conn::Id<'d, route::KeyTag<ID>>,
+        state: &protocol::ConnState<'r, 's, 'd>,
         base: Positive,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> app::Inbound {
         use cartel_core::reply::order::Depth;
-
-        match state.phase() {
-            Phase::Init(_) | Phase::Advance(_) | Phase::Unsolicited => app::Inbound::Awaiting(base),
-            Phase::Offline | Phase::Ready => match app.root.port().responses(id) {
-                Some(reps) if reps.depth(region) != Depth::ZERO => app::Inbound::Awaiting(base),
-                Some(_) | None => app::Inbound::Quiescent,
-            },
+        if state.sideband == protocol::Sideband::Reply
+            && match state.phase() {
+                Phase::Offline => true,
+                Phase::Ready(lane) => lane.depth(region) == Depth::ZERO,
+                _ => false,
+            }
+        {
+            app::Inbound::Quiescent
+        } else {
+            app::Inbound::Awaiting(base)
         }
     }
 }
@@ -219,7 +296,7 @@ impl<
     's: 'r,
     'd: 's,
     P: 'r,
-    I: Invocation + Unpin + 'r,
+    I: Initial + Unpin + 'r,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
@@ -247,78 +324,12 @@ where
 }
 
 impl<
-    'r,
-    's: 'r,
-    'd: 's,
-    P,
-    I: Invocation + Unpin + 'r,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> app::Prepare<'d, protocol::ConnState, Buffer, route::KeyTag<ID>>
-    for &Plan<I, EXPECTED, COUNT, &'r P>
-where
-    P: Root<'d, ID, Port = Port<'s, 'd, ID>> + 'r,
-{
-    fn prepare(self, out: app::Output<'_, 'd, protocol::ConnState, Buffer, route::KeyTag<ID>>) {
-        let app::Output {
-            id,
-            state,
-            close,
-            queue,
-            driver,
-            input,
-        } = out;
-        let port = self.root.port();
-        match state.phase() {
-            Phase::Advance(step) => {
-                if !matches!(close.status(), conn::CloseStatus::Open) {
-                    return;
-                }
-                match input {
-                    session::Input::Empty => {
-                        begin(port, self.next(step), id, state, close, queue, driver)
-                    }
-                    session::Input::Partial => {
-                        fail(port, client::Failure::UnexpectedResponse, id, close, driver);
-                    }
-                    session::Input::Yield | session::Input::Blocked => {}
-                }
-                return;
-            }
-            Phase::Unsolicited => {
-                if input != session::Input::Partial
-                    || !matches!(close.status(), conn::CloseStatus::Open)
-                {
-                    return;
-                }
-            }
-            Phase::Offline | Phase::Init(_) | Phase::Ready => {
-                if input != session::Input::Partial
-                    || !matches!(port.routes.bound(id), Some((conn, Some(_))) if conn.frontier()[0].is_empty())
-                {
-                    port.activity.wake_send();
-                    return;
-                }
-            }
-        }
-        port.fail_reply(
-            client::Failure::UnexpectedResponse,
-            id,
-            state,
-            close,
-            driver,
-        );
-    }
-}
-
-impl<
     'w,
     'r: 'w,
     's: 'r,
     'd: 's,
     P: 'r,
-    I: Invocation + Unpin + 'r,
+    I: Initial + Unpin + 'r,
     W,
     const ID: u8,
     const EXPECTED: i64,
@@ -328,7 +339,7 @@ where
     W: wire::Spec + 'd,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
-    type ConnState = protocol::ConnState;
+    type ConnState = protocol::ConnState<'r, 's, 'd>;
     type Continuation = Retained;
     type Connect = Full;
     type Failure = P::Failure;
@@ -397,15 +408,14 @@ where
 
     fn fence(
         &self,
-        id: conn::Id<'d, route::KeyTag<ID>>,
-        _: &Self::ConnState,
+        _: conn::Id<'d, route::KeyTag<ID>>,
+        state: &Self::ConnState,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> app::Fence {
-        use cartel_core::reply::order::Depth;
-
-        match self.root.port().responses(id) {
-            Some(reps) if reps.depth(region) != Depth::ZERO => app::Fence::Pending,
-            Some(_) | None => app::Fence::Ready,
+        if matches!(state.phase(), Phase::Ready(lane) if lane.depth(region) != Depth::ZERO) {
+            app::Fence::Pending
+        } else {
+            app::Fence::Ready
         }
     }
 
@@ -430,27 +440,6 @@ where
             Work::Pending => ControlFlow::Break(()),
             Work::Idle if port.activity.is_pending() => ControlFlow::Break(()),
             Work::Idle => ControlFlow::Continue(()),
-        }
-    }
-}
-
-impl<'life, 's, 'd: 'life, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize>
-    Provider<'d> for Plan<I, EXPECTED, COUNT, &'life Port<'s, 'd, ID>>
-{
-    type Client<'app>
-        = client::Redis<'app, 's, 'd, Self, ID>
-    where
-        Self: 'app,
-        'd: 'app;
-
-    fn provide<'app>(context: Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
-    where
-        Self: 'app,
-        'd: 'app,
-    {
-        let (source, bound) = context.into_parts();
-        client::Redis {
-            port: bound.bind(source.get_ref().root),
         }
     }
 }

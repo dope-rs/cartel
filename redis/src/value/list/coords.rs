@@ -3,7 +3,7 @@ use cartel_core::reply::retain;
 
 /// Optional coordinates retaining a validated parser tape and its value credits.
 pub struct Coordinates<'s, 'arena, 'region> {
-    pub(crate) coordinates: storage::Region<'s, storage::Coordinate>,
+    pub(crate) coordinates: storage::Region<'s>,
     pub(crate) _values: Option<retain::Values<'arena, 'region>>,
 }
 
@@ -17,7 +17,7 @@ impl<'s> Coordinates<'s, '_, '_> {
     }
 
     pub fn iter(&self) -> storage::Iter<'_, 's> {
-        storage::Iter::new(&self.coordinates)
+        self.coordinates.iter()
     }
 }
 

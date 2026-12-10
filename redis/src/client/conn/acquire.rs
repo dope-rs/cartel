@@ -1,5 +1,5 @@
 use crate::{
-    api,
+    Error, api,
     client::{self, conn},
 };
 use cartel_core::deadline::{self, Start as _};
@@ -9,7 +9,8 @@ use o3::{
     buffer::pool,
     mem::{Lease, Return, lease},
 };
-use std::{borrow::Borrow, task::Poll};
+use std::mem::replace;
+use std::task::{Poll, ready};
 
 #[pin_project::pin_project]
 pub(in crate::client) struct Acquire<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
@@ -36,30 +37,29 @@ impl<'app, 's, 'd, B: ?Sized, const ID: u8> task::Fiber<'d> for Acquire<'app, 's
         let (this, cx) = call.into_parts();
         let this = this.project();
         let redis = *this.redis;
-        let waiter = this.waiter.as_ref();
+        let port = redis.port;
         let alarm = match this.clock {
             Ok(alarm) => alarm,
             Err(cause) => return Poll::Ready(Err(crate::Error::Deadline(*cause))),
         };
-        if redis.port.deadline.poll(alarm, cx).is_ready() {
+        if port.deadline.poll(alarm, cx).is_ready() {
             return Poll::Ready(Err(
                 deadline::Elapsed::new(deadline::RequestPhase::Lease).into()
             ));
         }
-        let result = if let Some(slot) = redis.port.try_lease(cx.region_token()) {
-            Ok(conn::Connection::new(redis, slot))
-        } else if !redis.port.is_active()
-            && let Some(cause) = redis.port.activity.fatal_cause(cx.region_token())
+        if let Some((slot, _)) = port.try_lease(cx.region_token()) {
+            return Poll::Ready(Ok(conn::Connection { redis, slot }));
+        }
+        if !port.routes.is_active()
+            && let Some(cause) = port.activity.fatal_cause(cx.region_token())
         {
-            Err(cause)
-        } else {
-            match redis.port.activity.try_lease(waiter, cx) {
-                Ok(()) => return Poll::Pending,
-                Err(error) => Err(crate::Error::Wait(error)),
-            }
-        };
-        waiter.unregister();
-        Poll::Ready(result)
+            return Poll::Ready(Err(cause));
+        }
+        port.activity
+            .leases
+            .try_register(this.waiter.as_ref(), cx)
+            .map_err(Error::Wait)?;
+        Poll::Pending
     }
 }
 
@@ -91,7 +91,7 @@ pub(in crate::client) struct Frame<'app, 's, 'd: 'app, B: ?Sized, P, const ID: u
     pool: P,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
-    clock: Option<Result<timer::Alarm<'d>, timer::Exhausted>>,
+    clock: Poll<Result<timer::Alarm<'d>, timer::Exhausted>>,
 }
 
 impl<'app, 's, 'd, B: ?Sized, P, const ID: u8> Frame<'app, 's, 'd, B, P, ID> {
@@ -100,7 +100,7 @@ impl<'app, 's, 'd, B: ?Sized, P, const ID: u8> Frame<'app, 's, 'd, B, P, ID> {
             redis,
             pool,
             waiter: wait::Waiter::new(),
-            clock: Some(redis.port.deadline.reserve()),
+            clock: Poll::Ready(redis.port.deadline.reserve()),
         }
     }
 }
@@ -109,51 +109,32 @@ impl<'app, 's, 'd, B: ?Sized, P, const ID: u8> task::Fiber<'d> for Frame<'app, '
 where
     P: Source<client::Redis<'app, 's, 'd, B, ID>>,
 {
-    type Output = Result<api::Acquired<'d, P::Frame>, crate::Error<'d, ID>>;
+    type Output = Result<api::Acquired<'d, P::Frame>, Error<'d, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
         let redis = *this.redis;
-        let waiter = this.waiter.as_ref();
-        let alarm = match this.clock.take() {
-            Some(Ok(alarm)) => alarm,
-            Some(Err(cause)) => return Poll::Ready(Err(crate::Error::Deadline(cause))),
-            None => return Poll::Pending,
-        };
-        let wake = cx.completion();
-        let now = cx.driver().driver_ref().clock().now();
-        let Some(alarm) = alarm.pending_in(redis.port.deadline.window.borrow(), now, wake) else {
-            waiter.unregister();
-            return Poll::Ready(Err(deadline::Elapsed::new(
-                deadline::RequestPhase::Admission,
-            )
-            .into()));
-        };
+        let port = redis.port;
+        let reserved = replace(this.clock, Poll::Pending).map_err(Error::Deadline)?;
+        let alarm = ready!(port.deadline.poll_admit::<Error<ID>>(reserved, cx))?;
         if let Some(frame) = this.pool.acquire(redis) {
-            let acquired = api::Acquired {
+            return Poll::Ready(Ok(api::Acquired {
                 frame,
                 deadline: alarm,
-            };
-            waiter.unregister();
-            return Poll::Ready(Ok(acquired));
+            }));
         }
-        let cause = if !redis.port.is_active()
-            && let Some(cause) = redis.port.activity.fatal_cause(cx.region_token())
+        if !port.routes.is_active()
+            && let Some(cause) = port.activity.fatal_cause(cx.region_token())
         {
-            cause
-        } else {
-            match redis.port.activity.try_dispatch(waiter, cx) {
-                Ok(()) => {
-                    *this.clock = Some(Ok(alarm.into()));
-                    return Poll::Pending;
-                }
-                Err(error) => crate::Error::Wait(error),
-            }
-        };
-        drop(alarm);
-        waiter.unregister();
-        Poll::Ready(Err(cause))
+            return Poll::Ready(Err(cause));
+        }
+        port.activity
+            .dispatch
+            .try_register(this.waiter.as_ref(), cx)
+            .map_err(Error::Wait)?;
+        *this.clock = Poll::Ready(Ok(alarm.into()));
+        Poll::Pending
     }
 }
 
@@ -179,18 +160,17 @@ impl<'d, B: ?Sized, const ID: u8> task::Fiber<'d> for Ready<'_, '_, 'd, B, ID> {
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.project();
-        let waiter = this.waiter.as_ref();
-        let result = if this.redis.port.is_active() {
-            Ok(())
-        } else if let Some(cause) = this.redis.port.activity.fatal_cause(cx.region_token()) {
-            Err(cause)
-        } else {
-            match this.redis.port.activity.try_dispatch(waiter, cx) {
-                Ok(()) => return Poll::Pending,
-                Err(error) => Err(crate::Error::Wait(error)),
-            }
-        };
-        waiter.unregister();
-        Poll::Ready(result)
+        let port = this.redis.port;
+        if port.routes.is_active() {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(cause) = port.activity.fatal_cause(cx.region_token()) {
+            return Poll::Ready(Err(cause));
+        }
+        port.activity
+            .dispatch
+            .try_register(this.waiter.as_ref(), cx)
+            .map_err(Error::Wait)?;
+        Poll::Pending
     }
 }

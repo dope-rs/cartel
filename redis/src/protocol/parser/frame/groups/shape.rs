@@ -4,7 +4,6 @@ use crate::{
 };
 
 pub(in crate::protocol::parser::frame) trait Shape<const W: usize> {
-    const NIL: bool = false;
     const SCORED: bool = false;
     const EXPECTED: reply::Expectation = reply::Expectation::Bulk;
 }
@@ -12,7 +11,6 @@ pub(in crate::protocol::parser::frame) trait Shape<const W: usize> {
 impl<const W: usize> Shape<W> for Bulk<W> {}
 
 impl Shape<1> for Maybe {
-    const NIL: bool = true;
     const EXPECTED: reply::Expectation = reply::Expectation::BulkOrNil;
 }
 

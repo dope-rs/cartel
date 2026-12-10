@@ -1,12 +1,12 @@
 //! One TCP attempt whose connection remains owned by the returned client.
 
 use dope::core::executor::task::Fiber;
-use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::{
     core::client::{Bound, Context, Provider},
     core::driver::{
         self,
         route::KeyTag,
+        schedule::ready::wake::Waker,
         settings::{self, claim, errors},
     },
     manifold::network::wire::{self, Identity},
@@ -16,8 +16,8 @@ use dope::{
             app::{self, failure},
             attempt::{self, ConnectFault, queue, queue::mailbox},
             close,
-            conn::{self, engine, open::Exhaustion},
-            session::{codec::staging, ingress},
+            conn::engine,
+            session::codec::staging,
             side,
         },
         network::client::topology::plan::Layout,
@@ -31,7 +31,7 @@ use o3::depot::capacity;
 use crate::protocol::parser::frame;
 use crate::{
     client::plan,
-    client::{self, ops::scripts::Invocation, settings::Config},
+    client::{self, ops::scripts::Initial, settings::Config},
     port::{self, app::Root},
     protocol::parser::storage::Storage,
 };
@@ -60,6 +60,7 @@ pub enum CreateError {
     Native(creation::Error),
 }
 
+#[derive(Debug)]
 pub enum Error<'d, const ID: u8 = 0> {
     Reserve(mailbox::Error<'d, KeyTag<ID>>),
     Attempt {
@@ -84,7 +85,7 @@ pub struct Connected<'app, 's, 'd: 'app, B: ?Sized, const ID: u8 = 0> {
     _attempt: queue::Lease<'app, 'd, Tcp, KeyTag<ID>>,
 }
 
-impl<const ID: u8, I: Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>
+impl<const ID: u8, I: Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
     Plan<ID, frame::Plan<I, EXPECTED, COUNT>>
 {
     pub fn new(
@@ -117,7 +118,7 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
         Ok(Self { port, pending })
     }
 
-    pub fn try_bind<'r, I: Invocation + Unpin + 'r, const EXPECTED: i64, const COUNT: usize>(
+    pub fn try_bind<'r, I: Initial + Unpin + 'r, const EXPECTED: i64, const COUNT: usize>(
         &'r self,
         config: &Config,
         init: frame::Plan<I, EXPECTED, COUNT>,
@@ -125,12 +126,14 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
         driver: &mut driver::Local<'d>,
     ) -> Result<Machine<'r, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'r Self>>, creation::Error>
     {
-        let memory = config.memory_bound().ingress;
-        let input =
-            ingress::Plan::local(ingress::Bytes::from_limit(memory.retained), memory.owners);
+        let memory = config.memory_bound();
         let app = init.bind(self);
-        let ingress =
-            staging::Storage::try_new(&self.port.codec, input, layout.connections(), driver)?;
+        let ingress = staging::Storage::try_new(
+            &self.port.codec,
+            memory.ingress.plan(),
+            layout.connections(),
+            driver,
+        )?;
         engine::Machine::prepare(
             Identity,
             (ingress, failures::Root, app),
@@ -138,7 +141,7 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
             side::Disabled,
             (
                 side::Capacities::standard(layout.connections()),
-                config.egress(),
+                memory.egress,
                 None,
             ),
             driver,
@@ -149,6 +152,10 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
 impl<'s, 'd, const ID: u8> Root<'d, ID> for Endpoint<'s, 'd, ID> {
     type Port = crate::Port<'s, 'd, ID>;
     type Failure = failure::Observed;
+    type Receipt<'r>
+        = &'r Mailbox<'d, ID>
+    where
+        Self: 'r;
 
     fn port(&self) -> &crate::Port<'s, 'd, ID> {
         &self.port
@@ -156,6 +163,14 @@ impl<'s, 'd, const ID: u8> Root<'d, ID> for Endpoint<'s, 'd, ID> {
 
     fn retired(&self, reason: close::Reason) {
         self.port.activity.record_stop(port::Stop::Closed(reason));
+    }
+
+    fn complete<'r>(
+        &'r self,
+        key: &Completion<'_, 'r, 'd, ID>,
+        outcome: Result<(), ConnectFault>,
+    ) -> Option<Waker<'d>> {
+        key.try_settle(outcome).ok()?.1
     }
 }
 
@@ -208,95 +223,12 @@ impl<'s, 'd, B: ?Sized, const ID: u8> Connected<'_, 's, 'd, B, ID> {
     }
 }
 
-fn settle<'d, const ID: u8>(key: &Completion<'_, '_, 'd, ID>, outcome: Result<(), ConnectFault>) {
-    if let Ok(((), Some(waiter))) = key.try_settle(outcome) {
-        waiter.wake();
-    }
-}
-
 impl<
     'w,
     'r: 'w,
     's: 'r,
     'd: 's,
-    I: Invocation + Unpin + 'r,
-    W,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> app::Connected<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID>>
-    for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
-where
-    W: wire::Spec + 'd,
-{
-    fn register(
-        &self,
-        entry: &conn::Activation<'_, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>,
-    ) -> app::Admission {
-        let status = self.root.port.activate(entry);
-        if let app::Admission::Rejected(_) = status {
-            settle(entry.completion(), Ok(()));
-        }
-        status
-    }
-
-    fn connect(
-        &mut self,
-        entry: conn::Activation<'_, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>,
-        state: &mut Self::ConnState,
-        close: &conn::Closing,
-        queue: Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let (key, _, lifetime, _) = entry.into_parts();
-        self.start(
-            self.root.port(),
-            lifetime.connection(),
-            state,
-            close,
-            queue,
-            driver,
-        );
-        settle(&key, Ok(()));
-    }
-}
-
-impl<
-    'w,
-    'r: 'w,
-    's: 'r,
-    'd: 's,
-    I: Invocation + Unpin + 'r,
-    W,
-    const ID: u8,
-    const EXPECTED: i64,
-    const COUNT: usize,
-> app::Exhausted<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID>>
-    for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
-where
-    W: wire::Spec + 'd,
-{
-    fn exhaust(
-        &mut self,
-        key: Completion<'_, 'r, 'd, ID>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        let port = self.root.port();
-        port.activity.record_stop(port::Stop::Exhausted {
-            key: key.id(),
-            cause,
-        });
-        settle(&key, Ok(()));
-    }
-}
-
-impl<
-    'w,
-    'r: 'w,
-    's: 'r,
-    'd: 's,
-    I: Invocation + Unpin + 'r,
+    I: Initial + Unpin + 'r,
     W,
     const ID: u8,
     const EXPECTED: i64,
@@ -312,6 +244,6 @@ where
         cause: ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        settle(&key, Err(cause));
+        self.root.settle(&key, Err(cause));
     }
 }

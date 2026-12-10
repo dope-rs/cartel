@@ -1,77 +1,73 @@
+use crate::redis::command::Method;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-type Method = (
-    TokenStream,
-    TokenStream,
-    TokenStream,
-    TokenStream,
-    TokenStream,
-);
-
-pub(super) fn route(
-    scope: Option<&TokenStream>,
-    ty: TokenStream,
-    receiver: TokenStream,
-    pinned: bool,
-    result: TokenStream,
-    ready: &TokenStream,
-) -> (TokenStream, TokenStream) {
-    let Some(scope) = scope else {
-        return (quote!(Response<'app,'s,'d,#ty,#result,ID #ready>), receiver);
-    };
-    let target =
-        quote!(crate::port::command::sessions::Conditional::<true>::change(#receiver, !(#scope)));
-    let output = if pinned {
-        quote!(Response<'app,'s,'d,crate::client::RawTarget<#ty>,#result,ID>)
-    } else {
-        quote!(crate::client::RawResponse<'app,'s,'d,#ty,#result,ID>)
-    };
-    (output, target)
+enum Receiver {
+    Pooled,
+    Leased,
+    Acquired,
 }
 
 pub(super) fn direct(
-    pooled: &mut TokenStream,
-    leased: Option<&mut TokenStream>,
+    (pooled, leased, acquired): (
+        &mut Vec<TokenStream>,
+        Option<&mut Vec<TokenStream>>,
+        Option<&mut Vec<TokenStream>>,
+    ),
+    (name, args, encode): Method,
     result: &TokenStream,
-    methods: &[Method],
     scope: Option<&TokenStream>,
+    empty: Option<&syn::Ident>,
 ) {
+    let check = empty.map(|list| quote!(if #list.is_empty() { return Command::empty(self); }));
+    let ready = empty.is_some().then(|| quote!(, ()));
+    let mode = quote!(crate::port::command::sessions::Conditional::<true>);
     let rejected = if scope.is_some() {
-        quote!(crate::port::command::sessions::Conditional::<true>::change(
-            self, false
-        ))
+        quote!(#mode::change(self, false))
     } else {
         quote!(self)
     };
-    for (output, receiver, ty, pinned) in [
-        Some((pooled, quote!(self), quote!(Self), false)),
-        leased.map(|out| (out, quote!(&mut self), quote!(&mut Self), true)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for (name, args, encode, check, ready) in methods {
-            let (ret, target) = route(
-                scope,
-                ty.clone(),
+    for (receiver, output) in [
+        (Receiver::Pooled, Some(pooled)),
+        (Receiver::Leased, leased),
+        (Receiver::Acquired, acquired),
+    ] {
+        let Some(output) = output else { continue };
+        let (binding, ty, owner) = match receiver {
+            Receiver::Pooled => (quote!(self), quote!(Self), quote!(self)),
+            Receiver::Leased => (quote!(&mut self), quote!(&mut Self), quote!(self)),
+            Receiver::Acquired => (
                 quote!(self),
-                pinned,
-                result.clone(),
-                ready,
-            );
-            output.extend(quote! {
-                pub fn #name(#receiver,#args) -> #ret {
-                    #check
-                    let port = self.as_ref();
-                    let frame = match port.requests.frame() {
-                        Ok(frame) => #encode,
-                        Err(cause) => return Command::rejected(#rejected, cause),
-                    };
-                    let deadline = port.deadline;
-                    Command::new(#target,frame,deadline)
-                }
-            });
-        }
+                quote!(Redis<'app, 's, 'd, B, ID>),
+                quote!(client),
+            ),
+        };
+        let (ret, target) = if let Some(scope) = scope {
+            let ret = if matches!(receiver, Receiver::Leased) {
+                quote!(Response<'app,'s,'d,crate::client::RawTarget<#ty>,#result,ID>)
+            } else {
+                quote!(crate::client::RawResponse<'app,'s,'d,#ty,#result,ID>)
+            };
+            (ret, quote!(#mode::change(#owner, !(#scope))))
+        } else {
+            (quote!(Response<'app,'s,'d,#ty,#result,ID #ready>), owner)
+        };
+        let body = match receiver {
+            Receiver::Acquired => quote! {
+                let (client, frame) = self.frame.into_parts();
+                Command::new(#target, #encode, self.deadline)
+            },
+            Receiver::Pooled | Receiver::Leased => quote! {
+                #check
+                let port = self.as_ref();
+                let frame = match port.requests.frame() {
+                    Ok(frame) => #encode,
+                    Err(cause) => return Command::rejected(#rejected, cause),
+                };
+                let deadline = port.deadline;
+                Command::new(#target, frame, deadline)
+            },
+        };
+        output.push(quote! { pub fn #name(#binding, #args) -> #ret { #body } });
     }
 }

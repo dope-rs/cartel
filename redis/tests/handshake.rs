@@ -1,7 +1,5 @@
 use crate::common::connect;
 use crate::common::session;
-use cartel_redis::client;
-use cartel_redis::client::plan;
 use cartel_redis::protocol::parser::frame::{Plan, Step};
 use cartel_redis::protocol::parser::storage;
 use cartel_redis::value::reply;
@@ -10,62 +8,99 @@ use cartel_redis::{
     init,
 };
 use common::{
-    session::{BASE, held::PING, hello::*},
-    topology,
+    session::{
+        BASE,
+        held::{self, PING, Socket as _},
+        hello::*,
+    },
+    topology::{self, ReplyError},
 };
+use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::task::Join;
 use dope::core::executor::{Build as _, session::PROPAGATE};
-use dope::manifold;
 use dope::manifold::network::listener::topology::Layout;
 use dope::{
-    core::driver::route::Id, manifold::app::env::Bundle, manifold::client::close,
-    manifold::network::wire::Identity, manifold::timing::Throughput, net::tcp::Tcp,
+    core::driver::route::Id,
+    manifold::{client::close, network::wire::Identity, timing::Throughput},
 };
-use dope_test::harness::peer;
 use dope_test::{
     fibers::{self, TEST},
     harness::{GUARD, peer::AcceptScript},
     reclaim::Reports,
 };
 use o3::base::time::Positive;
-use std::pin::pin;
-
-type Env = Bundle<Tcp, Identity, Throughput>;
+use std::time::Duration;
 
 pub mod common;
 
 #[test]
-fn exclusive_session() {
+fn receives_large_frame() -> Result<(), ReplyError> {
+    const BODY: usize = settings::MAX_FRAME_CAPACITY + 1;
+    const LIMIT: usize = BODY + 32;
+    let config = Builder::new(settings::Capacities {
+        response_bytes: LIMIT,
+        response_frame_bytes: LIMIT,
+        ..session::CAPACITIES
+    })
+    .frame_limit::<LIMIT>()
+    .build()
+    .map_err(ReplyError::Config)?;
+    AcceptScript::with(
+        |peer| {
+            let socket = peer.accept()?;
+            let mut input = [0; PING.len()];
+            let head = format!("${BODY}\r\n");
+            socket.exchange(&mut input, PING, head.as_bytes())?;
+            let block = [b'x'; 16 * 1024];
+            for _ in 0..BODY / block.len() {
+                socket.write_all(&block)?;
+            }
+            socket.write_all(b"z\r\n")?;
+            socket.wait_closed()
+        },
+        |server| {
+            topology::Prepared::try_new(config, server.addr(), Plan::new())
+                .map_err(ReplyError::Topology)?
+                .try_run(|runtime, redis, _| {
+                    let reply = runtime
+                        .drive((), redis.cmd::<cartel_redis::Bytes<'_, '_>>(&[b"PING"]))
+                        .expect("drive")
+                        .expect("large bulk");
+                    assert_eq!(
+                        (reply.len(), reply.first(), reply.last()),
+                        (BODY, Some(&b'x'), Some(&b'z'))
+                    );
+                })
+                .map_err(ReplyError::Reclaim)?;
+            ReplyError::finish(server)
+        },
+    )?
+}
+
+#[test]
+fn exclusive_session() -> Result<(), topology::ReplyError<held::Error>> {
     use cartel_redis::value::Event;
-    use common::session::held::Socket as _;
+    let config = topology::Prepared::config(topology::Prepared::commands(4))?;
     AcceptScript::with(
         |peer| {
             for &script in SESSIONS {
                 let socket = peer.accept_in(Some(GUARD))?;
-                socket.read_wait(Some(GUARD))?;
-                let mut bytes = [0; 128];
-                for &(request, reply) in script {
-                    let received = &mut bytes[..request.len()];
-                    socket.read_exact(received)?;
-                    assert_eq!(received, request);
-                    socket.write_all(reply)?;
-                }
-                assert_eq!(socket.read(&mut bytes[..1])?, 0);
+                socket.replies(GUARD, script)?;
+                assert_eq!(socket.read(&mut [0])?, 0);
             }
             let socket = peer.accept_in(Some(GUARD))?;
             socket.read_wait(Some(GUARD))?;
             socket.wait_closed()?;
             peer.accept_in(Some(GUARD))?.pong()
         },
-        |server| {
-            let reports = topology::Prepared::try_commands(4, server.addr()).expect("topology").run(|rt| {
-                let redis = rt.root_client();
-                let mut conn = rt.drive(redis.connection()).expect("driver").ok().expect("lease");
+        |server| topology::Prepared::session(config, server, |rt, redis, _|
+            rt.drive((), dope_fiber::fiber!('_ => async move {
+                let mut conn = redis.connection().await.expect("lease");
                 drop(conn.select_db(1));
-                assert!(matches!(rt.drive(conn.client_set_name(&[b'x'; 129])),
-                    Ok(Err(reply::Failure::Control(cartel_redis::Error::Request(cartel_redis::request::Error::Capacity(_)))))));
+                assert!(matches!(conn.client_set_name(&[b'x'; 129]).await,
+                    Err(reply::Failure::Control(cartel_redis::Error::Request(cartel_redis::request::Error::Capacity(_))))));
                 for version in [None, Some(2)] {
-                    let reply = rt.drive(conn.hello(version)).expect("driver").ok().expect("HELLO");
+                    let reply = conn.hello(version).await.expect("HELLO");
                     let Event::Array(array) = reply.value() else { panic!("metadata") };
                     let mut fields = array.reader();
                     assert!(matches!(fields.next_event(), Some(Event::Bulk(b"proto"))));
@@ -73,325 +108,299 @@ fn exclusive_session() {
                     assert!(matches!(fields.next_event(), Some(Event::Bulk(b"modules"))));
                     assert!(matches!(fields.next_event(), Some(Event::Array(0))));
                 }
-                assert!(matches!(rt.drive(conn.hello(Some(9))),
-                    Ok(Err(reply::Failure::Server(value))) if value.as_ref() == b"NOPROTO unsupported protocol version"));
-                assert!(matches!(rt.drive(conn.auth_user(b"alice", b"swordfish")),
-                    Ok(Err(reply::Failure::Server(value))) if value.as_ref() == b"ERR invalid credentials"));
+                assert!(matches!(conn.hello(Some(9)).await,
+                    Err(reply::Failure::Server(value)) if value.as_ref() == b"NOPROTO unsupported protocol version"));
+                assert!(matches!(conn.auth_user(b"alice", b"swordfish").await,
+                    Err(reply::Failure::Server(value)) if value.as_ref() == b"ERR invalid credentials"));
+                assert!(matches!(conn.select_db(-1).await,
+                    Err(reply::Failure::Server(value)) if value.as_ref() == b"ERR DB index is out of range"));
                 drop(conn);
-                assert!(matches!(rt.drive(redis.ping()), Ok(Ok(()))));
-                let mut conn = rt.drive(redis.connection()).expect("driver").ok().expect("lease");
-                assert!(matches!(rt.drive(conn.select_db(3)), Ok(Ok(()))));
-                assert!(matches!(rt.drive(conn.client_set_name(b"worker")), Ok(Ok(()))));
-                assert!(matches!(rt.drive(conn.auth(b"secret")), Ok(Ok(()))));
-                let tx = rt.drive(conn.multi()).expect("driver").ok().expect("MULTI");
-                assert!(matches!(rt.drive(tx.discard()), Ok(Ok(()))));
-                let mut conn = rt.drive(redis.connection()).expect("driver").ok().expect("fresh lease");
-                assert!(rt.drive(TEST.poll_once(conn.select_db(3))).expect("driver").is_none());
-                assert!(matches!(rt.drive(conn.auth_user(b"alice", b"swordfish")),
-                    Ok(Err(reply::Failure::Server(value))) if value.as_ref() == b"ERR invalid credentials"));
+                redis.ping().await.expect("PING");
+                let mut conn = redis.connection().await.expect("lease");
+                conn.select_db(3).await.expect("SELECT");
+                conn.client_set_name(b"worker").await.expect("SETNAME");
+                conn.auth(b"secret").await.expect("AUTH");
+                let tx = conn.multi().await.expect("MULTI");
+                tx.discard().await.expect("DISCARD");
+                let mut conn = redis.connection().await.expect("fresh lease");
+                assert!(TEST.poll_once(conn.select_db(3)).await.is_none());
+                assert!(matches!(conn.auth_user(b"alice", b"swordfish").await,
+                    Err(reply::Failure::Server(value)) if value.as_ref() == b"ERR invalid credentials"));
                 drop(conn);
-                let mut conn = rt.drive(redis.connection()).expect("driver").ok().expect("fresh lease");
-                assert!(matches!(rt.drive(conn.hello(Some(3))),
-                    Ok(Err(reply::Failure::Control(cartel_redis::Error::Protocol(
-                        cartel_redis::protocol::Error::Marker { offset: 0, actual: b'%' }))))));
+                let mut conn = redis.connection().await.expect("fresh lease");
+                let reply = conn.hello(Some(3)).await.expect("RESP3 metadata");
+                let Event::Map(map) = reply.value() else { panic!("metadata") };
+                let mut fields = map.reader();
+                assert!(matches!(fields.next_event(), Some(Event::Bulk(b"modules"))));
+                assert!(matches!(fields.next_event(), Some(Event::Array(0))));
+                assert!(matches!(fields.next_event(), Some(Event::Bulk(b"proto"))));
+                assert!(matches!(fields.next_event(), Some(Event::Integer(3))));
+                fields.finish().expect("metadata extent");
+                drop(reply);
                 drop(conn);
-                TEST.try_run(rt, dope_fiber::fiber!('_ => async move {
-                    while let Err(cause) = redis.wait_active().await {
-                        assert!(matches!(cause, cartel_redis::Error::Protocol(
-                            cartel_redis::protocol::Error::Marker { offset: 0, actual: b'%' }
-                        )));
-                        fibers::Yield::new().await;
-                    }
-                })).expect("replacement generation");
-                assert!(matches!(rt.drive(redis.slices::<u64, false, _>(&[b"cLiEnT"], [b"iD".as_slice()])), Ok(Ok(71))));
-                let mut conn = rt.drive(redis.connection()).expect("driver").ok().expect("raw lease");
-                assert!(matches!(rt.drive(conn.command::<(), _>(&[b"wAtCh", b"a"])), Ok(Ok(()))));
+                redis.wait_active().await.expect("fresh RESP2 lane");
+                assert_eq!(redis.slices::<u64, false, _>(&[b"cLiEnT"], [b"iD".as_slice()]).await.expect("CLIENT ID"), 71);
+                let mut conn = redis.connection().await.expect("raw lease");
+                conn.command::<(), _>(&[b"wAtCh", b"a"]).await.expect("WATCH");
                 drop(conn);
-                let frame = rt.drive(redis.acquire()).expect("driver").ok().expect("frame");
-                assert!(matches!(rt.drive(frame.command::<(), _>(&[b"EXT.call"])),
-                    Ok(Err(reply::Failure::Server(value))) if value.as_ref() == &DENIED[1..DENIED.len()-2]));
-                assert!(matches!(rt.drive(redis.sequence::<(), 0, 1>(&[], 1, std::iter::once([b"MULTI"]))), Ok(Ok(()))));
-                rt.drive(redis.wait_active()).expect("driver").ok().expect("new lane");
-                assert!(rt.drive(TEST.poll_once(redis.cmd::<()>(&[b"CLIENT", b"REPLY", b"OFF"]))).expect("poll").is_none());
-                assert!(matches!(rt.drive(redis.ping()), Ok(Ok(()))));
-            });
-            reports.events().expect("reclaim");
-            assert!(matches!(server.finish(), Ok(Ok(()))));
-        },
-    ).expect("TCP");
+                let frame = redis.acquire().await.expect("frame");
+                assert!(matches!(frame.command::<(), _>(&[b"EXT.call"]).await,
+                    Err(reply::Failure::Server(value)) if value.as_ref() == &DENIED[1..DENIED.len()-2]));
+                redis.sequence::<(), 0, 1>(&[], 1, std::iter::once([b"MULTI"])).await.expect("MULTI");
+                redis.wait_active().await.expect("new lane");
+                assert!(TEST.poll_once(redis.cmd::<()>(&[b"CLIENT", b"REPLY", b"OFF"])).await.is_none());
+                redis.ping().await.expect("PING");
+            })).expect("driver")
+        ),
+    )?.map(drop)
 }
 
 #[test]
-fn reconnect_replays_init() {
+fn resp3_before_commands() -> Result<(), ReplyError> {
+    use cartel_redis::Value;
+
+    let plan = Plan::new()
+        .resp3()
+        .user("alice", "swordfish")
+        .expect("credentials")
+        .select(3);
+    AcceptScript::with(
+        |peer| {
+            let socket = peer.accept()?;
+            let mut bytes = [0; session::CAPACITIES.request_frame_bytes];
+            socket.exchange(&mut bytes, AUTH3, INFO3)?;
+            socket.exchange(&mut bytes, b"*2\r\n$6\r\nSELECT\r\n$1\r\n3\r\n", b"+OK\r\n")?;
+            socket.exchange(&mut bytes, PING, b">2\r\n+notice\r\n")?;
+            socket.read_wait(Some(Duration::from_millis(25)))?;
+            assert!(matches!(
+                socket.read(&mut [0]),
+                Err(dope_test::harness::peer::Error::TimedOut)
+            ));
+            socket.read_wait(Some(GUARD))?;
+            socket.write_all(b"+x\r\n|1\r\n+meta\r\n:1\r\n*6\r\n_\r\n#f\r\n,-1.25\r\n(+18446744073709551616\r\n~1\r\n+item\r\n=7\r\ntxt:abc\r\n")?;
+            socket.exchange(&mut bytes, PING, b"!4\r\nERR!\r\n")?;
+            socket.exchange(
+                &mut bytes,
+                b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n",
+                b"=7\r\ntxt:abc\r\n",
+            )?;
+            socket.read_wait(Some(GUARD))?;
+            Ok(())
+        },
+        move |server| {
+            topology::Prepared::try_new(
+                topology::Prepared::commands(2).build().map_err(ReplyError::Config)?,
+                server.addr(),
+                plan,
+            )
+                .map_err(ReplyError::Topology)?
+                .try_run(|runtime, redis, _| {
+                    runtime.drive((), redis.wait_active()).expect("drive HELLO").expect("admitted");
+                    let reply = runtime.drive((), redis.cmd::<Value>(&[b"PING"])).expect("drive reply").expect("reply");
+                    let Value::Array(values) = reply else { panic!("array") };
+                    assert!(matches!(&values[..], [Value::Nil, Value::Boolean(false), Value::Double(-1.25), Value::BigNumber(n), Value::Set(items), Value::Verbatim(text)]
+                        if n.as_ref() == b"+18446744073709551616" && matches!(&items[..], [Value::Status(item)] if item.as_ref() == b"item") && text.as_ref() == b"txt:abc"));
+                    assert!(matches!(runtime.drive((), redis.cmd::<()>(&[b"PING"])), Ok(Err(reply::Failure::Server(value))) if value.as_ref() == b"ERR!"));
+                    let text = runtime.drive((), redis.info(b"server")).expect("drive INFO").expect("INFO");
+                    assert_eq!(text.as_ref(), b"abc");
+                })
+                .map_err(ReplyError::Reclaim)?;
+            ReplyError::finish(server)
+        },
+    )?
+}
+
+#[test]
+fn reconnect_replays_init() -> Result<(), ReplyError> {
     AcceptScript::with(
         move |peer| {
             {
                 let socket = peer.accept()?;
                 assert_eq!(socket.read(&mut [0])?, 0, "AUTH needs a free request frame");
             }
+            let mut bytes = [0; session::CAPACITIES.request_frame_bytes];
             for epoch in 0..2 {
                 let socket = peer.accept()?;
-                for (request, step) in REQUESTS {
-                    {
-                        let mut bytes = vec![0; request.len()];
-                        socket.read_exact(&mut bytes)?;
-                        assert_eq!(bytes, request, "{step:?}");
-                    }
-                    socket.write_all(if step == Step::Eval {
-                        b":0\r\n"
-                    } else {
-                        b"+OK\r\n"
-                    })?;
+                for &(_, request, reply) in REQUESTS {
+                    socket.exchange(&mut bytes, request, reply)?;
                 }
-                let mut ping = [0; PING.len()];
-                socket.read_exact(&mut ping)?;
-                assert_eq!(ping.as_slice(), PING);
-                socket.write_all(b"+PONG\r\n")?;
+                socket.exchange(&mut bytes, PING, b"+PONG\r\n")?;
                 if epoch == 0 {
-                    socket.read_exact(&mut ping)?;
-                    assert_eq!(ping.as_slice(), PING, "unanswered request at peer EOF");
+                    socket.exchange(&mut bytes, PING, b"")?;
                 } else {
                     socket.read_wait(Some(GUARD))?;
                     assert_eq!(socket.read(&mut [0])?, 0, "replacement connection EOF");
                 }
             }
-            Ok::<_, peer::Error>(())
+            Ok(())
         },
         |server| {
-            let init = Plan::new()
-                .user("alice", "swordfish")
-                .expect("authentication storage must allocate");
-            let init = init
-                .select(3)
-                .name("worker")
-                .expect("client name storage must allocate");
             let scope = *b"scope";
-            let init = init.eval::<0, _>(Verify([&scope]));
-            let prepared = topology::Prepared::try_new(
+            let args = [scope.as_slice()];
+            topology::Prepared::try_new(
                 BASE.window(Positive::from_millis::<25>())
                     .build()
-                    .expect("valid redis configuration"),
+                    .map_err(ReplyError::Config)?,
                 server.addr(),
-                init,
+                Verify(&args).try_plan().expect("connection initialization"),
             )
-            .expect("topology fixture completed")
-            .into_parts();
-            let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-            ().run(
-                prepared.0,
-                (),
-                prepared.1,
-                &mut reports,
-                |node, _, core| {
-                    let client::Node {
-                        config,
-                        set,
-                        plan,
-                        init,
-                    } = node;
-                    let mut parser = storage::Storage::default();
-                    let root =
-                        cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
-                            .map_err(manifold::BuildError::Factory)?;
-                    let root = pin!(root);
-                    let root = root.as_ref().get_ref();
-                    let host = root
-                        .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
-                        .map_err(manifold::BuildError::Create)?;
-                    Ok::<_, manifold::BuildError<plan::Error>>({
-                        PROPAGATE.run_for(core, host, GUARD, |runtime| {
-                            let redis = runtime.root_client();
-
-                            let held = Join::new(
-                                redis.command::<(), _>(&[b"PING"]),
-                                redis.command::<(), _>(&[b"PING"]),
-                            );
-                            assert!(matches!(
-                                TEST.try_run(runtime, redis.wait_active()),
-                                Ok(Err(cartel_redis::Error::Request(
-                                    cartel_redis::request::Error::Entries { .. }
-                                )))
-                            ));
-                            let (left, right) = TEST
-                                .try_run(runtime, held)
-                                .expect("release waiting command frames");
-                            for result in [left, right] {
-                                assert!(matches!(
-                                    result,
-                                    Err(reply::Failure::Control(cartel_redis::Error::Request(
-                                        cartel_redis::request::Error::Entries { .. }
-                                    )))
-                                ));
-                            }
-                            TEST.try_run(
-                                runtime,
-                                dope_fiber::fiber!('_ => async move {
-                                    while let Err(error) = redis.wait_active().await {
-                                        assert!(matches!(&error, cartel_redis::Error::Request(
-                                            cartel_redis::request::Error::Entries { .. }
-                                        )), "unexpected init failure: {:?}", error.diagnostic());
-                                        fibers::Yield::new().await;
-                                    }
-                                }),
-                            )
-                            .expect("request capacity recovery must reconnect");
-                            assert!(matches!(
-                                runtime.drive(redis.command::<(), _>(&[b"PING"])),
-                                Ok(Ok(_))
-                            ));
-                            assert!(
-                                matches!(
-                                    runtime.drive(redis.command::<(), _>(&[b"PING"])),
-                                    Ok(Err(reply::Failure::Control(cartel_redis::Error::Closed(
-                                        close::Reason::Remote
-                                    ))))
-                                ),
-                                "the unanswered PING must observe the peer EOF"
-                            );
-                            runtime
-                                .drive(redis.wait_active())
-                                .expect("drive replacement connection")
-                                .as_ref()
-                                .map_err(cartel_redis::Error::diagnostic)
-                                .expect("replacement handshake");
-                            assert!(matches!(
-                                runtime.drive(redis.command::<(), _>(&[b"PING"])),
-                                Ok(Ok(_))
-                            ));
-                        })
-                    })
-                },
-                |native| native.expect("native runtime"),
-            )
-            .expect("Redis build")
-            .expect("Redis session");
-            reports.events().expect("valid reclaim observations");
-            server
-                .finish()
-                .expect("finish Redis peer")
-                .expect("Redis peer I/O");
+            .map_err(ReplyError::Topology)?
+            .try_run(|runtime, redis, _| {
+                let held = Join::new(
+                    redis.command::<(), _>(&[b"PING"]),
+                    redis.command::<(), _>(&[b"PING"]),
+                );
+                assert!(matches!(
+                    TEST.try_run(runtime, redis.wait_active()),
+                    Ok(Err(cartel_redis::Error::Request(
+                        cartel_redis::request::Error::Entries { .. }
+                    )))
+                ));
+                let (left, right) = TEST
+                    .try_run(runtime, held)
+                    .expect("release waiting command frames");
+                for result in [left, right] {
+                    assert!(matches!(
+                        result,
+                        Err(reply::Failure::Control(cartel_redis::Error::Request(
+                            cartel_redis::request::Error::Entries { .. }
+                        )))
+                    ));
+                }
+                TEST.try_run(
+                    runtime,
+                    dope_fiber::fiber!('_ => async move {
+                        while let Err(error) = redis.wait_active().await {
+                            assert!(matches!(&error, cartel_redis::Error::Request(
+                                cartel_redis::request::Error::Entries { .. }
+                            )), "unexpected init failure: {error:?}");
+                            fibers::Yield::new().await;
+                        }
+                    }),
+                )
+                .expect("request capacity recovery must reconnect");
+                assert!(matches!(
+                    runtime.drive((), redis.command::<(), _>(&[b"PING"])),
+                    Ok(Ok(_))
+                ));
+                assert!(
+                    matches!(
+                        runtime.drive((), redis.command::<(), _>(&[b"PING"])),
+                        Ok(Err(reply::Failure::Control(cartel_redis::Error::Closed(
+                            close::Reason::Remote
+                        ))))
+                    ),
+                    "the unanswered PING must observe the peer EOF"
+                );
+                runtime
+                    .drive((), redis.wait_active())
+                    .expect("drive replacement connection")
+                    .expect("replacement handshake");
+                assert!(matches!(
+                    runtime.drive((), redis.command::<(), _>(&[b"PING"])),
+                    Ok(Ok(_))
+                ));
+            })
+            .map_err(ReplyError::Reclaim)?;
+            ReplyError::finish(server)
         },
-    )
-    .expect("spawn Redis peer");
+    )?
 }
 
 #[test]
-fn rejection_stops_init() {
-    for (expected, response, kind) in [
+fn rejection_stops_init() -> Result<(), ReplyError> {
+    let cases = &[
         (Step::Authenticate, REJECTED, Some(init::Kind::Rejected)),
+        (Step::Hello, REJECTED, Some(init::Kind::Rejected)),
+        (
+            Step::Hello,
+            b"%1\r\n+proto\r\n:2\r\n",
+            Some(init::Kind::Unexpected),
+        ),
         (Step::Select, REJECTED, Some(init::Kind::Rejected)),
         (Step::SetClientName, REJECTED, Some(init::Kind::Rejected)),
         (Step::Select, b":00017\r\n", Some(init::Kind::Unexpected)),
         (Step::Eval, REJECTED, Some(init::Kind::Rejected)),
         (Step::Eval, b"+OK\r\n", Some(init::Kind::Unexpected)),
         (Step::Eval, b":8\r\n", None),
-    ] {
-        AcceptScript::with(
-            move |peer| {
+    ];
+    let config = Builder::new(settings::Capacities {
+        inflight: 3,
+        response_values: 3,
+        response_frame_values: 3,
+        ..session::CAPACITIES
+    })
+    .window(Positive::from_secs::<5>())
+    .build()
+    .map_err(ReplyError::Config)?;
+    AcceptScript::with(
+        |peer| {
+            let mut bytes = [0; session::CAPACITIES.request_frame_bytes];
+            for &(expected, response, _) in cases {
                 let socket = peer.accept()?;
-                for (request, step) in REQUESTS {
-                    {
-                        let mut bytes = vec![0; request.len()];
-                        socket.read_exact(&mut bytes)?;
-                        assert_eq!(bytes, request, "{step:?}");
-                    }
-                    if step == expected {
-                        socket.write_all(response)?;
-                        socket.read_wait(Some(GUARD))?;
-                        assert_eq!(
-                            socket.read(&mut [0])?,
-                            0,
-                            "a command followed rejected {expected:?}"
-                        );
-                        return Ok::<_, peer::Error>(Some(step));
-                    }
-                    socket.write_all(b"+OK\r\n")?;
-                }
-                Ok(None)
-            },
-            |server| {
-                let init = Plan::new()
-                    .user("alice", "swordfish")
-                    .expect("authentication storage must allocate");
-                let init = init
-                    .select(3)
-                    .name("worker")
-                    .expect("client name storage must allocate");
-                let scope = *b"scope";
-                let init = init.eval::<0, _>(Verify([&scope]));
-                let config = Builder::new(settings::Capacities {
-                    inflight: 3,
-                    response_values: 3,
-                    ..session::CAPACITIES
-                })
-                .window(Positive::from_secs::<5>())
-                .build()
-                .expect("queued command and initialization frames");
-                let prepared = topology::Prepared::try_new(
-                    config,
-                    server.addr(),
-                    init,
-                )
-                .expect("topology fixture completed").into_parts();
-                let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-                ().run(
-                    prepared.0,
-                    (),
-                    (prepared.1, expected, response, kind),
-                    &mut reports,
-                    |(node, expected, response, kind), _, core| {
-                        {
-                            let client::Node { config, set, plan, init } = node;
-                            let mut parser = storage::Storage::default();
-                            let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
-                                .map_err(manifold::BuildError::Factory)?;
-                            let root = pin!(root);
-                            let root = root.as_ref().get_ref();
-                            let host = root
-                                .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
-                                .map_err(manifold::BuildError::Create)?;
-                            Ok::<_, manifold::BuildError<plan::Error>>({
-                                PROPAGATE.run_for(core, host, GUARD, |runtime| {
-                                    let redis = runtime.root_client();
-                                    let first = runtime.drive(redis.command::<(), _>(&[b"PING"]))
-                                        .expect("drive queued command before initialization");
-                                    runtime.drive(dope_fiber::fiber!('_ => async move {
-                                        fibers::Yield::new().await;
-                                        fibers::Yield::new().await;
-                                    })).expect("yield rejected connection");
-                                    let second = runtime.drive(redis.wait_active())
-                                        .expect("drive repeated failure")
-                                        .map_err(reply::Failure::Control);
-                                    for result in [first, second] {
-                                        let Err(failure) = result else { panic!("initialization must fail"); };
-                                        let matched = match (kind, &failure) {
-                                            (Some(kind), reply::Failure::Control(cartel_redis::Error::Handshake(error))) =>
-                                                error.step == expected && error.kind == kind
-                                                    && matches!(&error.frame, Ok(frame) if frame.as_ref() == response),
-                                            (None, reply::Failure::Control(cartel_redis::Error::InitReply(init::Mismatch { expected: 0, actual: 8 }))) => true,
-                                            _ => false,
-                                        };
-                                        assert!(matched, "initialization failure: {:?}", failure.diagnostic());
-                                    }
-                                })
-                            })
+                let mut requests = REQUESTS.iter();
+                let rejected = if expected == Step::Hello {
+                    AUTH3
+                } else {
+                    loop {
+                        let &(step, request, reply) =
+                            requests.next().expect("rejected stage was not reached");
+                        if step == expected {
+                            break request;
                         }
-                    },
-                    |native| native.expect("native runtime"),
-                )
-                .expect("Redis build")
-                .expect("Redis session");
-                reports.events().expect("valid reclaim observations");
-                let rejected = server
-                    .finish()
-                    .expect("finish rejection peer")
-                    .expect("rejection peer I/O")
-                    .expect("rejected stage was not reached");
-                assert_eq!(rejected, expected);
-            },
-        )
-        .expect("spawn Redis rejection peer");
-    }
+                        socket.exchange(&mut bytes, request, reply)?;
+                    }
+                };
+                socket.exchange(&mut bytes, rejected, response)?;
+                socket.read_wait(Some(GUARD))?;
+                assert_eq!(
+                    socket.read(&mut [0])?,
+                    0,
+                    "a command followed rejected {expected:?}"
+                );
+            }
+            Ok(())
+        },
+        |server| {
+            let scope = *b"scope";
+            let args = [scope.as_slice()];
+            let address = server.addr();
+            for &(expected, response, kind) in cases {
+                let init = Verify(&args).try_plan().expect("connection initialization");
+                let init = if expected == Step::Hello {
+                    init.resp3()
+                } else {
+                    init
+                };
+                topology::Prepared::try_new(config, address, init)
+                    .map_err(ReplyError::Topology)?
+                    .try_run(|runtime, redis, _| {
+                        let first = runtime.drive((), redis.command::<(), _>(&[b"PING"]))
+                            .expect("drive queued command before initialization");
+                        runtime.drive((), dope_fiber::fiber!('_ => async move {
+                            fibers::Yield::new().await;
+                            fibers::Yield::new().await;
+                        })).expect("yield rejected connection");
+                        let second = runtime.drive((), redis.wait_active())
+                            .expect("drive repeated failure")
+                            .map_err(reply::Failure::Control);
+                        for result in [first, second] {
+                            let Err(failure) = result else { panic!("initialization must fail"); };
+                            let matched = match (kind, &failure) {
+                                (Some(kind), reply::Failure::Control(cartel_redis::Error::Handshake(error))) =>
+                                    error.step == expected && error.kind == kind
+                                        && matches!(&error.frame, Ok(frame) if frame.as_ref() == response),
+                                (None, reply::Failure::Control(cartel_redis::Error::InitReply(init::Mismatch { expected: 0, actual: 8 }))) => true,
+                                _ => false,
+                            };
+                            assert!(matched, "initialization failure: {failure:?}");
+                        }
+                    })
+                    .map_err(ReplyError::Reclaim)?;
+            }
+            ReplyError::finish(server)
+        },
+    )?
 }
 
 #[test]
@@ -402,7 +411,7 @@ fn lane_failure_survives() {
             driver::route::{KeyTag, table::conn::Capacity},
             io::socket,
         },
-        manifold::{app::receive, network::listener, service},
+        manifold::{app::receive, network::listener},
     };
     use dope_fiber::net::server;
 
@@ -423,18 +432,7 @@ fn lane_failure_survives() {
         .build()
         .expect("valid redis configuration");
         let init = (Plan::new().password("secret")).expect("authentication storage must allocate");
-        let snapshot = service::Snapshot::from_one(
-            service::Revision::new(1),
-            service::Endpoint::new(addr, addr),
-        );
-        let node = plan::Plan::<0>::new(config)
-            .assemble::<Env, _, _, _>(
-                snapshot,
-                settings::DEFAULT_BACKOFF,
-                settings::DEFAULT_BACKOFF_MAXIMUM,
-                init,
-            )
-            .expect("Redis plan");
+        let node = topology::Prepared::try_node(config, addr, init).expect("Redis plan");
         let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<2>(), Identity);
         let layout = Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<2>());
         let layout = claim::Needs::from_tree(&(&node, &layout))
@@ -447,20 +445,9 @@ fn lane_failure_survives() {
             (node, peer, bound, invalid),
             &mut reports,
             |(node, peer, bound, invalid), _, core| {
-                let client::Node {
-                    config,
-                    set,
-                    plan,
-                    init,
-                } = node;
                 let mut parser = storage::Storage::default();
-                let root = cartel_redis::Port::try_new(&config, &mut parser, core.driver())
-                    .expect("Redis port");
-                let root = pin!(root);
-                let root = root.as_ref().get_ref();
-                let host = root
-                    .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
-                    .expect("Redis connector");
+                let (port, node) = node.prepare(&mut parser, core.driver()).expect("Redis port");
+                let host = port.bind(node, core.driver()).expect("Redis connector");
                 let port = peer
                     .try_build(core.driver().storage())
                     .expect("peer storage");
@@ -468,7 +455,7 @@ fn lane_failure_survives() {
                 let app = connect::App::try_listen::<2>(host, &port, bound, &watch, core.driver())
                     .expect("install peer");
                 let peer = app.listener.handle();
-                PROPAGATE.run_for(core, app, GUARD, |rt| {
+                PROPAGATE.run(core, app, GUARD, |rt| {
                     let redis = rt.client(connect::App::connector);
                     let mut bad = TEST
                         .try_run(rt, peer.accept())
@@ -495,8 +482,8 @@ fn lane_failure_survives() {
                         TEST.try_run(rt, good.write_all(b"+OK\r\n")),
                         Ok(Ok(()))
                     ));
-                    assert!(rt.drive(fibers::Yield::new()).is_ok());
-                    assert!(rt.drive(fibers::Yield::new()).is_ok());
+                    assert!(rt.drive((), fibers::Yield::new()).is_ok());
+                    assert!(rt.drive((), fibers::Yield::new()).is_ok());
                     let client = dope_fiber::fiber!('_ => async move {
                         assert!(redis.wait_active().await.is_ok());
                         assert!(redis.command::<(), _>(&[b"PING"]).await.is_ok());
@@ -527,7 +514,7 @@ fn lane_failure_survives() {
                         ));
                     }
                     let second = rt
-                        .drive(TEST.poll_once(redis.wait_active()))
+                        .drive((), TEST.poll_once(redis.wait_active()))
                         .expect("poll rejected lane")
                         .expect("rejection must be ready");
                     for result in [second, first] {

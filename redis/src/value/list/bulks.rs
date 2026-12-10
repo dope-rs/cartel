@@ -1,25 +1,23 @@
 use crate::protocol::parser::frame;
 use o3::depot::array;
 
-#[derive(Debug)]
-pub(crate) enum Selection<E, D, const N: usize> {
-    Value { index: array::Vacancy<N>, error: E },
-    Domain(D),
-}
-
 /// Selects a statically bounded member or an application error.
 #[derive(Debug)]
-pub struct Select<E, D, const N: usize>(pub(crate) Selection<E, D, N>);
+pub struct Select<E, D, const N: usize>(Result<(array::Vacancy<N>, E), D>);
 
 impl<E, D, const N: usize> Select<E, D, N> {
     pub const fn at<const I: usize>(error: E) -> Self {
         let index = array::Vacancy::<N>::at::<I>();
-        Self(Selection::Value { index, error })
+        Self(Ok((index, error)))
     }
 
     pub const fn domain(error: D) -> Self {
         const { assert!(N != 0 && N <= u32::MAX as usize) };
-        Self(Selection::Domain(error))
+        Self(Err(error))
+    }
+
+    pub fn into_result(self) -> Result<(array::Vacancy<N>, E), D> {
+        self.0
     }
 }
 

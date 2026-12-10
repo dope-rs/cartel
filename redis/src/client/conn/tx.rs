@@ -30,8 +30,9 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Transaction<'app, 's, 'd, 
         mut self,
     ) -> impl Fiber<'d, Output = Result<(), crate::ReplyFailure<'app, 'd, ID>>> {
         dope_fiber::fiber!('d => async move {
-            let _: Ack<false> = fixed(&mut self.0, b"*1\r\n$7\r\nDISCARD\r\n").await?;
-            self.0.slot.settle(false);
+            let _: Ack = fixed(&mut self.0, b"*1\r\n$7\r\nDISCARD\r\n").await?;
+            self.0.slot.release::<true>(self.0.as_ref());
+            std::mem::forget(self);
             Ok(())
         })
     }

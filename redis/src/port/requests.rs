@@ -1,12 +1,16 @@
-use std::num;
+use std::{num, task::Poll};
 
+use cartel_core::reply::order::Depth;
 use o3::{alloc, buffer::pool};
 
-use crate::port::app::Root;
+use crate::port::{
+    app::Root,
+    routes::{Access, Closing, State},
+};
 use crate::protocol::parser::frame::Plan;
 use crate::{
     Port,
-    client::{self, ops::scripts::Invocation, settings},
+    client::{self, ops::scripts::Initial, settings},
     request::{Error, encode},
 };
 use dope::{
@@ -14,7 +18,7 @@ use dope::{
     manifold::{
         client::{
             app::{self, request},
-            close, session,
+            close, deadline, session,
         },
         network::wire,
     },
@@ -37,8 +41,19 @@ impl Pools {
         self.direct.acquire().ok_or(Error::NO_FRAME)
     }
 
-    pub(crate) fn bulk(&self, required: num::NonZero<usize>) -> Result<&pool::Pool, Error> {
-        Ok(self.bind_bulk(required)?.into_parts().0)
+    pub(crate) fn copy<const N: usize>(&self, bytes: &[u8; N]) -> Result<pool::Span, Error> {
+        let copied = self
+            .direct
+            .try_copy_mut(bytes)
+            .or_else(|cause| self.bulk.as_ref().ok_or(cause)?.try_copy_mut(bytes));
+        copied.map_err(Error::Capacity)?.ok_or(Error::NO_FRAME)
+    }
+
+    pub(crate) fn bind_direct(
+        &self,
+        length: encode::Length,
+    ) -> Result<pool::Limit<&pool::Pool, ()>, Error> {
+        Self::limit(&self.direct, length.nonzero())
     }
 
     pub(crate) fn bind_bulk(
@@ -58,10 +73,17 @@ impl Pools {
         &self,
         length: encode::Length,
     ) -> Result<pool::Limit<&pool::Pool, ()>, Error> {
-        match (Self::limit(&self.direct, length.nonzero()), &self.bulk) {
+        match (self.bind_direct(length), &self.bulk) {
             (Err(_), Some(pool)) => Self::limit(pool, length.nonzero()),
             (direct, _) => direct,
         }
+    }
+
+    pub(crate) fn acquire(
+        &self,
+        length: encode::Length,
+    ) -> Result<pool::Limit<pool::Span, ()>, Error> {
+        self.bind(length)?.acquire().ok_or(Error::NO_FRAME)
     }
 
     fn limit(
@@ -79,7 +101,7 @@ impl<
     's: 'r,
     'd: 's,
     P: 'r,
-    I: Invocation + Unpin + 'r,
+    I: Initial + Unpin + 'r,
     W,
     const ID: u8,
     const EXPECTED: i64,
@@ -97,18 +119,36 @@ where
     ) {
         let port = self.root.port();
         let token = reqs.connection();
-        let result = match port.routes.request(token) {
-            Some(Ok(id)) => port.request_lane(id).drain(reqs).1,
-            Some(Err(reason)) => {
-                reqs.close(close::Directive::cut_retry(reason));
-                return;
-            }
-            None => return,
+        let Some((slot, phase, _)) = port.routes.live(token) else {
+            return;
         };
-        if let Err(cause) = result {
-            let cause = client::Failure::RequestReserve(cause);
-            reqs.close(close::Directive::cut_retry(cause.close_reason()));
-            port.fail(token, cause, reqs.region());
+        let closing = match phase {
+            State::Closing(Closing::Cancel) => {
+                Some(close::Reason::Local(close::LocalOrigin::OperationCancelled))
+            }
+            State::Closing(Closing::Timeout) => {
+                Some(close::Reason::Timeout(deadline::Kind::Inbound))
+            }
+            _ => None,
+        };
+        if let Some(reason) = closing {
+            reqs.close(close::Directive::cut_retry(reason));
+            return;
+        }
+        match port.request_lane(token).drain(reqs) {
+            (_, Err(cause)) => {
+                reqs.close(close::Directive::cut_retry(close::Reason::Capacity(
+                    close::Capacity::Transport,
+                )));
+                port.fail(token, client::Failure::RequestReserve(cause), reqs.region());
+            }
+            (true, Ok(Poll::Ready(())))
+                if matches!(phase, State::Released)
+                    && port.lane(token).depth(reqs.region()) == Depth::ZERO =>
+            {
+                slot.ready(port, Access::Released);
+            }
+            _ => {}
         }
     }
 }

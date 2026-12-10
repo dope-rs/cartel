@@ -1,7 +1,7 @@
 use crate::protocol::parser::frame;
 use crate::{
     Port,
-    client::{self, ops::scripts::Invocation, plan::Error, settings::Config},
+    client::{self, ops::scripts::Initial, plan::Error, settings::Config},
     protocol::parser::storage,
 };
 use dope::{
@@ -19,6 +19,7 @@ use dope::{
     },
     net::{self, tcp::Tcp},
 };
+use std::time;
 
 pub struct Node<
     const ID: u8 = 0,
@@ -29,6 +30,28 @@ pub struct Node<
     pub set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
     pub plan: plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>,
     pub init: Init,
+}
+
+impl<const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize>
+    Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>
+where
+    E: env::Spec<Wire = Identity>,
+    I: Initial + Unpin,
+{
+    pub fn new(
+        config: Config,
+        set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
+        base: time::Duration,
+        max: time::Duration,
+        init: frame::Plan<I, EXPECTED, COUNT>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            plan: Port::<ID>::plan(&config, base, max)?,
+            config,
+            set,
+            init,
+        })
+    }
 }
 
 impl<const ID: u8, E: env::Spec, Init> settings::Resource for Node<ID, E, Init> {
@@ -42,7 +65,7 @@ impl<const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize> provider::Setu
 where
     E: env::Spec<Wire = Identity>,
     <E::Transport as net::Transport>::Addr: Eq,
-    I: Invocation + Unpin,
+    I: Initial + Unpin,
 {
     type Error = Error;
     type NativeError = creation::Error;

@@ -1,3 +1,5 @@
+use crate::value::numeric::Numeric;
+use o3::buffer::storage::{AllocError, Shared};
 use std::{convert::Infallible, num::ParseFloatError};
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -17,6 +19,40 @@ pub enum Expectation {
     TypeName,
 }
 
+impl Expectation {
+    pub(crate) const fn or_nil(self) -> Self {
+        match self {
+            Self::Bulk => Self::BulkOrNil,
+            Self::Integer => Self::IntegerOrNil,
+            Self::Float => Self::FloatOrNil,
+            Self::Array => Self::ArrayOrNil,
+            other => other,
+        }
+    }
+}
+
+pub(crate) trait Output<T>: From<T> {
+    const NIL: Option<Self> = None;
+    const EXPECTED: Expectation;
+}
+
+impl<N: Numeric> Output<N> for N {
+    const EXPECTED: Expectation = <N as Numeric>::EXPECTED;
+}
+
+impl<'a, 'd> Output<crate::Bytes<'a, 'd>> for crate::Bytes<'a, 'd> {
+    const EXPECTED: Expectation = Expectation::Bulk;
+}
+
+impl Output<Shared> for Shared {
+    const EXPECTED: Expectation = Expectation::Bulk;
+}
+
+impl<T: Output<T>> Output<T> for Option<T> {
+    const NIL: Option<Self> = Some(None);
+    const EXPECTED: Expectation = T::EXPECTED.or_nil();
+}
+
 #[derive(Debug)]
 pub enum Actual<B> {
     Nil,
@@ -24,7 +60,17 @@ pub enum Actual<B> {
     Status(B),
     Integer(i64),
     Bulk(B),
-    Array { len: usize },
+    Array {
+        len: usize,
+    },
+    Boolean(bool),
+    Double(f64),
+    BigNumber(B),
+    Verbatim(B),
+    Aggregate {
+        line: crate::protocol::Line,
+        len: usize,
+    },
 }
 
 impl<C, B> From<Infallible> for Failure<C, B> {
@@ -41,6 +87,10 @@ pub enum Decode<B> {
     },
     NegativeInteger(i64),
     NegativeCursor(i64),
+    Ownership {
+        value: B,
+        cause: AllocError,
+    },
     ArrayLength {
         expected: usize,
         actual: usize,
@@ -111,6 +161,14 @@ impl<B: AsRef<[u8]>> Actual<B> {
             Self::Integer(value) => Actual::Integer(*value),
             Self::Bulk(value) => Actual::Bulk(value.as_ref()),
             Self::Array { len } => Actual::Array { len: *len },
+            Self::Boolean(value) => Actual::Boolean(*value),
+            Self::Double(value) => Actual::Double(*value),
+            Self::BigNumber(value) => Actual::BigNumber(value.as_ref()),
+            Self::Verbatim(value) => Actual::Verbatim(value.as_ref()),
+            Self::Aggregate { line, len } => Actual::Aggregate {
+                line: *line,
+                len: *len,
+            },
         }
     }
 }
@@ -124,6 +182,10 @@ impl<B: AsRef<[u8]>> Decode<B> {
             },
             Self::NegativeInteger(value) => Decode::NegativeInteger(*value),
             Self::NegativeCursor(value) => Decode::NegativeCursor(*value),
+            Self::Ownership { value, cause } => Decode::Ownership {
+                value: value.as_ref(),
+                cause: *cause,
+            },
             Self::ArrayLength { expected, actual } => Decode::ArrayLength {
                 expected: *expected,
                 actual: *actual,
@@ -165,7 +227,15 @@ impl<C, B> From<Decode<B>> for Failure<C, B> {
     }
 }
 
-impl<'region, const ID: u8> Failure<crate::Error<'region, ID>, crate::Bytes<'_, 'region>> {
+pub(crate) fn rows<B>(actual: usize, width: usize) -> Result<usize, Decode<B>> {
+    if actual.is_multiple_of(width) {
+        Ok(actual / width)
+    } else {
+        Err(Decode::ArrayMultiple { width, actual })
+    }
+}
+
+impl<C, B> Failure<C, B> {
     pub fn kind(&self) -> Kind {
         match self {
             Self::Control(_) => Kind::Control,
@@ -174,7 +244,9 @@ impl<'region, const ID: u8> Failure<crate::Error<'region, ID>, crate::Bytes<'_, 
             Self::Decode(_) => Kind::Decode,
         }
     }
+}
 
+impl<'region, const ID: u8> Failure<crate::Error<'region, ID>, crate::Bytes<'_, 'region>> {
     pub fn diagnostic(&self) -> Failure<crate::Diagnostic<'_, 'region, ID>, &[u8]> {
         match self {
             Self::Control(cause) => Failure::Control(cause.diagnostic()),

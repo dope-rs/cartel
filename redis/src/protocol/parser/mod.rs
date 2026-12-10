@@ -1,6 +1,6 @@
 use crate::{
     Port,
-    client::ops::scripts::Invocation,
+    client::ops::scripts::Initial,
     port::{
         self,
         app::{Root, reply::reject},
@@ -30,22 +30,20 @@ use std::{mem, num, ops};
 impl<'w, 'r: 'w, 's: 'r, 'd: 's, P, I, W, const ID: u8, const EXPECTED: i64, const COUNT: usize>
     session::Parser<'w, 'd, W, route::KeyTag<ID>> for Plan<I, EXPECTED, COUNT, &'r P>
 where
-    I: Invocation + Unpin + 'r,
+    I: Initial + Unpin + 'r,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>> + 'r,
     W: wire::Spec + 'd,
 {
-    fn received(
+    fn received<const FRESH: bool>(
         &mut self,
-        (step, cutoff): (Option<Step>, Cutoff),
+        receipt: (Option<Step>, Cutoff),
         prefix: bool,
-        id: conn::Id<'d, route::KeyTag<ID>>,
+        _: conn::Id<'d, route::KeyTag<ID>>,
         state: &mut Self::ConnState,
         _: &conn::Closing,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        state.received(step, prefix);
-        let port = self.root.port();
-        port.routes.received(id, cutoff, prefix, region, port);
+        sealed::received::<W, FRESH>(state, receipt, prefix, region);
     }
 
     fn clear_send(
@@ -88,6 +86,8 @@ where
     type Codec = protocol::Codec<'s, 'd>;
     type Pending = frame::raw::Pending<'s, 'd>;
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Self::Codec {
         &self.root.port().codec
     }
@@ -97,17 +97,14 @@ where
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
         output: Destination<'_, 'd, Self::Send, route::KeyTag<ID>>,
         budget: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let id = output.id();
-        if !conn.next(work, false)? {
-            return Ok(false);
-        }
         let port = self.root.port();
         match sealed::read(conn.parts(), port, id, budget, close, driver, EXPECTED) {
-            Ok(None) => conn.wait(None),
+            Ok(None) => conn.preserve(),
             Ok(Some(again)) => {
                 conn.direct();
                 Ok(again)
@@ -135,18 +132,35 @@ where
         conn: &mut session::Connection<'w, 'd, route::KeyTag<ID>, Self, W>,
         output: Destination<'_, 'd, Self::Send, route::KeyTag<ID>>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if conn.admit(work).is_pending() {
-            return Ok(false);
-        }
         let port = self.root.port();
         let (source, parser, state, _) = conn.parts();
-        let failure = parser.eof(source.as_ref().len(), port.codec.frame);
+        let failure = source.as_ref().len().checked_sub(1).map(|last| {
+            match port.codec.frame.next(last as u64) {
+                Ok(actual) => protocol::Failure::Invalid(parser.state.finish(actual)),
+                Err(cause) => protocol::Failure::FrameCapacity(cause),
+            }
+        });
+        parser.reset();
         if let Some(failure) = failure {
-            reject(port, failure, output.id(), state, close, driver);
+            use conn::{ClosePhase, CloseStatus};
+            let report = match close.status() {
+                CloseStatus::Open
+                | CloseStatus::Closing(
+                    ClosePhase::Withdrawing | ClosePhase::Requested | ClosePhase::Quarantining,
+                    _,
+                ) => true,
+                CloseStatus::Closing(ClosePhase::Retiring, rule) => {
+                    matches!(rule.reason(), close::Reason::Remote)
+                }
+                _ => false,
+            };
+            if report {
+                reject(port, failure, output.id(), state, close, driver);
+            }
         }
         *conn.clear(&port.codec) = response::raw::Pending::default();
         Ok(true)
@@ -154,7 +168,7 @@ where
 }
 
 use storage::sealed::{
-    Key, Node, Occupied, Pool, Vacant,
+    Ends, Key, Node, Occupied, Pool, Vacant,
     tape::{Cursor, Tape},
 };
 mod sealed;
@@ -170,6 +184,14 @@ pub const MAX_DEPTH: usize = 64;
 
 type Kind = crate::value::Event<Span, u32>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Reply,
+    Queued,
+    Subscribe,
+    Push,
+}
+
 pub struct Parser<'a, 'd> {
     pub(in crate::protocol::parser) state: state::State,
     pub(crate) builder: storage::Builder<'a, 'd>,
@@ -178,45 +200,26 @@ pub struct Parser<'a, 'd> {
 impl<'a, 'd> Parser<'a, 'd> {
     pub(super) fn new(store: &'a storage::Storage<'d>) -> Self {
         Self {
-            state: state::State::new(),
+            state: state::State::default(),
             builder: store.builder(),
         }
     }
 
     pub(super) fn reset(&mut self) {
-        self.state.reset();
+        self.state = state::State::default();
         self.builder.reset();
-    }
-
-    pub(crate) fn eof(
-        &mut self,
-        buffered: usize,
-        frame: limit::Bound<limit::Frame>,
-    ) -> Option<protocol::Failure> {
-        let failure = num::NonZero::new(buffered).map(|actual| self.finish(actual, frame));
-        self.reset();
-        failure
-    }
-
-    pub(super) fn finish(
-        &self,
-        actual: num::NonZero<usize>,
-        frame: limit::Bound<limit::Frame>,
-    ) -> protocol::Failure {
-        match frame.next(actual.get() - 1) {
-            Ok(actual) => protocol::Failure::Invalid(self.state.finish(actual)),
-            Err(error) => protocol::Failure::FrameCapacity(error),
-        }
     }
 }
 
 const _: [(); 8] = [(); mem::size_of::<Span>()];
 /// A parser-validated byte range. Empty fields use the empty frame prefix.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 pub(crate) struct Span(u64);
 
 impl Span {
+    const NIL: u64 = Self::extent(1, 0).0;
+
     fn parts(self) -> (u32, u32) {
         (self.0 as u32, (self.0 >> 32) as u32)
     }
@@ -231,11 +234,17 @@ impl Span {
         Some((start, num::NonZero::new(end - start)?))
     }
 
-    pub(in crate::protocol::parser) const fn terminated(body: limit::Body) -> Self {
-        Self(if body.start() == body.stop() {
-            0
-        } else {
-            body.raw().get()
-        })
+    fn terminated(body: limit::Body, retained: &mut Self) -> Self {
+        let (start, stop) = (body.start(), body.stop());
+        if start == stop {
+            return Self(0);
+        }
+        let span = Self::extent(start, stop);
+        *retained = span;
+        span
+    }
+
+    const fn extent(start: u32, stop: u32) -> Self {
+        Self(((stop as u64) << 32) | start as u64)
     }
 }

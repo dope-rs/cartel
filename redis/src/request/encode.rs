@@ -1,24 +1,22 @@
-use std::{fmt, mem::MaybeUninit, num};
+use std::{convert::Infallible, fmt, mem::MaybeUninit, num};
 
 use cartel_core::frame::{Buffer, Sensitivity};
 use dope::manifold::network::conn::egress::NonEmpty;
 use dope::net::link::egress::Geometry;
 use o3::buffer::{
     pool,
-    write::{Sink as _, consume},
+    write::{self, Init as _, Sink, consume},
 };
 
 use crate::request::{
     self,
-    batch::{self, Decimal, Part, Program},
-    sequence::Items,
+    batch::{self, Decimal, Payload},
+    sequence::{Counted, Items, Output},
 };
 
 pub struct Encoder {
     frame: pool::Span,
 }
-
-pub struct Complete(NonEmpty<Buffer>);
 
 pub(crate) const EXEC: &[u8; 14] = b"*1\r\n$4\r\nEXEC\r\n";
 pub(crate) const EVAL: &[u8; 12] = b"\r\n$4\r\nEVAL\r\n";
@@ -27,22 +25,67 @@ pub(crate) const EVAL: &[u8; 12] = b"\r\n$4\r\nEVAL\r\n";
 #[repr(transparent)]
 pub struct Length(num::NonZero<usize>);
 
-#[doc(hidden)]
-#[repr(transparent)]
-pub struct Keyword<T>(pub(crate) T);
-
-pub struct Writer {
-    out: pool::Limit<pool::Span, ()>,
+pub trait Target: Sink {
+    type Fault;
+    fn fault(
+        cause: Self::Error,
+        widen: impl FnOnce(consume::Error) -> consume::Error,
+    ) -> Self::Fault;
+}
+impl Target for write::raw::Cursor<'_> {
+    type Fault = Infallible;
+    fn fault(cause: Infallible, _: impl FnOnce(consume::Error) -> consume::Error) -> Infallible {
+        cause
+    }
+}
+impl Target for Limit {
+    type Fault = request::Error;
+    fn fault(
+        cause: Self::Error,
+        widen: impl FnOnce(consume::Error) -> consume::Error,
+    ) -> request::Error {
+        request::Error::Write(widen(cause))
+    }
 }
 
-fn length_digits(value: usize) -> Result<usize, request::Error> {
+type Limit = pool::Limit<pool::Span, ()>;
+pub struct Checked;
+pub struct Exact;
+
+pub struct Writer<W = Limit> {
+    pub(super) out: W,
+}
+
+struct Slices<'a, 'h, const N: usize> {
+    prefix: &'a [&'a [u8]; N],
+    tail: &'a [&'a [u8]],
+    count: &'h [u8],
+    length: Length,
+}
+
+// SAFETY: measurement and output use the same immutable fields and count.
+unsafe impl<const N: usize> write::raw::Bounded for Slices<'_, '_, N> {
+    fn limit(&self) -> usize {
+        self.length.get()
+    }
+
+    fn write<D: Sink>(&self, out: &mut D) -> Result<(), D::Error> {
+        out.write_framed(b"*", self.count, b"\r\n")?;
+        let mut digits = fmt::NumBuffer::new();
+        self.prefix.iter().chain(self.tail).try_for_each(|value| {
+            write_field(out, value.len().format_into(&mut digits).as_bytes(), value)
+        })
+    }
+}
+
+fn check_length(value: usize) -> Result<(), request::Error> {
     if value > i64::MAX as usize {
         return Err(request::Error::Length {
             actual: value,
             maximum: i64::MAX as usize,
         });
     }
-    Ok(digits(value as u64))
+    Ok(())
 }
 
 pub(super) fn digits(value: u64) -> usize {
@@ -57,8 +100,8 @@ impl Encoder {
     pub(crate) fn command<const N: usize>(
         self,
         args: &[&[u8]; N],
-    ) -> Result<Complete, request::Error> {
-        self.slices::<false, N>(args, [])
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
+        self.slices::<false, N>(args, &[])
     }
 
     pub(crate) fn range<const N: usize>(
@@ -68,7 +111,7 @@ impl Encoder {
         key: &[u8],
         start: i64,
         stop: i64,
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let mut head = MaybeUninit::uninit();
         let start = start.format(&mut head);
         let mut tail = MaybeUninit::uninit();
@@ -76,20 +119,24 @@ impl Encoder {
         self.slices::<false, _>(&[verb, key, start, stop], suffix)
     }
 
-    pub(crate) fn slices<'a, const SECRET: bool, const N: usize>(
-        self,
+    pub(crate) fn slices<const SECRET: bool, const N: usize>(
+        mut self,
         prefix: &[&[u8]; N],
-        tail: impl AsRef<[&'a [u8]]>,
-    ) -> Result<Complete, request::Error> {
-        let tail = tail.as_ref();
-        let count = add_count(N, tail.len())?;
-        let mut length = Length::array(count)?;
-        for argument in prefix.iter().chain(tail) {
-            length = length.bulk(argument.len())?;
-        }
-        let mut out = Writer::try_new(self.frame, length)?;
-        let written = out.prefix(count, prefix.iter().chain(tail).copied());
-        out.finish(batch::sensitivity(SECRET), written)
+        tail: &[&[u8]],
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
+        let mut digits = fmt::NumBuffer::new();
+        let (base, count) = Length::array(add_count(N, tail.len())?, &mut digits)?;
+        let length = prefix.iter().copied().try_fold(base, Length::put)?;
+        let length = tail.iter().copied().try_fold(length, Length::put)?;
+        self.frame
+            .bounded(Slices {
+                prefix,
+                tail,
+                count,
+                length,
+            })
+            .map_err(request::Error::Capacity)?;
+        publish(Buffer::new(self.frame, batch::sensitivity(SECRET)))
     }
 
     pub(crate) fn sequence<const P: usize, const W: usize>(
@@ -97,16 +144,17 @@ impl Encoder {
         prefix: &[&[u8]; P],
         declared: usize,
         items: impl Iterator<Item = [impl AsRef<[u8]>; W]> + Clone,
-    ) -> Result<Complete, request::Error> {
-        let count = sequence_count::<W>(P, declared)?;
-        let mut length = Length::array(count)?;
-        for value in prefix {
-            length = length.bulk(value.len())?;
-        }
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let rows = Items::<_, W, _>::new(declared, items);
-        let mut out = Writer::try_new(self.frame, rows.length(length)?)?;
-        out.prefix(count, prefix.iter().copied())?;
-        let written = rows.write(&mut out);
+        let mut digits = fmt::NumBuffer::new();
+        let (base, count) = Length::array(sequence_count::<W>(P, declared)?, &mut digits)?;
+        let prefix = batch::Bulks::<_, 1>(prefix);
+        let length = rows.measure(prefix.measure(base, &mut ())?.0, &mut ())?.0;
+        let mut out = Writer::try_new(self.frame, length)?;
+        let written = out
+            .header_bytes::<false, _>(b'*', count, b"\r\n")
+            .and_then(|()| prefix.write(&mut out, &()))
+            .and_then(|()| rows.write(&mut out, &()));
         out.finish(Sensitivity::Plain, written)
     }
 
@@ -116,17 +164,17 @@ impl Encoder {
         cursor: u64,
         pattern: Option<&[u8]>,
         count: Option<num::NonZero<u64>>,
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let mut wire = MaybeUninit::uninit();
         let cursor = cursor.format(&mut wire);
         let mut buf = MaybeUninit::uninit();
         let count = count.map(|value| value.format(&mut buf));
         match (pattern, count) {
-            (None, None) => self.slices::<false, N>(prefix, [cursor]),
-            (Some(pattern), None) => self.slices::<false, N>(prefix, [cursor, b"MATCH", pattern]),
-            (None, Some(count)) => self.slices::<false, N>(prefix, [cursor, b"COUNT", count]),
+            (None, None) => self.slices::<false, N>(prefix, &[cursor]),
+            (Some(pattern), None) => self.slices::<false, N>(prefix, &[cursor, b"MATCH", pattern]),
+            (None, Some(count)) => self.slices::<false, N>(prefix, &[cursor, b"COUNT", count]),
             (Some(pattern), Some(count)) => {
-                self.slices::<false, N>(prefix, [cursor, b"MATCH", pattern, b"COUNT", count])
+                self.slices::<false, N>(prefix, &[cursor, b"MATCH", pattern, b"COUNT", count])
             }
         }
     }
@@ -137,7 +185,7 @@ impl Encoder {
         value: &[u8],
         unit: &[u8],
         ttl: num::NonZero<u64>,
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let mut buffer = MaybeUninit::uninit();
         let ttl = ttl.format(&mut buffer);
         self.command(&[b"SET", key, value, unit, ttl])
@@ -149,50 +197,38 @@ impl Encoder {
         key: &[u8],
         value: f64,
         member: &[u8],
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let mut buffer = MaybeUninit::uninit();
         let value = value.format(&mut buffer);
-        if EXISTS {
-            self.command(&[verb, key, b"XX", value, member])
-        } else {
-            self.command(&[verb, key, value, member])
-        }
+        let tail = [b"XX".as_slice(), value, member];
+        self.slices::<false, 2>(&[verb, key], &tail[usize::from(!EXISTS)..])
+    }
+}
+
+fn write_field<W: Sink>(out: &mut W, len: &[u8], value: &[u8]) -> Result<(), W::Error> {
+    if let &[digit] = len {
+        out.write_slices([&[b'$', digit, b'\r', b'\n'], value, b"\r\n"])
+    } else {
+        out.write_slices([b"$", len, b"\r\n", value, b"\r\n"])
     }
 }
 
 impl Writer {
-    pub(crate) const fn new(out: pool::Limit<pool::Span, ()>) -> Self {
+    pub(crate) const fn new(out: Limit) -> Self {
         Self { out }
     }
 
-    pub(crate) fn fixed(mut self, wire: &[u8]) -> Result<Complete, request::Error> {
-        let written = self.extend(wire);
-        self.finish(Sensitivity::Plain, written)
-    }
-
-    pub(crate) fn transaction<P: Program>(
-        mut self,
-        program: P,
-        measured: P::Measured<'_>,
-    ) -> Result<Complete, request::Error> {
-        let written = program
-            .write(&mut self, measured)
-            .and_then(|()| self.extend(EXEC));
-        self.finish(batch::sensitivity(P::SECRET), written)
-    }
-
     pub(super) fn try_new(frame: pool::Span, length: Length) -> Result<Self, request::Error> {
-        match pool::Limit::try_from(frame, length.get(), ()) {
-            Ok(out) => Ok(Self::new(out)),
-            Err((_, (), cause)) => Err(request::Error::Capacity(cause)),
-        }
+        pool::Limit::try_from(frame, length.get(), ())
+            .map(Self::new)
+            .map_err(|rejected| request::Error::Capacity(rejected.2))
     }
 
     pub(crate) fn finish(
         self,
         kind: Sensitivity,
         written: Result<(), request::Error>,
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let rest = self.out.remaining();
         let (span, ()) = self.out.into_parts();
         let frame = Buffer::new(span, kind);
@@ -200,68 +236,25 @@ impl Writer {
         if let Some(rest) = num::NonZero::new(rest) {
             return Err(request::Error::Incomplete { remaining: rest });
         }
-        match NonEmpty::try_new(frame) {
-            Ok(frame) => Ok(Complete(frame)),
-            Err(rejected) => Err(request::Error::Egress(rejected.discard())),
-        }
+        publish(frame)
     }
 
-    pub(super) fn extend(&mut self, bytes: &[u8]) -> Result<(), request::Error> {
-        self.out.write_slice(bytes).map_err(request::Error::Write)
-    }
-
-    pub(crate) fn header<const N: usize>(
+    pub(crate) fn joined<const N: usize>(
         &mut self,
-        marker: u8,
-        count: usize,
-        end: &[u8; N],
+        parts: [&[u8]; N],
     ) -> Result<(), request::Error> {
-        let mut digits = fmt::NumBuffer::new();
-        self.out
-            .write_slices([&[marker], count.format_into(&mut digits).as_bytes(), end])
-            .map_err(request::Error::Write)
-    }
-
-    pub(super) fn prefix<'a>(
-        &mut self,
-        count: usize,
-        args: impl Iterator<Item = &'a [u8]>,
-    ) -> Result<(), request::Error> {
-        self.header(b'*', count, b"\r\n")?;
-        self.bulks(args)
-    }
-
-    pub(super) fn bulks<'a>(
-        &mut self,
-        args: impl Iterator<Item = &'a [u8]>,
-    ) -> Result<(), request::Error> {
-        for arg in args {
-            self.bytes(arg)?;
+        let len = parts
+            .iter()
+            .try_fold(0, |len, part| add_count(len, part.len()))?;
+        self.header_bytes::<false, _>(
+            b'$',
+            len.format_into(&mut fmt::NumBuffer::new()).as_bytes(),
+            b"\r\n",
+        )?;
+        for part in parts {
+            self.extend(part)?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), request::Error> {
-        let mut digits = fmt::NumBuffer::new();
-        let len = value.len().format_into(&mut digits).as_bytes();
-        self.field(len, value)
-    }
-
-    pub(super) fn field(&mut self, len: &[u8], value: &[u8]) -> Result<(), request::Error> {
-        self.out
-            .write_slices([b"$", len, b"\r\n", value, b"\r\n"])
-            .map_err(|cause| Self::bulk_error(cause, 3 + len.len(), value.len()))
-    }
-
-    fn bulk_error(cause: consume::Error, header: usize, body: usize) -> request::Error {
-        let mut room = cause.into_parts().1;
-        for chunk in [header, body, 2] {
-            if let Err(error) = consume::Error::check(chunk, room) {
-                return request::Error::Write(error);
-            }
-            room -= chunk;
-        }
-        request::Error::Write(cause)
+        self.extend(b"\r\n")
     }
 
     pub(crate) fn bulk(
@@ -269,7 +262,8 @@ impl Writer {
         payload: &(impl request::Bulk + ?Sized),
     ) -> Result<(), request::Error> {
         let declared = payload.len();
-        self.header(b'$', declared, b"\r\n")?;
+        let mut digits = fmt::NumBuffer::new();
+        self.header_bytes::<false, _>(b'$', declared.format_into(&mut digits).as_bytes(), b"\r\n")?;
         let mut actual = 0usize;
         for chunk in payload.chunks() {
             actual = actual.checked_add(chunk.len()).ok_or(request::Error::Add {
@@ -288,17 +282,69 @@ impl Writer {
     }
 }
 
-impl From<Complete> for NonEmpty<Buffer> {
-    fn from(frame: Complete) -> Self {
-        frame.0
+impl<W: Target> Writer<W> {
+    pub(super) fn emit<const TX: bool, P: Payload<W>>(
+        &mut self,
+        input: P,
+        measured: &P::Measured<'_>,
+    ) -> Result<(), W::Fault> {
+        input.write(self, measured)?;
+        if TX {
+            self.extend(EXEC)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extend(&mut self, bytes: &[u8]) -> Result<(), W::Fault> {
+        self.out
+            .write_slice(bytes)
+            .map_err(|cause| W::fault(cause, |cause| cause))
+    }
+
+    pub(crate) fn header_bytes<const SPLIT: bool, const N: usize>(
+        &mut self,
+        marker: u8,
+        digits: &[u8],
+        end: &[u8; N],
+    ) -> Result<(), W::Fault> {
+        const { assert!(!SPLIT || N >= 2) };
+        self.out
+            .write_framed(&[marker], digits, end)
+            .map_err(|cause| {
+                W::fault(cause, |cause| {
+                    if SPLIT {
+                        cause.shortfall([3 + digits.len(), N - 2])
+                    } else {
+                        cause
+                    }
+                })
+            })
+    }
+
+    pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), W::Fault> {
+        self.field(
+            value
+                .len()
+                .format_into(&mut fmt::NumBuffer::new())
+                .as_bytes(),
+            value,
+        )
+    }
+
+    pub(super) fn field(&mut self, len: &[u8], value: &[u8]) -> Result<(), W::Fault> {
+        write_field(&mut self.out, len, value).map_err(|cause| {
+            W::fault(cause, |cause| {
+                cause.shortfall([3 + len.len(), value.len(), 2])
+            })
+        })
     }
 }
 
-impl Length {
-    pub(crate) const fn literal<const N: usize>(_: &[u8; N]) -> Self {
-        Self::known::<N>()
-    }
+pub(super) fn publish(frame: Buffer) -> Result<NonEmpty<Buffer>, request::Error> {
+    NonEmpty::try_new(frame).map_err(|rejected| request::Error::Egress(rejected.discard()))
+}
 
+impl Length {
     pub(crate) const fn known<const N: usize>() -> Self {
         const {
             assert!(N > 0);
@@ -306,17 +352,41 @@ impl Length {
         }
     }
 
-    pub(super) fn array(count: usize) -> Result<Self, request::Error> {
-        let width = length_digits(count)?;
-        Ok(Self(num::NonZero::<usize>::MIN.saturating_add(2 + width)))
+    fn array_width(width: usize) -> Self {
+        Self(num::NonZero::<usize>::MIN.saturating_add(2 + width))
     }
 
-    pub(super) fn bulk(self, len: usize) -> Result<Self, request::Error> {
-        let width = length_digits(len)?;
-        self.add(5)?.add(width)?.add(len)
+    fn array(
+        count: usize,
+        scratch: &mut fmt::NumBuffer<usize>,
+    ) -> Result<(Self, &[u8]), request::Error> {
+        check_length(count)?;
+        let digits = count.format_into(scratch).as_bytes();
+        Ok((Self::array_width(digits.len()), digits))
     }
 
-    pub(super) fn add(self, amount: usize) -> Result<Self, request::Error> {
+    pub(crate) fn add_array(
+        self,
+        count: usize,
+        scratch: &mut fmt::NumBuffer<usize>,
+    ) -> Result<(Self, &[u8]), request::Error> {
+        let (length, digits) = Self::array(count, scratch)?;
+        Ok((self.add(length.get())?, digits))
+    }
+
+    pub(super) fn field(self, width: usize, bytes: usize) -> Result<Self, request::Error> {
+        match self.0.checked_add(5 + width + bytes) {
+            Some(total) => Ok(Self(total)),
+            None => self.add(5)?.add(width)?.add(bytes),
+        }
+    }
+
+    pub(crate) fn bulk(self, len: usize) -> Result<Self, request::Error> {
+        check_length(len)?;
+        self.field(digits(len as u64), len)
+    }
+
+    pub(crate) fn add(self, amount: usize) -> Result<Self, request::Error> {
         self.0
             .checked_add(amount)
             .map(Self)
@@ -341,75 +411,27 @@ impl Length {
         args: usize,
         arg_lens: impl Iterator<Item = usize>,
     ) -> Result<usize, request::Error> {
-        Self::start(source, keys, args)?
-            .lengths(keys, key_lens)?
-            .lengths(args, arg_lens)
+        let (length, _) = Self::script(source, keys, args)?;
+        let length = Counted::new(keys, key_lens).try_fold(length, |len, key| len.bulk(key?))?;
+        Counted::new(args, arg_lens)
+            .try_fold(length, |len, arg| len.bulk(arg?))
             .map(Self::get)
     }
 
-    pub(crate) fn eval<K, A>(source: &[u8], keys: &[K], args: &[A]) -> Result<Self, request::Error>
-    where
-        K: AsRef<[u8]>,
-        A: request::Bulk,
-    {
-        let mut length = Self::start(source, keys.len(), args.len())?;
-        for key in keys {
-            length = length.bulk(key.as_ref().len())?;
-        }
-        for arg in args {
-            length = length.bulk(arg.len())?;
-        }
-        Ok(length)
+    pub(crate) fn script(
+        source: &[u8],
+        keys: usize,
+        args: usize,
+    ) -> Result<(Self, num::NonZero<usize>), request::Error> {
+        let count = Self::known::<3>().add(add_count(keys, args)?)?.nonzero();
+        check_length(count.get())?;
+        let width = digits(keys as u64);
+        let header = Self::array_width(digits(count.get() as u64));
+        let fixed = header
+            .0
+            .saturating_add(EVAL.len() - 2 + 6 + width + usize::from(width >= 10));
+        Ok((Self(fixed).put(source)?, count))
     }
-
-    fn start(source: &[u8], keys: usize, args: usize) -> Result<Self, request::Error> {
-        Self::array(eval_count(keys, args)?)?
-            .add(EVAL.len() - 2)?
-            .bulk(source.len())?
-            .bulk(digits(keys as u64))
-    }
-
-    fn lengths(
-        mut self,
-        declared: usize,
-        sizes: impl Iterator<Item = usize>,
-    ) -> Result<Self, request::Error> {
-        let mut actual = 0;
-        for size in sizes {
-            actual = next_item(declared, actual)?;
-            self = self.bulk(size)?;
-        }
-        check_items(declared, actual)?;
-        Ok(self)
-    }
-}
-
-impl<T: AsRef<[u8]>> Part for Keyword<T> {
-    fn length(&self, len: Length) -> Result<Length, request::Error> {
-        let bytes = self.0.as_ref().len();
-        let width = digits(bytes as u64);
-        match len.0.checked_add(5 + width + bytes) {
-            Some(total) => Ok(Length(total)),
-            None => len.add(5)?.add(width)?.add(bytes),
-        }
-    }
-
-    fn emit(&self, out: &mut Writer) -> Result<(), request::Error> {
-        let value = self.0.as_ref();
-        if value.len() < 10 {
-            let header = [b'$', b'0' + value.len() as u8, b'\r', b'\n'];
-            out.out
-                .write_slices([&header, value, b"\r\n"])
-                .map_err(|cause| Writer::bulk_error(cause, header.len(), value.len()))
-        } else {
-            out.bytes(value)
-        }
-    }
-}
-
-fn eval_count(keys: usize, args: usize) -> Result<usize, request::Error> {
-    let variable = add_count(keys, args)?;
-    add_count(3, variable)
 }
 
 pub(crate) fn sequence_count<const WIDTH: usize>(
@@ -423,33 +445,20 @@ pub(crate) fn sequence_count<const WIDTH: usize>(
     add_count(base, count)
 }
 
-fn add_count(base: usize, len: usize) -> Result<usize, request::Error> {
+pub(super) fn add_count(base: usize, len: usize) -> Result<usize, request::Error> {
     base.checked_add(len).ok_or(request::Error::Add {
         left: base,
         right: len,
     })
 }
 
-pub(super) fn next_item(declared: usize, actual: usize) -> Result<usize, request::Error> {
-    let actual = add_count(actual, 1)?;
-    if actual > declared {
-        return Err(request::Error::Items { declared, actual });
-    }
-    Ok(actual)
-}
-
-pub(super) fn check_items(declared: usize, actual: usize) -> Result<(), request::Error> {
-    if actual != declared {
-        return Err(request::Error::Items { declared, actual });
-    }
-    Ok(())
-}
-
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(std::mem::size_of::<Length>() == std::mem::size_of::<usize>());
 const _: () = assert!(std::mem::size_of::<Writer>() == 3 * std::mem::size_of::<usize>());
 const _: () = assert!(
-    std::mem::size_of::<Complete>()
+    std::mem::size_of::<NonEmpty<Buffer>>()
         == std::mem::size_of::<Buffer>() + std::mem::size_of::<Geometry>()
 );
-const _: () = assert!(std::mem::size_of::<Option<Complete>>() == std::mem::size_of::<Complete>());
+const _: () = assert!(
+    std::mem::size_of::<Option<NonEmpty<Buffer>>>() == std::mem::size_of::<NonEmpty<Buffer>>()
+);

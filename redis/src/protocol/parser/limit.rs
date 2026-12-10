@@ -1,5 +1,4 @@
 use crate::protocol;
-use o3::depot::capacity::Limit;
 use std::{marker, mem, num};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -11,7 +10,7 @@ pub struct Value;
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct Bound<K> {
-    value: Limit<{ u32::MAX as usize }>,
+    value: num::NonZero<u32>,
     brand: marker::PhantomData<K>,
 }
 
@@ -20,7 +19,7 @@ pub struct Bound<K> {
 pub struct Exceeded<K> {
     low: u64,
     capacity: num::NonZero<u32>,
-    overflow: bool,
+    high: u8,
     brand: marker::PhantomData<K>,
 }
 
@@ -28,68 +27,51 @@ pub struct Exceeded<K> {
 pub(crate) struct End(num::NonZero<u32>);
 
 #[derive(Clone, Copy)]
-pub(crate) struct Body(num::NonZero<u64>);
-
-#[derive(Clone, Copy)]
-pub(crate) struct Line<'a> {
-    value: &'a [u8],
+pub(crate) struct Body {
+    end: End,
     start: End,
 }
 
-pub(crate) enum Invalid {
-    Zero,
-    Above { actual: usize, maximum: usize },
+#[derive(Clone, Copy)]
+pub(super) struct Line {
+    pub(super) kind: protocol::Line,
+    pub(super) start: End,
+    pub(super) slot: num::NonZero<u32>,
+    pub(super) scan: usize,
 }
 
 impl<K> Bound<K> {
-    pub(crate) fn try_new(value: usize) -> Result<Self, Invalid> {
-        let Some(value) = Limit::new(value) else {
-            return Err(if value == 0 {
-                Invalid::Zero
-            } else {
-                Invalid::Above {
-                    actual: value,
-                    maximum: u32::MAX as usize,
-                }
-            });
-        };
-        Ok(Self {
+    pub(crate) const fn new(value: num::NonZero<u32>) -> Self {
+        Self {
             value,
             brand: marker::PhantomData,
-        })
+        }
     }
 
     pub const fn get(self) -> usize {
-        self.value.get()
+        self.value.get() as usize
     }
 
-    pub(crate) const fn consumed(self) -> num::NonZero<usize> {
-        num::NonZero::<usize>::MIN.saturating_add(self.value.get() - 1)
+    pub(crate) const fn consumed(self) -> num::NonZero<u32> {
+        self.value
     }
 
-    fn exceeded(self, low: u64, overflow: bool) -> Exceeded<K> {
-        Exceeded {
-            low,
-            capacity: self.value.count(),
-            overflow,
-            brand: marker::PhantomData,
+    pub(super) fn position(self, used: u128) -> Result<num::NonZero<u32>, Exceeded<K>> {
+        if used >= u128::from(self.value.get()) {
+            return Err(Exceeded {
+                low: used as u64,
+                capacity: self.value,
+                high: (used >> 64) as u8,
+                brand: marker::PhantomData,
+            });
         }
-    }
-
-    /// Admits a count together with the caller's nonzero framing overhead.
-    fn count(self, len: u64, added: num::NonZero<u64>) -> Result<u32, Exceeded<K>> {
-        let prefix = added.get() - 1;
-        if len >= (self.value.get() as u64).saturating_sub(prefix) {
-            let (low, overflow) = len.overflowing_add(prefix);
-            return Err(self.exceeded(low, overflow));
-        }
-        Ok(len as u32)
+        Ok(num::NonZero::<u32>::MIN.saturating_add(used as u32))
     }
 }
 
 impl<K> Exceeded<K> {
     pub const fn required(self) -> num::NonZero<u128> {
-        let required = self.low as u128 | ((self.overflow as u128) << 64);
+        let required = self.low as u128 | ((self.high as u128) << 64);
         num::NonZero::<u128>::MIN.saturating_add(required)
     }
 
@@ -99,54 +81,35 @@ impl<K> Exceeded<K> {
 }
 
 impl Bound<Frame> {
-    pub(super) fn check(self, required: usize) -> Result<(), Exceeded<Frame>> {
-        if required <= self.value.get() {
-            return Ok(());
-        }
-        Err(self.exceeded(required as u64 - 1, false))
+    pub(super) fn next(self, used: u64) -> Result<End, Exceeded<Frame>> {
+        self.position(used.into()).map(End)
     }
 
-    pub(super) fn next(self, used: usize) -> Result<End, Exceeded<Frame>> {
-        if used >= self.value.get() {
-            return Err(self.exceeded(used as u64, false));
-        }
-        Ok(End(num::NonZero::<u32>::MIN.saturating_add(used as u32)))
-    }
-
-    pub(super) fn line(self, line: Line<'_>) -> Result<(End, Body), Exceeded<Frame>> {
-        let end = self.next(line.stop() + 1)?;
-        let body = Body::new(line.start, line.stop() as u32);
-        Ok((end, body))
+    pub(super) fn line(self, start: End, bytes: &[u8]) -> Result<Body, Exceeded<Frame>> {
+        let end = self.next(u64::from(start.count().get()) + bytes.len() as u64 + 1)?;
+        Ok(Body { end, start })
     }
 
     pub(super) fn body(self, start: End, length: u64) -> Result<Body, Exceeded<Frame>> {
-        let added = num::NonZero::<u64>::from(start.count()).saturating_add(2);
-        let length = self.count(length, added)?;
-        Ok(Body::new(start, start.count().get() + length))
+        let end = End(self.position(u128::from(length) + u128::from(start.count().get()) + 1)?);
+        Ok(Body { end, start })
     }
 }
 
 impl Bound<Value> {
-    pub(super) fn next(self, used: u32) -> Result<num::NonZero<u32>, Exceeded<Value>> {
-        let required = u64::from(used) + 1;
-        if required > self.value.get() as u64 {
-            return Err(self.exceeded(required - 1, false));
-        }
-        let slot = num::NonZero::<u32>::MIN.saturating_add(used);
-        Ok(slot)
-    }
-
     pub(super) fn array(
         self,
         slot: num::NonZero<u32>,
-        declared: u64,
+        declared: u128,
     ) -> Result<Option<num::NonZero<u32>>, Exceeded<Value>> {
-        let declared = self.count(declared, slot.into())?;
-        Ok(num::NonZero::new(declared))
+        self.position(declared + u128::from(slot.get() - 1))?;
+        Ok(num::NonZero::new(declared as u32))
     }
 }
 
 impl End {
+    pub(super) const FIRST: Self = Self(num::NonZero::<u32>::MIN);
+
     pub(super) const fn count(self) -> num::NonZero<u32> {
         self.0
     }
@@ -154,91 +117,30 @@ impl End {
     pub(super) const fn get(self) -> usize {
         self.0.get() as usize
     }
-
-    pub(super) fn consumed(self) -> num::NonZero<usize> {
-        num::NonZero::<usize>::MIN.saturating_add(self.0.get() as usize - 1)
-    }
 }
 
 impl Body {
-    fn new(start: End, stop: u32) -> Self {
-        let start = num::NonZero::<u64>::from(start.0);
-        Self(start | (u64::from(stop) << 32))
-    }
-
     pub(super) const fn start(self) -> u32 {
-        self.0.get() as u32
+        self.start.count().get()
     }
 
-    pub(super) const fn get(self) -> usize {
-        self.stop() as usize + 2
-    }
-
-    /// Both constructors admit the trailing CRLF within the u32 frame bound.
     pub(super) const fn end(self) -> End {
-        End(num::NonZero::<u32>::MIN.saturating_add(self.stop() + 1))
+        self.end
     }
 
     pub(super) const fn stop(self) -> u32 {
-        (self.0.get() >> 32) as u32
-    }
-
-    pub(super) fn consumed(self) -> num::NonZero<usize> {
-        self.end().consumed()
-    }
-
-    pub(super) const fn raw(self) -> num::NonZero<u64> {
-        self.0
+        self.end.count().get() - 2
     }
 }
 
-impl<'a> Line<'a> {
-    pub(super) fn find(
-        bytes: &'a [u8],
-        start: End,
-        scan: usize,
-        kind: protocol::Line,
-    ) -> Result<Option<Self>, (usize, u8, u8)> {
-        let begin = start.get();
-        let scan = scan.max(begin);
-        let Some(tail) = bytes.get(scan..) else {
-            return Ok(None);
-        };
-        let offset = match kind {
-            protocol::Line::Status | protocol::Line::Server => {
-                let Some(offset) = tail.iter().position(|byte| matches!(byte, b'\r' | b'\n'))
-                else {
-                    return Ok(None);
-                };
-                if tail[offset] == b'\n' {
-                    return Err((scan + offset, b'\r', b'\n'));
-                }
-                let Some(&actual) = tail.get(offset + 1) else {
-                    return Ok(None);
-                };
-                if actual != b'\n' {
-                    return Err((scan + offset + 1, b'\n', actual));
-                }
-                offset
-            }
-            protocol::Line::Integer | protocol::Line::Bulk | protocol::Line::Array => {
-                let Some(offset) = tail.windows(2).position(|pair| pair == b"\r\n") else {
-                    return Ok(None);
-                };
-                offset
-            }
-        };
-        Ok(bytes
-            .get(begin..scan + offset)
-            .map(|value| Self { value, start }))
-    }
-
-    pub(super) const fn value(self) -> &'a [u8] {
-        self.value
-    }
-
-    const fn stop(self) -> usize {
-        self.start.get() + self.value.len()
+impl Line {
+    pub(super) fn new(kind: protocol::Line, start: End, slot: num::NonZero<u32>) -> Self {
+        Self {
+            kind,
+            start,
+            slot,
+            scan: 0,
+        }
     }
 }
 
@@ -253,7 +155,6 @@ const _: [(); 4] = [(); mem::size_of::<Bound<Frame>>()];
 const _: [(); 4] = [(); mem::size_of::<Bound<Value>>()];
 const _: [(); 4] = [(); mem::size_of::<End>()];
 const _: [(); 8] = [(); mem::size_of::<Body>()];
-const _: [(); 24] = [(); mem::size_of::<Line<'_>>()];
 const _: [(); 4] = [(); mem::size_of::<Option<num::NonZero<u32>>>()];
 const _: [(); 16] = [(); mem::size_of::<Exceeded<Frame>>()];
 const _: [(); 16] = [(); mem::size_of::<Exceeded<Value>>()];

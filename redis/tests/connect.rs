@@ -3,7 +3,6 @@ use cartel_redis::client::{
     settings::{Builder, Bulk},
 };
 use dope::core::executor::task::wait;
-use o3::base::time::Positive;
 
 #[test]
 fn capacities_match() {
@@ -17,9 +16,7 @@ fn capacities_match() {
         response_frame_bytes: 6,
         response_frame_values: 7,
     };
-    let window = Positive::from_millis::<17>();
-    let config = Builder::new(cap).window(window).build();
-    let config = config.expect("valid Redis capacities must build");
+    let config = Builder::new(cap).build().expect("valid Redis capacities");
     assert_eq!(config.connections(), 2);
     assert!(config.waiters() == wait::Capacity::new(3));
     assert_eq!(config.inflight(), 4);
@@ -30,6 +27,43 @@ fn capacities_match() {
         config.memory_bound().ingress.owners.get(),
         cap.connections + cap.inflight
     );
+    let bulk = Builder::new(cap)
+        .bulk(Bulk::new(2, 100))
+        .build()
+        .expect("valid Redis bulk capacities");
+    assert_eq!(bulk.memory_bound().request_bytes, 224);
+
+    assert!(matches!(
+        client::settings::Builder::new(cap)
+            .bulk(client::settings::Bulk::new(1, 6))
+            .build(),
+        Err(client::settings::Error::NotGreater {
+            field: client::settings::Field::BulkFrame,
+            actual: 6,
+            base: 6,
+        })
+    ));
+    assert!(matches!(
+        client::settings::Builder::new(cap)
+            .bulk(client::settings::Bulk::new(
+                1,
+                client::settings::MAX_FRAME_CAPACITY + 1,
+            ))
+            .build(),
+        Err(client::settings::Error::Above {
+            field: client::settings::Field::BulkFrame,
+            actual,
+            maximum: client::settings::MAX_FRAME_CAPACITY,
+        }) if actual == client::settings::MAX_FRAME_CAPACITY + 1
+    ));
+    assert!(matches!(
+        client::settings::Builder::new(cap)
+            .bulk(client::settings::Bulk::new(usize::MAX, 100))
+            .build(),
+        Err(client::settings::Error::BulkPool(
+            o3::buffer::pool::LayoutError::SlotsTooLarge,
+        ))
+    ));
 }
 
 #[test]
@@ -80,55 +114,6 @@ fn parser_tape_bound() {
 }
 
 #[test]
-fn bulk_memory_is_separate() {
-    let cap = settings::Capacities {
-        connections: 2,
-        admission_waiters: 3,
-        inflight: 4,
-        request_frame_bytes: 6,
-        response_bytes: 8,
-        response_values: 9,
-        response_frame_bytes: 6,
-        response_frame_values: 7,
-    };
-    let config = Builder::new(cap).bulk(Bulk::new(2, 100)).build();
-    let config = config.expect("valid Redis bulk capacities must build");
-    assert_eq!(config.memory_bound().request_bytes, 224);
-
-    assert!(matches!(
-        client::settings::Builder::new(cap)
-            .bulk(client::settings::Bulk::new(1, 6))
-            .build(),
-        Err(client::settings::Error::NotGreater {
-            field: client::settings::Field::BulkFrame,
-            actual: 6,
-            base: 6,
-        })
-    ));
-    assert!(matches!(
-        client::settings::Builder::new(cap)
-            .bulk(client::settings::Bulk::new(
-                1,
-                client::settings::MAX_FRAME_CAPACITY + 1,
-            ))
-            .build(),
-        Err(client::settings::Error::Above {
-            field: client::settings::Field::BulkFrame,
-            actual,
-            maximum: client::settings::MAX_FRAME_CAPACITY,
-        }) if actual == client::settings::MAX_FRAME_CAPACITY + 1
-    ));
-    assert!(matches!(
-        client::settings::Builder::new(cap)
-            .bulk(client::settings::Bulk::new(usize::MAX, 100))
-            .build(),
-        Err(client::settings::Error::BulkPool(
-            o3::buffer::pool::LayoutError::SlotsTooLarge,
-        ))
-    ));
-}
-
-#[test]
 fn egress_credit_bounds() {
     let overflow = Builder::new(settings::Capacities {
         connections: 1,
@@ -156,54 +141,71 @@ fn egress_credit_bounds() {
 
 #[test]
 fn invalid_capacity_fails() {
+    let minimum = settings::Capacities {
+        connections: 1,
+        admission_waiters: 1,
+        inflight: 1,
+        request_frame_bytes: 1,
+        response_bytes: 1,
+        response_values: 1,
+        response_frame_bytes: 1,
+        response_frame_values: 1,
+    };
     assert!(matches!(
-        client::settings::Builder::new(client::settings::Capacities {
-            connections: 1,
+        Builder::new(settings::Capacities {
             admission_waiters: usize::MAX / 4 + 2,
-            inflight: 1,
-            request_frame_bytes: 1,
-            response_bytes: 1,
-            response_values: 1,
-            response_frame_bytes: 1,
-            response_frame_values: 1,
+            ..minimum
         }).build(),
-        Err(client::settings::Error::Above {
-            field: client::settings::Field::Waiter,
+        Err(settings::Error::Above {
+            field: settings::Field::Waiter,
             actual,
             maximum,
         }) if actual == usize::MAX / 4 + 2 && maximum == usize::MAX / 4 + 1
     ));
     assert!(matches!(
-        client::settings::Builder::new(client::settings::Capacities {
+        Builder::new(settings::Capacities {
             connections: 0,
-            admission_waiters: 1,
-            inflight: 1,
-            request_frame_bytes: 1,
-            response_bytes: 1,
-            response_values: 1,
-            response_frame_bytes: 1,
-            response_frame_values: 1,
+            ..minimum
         })
         .build(),
-        Err(client::settings::Error::Zero(
-            client::settings::Field::Connection,
-        ))
+        Err(settings::Error::Zero(settings::Field::Connection))
     ));
+    const LARGE: usize = settings::MAX_FRAME_CAPACITY + 1;
+    let large = settings::Capacities {
+        response_bytes: LARGE,
+        response_frame_bytes: LARGE,
+        ..minimum
+    };
     assert!(matches!(
-        client::settings::Builder::new(client::settings::Capacities {
-            connections: 1,
-            admission_waiters: 1,
-            inflight: 1,
-            request_frame_bytes: 1,
-            response_bytes: client::settings::MAX_FRAME_CAPACITY + 1,
-            response_values: 1,
-            response_frame_bytes: client::settings::MAX_FRAME_CAPACITY + 1,
-            response_frame_values: 1,
-        }).build(),
-        Err(client::settings::Error::Above {
-            field: client::settings::Field::ResponseFrame,
+        Builder::new(large).build(),
+        Err(settings::Error::Above {
+            field: settings::Field::ResponseFrame,
             actual,
-            maximum: client::settings::MAX_FRAME_CAPACITY,
-        }) if actual == client::settings::MAX_FRAME_CAPACITY + 1
+            maximum: settings::MAX_FRAME_CAPACITY,
+        }) if actual == LARGE
     ));
+    let config = Builder::new(large)
+        .frame_limit::<LARGE>()
+        .build()
+        .expect("larger frame");
+    assert_eq!(config.max_frame().get(), LARGE);
+    let maximum = u32::MAX as usize;
+    let lanes = maximum / 2;
+    let result = Builder::new(settings::Capacities {
+        connections: lanes,
+        inflight: lanes,
+        response_values: maximum,
+        response_frame_values: maximum,
+        ..minimum
+    })
+    .parser_lanes(lanes)
+    .build();
+    assert_eq!(
+        result.err(),
+        Some(settings::Error::Above {
+            field: settings::Field::ParserValue,
+            actual: lanes * maximum + maximum,
+            maximum,
+        })
+    );
 }

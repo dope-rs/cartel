@@ -1,6 +1,6 @@
-use crate::protocol::parser::{self, Kind, Span};
+use crate::protocol::parser::{self, Kind, Span, storage::Error};
 use o3::alloc::{self, BoxSliceExt};
-use std::{cell, marker, mem, num};
+use std::{cell, marker, mem, num, ptr};
 
 pub(in crate::protocol::parser) mod tape;
 use tape::Tape;
@@ -19,16 +19,11 @@ pub(in crate::protocol::parser) enum Vacant {}
 pub(in crate::protocol::parser) enum Occupied {}
 
 impl<S> Key<S> {
-    fn new(offset: u32) -> Self {
-        let raw = num::NonZero::<u32>::MIN.saturating_add(offset);
+    const fn from_raw(raw: num::NonZero<u32>) -> Self {
         Self {
             raw,
             state: marker::PhantomData,
         }
-    }
-
-    const fn raw(self) -> num::NonZero<u32> {
-        self.raw
     }
 
     fn offset(self) -> usize {
@@ -38,19 +33,7 @@ impl<S> Key<S> {
 
 impl Key<Vacant> {
     const fn occupy(self) -> Key<Occupied> {
-        Key {
-            raw: self.raw,
-            state: marker::PhantomData,
-        }
-    }
-}
-
-impl Key<Occupied> {
-    const fn vacate(self) -> Key<Vacant> {
-        Key {
-            raw: self.raw,
-            state: marker::PhantomData,
-        }
+        Key::from_raw(self.raw)
     }
 }
 
@@ -64,6 +47,13 @@ pub(in crate::protocol::parser) enum Tag {
     Integer,
     Bulk,
     Array,
+    Boolean,
+    Double,
+    BigNumber,
+    Verbatim,
+    Map,
+    Set,
+    Attribute,
 }
 
 #[derive(Clone, Copy)]
@@ -74,87 +64,19 @@ pub(in crate::protocol::parser) struct Node<L = num::NonZero<u32>> {
     payload: u64,
 }
 
-impl From<Kind> for Node<()> {
-    fn from(value: Kind) -> Self {
-        let (tag, payload) = match value {
-            Kind::Nil => (Tag::Nil, 0),
-            Kind::Ok => (Tag::Ok, 0),
-            Kind::Status(span) => (Tag::Status, span.0),
-            Kind::Error(span) => (Tag::Error, span.0),
-            Kind::Integer(value) => (Tag::Integer, value as u64),
-            Kind::Bulk(span) => (Tag::Bulk, span.0),
-            Kind::Array(len) => (Tag::Array, u64::from(len)),
-        };
-        Self {
-            next: (),
-            tag,
-            payload,
-        }
-    }
-}
-
 impl Node<()> {
-    pub(in crate::protocol::parser) fn parts(self) -> (Tag, i64) {
-        (self.tag, self.payload as i64)
+    pub(in crate::protocol::parser) fn atom(tag: Tag, payload: u64) -> Self {
+        Self::new((), tag, payload)
     }
 
-    pub(in crate::protocol::parser) fn retained(self, extent: u32) -> Span {
-        match self.tag {
-            Tag::Status | Tag::Error | Tag::Bulk => Span(self.payload),
-            _ => Span(u64::from(extent) << 32),
-        }
-    }
-
-    pub(in crate::protocol::parser) fn children(self) -> Option<num::NonZero<u32>> {
-        match self.tag {
-            Tag::Array => num::NonZero::new(self.payload as u32),
-            _ => None,
-        }
-    }
-
-    fn link(self, next: Key<Occupied>, retained: &mut u32) -> Node {
-        if matches!(self.tag, Tag::Status | Tag::Error | Tag::Bulk) {
-            *retained = (*retained).max(Span(self.payload).parts().1);
-        }
-        Node {
-            next: next.raw(),
-            tag: self.tag,
-            payload: self.payload,
-        }
+    pub(in crate::protocol::parser) fn group(tag: Tag, len: u32) -> Self {
+        Self::atom(tag, u64::from(len))
     }
 }
 
 impl Node {
-    const fn vacant(next: Key<Vacant>) -> Self {
-        Self {
-            next: next.raw(),
-            tag: Tag::Nil,
-            payload: 0,
-        }
-    }
-
     pub(in crate::protocol::parser) const fn next(self) -> Key<Occupied> {
-        Key {
-            raw: self.next,
-            state: marker::PhantomData,
-        }
-    }
-
-    const fn vacant_next(self) -> Key<Vacant> {
-        Key {
-            raw: self.next,
-            state: marker::PhantomData,
-        }
-    }
-
-    const fn with_next(mut self, next: Key<Occupied>) -> Self {
-        self.next = next.raw();
-        self
-    }
-
-    const fn with_free(mut self, next: Key<Vacant>) -> Self {
-        self.next = next.raw();
-        self
+        Key::from_raw(self.next)
     }
 
     pub(in crate::protocol::parser) fn with_float(mut self, value: f64) -> Self {
@@ -162,12 +84,38 @@ impl Node {
         self
     }
 
-    pub(in crate::protocol::parser) const fn payload(self) -> u64 {
+    pub(in crate::protocol::parser) const fn bulk(self) -> Option<Span> {
+        match self.tag {
+            Tag::Bulk => Some(Span(self.payload)),
+            _ => None,
+        }
+    }
+
+    pub(in crate::protocol::parser) const fn children(self) -> u32 {
+        match self.tag {
+            Tag::Array | Tag::Map | Tag::Set | Tag::Attribute => self.payload as u32,
+            _ => 0,
+        }
+    }
+}
+
+impl From<Node> for Node<()> {
+    fn from(node: Node) -> Self {
+        Self::new((), node.tag, node.payload)
+    }
+}
+
+impl<L> Node<L> {
+    fn new(next: L, tag: Tag, payload: u64) -> Self {
+        Self { next, tag, payload }
+    }
+
+    pub(in crate::protocol::parser) const fn payload(&self) -> u64 {
         self.payload
     }
 
-    pub(in crate::protocol::parser) const fn is_nil(self) -> bool {
-        matches!(self.tag, Tag::Nil)
+    pub(in crate::protocol::parser) const fn tag(&self) -> Tag {
+        self.tag
     }
 
     pub(in crate::protocol::parser) fn kind(self) -> Kind {
@@ -179,93 +127,89 @@ impl Node {
             Tag::Integer => Kind::Integer(self.payload as i64),
             Tag::Bulk => Kind::Bulk(Span(self.payload)),
             Tag::Array => Kind::Array(self.payload as u32),
+            Tag::Boolean => Kind::Boolean(self.payload != 0),
+            Tag::Double => Kind::Double(f64::from_bits(self.payload)),
+            Tag::BigNumber => Kind::BigNumber(Span(self.payload)),
+            Tag::Verbatim => Kind::Verbatim(Span(self.payload)),
+            Tag::Map => Kind::Map(self.payload as u32),
+            Tag::Set => Kind::Set(self.payload as u32),
+            Tag::Attribute => Kind::Attribute(self.payload as u32),
         }
     }
 }
 
+type Slot = cell::Cell<Node<Option<num::NonZero<u32>>>>;
+
+#[repr(C)]
+pub(in crate::protocol::parser) struct Ends {
+    pub(in crate::protocol::parser) last: Key<Occupied>,
+    first: Key<Occupied>,
+}
+
 #[derive(Default)]
 pub(in crate::protocol::parser) struct Pool {
-    nodes: Box<[cell::Cell<parser::Node>]>,
+    nodes: Box<[Slot]>,
     free: cell::Cell<Option<parser::Key<parser::Vacant>>>,
 }
 
 impl Pool {
     pub(in crate::protocol::parser) fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
-        let nodes = Box::<[cell::Cell<parser::Node>]>::try_from_fn(capacity, |index| {
-            let next = if index + 1 == capacity { 0 } else { index + 1 };
-            cell::Cell::new(parser::Node::vacant(parser::Key::new(next as u32)))
+        let nodes = Box::<[Slot]>::try_from_fn(capacity, |index| {
+            let next = (index + 1 < capacity)
+                .then(|| num::NonZero::<u32>::MIN.saturating_add(index as u32 + 1));
+            cell::Cell::new(Node::new(next, Tag::Nil, Span::NIL))
         })?;
         Ok(Self {
             nodes,
             free: cell::Cell::new(
-                capacity
-                    .checked_sub(1)
-                    .map(|offset| parser::Key::new(offset as u32)),
+                (capacity != 0).then_some(Key::from_raw(num::NonZero::<u32>::MIN)),
             ),
         })
     }
 
     /// Keys are minted from this allocation and remain inside its closed chain API.
-    fn node<S>(&self, key: parser::Key<S>) -> &cell::Cell<parser::Node> {
+    fn slot<S>(&self, key: Key<S>) -> &Slot {
         unsafe { self.nodes.get_unchecked(key.offset()) }
     }
 
-    pub(in crate::protocol::parser) fn release(&self, tail: Option<parser::Key<parser::Occupied>>) {
-        let Some(tail) = tail else {
-            return;
-        };
-        let Some(free) = self.free.get() else {
-            self.free.set(Some(tail.vacate()));
-            return;
-        };
-        let tail_ref = self.node(tail);
-        let free_ref = self.node(free);
-        let last = tail_ref.get();
-        let vacant = free_ref.get();
-        tail_ref.set(last.with_free(vacant.vacant_next()));
-        free_ref.set(vacant.with_free(last.next().vacate()));
-        self.free.set(Some(tail.vacate()));
+    fn node(&self, key: Key<Occupied>) -> &cell::Cell<Node> {
+        // SAFETY: The tape borrow keeps this slot occupied, with a nonzero link.
+        // The link's Some representation and all other repr(C) fields have identical layouts.
+        unsafe { &*ptr::from_ref(self.slot(key)).cast() }
     }
 
-    fn write(&self, key: parser::Key<parser::Occupied>, node: parser::Node) {
-        self.node(key).set(node);
+    fn relink(&self, key: Key<Occupied>, next: Option<num::NonZero<u32>>) {
+        self.slot(key).update(|node| Node { next, ..node });
     }
 
-    pub(in crate::protocol::parser) fn first(
-        &self,
-        value: Node<()>,
-        retained: &mut u32,
-    ) -> Option<parser::Key<parser::Occupied>> {
-        let key = self.take()?.occupy();
-        self.write(key, value.link(key, retained));
-        Some(key)
+    pub(in crate::protocol::parser) fn release(&self, ends: Option<&Ends>) {
+        if let Some(Ends { last, first }) = ends {
+            self.relink(*last, self.free.get().map(|key| key.raw));
+            self.free.set(Some(Key::from_raw(first.raw)));
+        }
     }
 
     pub(in crate::protocol::parser) fn append(
         &self,
-        tail: parser::Key<parser::Occupied>,
+        ends: &mut Option<Ends>,
         value: Node<()>,
-        retained: &mut u32,
-    ) -> Option<parser::Key<parser::Occupied>> {
-        let key = self.take()?.occupy();
-        let tail = self.node(tail);
-        let node = tail.get();
-        tail.set(node.with_next(key));
-        self.write(key, value.link(node.next(), retained));
-        Some(key)
-    }
-
-    fn take(&self) -> Option<parser::Key<parser::Vacant>> {
-        let free = self.free.get()?;
-        let tail = self.node(free);
-        let key = tail.get().vacant_next();
-        if key.raw() == free.raw() {
-            self.free.set(None);
-        } else {
-            let next = self.node(key).get().vacant_next();
-            tail.set(tail.get().with_free(next));
+    ) -> Result<(), Error> {
+        let free = self.free.get().ok_or(Error::Full)?;
+        let slot = self.slot(free);
+        self.free.set(slot.get().next.map(Key::from_raw));
+        let key = free.occupy();
+        let next = Some(free.raw);
+        match ends {
+            Some(ends) => self.relink(mem::replace(&mut ends.last, key), next),
+            None => {
+                *ends = Some(Ends {
+                    last: key,
+                    first: key,
+                })
+            }
         }
-        Some(key)
+        slot.set(Node::new(next, value.tag, value.payload));
+        Ok(())
     }
 }
 
@@ -277,17 +221,13 @@ const _: [(); 8] = [(); mem::offset_of!(Node, payload)];
 const _: [(); 16] = [(); mem::size_of::<Node<()>>()];
 const _: [(); 16] = [(); mem::size_of::<Kind>()];
 const _: [(); 16] = [(); mem::size_of::<Node>()];
+const _: [(); 16] = [(); mem::size_of::<Slot>()];
 
 impl Pool {
-    pub(in crate::protocol::parser) fn finish(
-        &self,
-        tail: Option<Key<Occupied>>,
-        len: u32,
-    ) -> Tape<'_> {
+    pub(in crate::protocol::parser) fn finish(&self, ends: Option<Ends>) -> Tape<'_> {
         Tape {
             pool: mem::MaybeUninit::new(self),
-            tail,
-            len,
+            ends,
         }
     }
 }

@@ -1,15 +1,15 @@
 use crate::protocol::{
     self,
-    parser::{self, Key, Kind, Occupied, Span},
+    parser::{self, Key, Node, Occupied, Span, storage::sealed::Tag},
 };
 use crate::value::{
     self,
     list::{bulks, pair},
     numeric::Numeric as _,
-    reply::Expectation,
+    reply::{Expectation, Output},
 };
 use cartel_core::reply::{retain, usage};
-use groups::fault::Fault;
+use groups::fault::{Fault, Payload as _};
 use o3::{
     alloc,
     buffer::{
@@ -18,7 +18,6 @@ use o3::{
     },
     mem::{Rejected, slot},
 };
-use reply::sealed::actual;
 use std::{marker, mem, num, ops::ControlFlow, ptr::NonNull};
 
 mod groups;
@@ -37,28 +36,13 @@ pub use reply::Reply;
 
 pub struct Response<'s, 'a, 'd, const ID: u8 = 0>(Reply<'s, 'a, 'd, ID>);
 
-impl<'s, 'a, 'd: 'a, const ID: u8> TryFrom<Reply<'s, 'a, 'd, ID>> for Response<'s, 'a, 'd, ID> {
-    type Error = crate::ReplyFailure<'a, 'd, ID>;
-
-    fn try_from(wire: Reply<'s, 'a, 'd, ID>) -> Result<Self, Self::Error> {
-        if matches!(wire.value(), value::Event::Error(_)) {
-            return Err(actual(wire, Expectation::Status));
-        }
-        Ok(Self(wire))
-    }
-}
-
 impl<'s, 'a, 'd, const ID: u8> Response<'s, 'a, 'd, ID> {
     pub fn value(&self) -> &value::Event<impl AsRef<[u8]>, Array<'s, 'd>> {
         self.0.value()
     }
 
-    pub fn decode<R>(self) -> Result<R, crate::ReplyFailure<'a, 'd, ID>>
-    where
-        R: TryFrom<Reply<'s, 'a, 'd, ID>>,
-        R::Error: Into<crate::ReplyFailure<'a, 'd, ID>>,
-    {
-        self.0.decode()
+    pub fn decode<R: TryFrom<Reply<'s, 'a, 'd, ID>>>(self) -> Result<R, R::Error> {
+        R::try_from(self.0)
     }
 }
 
@@ -71,6 +55,7 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Authenticate,
+    Hello,
     Select,
     SetClientName,
     Eval,
@@ -84,6 +69,33 @@ pub struct Maybe;
 
 #[derive(Clone, Copy)]
 pub enum Scored<const TEXT: bool = false> {}
+
+impl<const W: usize> raw::Read for Bulk<W> {
+    type Item<'a> = [&'a [u8]; W];
+
+    fn read<'a>(item: raw::Item<'_, 'a, '_, '_, Self>) -> Self::Item<'a> {
+        let spans = item.0.nodes.bulks::<W>(item.1);
+        spans.map(|span| item.0.slice(span))
+    }
+}
+
+impl raw::Read for Maybe {
+    type Item<'a> = Option<&'a [u8]>;
+
+    fn read<'a>(item: raw::Item<'_, 'a, '_, '_, Self>) -> Self::Item<'a> {
+        let span = item.0.nodes.advance(item.1).payload();
+        (span != Span::NIL).then(|| item.0.slice(Span(span)))
+    }
+}
+
+impl raw::Read for Scored {
+    type Item<'a> = (&'a [u8], f64);
+
+    fn read<'a>(item: raw::Item<'_, 'a, '_, '_, Self>) -> Self::Item<'a> {
+        let (span, score) = item.0.nodes.scored(item.1);
+        (item.0.slice(span), score)
+    }
+}
 
 pub(crate) struct Selected<'d, const N: usize> {
     frame: Shared<resident::State<'d>>,
@@ -131,10 +143,9 @@ pub struct PendingRow<'a, 'p, 's, 'arena, 'region, E> {
 }
 
 type ArrayNode<'s, 'arena, 'd> = raw::Batch<'s, 'arena, 'd, NonNull<Array<'s, 'd>>>;
-enum Aggregate<'s, 'arena, 'd, const ID: u8> {
-    Array(ArrayNode<'s, 'arena, 'd>),
-    Nil(raw::Batch<'s, 'arena, 'd, ()>),
-    Other(Reply<'s, 'arena, 'd, ID>),
+type NonemptyArray<'s, 'a, 'd> = (ArrayNode<'s, 'a, 'd>, Key<Occupied>);
+impl Output<Self> for NonemptyArray<'_, '_, '_> {
+    const EXPECTED: Expectation = Expectation::Array;
 }
 type ReplyNode<'s, 'arena, 'region> = retain::raw::Node<
     'arena,
@@ -148,9 +159,10 @@ pub struct Array<'s, 'd> {
     frame: Shared<resident::State<'d>>,
     nodes: parser::Tape<'s>,
     len: u32,
+    count: u32,
 }
 
-impl Array<'_, '_> {
+impl<'s, 'd> Array<'s, 'd> {
     pub fn len(&self) -> usize {
         self.len as usize
     }
@@ -159,10 +171,22 @@ impl Array<'_, '_> {
     }
 
     pub fn node_count(&self) -> u32 {
-        self.nodes.len
+        self.count
+    }
+
+    pub fn reader(&self) -> Reader<'_, 's, 'd> {
+        Reader {
+            source: self,
+            cursor: self.nodes.cursor(self.count),
+        }
+    }
+
+    fn slice(&self, span: Span) -> &[u8] {
+        raw::bytes(self.frame.as_ref(), span)
     }
 }
 
+const _: [(); 56] = [(); mem::size_of::<Array<'_, '_>>()];
 const _: [(); 2 * mem::size_of::<usize>()] = [(); mem::size_of::<Reader<'_, '_, '_>>()];
 
 /// A borrowed cursor over the validated children of one array.
@@ -173,32 +197,23 @@ pub struct Reader<'a, 's, 'd> {
 }
 
 impl<'a> Reader<'a, '_, '_> {
+    fn skip<const ERRORS: bool>(&mut self, left: u32) -> Option<(Span, u32)> {
+        self.source.nodes.skip::<ERRORS>(&mut self.cursor, left)
+    }
+
+    fn node(&mut self) -> Option<Node> {
+        Some(self.source.nodes.advance(self.cursor.pop()?))
+    }
+
     pub fn next_event(&mut self) -> Option<value::Event<&'a [u8], usize>> {
-        let value = self.source.nodes.event(&mut self.cursor)?;
-        Some(match value {
-            Kind::Nil => value::Event::Nil,
-            Kind::Ok => value::Event::Ok,
-            Kind::Status(span) => value::Event::Status(self.source.slice(span)),
-            Kind::Error(span) => value::Event::Error(self.source.slice(span)),
-            Kind::Integer(value) => value::Event::Integer(value),
-            Kind::Bulk(span) => value::Event::Bulk(self.source.slice(span)),
-            Kind::Array(len) => value::Event::Array(len as usize),
-        })
+        let kind = self.source.nodes.pop(&mut self.cursor)?.kind();
+        Some(kind.map(|span| self.source.slice(span), |len| len as usize))
     }
 
     pub fn finish(self) -> Result<(), protocol::Error> {
-        match num::NonZero::<u32>::new(self.cursor.remaining()) {
+        match num::NonZero::<u32>::new(self.cursor.remaining) {
             None => Ok(()),
             Some(left) => Err(protocol::Error::Values { remaining: left }),
-        }
-    }
-}
-
-impl<'s, 'd> Array<'s, 'd> {
-    pub fn reader(&self) -> Reader<'_, 's, 'd> {
-        Reader {
-            source: self,
-            cursor: self.nodes.cursor(),
         }
     }
 }
@@ -216,35 +231,20 @@ fn take<'arena, 'region>(
     span: Span,
 ) -> crate::Bytes<'arena, 'region> {
     let Array { frame, nodes, .. } = stored;
-    let value = raw::project(crate::Bytes::new(frame, keep.into_parts().0), span);
     drop(nodes);
-    value
+    raw::project(crate::Bytes::new(frame, keep.into_parts().0), span)
 }
 
-impl Array<'_, '_> {
-    fn slice(&self, span: Span) -> &[u8] {
-        raw::bytes(self.frame.as_ref(), span)
-    }
-
-    fn optionals<const N: usize>(&self, next: &mut Key<Occupied>) -> [Option<&[u8]>; N] {
-        [(); N].map(|()| {
-            let node = self.nodes.advance(next);
-            if node.is_nil() {
-                None
-            } else {
-                Some(self.slice(Span(node.payload())))
-            }
-        })
-    }
-
-    fn number(&self, value: Kind) -> Result<f64, Fault> {
-        match value {
-            Kind::Bulk(span) | Kind::Status(span) => {
-                f64::parse(self.slice(span)).map_err(|reason| Fault::Float { span, reason })
-            }
-            Kind::Integer(value) => Ok(value as f64),
-            actual => Err(Fault::expected(Expectation::Float, actual)),
+fn number(node: Node, frame: &impl AsRef<[u8]>) -> Result<f64, Fault> {
+    match node.tag() {
+        Tag::Bulk | Tag::Status => {
+            let span = Span(node.payload());
+            f64::parse(raw::bytes(frame.as_ref(), span))
+                .map_err(|reason| Fault::Float { span, reason })
         }
+        Tag::Integer => Ok(node.payload() as i64 as f64),
+        Tag::Double => Ok(f64::from_bits(node.payload())),
+        _ => Err(Fault::Expected(Expectation::Float, node.into())),
     }
 }
 
@@ -268,7 +268,7 @@ impl<'p, 's, 'arena, 'region, const W: usize> Row<'p, 's, 'arena, 'region, W> {
     }
 
     pub fn index(&self) -> usize {
-        self.owner.len() - self.cursor.remaining() as usize - 1
+        self.owner.len() - self.cursor.remaining as usize - 1
     }
 
     pub fn advance(self) -> ControlFlow<slot::Occupied<'p, Groups<'s, 'arena, 'region, W>>, Self> {
@@ -287,11 +287,7 @@ impl<'p, 's, 'arena, 'region, const W: usize> Row<'p, 's, 'arena, 'region, W> {
 
 impl<'s, 'arena, 'region, const N: usize> Exact<'s, 'arena, 'region, N> {
     pub fn into_bulks(self) -> Groups<'s, 'arena, 'region, 1> {
-        self.batch.groups(parser::Cursor {
-            next: mem::MaybeUninit::new(self.first),
-            remaining: N as u32,
-            state: marker::PhantomData,
-        })
+        self.batch.groups(parser::Cursor::new(self.first, N as u32))
     }
 
     pub fn select<const W: usize, const NEXT: usize>(
@@ -345,8 +341,7 @@ impl<R: Count> Count for (R,) {
 impl<'arena, 'region, const N: usize> ExactRow<'_, 'arena, 'region, N, 1, 1> {
     pub fn take<E>(self, error: E) -> Rejected<crate::Bytes<'arena, 'region>, E> {
         let [span] = self.spans;
-        let (stored, keep) = self.owner.batch.into_parts();
-        Rejected::new(take(stored, keep, span), error)
+        Rejected::new(self.owner.batch.bytes(span), error)
     }
 }
 
@@ -386,10 +381,8 @@ impl<'a, 's, 'd, R> Tail<'a, 's, 'd, (R,)> {
 }
 
 impl<'a> Tail<'a, '_, '_, ((),)> {
-    pub fn last(mut self) -> &'a [u8] {
-        let [span] = self.source.nodes.bulks::<1>(&mut self.next);
-        *self.selected = span;
-        self.source.slice(span)
+    pub fn last(self) -> &'a [u8] {
+        self.next().0
     }
 }
 
@@ -399,12 +392,12 @@ fn failure<'arena, 'region, E, D, const W: usize>(
     mut spans: [parser::Span; W],
     error: bulks::Select<E, D, W>,
 ) -> pair::VisitError<crate::Bytes<'arena, 'region>, E, D> {
-    match error.0 {
-        bulks::Selection::Value { index, error } => pair::VisitError::Value {
+    match error.into_result() {
+        Ok((index, error)) => pair::VisitError::Value {
             value: take(stored, keep, *index.get_mut(&mut spans)),
             error,
         },
-        bulks::Selection::Domain(error) => {
+        Err(error) => {
             drop(keep);
             drop(stored);
             pair::VisitError::Domain(error)

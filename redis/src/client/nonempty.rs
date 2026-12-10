@@ -10,10 +10,6 @@ impl<'a, T> Slice<'a, T> {
         Self(slice::from_ref(value))
     }
 
-    pub const fn from_pair(values: &'a [T; 2]) -> Self {
-        Self(values)
-    }
-
     pub fn new(values: &'a [T]) -> Result<Self, Error> {
         if values.is_empty() {
             Err(Error)

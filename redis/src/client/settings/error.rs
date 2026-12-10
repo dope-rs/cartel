@@ -1,8 +1,7 @@
-use crate::client::settings::{Calc, Field, Op};
+use crate::client::settings::{Calc, Field};
 use cartel_core::{memory, reply::layout};
 use o3::{
     buffer::{hold::limits, pool},
-    depot::capacity,
     depot::queue::pool::fair,
 };
 
@@ -24,12 +23,6 @@ pub enum Error {
         actual: usize,
         base: usize,
     },
-    Overflow {
-        calc: Calc,
-        op: Op,
-        left: usize,
-        right: usize,
-    },
     Limit {
         calc: Calc,
         error: limits::Error,
@@ -37,7 +30,6 @@ pub enum Error {
     RequestPool(pool::LayoutError),
     BulkPool(pool::LayoutError),
     RequestQueue(fair::Error),
-    Owners(capacity::Error),
     Retention(memory::Error),
     ResponseLayout(layout::Error),
 }

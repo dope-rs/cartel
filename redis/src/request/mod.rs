@@ -42,6 +42,11 @@ pub trait Bulk {
         self.len() == 0
     }
 
+    /// Returns the complete bytes when this value has a contiguous representation.
+    fn contiguous(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Iterates the payload without joining its borrowed chunks.
     fn chunks(&self) -> Chunks<'_, impl Iterator<Item = &[u8]>>;
 }
@@ -52,6 +57,10 @@ where
 {
     fn len(&self) -> usize {
         self.as_ref().len()
+    }
+
+    fn contiguous(&self) -> Option<&[u8]> {
+        Some(self.as_ref())
     }
 
     fn chunks(&self) -> Chunks<'_, impl Iterator<Item = &[u8]>> {

@@ -1,82 +1,43 @@
-use cartel_redis::value::reply;
-use common::{command::unsigned, session::held::Socket as _, topology};
-use dope_test::harness::peer::TcpScript;
+use cartel_redis::value::reply::{Decode, Failure, Invalid, Number};
+use common::{command::unsigned, topology::Prepared};
 
 pub mod common;
 
 #[test]
 fn unsigned_domain() {
-    TcpScript::with(
-        |socket| {
-            for (request, reply) in unsigned::SCRIPT {
-                socket
-                    .exchange(&mut vec![0; request.len()], request, reply)
-                    .expect("Redis command");
-            }
-        },
-        |server| {
-            let reports = topology::Prepared::try_commands(1, server.addr())
-                .expect("Redis topology")
-                .run(|runtime| {
-                    let redis = runtime.root_client();
-                    assert!(matches!(runtime.drive(redis.wait_active()), Ok(Ok(()))));
-                    assert!(matches!(
-                        runtime.drive(redis.scan_keys(0, None, None)),
-                        Ok(Ok(scan)) if scan.cursor() == u64::MAX && scan.keys().is_empty()
-                    ));
-                    assert!(matches!(
-                        runtime.drive(redis.scan_keys(0, None, None)),
-                        Ok(Err(reply::Failure::Decode(reply::Decode::NegativeCursor(
-                            -1
-                        ))))
-                    ));
-                    assert!(matches!(
-                        runtime.drive(redis.eval::<u64>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
-                        Ok(Ok(u64::MAX))
-                    ));
-                    assert!(matches!(
-                        runtime.drive(redis.eval::<Option<u64>>(&(
-                            b"0",
-                            &[] as &[&[u8]],
-                            &[] as &[&[u8]]
-                        ))),
-                        Ok(Ok(Some(u64::MAX)))
-                    ));
-                    assert!(matches!(
-                        runtime.drive(redis.eval::<u64>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
-                        Ok(Err(reply::Failure::Number(reply::Number::Integer {
-                            value,
-                            cause: reply::Invalid::Overflow { offset: 19 },
-                        }))) if value.as_ref() == b"18446744073709551616x"
-                    ));
-                    assert!(matches!(
-                        runtime.drive(redis.eval::<Option<u64>>(&(
-                            b"0",
-                            &[] as &[&[u8]],
-                            &[] as &[&[u8]]
-                        ))),
-                        Ok(Err(reply::Failure::Decode(reply::Decode::NegativeInteger(
-                            -1
-                        ))))
-                    ));
-                    assert!(matches!(
-                        runtime.drive(redis.eval::<i64>(&(b"0", &[] as &[&[u8]], &[] as &[&[u8]]))),
-                        Ok(Ok(i64::MIN))
-                    ));
-                    for by in [i64::MIN, i64::MAX] {
-                        assert!(matches!(
-                            runtime.drive(redis.incr_by(b"key", by)),
-                            Ok(Ok(value)) if value == by
-                        ));
-                    }
-                    assert!(matches!(
-                        runtime.drive(redis.scan_keys(u64::MAX, None, None)),
-                        Ok(Ok(scan)) if scan.cursor() == 0 && scan.keys().is_empty()
-                    ));
-                });
-            reports.events().expect("valid reclaim observations");
-            server.finish().expect("Redis peer completion");
-        },
-    )
+    Prepared::replies(1, &unsigned::SCRIPT, |runtime, redis| {
+        runtime
+            .drive((), dope_fiber::fiber!('_ => async move {
+                let eval = &(b"0", &[] as &[&[u8]], &[] as &[&[u8]]);
+                assert!(matches!(redis.scan_keys(0, None, None).await,
+                    Ok(scan) if scan.cursor() == u64::MAX && scan.keys().is_empty()));
+                assert!(matches!(redis.scan_keys(0, None, None).await,
+                    Err(Failure::Decode(Decode::NegativeCursor(-1)))));
+                assert_eq!(redis.eval::<u64>(eval).await.expect("EVAL"), u64::MAX);
+                assert_eq!(redis.eval::<Option<u64>>(eval).await.expect("EVAL"), Some(u64::MAX));
+                assert!(matches!(redis.eval::<u64>(eval).await,
+                    Err(Failure::Number(Number::Integer {
+                        value,
+                        cause: Invalid::Overflow { offset: 19 },
+                    })) if value.as_ref() == b"18446744073709551616x"));
+                assert!(matches!(redis.eval::<Option<u64>>(eval).await,
+                    Err(Failure::Decode(Decode::NegativeInteger(-1)))));
+                assert_eq!(redis.eval::<i64>(eval).await.expect("EVAL"), i64::MIN);
+                for expected in [None, Some(-13)] {
+                    assert_eq!(redis.eval::<Option<i64>>(eval).await.expect("EVAL"), expected);
+                }
+                for by in [i64::MIN, i64::MAX] {
+                    assert_eq!(redis.incr_by(b"key", by).await.expect("INCRBY"), by);
+                }
+                assert!(matches!(redis.scan_keys(u64::MAX, None, None).await,
+                    Ok(scan) if scan.cursor() == 0 && scan.keys().is_empty()));
+                for by in [
+                    -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::from_bits(1),
+                ] {
+                    assert_eq!(redis.incr_by_float(b"k", by).await.expect("INCRBYFLOAT"), 0.0);
+                }
+            }))
+            .expect("numeric commands");
+    })
     .expect("Redis peer");
 }

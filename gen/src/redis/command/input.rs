@@ -1,14 +1,13 @@
 use crate::ext::list;
+use crate::redis::command::Method;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{FnArg, Ident, Signature, Token, punctuated::Punctuated};
+use syn::{Ident, PatType, Signature};
 
 pub(super) struct Input {
     pub generics: TokenStream,
     pub signature: TokenStream,
-    pub name: TokenStream,
-    pub args: TokenStream,
-    pub encode: TokenStream,
+    pub method: Method,
     pub batch: TokenStream,
 }
 
@@ -16,7 +15,7 @@ impl Input {
     pub(super) fn new(
         verb: &str,
         tail: &Ident,
-        params: &Punctuated<FnArg, Token![,]>,
+        params: &[PatType],
         sig: &Signature,
         prefix: &[(TokenStream, TokenStream)],
         width: usize,
@@ -24,11 +23,12 @@ impl Input {
     ) -> syn::Result<Self> {
         let spread = quote!(crate::request::sequence);
         let call = quote!(crate::request::batch::Call);
-        let ident = format_ident!("{}_iter", verb.to_ascii_lowercase());
+        let ident = syn::parse_str::<Ident>(&format!("{}_iter", verb.to_ascii_lowercase()))
+            .unwrap_or_else(|_error| format_ident!("{}_iter", sig.ident));
         let lt = (!prefix.is_empty()).then(|| quote!('input,));
         let types = prefix.iter().map(|arg| &arg.0);
         let values = prefix.iter().map(|arg| &arg.1);
-        let rows = quote!(Rows);
+        let rows = quote!(#spread::Items<Rows, #width>);
         let shape = list(types.clone().chain([&rows]));
         let bytes = quote!(AsRef<[u8]>);
         let (elements, row, input, convert) = match width {
@@ -58,9 +58,7 @@ impl Input {
         );
         let sequence = quote!(#spread::Items::new(count, #tail.map(#convert)));
         let members = list(values.clone().chain([&sequence]));
-        let trimmed = params.len() - 1;
-        let params = params.iter().take(trimmed);
-        let args = sig.inputs.iter().take(trimmed);
+        let args = sig.inputs.iter().take(params.len());
         let original = &sig.ident;
         let batch = quote! {
             pub mod #ident { pub use super::#original::Output; }
@@ -70,11 +68,13 @@ impl Input {
             }
         };
         Ok(Self {
-            generics: quote!(<#lt Rows: #spread::Spread>),
+            generics: quote!(<#lt Rows>),
             signature: quote!(#call<#shape, #opcode>),
-            name: quote!(#ident<#elements>),
-            args: quote!(#(#args,)* #count, #items),
-            encode: quote!(batch::#ident(#(#values,)* count, #tail).frame(frame)),
+            method: (
+                quote!(#ident<#elements>),
+                quote!(#(#args,)* #count, #items),
+                quote!(batch::#ident(#(#values,)* count, #tail).frame(frame)),
+            ),
             batch,
         })
     }

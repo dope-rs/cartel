@@ -1,7 +1,7 @@
 use crate::reply::retain;
 use o3::buffer::{self, resident, storage, storage::Shared};
 use o3::mem::rc;
-use std::{num::NonZero, ops};
+use std::{fmt, num::NonZero, ops};
 
 /// Immutable reply bytes retaining their driver's admission.
 #[derive(Default)]
@@ -78,6 +78,12 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
 impl AsRef<[u8]> for Bytes<'_, '_> {
     fn as_ref(&self) -> &[u8] {
         self.inner.as_ref()
+    }
+}
+
+impl fmt::Debug for Bytes<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_ref().fmt(f)
     }
 }
 

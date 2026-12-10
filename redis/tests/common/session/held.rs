@@ -16,6 +16,7 @@ impl From<peer::Error> for Error {
 pub const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
 pub trait Socket {
+    fn replies(&self, timeout: Duration, script: &[(&[u8], &[u8])]) -> Result<(), peer::Error>;
     fn exchange(&self, scratch: &mut [u8], request: &[u8], reply: &[u8])
     -> Result<(), peer::Error>;
     fn pong(&self) -> Result<(), Error>;
@@ -23,6 +24,15 @@ pub trait Socket {
 }
 
 impl Socket for Stream<'_> {
+    fn replies(&self, timeout: Duration, script: &[(&[u8], &[u8])]) -> Result<(), peer::Error> {
+        self.read_wait(Some(timeout))?;
+        let mut scratch = [0; super::CAPACITIES.request_frame_bytes];
+        for &(request, reply) in script {
+            self.exchange(&mut scratch, request, reply)?;
+        }
+        Ok(())
+    }
+
     fn exchange(
         &self,
         scratch: &mut [u8],

@@ -7,12 +7,3 @@ fn dynamic_is_checked() {
     let values = (Slice::new(&input)).expect("nonempty input must be accepted");
     assert_eq!(values.as_slice(), input.as_slice());
 }
-
-#[test]
-fn fixed_are_infallible() {
-    let value = 1;
-    assert_eq!(Slice::from_ref(&value).as_slice(), &[value]);
-
-    let pair = [1, 2];
-    assert_eq!(Slice::from_pair(&pair).as_slice(), &pair);
-}

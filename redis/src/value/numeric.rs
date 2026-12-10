@@ -11,6 +11,9 @@ pub(crate) trait Numeric: Sized {
     const EXPECTED: reply::Expectation;
 
     fn integer<C, B>(value: i64) -> Result<Self, reply::Failure<C, B>>;
+    fn double(_: f64) -> Option<Self> {
+        None
+    }
     fn parse(bytes: &[u8]) -> Result<Self, Self::Error>;
     fn failure<C, B>(cause: Self::Error, bytes: impl Into<B>) -> reply::Failure<C, B>;
 }
@@ -21,6 +24,10 @@ impl Numeric for f64 {
 
     fn integer<C, B>(value: i64) -> Result<Self, reply::Failure<C, B>> {
         Ok(value as f64)
+    }
+
+    fn double(value: f64) -> Option<Self> {
+        Some(value)
     }
 
     fn failure<C, B>(cause: Self::Error, bytes: impl Into<B>) -> reply::Failure<C, B> {
@@ -65,12 +72,12 @@ fn invalid_at(bytes: &[u8], offset: usize) -> reply::Invalid {
 }
 
 fn float_cause(bytes: &[u8], first: u8, body: &[u8], start: usize) -> Option<reply::Invalid> {
-    let named: Option<(&[u8], usize)> = match first.to_ascii_lowercase() {
-        b'i' => Some((b"infinity", 3)),
-        b'n' => Some((b"nan", 3)),
+    let named: Option<&[u8]> = match first.to_ascii_lowercase() {
+        b'i' => Some(b"infinity"),
+        b'n' => Some(b"nan"),
         _ => None,
     };
-    if let Some((spelling, terminal)) = named {
+    if let Some(spelling) = named {
         for (offset, (&actual, &expected)) in body.iter().zip(spelling).enumerate() {
             if actual.to_ascii_lowercase() != expected {
                 return Some(reply::Invalid::Byte {
@@ -79,37 +86,23 @@ fn float_cause(bytes: &[u8], first: u8, body: &[u8], start: usize) -> Option<rep
                 });
             }
         }
-        if body.len() == terminal || body.len() == spelling.len() {
-            return None;
-        }
-        if body.len() < spelling.len() {
-            return Some(reply::Invalid::Missing {
-                offset: start + body.len(),
-            });
-        }
-        return body
-            .get(spelling.len())
-            .copied()
-            .map(|actual| reply::Invalid::Byte {
-                offset: start + spelling.len(),
-                actual,
-            });
+        return Some(invalid_at(bytes, start + body.len().min(spelling.len())));
     }
 
     let mut cursor = start;
-    let mut digits = 0;
+    let mut digits = false;
     while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
         cursor += 1;
-        digits += 1;
+        digits = true;
     }
     if bytes.get(cursor).copied() == Some(b'.') {
         cursor += 1;
         while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
             cursor += 1;
-            digits += 1;
+            digits = true;
         }
     }
-    if digits == 0 {
+    if !digits {
         return Some(invalid_at(bytes, cursor));
     }
     if matches!(bytes.get(cursor).copied(), Some(b'e' | b'E')) {
@@ -150,12 +143,7 @@ impl Numeric for i64 {
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, Self::Error> {
-        let (value, negative) = decimal::<{ i64::MAX as u64 }, true>(bytes)?;
-        if negative {
-            Ok((value as i64).wrapping_neg())
-        } else {
-            Ok(value as i64)
-        }
+        Ok(decimal(bytes, true)? as i64)
     }
 }
 
@@ -179,72 +167,96 @@ impl Numeric for u64 {
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, Self::Error> {
-        unsigned::<true>(bytes)
+        let value = decimal(bytes, false).map_err(Error::Invalid)?;
+        if value < 0 {
+            return Err(Error::Negative(value as i64));
+        }
+        Ok(value as u64)
     }
 }
 
-pub(crate) fn length(bytes: &[u8]) -> Result<u64, Error> {
-    unsigned::<false>(bytes)
+fn decimal(bytes: &[u8], signed: bool) -> Result<i128, reply::Invalid> {
+    let mut number = Decimal::default();
+    number.read(bytes, 0, signed, true);
+    number.finish(bytes)
 }
 
-fn unsigned<const PLUS: bool>(bytes: &[u8]) -> Result<u64, Error> {
-    let (value, negative) = decimal::<{ u64::MAX }, PLUS>(bytes).map_err(Error::Invalid)?;
-    if negative && value != 0 {
-        Err(Error::Negative((value as i64).wrapping_neg()))
-    } else {
-        Ok(value)
-    }
-}
-
-fn decimal<const MAX: u64, const PLUS: bool>(bytes: &[u8]) -> Result<(u64, bool), reply::Invalid> {
-    let Some((&first, tail)) = bytes.split_first() else {
-        return Err(reply::Invalid::Empty);
-    };
-    const MIN: u64 = i64::MIN.unsigned_abs();
-    let (value, negative, limit, safe) = if first.is_ascii_digit() {
-        (u64::from(first - b'0'), false, MAX, MAX.ilog10() - 1)
-    } else if first == b'-' || PLUS && first == b'+' {
-        if tail.is_empty() {
-            return Err(reply::Invalid::Missing { offset: 1 });
-        }
-        if first == b'-' {
-            (0, true, MIN, MIN.ilog10())
-        } else {
-            (0, false, MAX, MAX.ilog10())
-        }
-    } else {
-        return Err(reply::Invalid::Byte {
-            offset: 0,
-            actual: first,
-        });
-    };
-    let (head, rest) = tail.split_at(tail.len().min(safe as usize));
-    let value = accum::<false>(head, 1 + head.len(), value, 0)?;
-    let value = accum::<true>(rest, bytes.len(), value, limit)?;
-    Ok((value, negative))
-}
-
-fn accum<const CHECK: bool>(
-    mut bytes: &[u8],
+#[derive(Default)]
+pub(crate) struct Decimal {
     end: usize,
-    mut value: u64,
-    limit: u64,
-) -> Result<u64, reply::Invalid> {
-    while let Some((&byte, tail)) = bytes.split_first() {
-        if !byte.is_ascii_digit() {
-            return Err(reply::Invalid::Byte {
-                offset: end - bytes.len(),
-                actual: byte,
-            });
+    value: u64,
+    sign: Option<u8>,
+}
+
+impl Decimal {
+    pub(crate) fn read(&mut self, bytes: &[u8], scan: usize, signed: bool, plus: bool) -> usize {
+        let (mut end, mut value, sign) = if scan == 0 {
+            match bytes.first().copied() {
+                Some(first @ b'0'..=b'9') => (1, u64::from(first - b'0'), None),
+                Some(first) if first == b'-' || plus && first == b'+' => (1, 0, Some(first)),
+                _ => {
+                    *self = Self::default();
+                    return 0;
+                }
+            }
+        } else if scan > self.end {
+            return scan;
+        } else {
+            (self.end, self.value, self.sign)
+        };
+        let limit = if sign == Some(b'-') {
+            i64::MIN.unsigned_abs()
+        } else if signed {
+            i64::MAX as u64
+        } else {
+            u64::MAX
+        };
+        let safe = bytes
+            .len()
+            .min(18 + usize::from(limit == u64::MAX) + usize::from(sign.is_some()));
+        if end < safe {
+            (end, value) = Self::take::<false>(&bytes[..safe], end, value, limit);
         }
-        let digit = u64::from(byte - b'0');
-        if CHECK && (value > limit / 10 || value == limit / 10 && digit > limit % 10) {
-            return Err(reply::Invalid::Overflow {
-                offset: end - bytes.len(),
-            });
+        if end >= safe {
+            (end, value) = Self::take::<true>(bytes, end, value, limit);
         }
-        value = value.wrapping_mul(10).wrapping_add(digit);
-        bytes = tail;
+        *self = Self { end, value, sign };
+        end
     }
-    Ok(value)
+
+    fn take<const CHECK: bool>(
+        bytes: &[u8],
+        mut end: usize,
+        mut value: u64,
+        limit: u64,
+    ) -> (usize, u64) {
+        while let Some(&byte) = bytes.get(end) {
+            let digit = u64::from(byte.wrapping_sub(b'0'));
+            if digit > 9
+                || CHECK && (value > limit / 10 || value == limit / 10 && digit > limit % 10)
+            {
+                break;
+            }
+            value = value.wrapping_mul(10).wrapping_add(digit);
+            end += 1;
+        }
+        (end, value)
+    }
+
+    pub(crate) fn finish(&self, bytes: &[u8]) -> Result<i128, reply::Invalid> {
+        let offset = self.end;
+        if let Some(&actual) = bytes.get(offset) {
+            return Err(if actual.is_ascii_digit() {
+                reply::Invalid::Overflow { offset }
+            } else {
+                reply::Invalid::Byte { offset, actual }
+            });
+        }
+        match (offset, self.sign) {
+            (0, _) => Err(reply::Invalid::Empty),
+            (1, Some(_)) => Err(reply::Invalid::Missing { offset }),
+            (_, Some(b'-')) => Ok(-i128::from(self.value)),
+            _ => Ok(i128::from(self.value)),
+        }
+    }
 }

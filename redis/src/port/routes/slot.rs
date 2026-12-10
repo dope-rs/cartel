@@ -1,48 +1,23 @@
-use std::{mem, ops};
+use std::ops;
 
 use dope::core::driver::{route, schedule::ready};
 use dope::manifold::client::conn;
-use o3::depot::queue::indexed::fifo::store;
 
 use crate::{
-    Port, client,
+    Port,
     port::{
-        Link, publish,
-        routes::{Closing, Conn, State},
+        Entry,
+        routes::{Access, Closing, Conn, State},
         sealed,
     },
-    protocol::parser::frame,
-    value::Event,
-};
-use cartel_core::reply::{self, order::Cutoff, usage::Counted};
-use o3::{
-    base::cell::region,
-    buffer::{resident, storage::Shared},
 };
 
-pub(crate) struct Slot<'a, 'd, const ID: u8>(
-    pub(super) store::Entry<'a, conn::Id<'d, route::KeyTag<ID>>, Conn<'d, ID>, 2, ()>,
-);
-
-pub(crate) struct Bound<'a, 'd, const ID: u8> {
-    pub(super) slot: Slot<'a, 'd, ID>,
-    pub(super) id: conn::Id<'d, route::KeyTag<ID>>,
+pub(crate) struct Slot<'a, 'd, const ID: u8> {
+    pub(in crate::port) slot: Entry<'a, 'd, ID>,
+    pub(in crate::port) id: conn::Id<'d, route::KeyTag<ID>>,
 }
 
-impl<'d, const ID: u8> Bound<'_, 'd, ID> {
-    pub(crate) fn frontier(&self) -> [Cutoff; 2] {
-        self.frontier.get()
-    }
-
-    pub(crate) fn advance(&self, finality: bool) {
-        let next = if finality {
-            Cutoff::EMPTY
-        } else {
-            self.frontier()[1]
-        };
-        self.frontier.set([next; 2]);
-    }
-
+impl<'d, const ID: u8> Slot<'_, 'd, ID> {
     pub(crate) fn isolate(&self) {
         self.phase.set(State::Session);
     }
@@ -65,29 +40,59 @@ impl<'d, const ID: u8> Bound<'_, 'd, ID> {
         }
     }
 
+    pub(crate) fn subscribe(&self) -> Result<(), crate::Error<'d, ID>> {
+        let Some((State::Exclusive, _)) = self.live() else {
+            return Err(crate::Error::Unavailable);
+        };
+        self.phase.set(State::Subscribing);
+        Ok(())
+    }
+
+    pub(crate) fn subscribed(&self) {
+        self.phase.set(State::Subscribed);
+    }
+
+    pub(crate) fn is_listening(&self) -> bool {
+        matches!(self.live(), Some((State::Subscribed, _)))
+    }
+
     pub(super) fn live(&self) -> Option<(State, ready::Target<'d>)> {
         let (phase, bound) = sealed::live(self)?;
         (bound.connection == self.id).then_some((phase, bound.ready))
     }
 
-    pub(in crate::port) fn acquire(&self) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
-        let (State::Shared, _) = self.live()? else {
-            return None;
-        };
-        self.phase.set(State::Exclusive);
-        Some(self.id)
+    pub(crate) fn exclusive(&self) -> Option<ready::Target<'d>> {
+        let (phase, bound) = sealed::live(self)?;
+        (matches!(
+            phase,
+            State::Exclusive
+                | State::Pending
+                | State::Session
+                | State::Subscribing
+                | State::Subscribed
+        ) && bound.connection == self.id)
+            .then_some(bound.ready)
     }
 
-    pub(crate) fn release(&self, port: &Port<'_, 'd, ID>) {
+    pub(crate) fn ready(&self, port: &Port<'_, 'd, ID>, access: Access) {
+        if access == Access::Released {
+            self.phase.set(State::Shared);
+        }
+        self.schedule();
+        port.activity.wake_all();
+    }
+
+    pub(crate) fn release<const FINISHED: bool>(&self, port: &Port<'_, 'd, ID>) {
         let Some((phase, ready)) = self.live() else {
             return;
         };
-        match phase {
-            State::Exclusive => {
-                self.phase.set(State::Shared);
-                self.schedule::<1>();
+        match (phase, FINISHED) {
+            (State::Exclusive, _) | (State::Pending, true) => {
+                self.phase.set(State::Released);
+                port.lane(self.id).activate();
+                self.schedule();
             }
-            State::Pending | State::Session => {
+            (State::Pending | State::Session | State::Subscribing | State::Subscribed, _) => {
                 port.routes.close_active(self, Closing::Cancel, ready);
             }
             _ => return,
@@ -95,48 +100,13 @@ impl<'d, const ID: u8> Bound<'_, 'd, ID> {
         port.activity.wake_all();
     }
 
-    pub(in crate::port) fn withdraw<'s>(
-        &self,
-        reps: reply::raw::Lane<
-            '_,
-            'd,
-            Event<Shared<resident::State<'d>>, frame::Array<'s, 'd>>,
-            Counted,
-            client::Failure,
-            (),
-            true,
-            0,
-        >,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) {
-        self.unlink::<0>(self.id);
-        self.unlink::<1>(self.id);
-        reps.deactivate(region);
-    }
-
     pub(crate) const fn connection(&self) -> conn::Id<'d, route::KeyTag<ID>> {
         self.id
     }
 
-    pub(in crate::port) fn schedule<const P: usize>(&self) {
-        if self.slot.0.get::<P>() != Some(self.id) {
-            self.slot.0.push::<P>(self.id);
-        }
-    }
-}
-
-impl<'a, 'd, const ID: u8> ops::Deref for Bound<'a, 'd, ID> {
-    type Target = Slot<'a, 'd, ID>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.slot
-    }
-}
-
-impl<'d, const ID: u8> Slot<'_, 'd, ID> {
-    pub(in crate::port) fn unlink<const P: usize>(&self, target: conn::Id<'d, route::KeyTag<ID>>) {
-        if self.0.get::<P>() == Some(target) {
-            self.0.clear::<P>();
+    pub(super) fn schedule(&self) {
+        if !self.slot.is_linked::<0>() {
+            self.slot.push::<0>(());
         }
     }
 }
@@ -145,36 +115,6 @@ impl<'d, const ID: u8> ops::Deref for Slot<'_, 'd, ID> {
     type Target = Conn<'d, ID>;
 
     fn deref(&self) -> &Self::Target {
-        self.0.state()
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Slot<'_, '_, 0>>() == 16);
-    assert!(mem::size_of::<Option<Slot<'_, '_, 0>>>() == 16);
-};
-
-pub(in crate::port) fn refresh<'s, 'd, const ID: u8>(
-    state: &Port<'s, 'd, ID>,
-    region: &mut region::Token<region::Identity<'d>>,
-) {
-    let mut deferred = None;
-    while state.routes.front::<1>() != deferred {
-        let Some(conn) = state.routes.pop::<1>() else {
-            return;
-        };
-        let token = conn.connection();
-        if !matches!(conn.target::<false>(), Some((id, _)) if id == token) {
-            continue;
-        }
-        let reps = state.lane(token);
-        let reqs = sealed::requests(state, reps.index());
-        match publish(&conn, reps.depth(region), reqs, region) {
-            Link::Unchanged => {
-                deferred.get_or_insert(token);
-                conn.schedule::<1>();
-            }
-            Link::Added => {}
-        }
+        self.slot.state()
     }
 }

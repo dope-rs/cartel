@@ -5,32 +5,21 @@ use dope::{
 
 use crate::{client, protocol};
 
-pub(crate) fn can_read(status: &conn::CloseStatus) -> bool {
-    matches!(
-        status,
-        conn::CloseStatus::Open
-            | conn::CloseStatus::Closing(
-                conn::ClosePhase::Withdrawing
-                    | conn::ClosePhase::Requested
-                    | conn::ClosePhase::Quarantining,
-                _,
-            )
-    )
-}
-
 pub(crate) fn reject<'d, const ID: u8>(
     port: &crate::Port<'_, 'd, ID>,
     failure: protocol::Failure,
     id: conn::Id<'d, route::KeyTag<ID>>,
-    state: &protocol::ConnState,
+    state: &protocol::ConnState<'_, '_, 'd>,
     close: &impl close::Request,
     driver: &mut driver::Local<'d>,
 ) {
-    let status = close.status();
-    if can_read(&status)
-        || matches!(status, conn::CloseStatus::Closing(conn::ClosePhase::Retiring, rule)
-            if matches!(rule.reason(), close::Reason::Remote))
-    {
-        port.fail_reply(client::Failure::protocol(failure), id, state, close, driver);
-    }
+    use client::Failure;
+    const STAGING: close::Reason = close::Reason::Capacity(close::Capacity::IngressStaging);
+    let (cause, reason) = match failure {
+        protocol::Failure::Invalid(error) => (Failure::Protocol(error), close::Reason::Protocol),
+        protocol::Failure::FrameCapacity(error) => (Failure::ResponseFrameCapacity(error), STAGING),
+        protocol::Failure::ValueCapacity(error) => (Failure::ResponseValueCapacity(error), STAGING),
+    };
+    let rule = close::Directive::with_policy(reason, state.phase().on_invalid());
+    port.fail_reply(cause, id, rule, close, driver);
 }

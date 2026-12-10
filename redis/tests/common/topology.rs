@@ -1,12 +1,10 @@
 use cartel_redis::client::ops::scripts;
 use cartel_redis::protocol::parser::storage;
 use dope::core::driver::settings;
-use dope::core::driver::settings::claim;
-use o3::base::{Either, time::Positive};
-use std::pin::pin;
-use std::{convert::Infallible, net::SocketAddr};
+use o3::base::time::Positive;
+use std::{convert::Infallible, net, time::Duration};
 
-use crate::common::session::CAPACITIES;
+use crate::common::session::{CAPACITIES, held::Socket as _};
 use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     client,
@@ -17,7 +15,11 @@ use cartel_redis::{
 };
 use dope::{
     core::{
-        driver::route::{Id, KeyTag},
+        client::provider::{Bind as _, Setup as _},
+        driver::{
+            route::{Id, KeyTag},
+            schedule::clock::timer::Timer,
+        },
         executor::{
             Build as _,
             session::{self, PROPAGATE},
@@ -33,93 +35,82 @@ use dope::{
     },
     net::tcp::Tcp,
 };
-use dope_test::{harness::GUARD, reclaim::Reports};
+use dope_test::{
+    harness::{GUARD, peer},
+    reclaim::{self, Events, Reports},
+};
 
 type Env = env::Bundle<Tcp, Identity, Throughput>;
+type Session<'port, 'parser, 'd, I = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0> =
+    frame::Plan<I, EXPECTED, COUNT, &'port cartel_redis::Port<'parser, 'd>>;
+type Runtime<'app, 'env, 'port, 'd, S> = session::App<
+    'app,
+    'env,
+    'd,
+    Machine<
+        'port,
+        'd,
+        KeyTag<0>,
+        S,
+        service::Pool<
+            'd,
+            KeyTag<0>,
+            Tcp,
+            sync::Replace,
+            net::SocketAddr,
+            16,
+            discover::Silent<{ u32::MAX as usize }>,
+        >,
+        Env,
+    >,
+    Reports<1>,
+>;
 
 pub struct Prepared<Init = frame::Plan> {
     layout: settings::Config,
     node: client::Node<0, Env, Init>,
 }
-impl<Init> Prepared<Init> {
-    pub fn into_parts(self) -> (settings::Config, client::Node<0, Env, Init>) {
-        (self.layout, self.node)
-    }
-}
-impl<I: scripts::Invocation + Unpin, const EXPECTED: i64, const COUNT: usize>
+
+impl<I: scripts::Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
     Prepared<frame::Plan<I, EXPECTED, COUNT>>
 {
-    pub fn try_new(
+    pub fn try_node(
         config: Config,
-        address: SocketAddr,
+        address: net::SocketAddr,
         init: frame::Plan<I, EXPECTED, COUNT>,
-    ) -> Result<Self, plan::Error> {
-        let snapshot = service::Snapshot::from_one(
-            service::Revision::new(1),
-            service::Endpoint::new(address, address),
-        );
-        let node = plan::Plan::<0>::new(config).assemble::<Env, _, _, _>(
-            snapshot,
+    ) -> Result<client::Node<0, Env, frame::Plan<I, EXPECTED, COUNT>>, plan::Error> {
+        let endpoint = service::Endpoint::new(address, address);
+        client::Node::new(
+            config,
+            service::Snapshot::from_one(service::Revision::new(1), endpoint),
             DEFAULT_BACKOFF,
             DEFAULT_BACKOFF_MAXIMUM,
             init,
-        )?;
-        let layout = claim::Needs::from_tree(&node)
-            .and_then(|needs| needs.resolve::<Throughput>())
-            .map_err(plan::Error::Connector)?;
-        Ok(Self { layout, node })
-    }
-}
-impl TryFrom<(Config, SocketAddr)> for Prepared {
-    type Error = plan::Error;
-    fn try_from((config, address): (Config, SocketAddr)) -> Result<Self, Self::Error> {
-        Self::try_new(config, address, frame::Plan::new())
-    }
-}
-impl Prepared {
-    pub fn try_commands(
-        inflight: usize,
-        address: SocketAddr,
-    ) -> Result<Self, Either<Error, plan::Error>> {
-        let config = Builder::new(Capacities {
-            inflight,
-            admission_waiters: 1,
-            response_values: 8,
-            response_frame_values: 8,
-            ..CAPACITIES
-        })
-        .window(Positive::from_secs::<1>())
-        .build()?;
-        Self::try_from((config, address)).map_err(Either::Right)
+        )
     }
 
-    pub fn run(
+    pub fn try_new(
+        config: Config,
+        address: net::SocketAddr,
+        init: frame::Plan<I, EXPECTED, COUNT>,
+    ) -> Result<Self, plan::Error> {
+        let node = Self::try_node(config, address, init)?;
+        let layout = node.config().map_err(plan::Error::Connector)?;
+        Ok(Self { layout, node })
+    }
+
+    pub fn try_run<'env>(
         self,
-        test: impl for<'app, 'life, 'port, 'parser, 'd> FnOnce(
-            &mut session::App<
-                'app,
-                'life,
-                'd,
-                Machine<
-                    'port,
-                    'd,
-                    KeyTag<0>,
-                    frame::Plan<Infallible, 0, 0, &'port cartel_redis::Port<'parser, 'd>>,
-                    service::Pool<
-                        'd,
-                        KeyTag<0>,
-                        Tcp,
-                        sync::Replace,
-                        SocketAddr,
-                        16,
-                        discover::Silent<{ u32::MAX as usize }>,
-                    >,
-                    Env,
-                >,
-                Reports<1>,
-            >,
+        test: impl 'env
+        + for<'app, 'port, 'parser, 'd> FnOnce(
+            &mut Runtime<'app, 'env, 'port, 'd, Session<'port, 'parser, 'd, I, EXPECTED, COUNT>>,
+            client::Redis<'app, 'parser, 'd, Session<'port, 'parser, 'd, I, EXPECTED, COUNT>>,
+            Timer<'d>,
         ),
-    ) -> Reports<1> {
+    ) -> Result<Events, reclaim::Error>
+    where
+        I: 'env,
+    {
         let mut reports = Reports::new(self.layout, [Id::fixed::<0>()]);
         ().run(
             self.layout,
@@ -127,26 +118,143 @@ impl Prepared {
             (self.node, test),
             &mut reports,
             |(node, test), _, core| {
-                let client::Node {
-                    config,
-                    set,
-                    plan,
-                    init,
-                } = node;
                 let mut parser = storage::Storage::default();
-                let root = cartel_redis::Port::<0>::try_new(&config, &mut parser, core.driver())
+                let (port, node) = node
+                    .prepare(&mut parser, core.driver())
                     .map_err(manifold::BuildError::Factory)?;
-                let root = pin!(root);
-                let root = root.as_ref().get_ref();
-                let host = root
-                    .try_bind::<Env, _, _, _>(&config, init, plan, set, core.driver())
-                    .map_err(manifold::BuildError::Create)?;
-                Ok::<_, manifold::BuildError<plan::Error>>(
-                    PROPAGATE.run_for(core, host, GUARD, test),
-                )
+                let host = port.bind(node, core.driver())?;
+                let timer = core.driver().driver_ref().timer();
+                Ok::<_, manifold::BuildError<plan::Error>>(PROPAGATE.run(
+                    core,
+                    host,
+                    GUARD,
+                    |app| {
+                        let redis = app.root_client();
+                        test(app, redis, timer);
+                    },
+                ))
             },
             |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis session {result:?}"),
         );
-        reports
+        reports.into_events().map(Events)
+    }
+}
+
+impl TryFrom<(Config, net::SocketAddr)> for Prepared {
+    type Error = plan::Error;
+    fn try_from((config, address): (Config, net::SocketAddr)) -> Result<Self, Self::Error> {
+        Self::try_new(config, address, frame::Plan::new())
+    }
+}
+
+#[derive(Debug)]
+pub enum ReplyError<E = peer::Error> {
+    Spawn(peer::Spawn),
+    Config(Error),
+    Topology(plan::Error),
+    Reclaim(reclaim::Error),
+    Peer(E),
+    Finish(peer::Finish),
+}
+
+impl<E> From<peer::Spawn> for ReplyError<E> {
+    fn from(cause: peer::Spawn) -> Self {
+        Self::Spawn(cause)
+    }
+}
+
+impl<E> ReplyError<E> {
+    pub(crate) fn finish(server: peer::AcceptScript<'_, Result<(), E>>) -> Result<(), Self> {
+        server.finish().map_err(Self::Finish)?.map_err(Self::Peer)
+    }
+}
+
+type FailureCase<'a> = (&'a [&'a [u8]], &'a [u8], &'a [u8]);
+
+impl Prepared {
+    pub fn isolated<'a, const HALF_CLOSE: bool>(
+        config: Builder,
+        cases: &[FailureCase<'a>],
+        mut test: impl FnMut(FailureCase<'a>, Self) -> Result<Events, reclaim::Error>,
+    ) -> Result<(), ReplyError> {
+        let config = config.build().map_err(ReplyError::Config)?;
+        peer::AcceptScript::with(
+            |peer| {
+                for &(_, wire, bytes) in cases {
+                    let socket = peer.accept_in(Some(GUARD))?;
+                    socket.replies(GUARD, &[(wire, bytes)])?;
+                    if HALF_CLOSE {
+                        socket.shutdown(net::Shutdown::Write)?;
+                    }
+                    assert_eq!(socket.read(&mut [0])?, 0);
+                }
+                Ok(())
+            },
+            |server| {
+                let target = (config, server.addr());
+                for &case in cases {
+                    let node = Self::try_from(target).map_err(ReplyError::Topology)?;
+                    let events = test(case, node).map_err(ReplyError::Reclaim)?;
+                    events.assert_empty();
+                }
+                ReplyError::finish(server)
+            },
+        )?
+    }
+
+    pub fn config<E>(builder: Builder) -> Result<Config, ReplyError<E>> {
+        builder.build().map_err(ReplyError::Config)
+    }
+
+    pub fn session<'env, E>(
+        config: Config,
+        server: peer::AcceptScript<'_, Result<(), E>>,
+        test: impl 'env
+        + for<'app, 'port, 'parser, 'd> FnOnce(
+            &mut Runtime<'app, 'env, 'port, 'd, Session<'port, 'parser, 'd>>,
+            client::Redis<'app, 'parser, 'd, Session<'port, 'parser, 'd>>,
+            Timer<'d>,
+        ),
+    ) -> Result<Events, ReplyError<E>> {
+        let events = Self::try_from((config, server.addr()))
+            .map_err(ReplyError::Topology)?
+            .try_run(test)
+            .map_err(ReplyError::Reclaim)?;
+        ReplyError::finish(server)?;
+        Ok(events)
+    }
+
+    pub fn replies<'env>(
+        inflight: usize,
+        script: &[(&[u8], &[u8])],
+        run: impl 'env
+        + for<'app, 'port, 'parser, 'd> FnOnce(
+            &mut Runtime<'app, 'env, 'port, 'd, Session<'port, 'parser, 'd>>,
+            client::Redis<'app, 'parser, 'd, Session<'port, 'parser, 'd>>,
+        ),
+    ) -> Result<(), ReplyError> {
+        let config = Self::config(Self::commands(inflight))?;
+        peer::AcceptScript::with(
+            |peer| peer.accept()?.replies(Duration::from_secs(1), script),
+            |server| {
+                Self::session(config, server, |runtime, redis, _| {
+                    let ready = runtime.drive((), redis.wait_active());
+                    assert!(matches!(ready, Ok(Ok(()))), "Redis readiness {ready:?}");
+                    run(runtime, redis);
+                })
+            },
+        )?
+        .map(drop)
+    }
+
+    pub fn commands(inflight: usize) -> Builder {
+        Builder::new(Capacities {
+            inflight,
+            admission_waiters: 1,
+            response_values: 8,
+            response_frame_values: 8,
+            ..CAPACITIES
+        })
+        .window(Positive::from_secs::<1>())
     }
 }

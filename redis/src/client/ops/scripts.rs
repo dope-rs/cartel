@@ -4,16 +4,46 @@ use crate::{
     Port,
     port::command::Command,
     request::{
-        self,
-        encode::{Complete, EVAL, Length, Writer},
+        self, Bulk,
+        encode::{EVAL, Length, Writer},
+        sequence::Output,
     },
 };
-use cartel_core::{deadline, frame::Sensitivity};
-use o3::{
-    buffer::pool,
-    mem::{Lease, Return, lease},
+use cartel_core::{
+    deadline,
+    frame::{Buffer, Sensitivity},
 };
+use dope::manifold::network::conn::egress::NonEmpty;
+use o3::buffer::pool;
 use std::{convert::Infallible, fmt::NumBuffer, num::NonZero, ops::Index};
+
+pub trait Sequence {
+    fn count(&self) -> usize;
+    fn write<const KEYS: bool, O: Output>(
+        &self,
+        out: O,
+        declared: usize,
+    ) -> Result<O, request::Error>;
+}
+
+impl<T: Bulk> Sequence for &[T] {
+    fn count(&self) -> usize {
+        <[T]>::len(self)
+    }
+
+    fn write<const KEYS: bool, O: Output>(
+        &self,
+        mut out: O,
+        _: usize,
+    ) -> Result<O, request::Error> {
+        for item in *self {
+            out.bulk::<KEYS>(item)?;
+        }
+        Ok(out)
+    }
+}
+
+type PreparedSlices<'a, K, A> = Prepared<'a, &'a [K], &'a [A]>;
 
 /// A complete Redis EVAL invocation whose backing bytes remain owned by the
 /// caller until eager request encoding has completed.
@@ -26,17 +56,11 @@ pub trait Invocation {
     fn arguments(&self) -> &[Self::Argument];
 
     fn wire_len(&self) -> Result<usize, request::Error> {
-        Length::eval(self.script(), self.keys(), self.arguments()).map(Length::get)
+        self.prepare().map(|call| call.length.get())
     }
 
-    fn prepare(&self) -> Result<Prepared<'_, Self::Key, Self::Argument>, request::Error> {
-        let (source, keys, args) = (self.script(), self.keys(), self.arguments());
-        Ok(Prepared {
-            length: Length::eval(source, keys, args)?,
-            source,
-            keys,
-            args,
-        })
+    fn prepare(&self) -> Result<PreparedSlices<'_, Self::Key, Self::Argument>, request::Error> {
+        Prepared::try_new(self.script(), self.keys(), self.arguments())
     }
 }
 
@@ -64,51 +88,49 @@ where
     }
 }
 
-impl Invocation for Infallible {
-    type Key = [u8; 0];
-    type Argument = [u8; 0];
+#[doc(hidden)]
+pub trait Initial {
+    type Keys<'a>: Sequence
+    where
+        Self: 'a;
+    type Args<'a>: Sequence
+    where
+        Self: 'a;
 
-    fn script(&self) -> &[u8] {
+    fn prepared(&self) -> Result<&Prepared<'_, Self::Keys<'_>, Self::Args<'_>>, request::Error>;
+}
+
+impl Initial for Infallible {
+    type Keys<'a> = &'a [[u8; 0]];
+    type Args<'a> = Self::Keys<'a>;
+
+    fn prepared(&self) -> Result<&Prepared<'_, Self::Keys<'_>, Self::Args<'_>>, request::Error> {
         match *self {}
     }
+}
 
-    fn keys(&self) -> &[Self::Key] {
-        match *self {}
-    }
+impl<K: Sequence, A: Sequence> Initial for Result<Prepared<'_, K, A>, request::Error> {
+    type Keys<'a>
+        = K
+    where
+        Self: 'a;
+    type Args<'a>
+        = A
+    where
+        Self: 'a;
 
-    fn arguments(&self) -> &[Self::Argument] {
-        match *self {}
+    fn prepared(&self) -> Result<&Prepared<'_, Self::Keys<'_>, Self::Args<'_>>, request::Error> {
+        self.as_ref().map_err(|cause| *cause)
     }
 }
 
 pub struct Prepared<'a, K, A> {
     source: &'a [u8],
-    keys: &'a [K],
-    args: &'a [A],
+    keys: K,
+    args: A,
+    key_len: usize,
+    count: NonZero<usize>,
     pub(crate) length: Length,
-}
-
-pub(crate) trait Frame {
-    fn sized(self, length: Length) -> Result<pool::Limit<pool::Span, ()>, request::Error>;
-}
-
-impl<const ID: u8> Frame for &Port<'_, '_, ID> {
-    fn sized(self, length: Length) -> Result<pool::Limit<pool::Span, ()>, request::Error> {
-        self.requests
-            .bind(length)?
-            .acquire()
-            .ok_or(request::Error::NO_FRAME)
-    }
-}
-
-impl<T: Return<Item = pool::Span>> Frame for Lease<T, lease::Open> {
-    fn sized(self, length: Length) -> Result<pool::Limit<pool::Span, ()>, request::Error> {
-        let (sink, frame) = self.into_parts();
-        pool::Limit::try_from(frame, length.get(), ()).map_err(|(frame, (), error)| {
-            sink.return_item(frame);
-            request::Error::Capacity(error)
-        })
-    }
 }
 
 impl<K, A> Prepared<'_, K, A> {
@@ -117,47 +139,52 @@ impl<K, A> Prepared<'_, K, A> {
     }
 }
 
-impl<K: AsRef<[u8]>, A: request::Bulk> Prepared<'_, K, A> {
-    pub(crate) fn write(
-        self,
-        frame: pool::Limit<pool::Span, ()>,
-    ) -> Result<Complete, request::Error> {
-        Self::encode(frame, self.source, self.keys, self.args)
+impl<'a, K: Sequence, A: Sequence> Prepared<'a, K, A> {
+    pub fn try_new(source: &'a [u8], keys: K, args: A) -> Result<Self, request::Error> {
+        let key_len = keys.count();
+        let arg_len = args.count();
+        let (length, count) = Length::script(source, key_len, arg_len)?;
+        let length = keys.write::<true, _>(length, key_len)?;
+        let length = args.write::<false, _>(length, arg_len)?;
+        Ok(Self {
+            source,
+            keys,
+            args,
+            key_len,
+            count,
+            length,
+        })
     }
 
-    pub(crate) fn issue<'app, 's: 'app, 'd: 's, T: AsRef<Port<'s, 'd, ID>>, O, const ID: u8>(
-        call: &impl Invocation<Key = K, Argument = A>,
+    pub(crate) fn issue<'app, 's: 'app, 'd: 's, T, O, const ID: u8>(
+        &self,
         target: T,
-        frames: impl Frame,
+        frame: Result<pool::Limit<pool::Span, ()>, request::Error>,
         clock: impl deadline::Start<'d>,
-    ) -> Command<'app, 's, 'd, T, O, ID> {
-        let (source, keys, args) = (call.script(), call.keys(), call.arguments());
-        let frame = match Length::eval(source, keys, args).and_then(|length| frames.sized(length)) {
+    ) -> Command<'app, 's, 'd, T, O, ID>
+    where
+        T: AsRef<&'app Port<'s, 'd, ID>>,
+    {
+        let frame = match frame {
             Ok(frame) => frame,
             Err(error) => return Command::rejected(target, error),
         };
-        Command::new(target, Self::encode(frame, source, keys, args), clock)
+        Command::new(target, self.write(frame), clock)
     }
 
-    fn encode(
+    pub(crate) fn write(
+        &self,
         frame: pool::Limit<pool::Span, ()>,
-        source: &[u8],
-        keys: &[K],
-        args: &[A],
-    ) -> Result<Complete, request::Error> {
+    ) -> Result<NonEmpty<Buffer>, request::Error> {
         let mut out = Writer::new(frame);
-        let count = 3 + keys.len() + args.len();
         let mut wire = NumBuffer::new();
-        let arity = keys.len().format_into(&mut wire).as_bytes();
-        out.header(b'*', count, EVAL)?;
-        out.bytes(source)?;
-        out.bytes(arity)?;
-        for key in keys {
-            out.bytes(key.as_ref())?;
-        }
-        for arg in args {
-            out.bulk(arg)?;
-        }
+        let count = self.count.get();
+        out.header_bytes::<false, _>(b'*', count.format_into(&mut wire).as_bytes(), EVAL)?;
+        out.bytes(self.source)?;
+        out.bytes(self.key_len.format_into(&mut wire).as_bytes())?;
+        self.keys.write::<true, _>(&mut out, self.key_len)?;
+        self.args
+            .write::<false, _>(&mut out, count - 3 - self.key_len)?;
         out.finish(Sensitivity::Plain, Ok(()))
     }
 }

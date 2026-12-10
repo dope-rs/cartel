@@ -1,6 +1,6 @@
 use crate::{
     protocol::parser::{
-        Cursor, Kind, Span,
+        Cursor, Node,
         frame::{
             self, Array, ArrayNode, Iter, Reader, Reply, groups::fault, members, reply::sealed,
         },
@@ -15,27 +15,15 @@ pub use stream::Stream;
 
 type Fault<'a> = reply::Failure<Infallible, &'a [u8]>;
 pub struct Bulk;
-pub struct Bulks<const W: usize, const OPTIONAL: bool = false>;
 pub struct Text<const OK: bool>;
 pub struct Raw;
-pub struct Scan;
+pub struct Scan<const W: usize = 1, const N: usize = 0>;
 pub struct Coordinates;
 pub struct Scored;
 
 #[doc(hidden)]
-pub trait Layout {
-    type Item;
-}
-impl<const W: usize> Layout for Bulks<W> {
-    type Item = frame::Bulk<W>;
-}
-impl Layout for Bulks<1, true> {
-    type Item = frame::Maybe;
-}
-
-#[doc(hidden)]
 pub struct Field<'r, 'a, 's, 'd> {
-    event: Kind,
+    node: &'r Node,
     reader: &'r mut Reader<'a, 's, 'd>,
 }
 
@@ -67,39 +55,31 @@ fn iter<'a, 's, 'd, K>(source: &'a Array<'s, 'd>, cursor: Cursor<K>) -> Iter<'a,
 
 impl<'a> Field<'_, 'a, '_, '_> {
     fn expected<T: Shape>(self, want: reply::Expectation) -> Fault<'a> {
-        if T::Start::STREAM
-            && let Kind::Array(len) = self.event
-        {
-            skip::<false>(self.reader, len);
+        if T::Start::STREAM {
+            self.reader.skip::<false>(self.node.children());
         }
-        fault::Fault::expected(want, self.event).borrowed(self.reader.source)
-    }
-
-    fn members<T: Shape, const W: usize, K: members::Decode<W>>(
-        self,
-    ) -> Result<K::Value, Fault<'a>> {
-        let len = match self.event {
-            Kind::Array(len) => len,
-            Kind::Nil => 0,
-            _ => return Err(self.expected::<T>(reply::Expectation::Array)),
-        };
-        let source = self.reader.source;
-        members::decode::<W, K>(self.reader, len, T::Start::STREAM)
-            .map_err(|fault| fault.borrowed(source))
+        fault::Fault::Expected(want, (*self.node).into()).project(self.reader.source)
     }
 }
 
-fn skip<const ERRORS: bool>(reader: &mut Reader<'_, '_, '_>, mut left: u32) -> Option<(Span, u32)> {
-    while left != 0 {
-        left -= 1;
-        match reader.source.nodes.event(&mut reader.cursor) {
-            Some(Kind::Array(len)) => left += len,
-            Some(Kind::Error(span)) if ERRORS => return Some((span, left)),
-            Some(_) => {}
-            None => unreachable!("arity"),
-        }
+fn group_iter<'a, 's, 'd, T: Shape, const W: usize, K: members::Decode<W, Value = Cursor<K>>>(
+    reader: &mut Reader<'a, 's, 'd>,
+    node: &Node,
+) -> Result<Iter<'a, 's, 'd, K>, Fault<'a>> {
+    let cursor =
+        decode::<T::Start, (), W, K>(reader, node).map_err(|fault| fault.project(reader.source))?;
+    Ok(iter(reader.source, cursor))
+}
+
+fn decode<P: Position, Tail: Prepare, const W: usize, K: members::Decode<W>>(
+    reader: &mut Reader<'_, '_, '_>,
+    node: &Node,
+) -> Result<K::Value, fault::Fault> {
+    if P::STREAM || Tail::NEEDED {
+        members::Members::<true>::decode::<W, K>(reader, node)
+    } else {
+        members::Members::<false>::decode::<W, K>(reader, node)
     }
-    None
 }
 
 #[doc(hidden)]
@@ -113,13 +93,13 @@ fn reader<'a, 's, 'd, S: Shape, const PREPARE: bool>(
     } else {
         S::Start::STREAM
     };
-    Input(Reader {
-        source,
-        cursor: if start {
-            source.nodes.cursor()
-        } else {
-            Cursor::empty()
-        },
+    Input(if start {
+        source.reader()
+    } else {
+        Reader {
+            source,
+            cursor: Cursor::empty(),
+        }
     })
 }
 
@@ -155,7 +135,7 @@ impl Prepare for () {
     const NEEDED: bool = false;
     fn load<Tail: Prepare>(input: &mut Input<'_, '_, '_>) {
         if Tail::NEEDED {
-            skip::<false>(&mut input.0, 1);
+            input.0.skip::<false>(1);
         }
     }
 }
@@ -202,11 +182,12 @@ impl<C: Stream> Column for C {
         input: &mut Input<'a, 's, 'd>,
         _: &(),
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        let reader = &mut input.0;
-        let Some(event) = reader.source.nodes.event(&mut reader.cursor) else {
-            unreachable!("arity")
-        };
-        C::field::<T>(Field { event, reader })
+        let (actual, reader) = (input.0.source.len(), &mut input.0);
+        let node = &reader.node().ok_or(reply::Decode::ArrayLength {
+            expected: actual + 1,
+            actual,
+        })?;
+        C::field::<T>(Field { node, reader })
     }
 }
 
@@ -217,14 +198,8 @@ pub struct Prepared<K, P> {
 impl<K: members::Decode<2, Value = Cursor<K>>, P: Position> Prepare for Prepared<K, P> {
     const NEEDED: bool = true;
     fn load<Tail: Prepare>(input: &mut Input<'_, '_, '_>) -> Self {
-        let result = match input.0.source.nodes.event(&mut input.0.cursor) {
-            Some(Kind::Nil) => Ok(Cursor::empty()),
-            Some(Kind::Array(len)) => {
-                members::decode::<2, K>(&mut input.0, len, Tail::NEEDED || P::STREAM)
-            }
-            Some(other) => Err(fault::Fault::expected(reply::Expectation::Array, other)),
-            None => unreachable!("arity"),
-        };
+        let node = input.0.node().ok_or(fault::Fault::PairLength(0));
+        let result = node.and_then(|node| decode::<P, Tail, 2, K>(&mut input.0, &node));
         Self {
             after: P::save(input),
             result,
@@ -237,7 +212,7 @@ impl<K: Copy, P: Position> Prepared<K, P> {
         self.after.resume(reader);
         match &self.result {
             Ok(cursor) => Ok(*cursor),
-            Err(fault) => Err(fault.borrowed(reader.0.source)),
+            Err(fault) => Err(fault.clone().project(reader.0.source)),
         }
     }
 }
@@ -310,48 +285,30 @@ impl<'s, 'd: 's, S: Shape, F: Rows<S>> Executed<'s, '_, 'd, S, F> {
     }
 }
 
-pub(crate) fn finish<'s, 'app, 'd: 'app, S: Shape, F, const ID: u8, const N: usize>(
-    wire: Reply<'s, 'app, 'd, ID>,
-) -> Result<
-    Option<Executed<'s, 'app, 'd, S, F>>,
-    reply::Failure<crate::Error<'d, ID>, crate::Bytes<'app, 'd>>,
-> {
-    match frame::raw::aggregate(wire) {
-        frame::Aggregate::Nil(_) => Ok(None),
-        frame::Aggregate::Array(array) if array.get().len() == N => {
-            let prepared = S::Prepared::load::<()>(&mut reader::<S, true>(array.get()));
-            Ok(Some(Executed {
-                array,
-                prepared,
-                output: PhantomData,
-            }))
+impl<'s, 'app, 'd, S: Shape, F> Executed<'s, 'app, 'd, S, F> {
+    pub(super) fn prepare(array: ArrayNode<'s, 'app, 'd>) -> Self {
+        let prepared = S::Prepared::load::<()>(&mut reader::<S, true>(array.get()));
+        Self {
+            array,
+            prepared,
+            output: PhantomData,
         }
-        frame::Aggregate::Array(array) => Err(reply::Decode::ArrayLength {
-            expected: N,
-            actual: array.get().len(),
-        }
-        .into()),
-        frame::Aggregate::Other(wire) => Err(sealed::actual(wire, reply::Expectation::ArrayOrNil)),
     }
 }
 
-pub(crate) struct Ack<const QUEUED: bool>;
-impl<'s, 'app, 'd: 'app, const ID: u8, const QUEUED: bool> TryFrom<Reply<'s, 'app, 'd, ID>>
-    for Ack<QUEUED>
-{
-    type Error = reply::Failure<crate::Error<'d, ID>, crate::Bytes<'app, 'd>>;
+pub(crate) struct Ack;
+impl<'s, 'app, 'd: 'app, const ID: u8> TryFrom<Reply<'s, 'app, 'd, ID>> for Ack {
+    type Error = crate::ReplyFailure<'app, 'd, ID>;
     fn try_from(wire: Reply<'s, 'app, 'd, ID>) -> Result<Self, Self::Error> {
         match wire.value() {
-            value::Event::Ok if !QUEUED => Ok(Self),
-            value::Event::Status(v) if QUEUED && v.as_ref() == b"QUEUED" => Ok(Self),
-            _ => Err(sealed::actual(
-                wire,
-                if QUEUED {
-                    reply::Expectation::Queued
-                } else {
-                    reply::Expectation::Status
-                },
-            )),
+            value::Event::Ok => Ok(Self),
+            _ => Err(sealed::actual(wire, reply::Expectation::Status)),
         }
     }
+}
+
+pub(crate) fn queue_error<'app, 'd: 'app, const ID: u8>(
+    wire: Reply<'_, 'app, 'd, ID>,
+) -> crate::ReplyFailure<'app, 'd, ID> {
+    sealed::actual(wire, reply::Expectation::Queued)
 }

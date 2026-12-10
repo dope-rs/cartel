@@ -1,8 +1,5 @@
 use o3::buffer::storage::Shared;
-use o3::{
-    buffer::{hold, resident},
-    mem::rc,
-};
+use o3::{buffer::resident, mem::rc};
 
 use crate::protocol::parser::frame::Step;
 
@@ -18,19 +15,13 @@ pub enum Kind {
     Unexpected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Retention {
-    Retain(hold::Error),
-    Share(rc::Error),
-}
-
 /// The initialization step and its rejected or unexpected response.
 #[derive(Debug)]
 pub struct Failure<B> {
     pub step: Step,
     pub kind: Kind,
     /// The configured policy selects sharing or copying; failures keep the exact cause.
-    pub frame: Result<B, Retention>,
+    pub frame: Result<B, rc::Error>,
 }
 
 impl<B: AsRef<[u8]>> Failure<B> {
@@ -52,7 +43,7 @@ impl Failure<Shared<resident::State<'_>>> {
             step: self.step,
             kind: self.kind,
             frame: match &self.frame {
-                Ok(frame) => frame.try_clone().map_err(Retention::Share),
+                Ok(frame) => frame.try_clone(),
                 Err(error) => Err(*error),
             },
         }

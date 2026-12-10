@@ -1,4 +1,4 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Delimiter, Group, TokenStream};
 use quote::quote;
 use std::collections::BTreeSet;
 use syn::{GenericArgument, punctuated::Punctuated};
@@ -8,10 +8,7 @@ mod layout;
 mod scope;
 
 pub(super) fn expand(input: syn::ItemTrait) -> syn::Result<TokenStream> {
-    let mut pooled = TokenStream::new();
-    let mut leased = TokenStream::new();
-    let mut acquired = TokenStream::new();
-    let mut calls = TokenStream::new();
+    let mut bodies = Default::default();
     let mut shared = BTreeSet::new();
     for (opcode, item) in input.items.into_iter().enumerate() {
         let syn::TraitItem::Fn(method) = item else {
@@ -20,25 +17,19 @@ pub(super) fn expand(input: syn::ItemTrait) -> syn::Result<TokenStream> {
                 "expected a Redis command signature",
             ));
         };
-        command::emit(
-            method,
-            opcode,
-            &mut pooled,
-            &mut leased,
-            &mut acquired,
-            &mut calls,
-            &mut shared,
-        )?;
+        command::emit(&mut bodies, &mut shared, method, opcode)?;
     }
     let shared = scope::dispatch(&shared);
+    let [pooled, leased, acquired, calls] =
+        bodies.map(|parts| Group::new(Delimiter::Brace, parts.into_iter().collect()));
     Ok(quote! {
         pub(crate) fn reusable<'a>(words: impl Iterator<Item = &'a [u8]>) -> bool {
             #shared
         }
-        pub mod batch { #calls }
-        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> { #pooled }
-        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID> { #leased }
-        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> crate::api::Acquired<'d, o3::mem::Lease<Redis<'app,'s,'d,B,ID>,o3::mem::lease::Open>> { #acquired }
+        pub mod batch #calls
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> #pooled
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID> #leased
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> crate::api::Acquired<'d, o3::mem::Lease<Redis<'app,'s,'d,B,ID>,o3::mem::lease::Open>> #acquired
     })
 }
 
@@ -53,30 +44,30 @@ fn column(ty: &syn::Type) -> syn::Result<TokenStream> {
         syn::PathArguments::AngleBracketed(args) => args.args.last(),
         _ => None,
     };
-    let frame = quote!(crate::protocol::parser::frame::rows);
+    let frame = quote!(crate::protocol::parser::frame);
     Ok(match (part.ident.to_string().as_str(), arg) {
         ("Option", Some(GenericArgument::Type(item))) => {
             let item = column(item)?;
             quote!(Option<#item>)
         }
-        ("Bytes", _) => quote!(#frame::Bulk),
+        ("Bytes", _) => quote!(#frame::rows::Bulk),
         ("Coordinates" | "Scan", _) => {
             let ident = &part.ident;
-            quote!(#frame::#ident)
+            quote!(#frame::rows::#ident)
         }
-        ("Text", Some(GenericArgument::Const(ok))) => quote!(#frame::Text<#ok>),
-        ("Response", _) => quote!(#frame::Raw),
+        ("Text", Some(GenericArgument::Const(ok))) => quote!(#frame::rows::Text<#ok>),
+        ("Response", _) => quote!(#frame::rows::Raw),
         ("Groups", Some(GenericArgument::Type(syn::Type::Path(path))))
             if path.path.is_ident("Scored") =>
         {
-            quote!(#frame::Scored)
+            quote!(#frame::rows::Scored)
         }
         ("Groups", Some(GenericArgument::Type(syn::Type::Path(path))))
             if path.path.is_ident("Maybe") =>
         {
-            quote!(#frame::Bulks<1, true>)
+            quote!(#frame::Maybe)
         }
-        ("Groups", Some(GenericArgument::Const(width))) => quote!(#frame::Bulks<#width>),
+        ("Groups", Some(GenericArgument::Const(width))) => quote!(#frame::Bulk<#width>),
         _ => quote!(#ty),
     })
 }

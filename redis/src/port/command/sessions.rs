@@ -3,13 +3,12 @@ use crate::{
     client::{Redis, conn::Connection},
     port::{
         command::{Id, Input, Reject, Response, Target, blocked_route},
-        routes::slot,
+        routes::slot::Slot,
         sealed,
     },
 };
-use cartel_core::reply::{self, recv::attach};
-use dope::core::driver::schedule::ready;
-use o3::base::cell::region;
+use cartel_core::reply::recv::groups;
+use dope::core::{driver::schedule::ready, executor::task::context::Context};
 use std::borrow::Borrow;
 
 #[doc(hidden)]
@@ -55,10 +54,8 @@ impl<const STICKY: bool> Changes for Conditional<STICKY> {
     }
 }
 
-impl<'s, 'd, T: AsRef<Port<'s, 'd, ID>>, const ID: u8, const MULTI: bool, C> AsRef<Port<'s, 'd, ID>>
-    for Change<T, MULTI, C>
-{
-    fn as_ref(&self) -> &Port<'s, 'd, ID> {
+impl<P: ?Sized, T: AsRef<P>, const MULTI: bool, C> AsRef<P> for Change<T, MULTI, C> {
+    fn as_ref(&self) -> &P {
         self.target.as_ref()
     }
 }
@@ -67,22 +64,19 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8, const MULTI: bool, C: Chan
     Target<'app, 's, 'd, ID> for Change<&mut Connection<'app, 's, 'd, B, ID>, MULTI, C>
 {
     type Token = Id<'d, ID>;
-    fn port(&self) -> &'app Port<'s, 'd, ID> {
-        self.target.port()
-    }
 
     const MULTI: bool = MULTI;
 
-    fn session(&self) -> Option<&slot::Bound<'app, 'd, ID>> {
+    fn session(&self) -> Option<&Slot<'app, 'd, ID>> {
         (!C::STICKY && self.mode.is_dirty()).then_some(&self.target.slot)
     }
 
     fn try_admit<'input>(
         &self,
         input: Input<'input, 'd>,
-        region: &mut region::Token<region::Identity<'d>>,
+        cx: &mut Context<'_, 'd>,
     ) -> Result<Response<'app, 's, 'd, Self::Token>, Reject<'input, 'd, ID>> {
-        let response = self.target.try_admit(input, region)?;
+        let response = self.target.try_admit(input, cx)?;
         if C::STICKY && self.mode.is_dirty() {
             self.target.slot.isolate();
         }
@@ -115,35 +109,24 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
 {
     type Token = Token<'app, 's, 'd, ID>;
 
-    fn port(&self) -> &'app Port<'s, 'd, ID> {
-        self.target.port()
-    }
-
     fn try_admit<'i>(
         &self,
         input: Input<'i, 'd>,
-        region: &mut region::Token<region::Identity<'d>>,
+        cx: &mut Context<'_, 'd>,
     ) -> Result<Response<'app, 's, 'd, Self::Token>, Reject<'i, 'd, ID>> {
-        let port = self.port();
+        let port = *self.target.port;
         let (response, lease) = if !self.mode.0 {
-            (self.target.try_admit(input, region)?, None)
+            (self.target.try_admit(input, cx)?, None)
         } else {
             if port.responses.is_exhausted() {
-                return Err(Reject::Failed(
-                    input,
-                    crate::Error::Reply(attach::Error::IdentityExhausted),
-                ));
+                return Err(Reject::exhausted(input));
             }
-            let Some(slot) = port.try_lease(region) else {
-                return Err(blocked_route(port, input, crate::Block::Pool, region));
+            let Some((slot, ready)) = port.try_lease(cx.region_token()) else {
+                return Err(blocked_route(port, input, cx.region_token()));
             };
-            match pinned(port, slot.target::<true>(), input, region) {
-                Ok(response) => (response, Some(port)),
-                Err(error) => {
-                    slot.release(port);
-                    return Err(error);
-                }
-            }
+            let response = pinned(port, (slot.connection(), ready), input, cx)
+                .inspect_err(|_cause| slot.release::<false>(port))?;
+            (response, Some(port))
         };
         Ok(Response {
             token: Token {
@@ -158,24 +141,23 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
 
 pub(super) fn pinned<'i, 'app, 's: 'app, 'd: 's, const ID: u8>(
     port: &'app Port<'s, 'd, ID>,
-    target: Option<(Id<'d, ID>, ready::Target<'d>)>,
+    (token, ready): (Id<'d, ID>, ready::Target<'d>),
     input: Input<'i, 'd>,
-    region: &mut region::Token<region::Identity<'d>>,
+    cx: &mut Context<'_, 'd>,
 ) -> Result<Response<'app, 's, 'd, Id<'d, ID>>, Reject<'i, 'd, ID>> {
-    let Some((token, ready)) = target else {
-        return Err(Reject::Failed(input, crate::Error::Unavailable));
-    };
     let reps = port.lane(token);
     let slot = match sealed::requests(port, reps.index()).reserve() {
         Ok(slot) => slot,
         Err(cause) => return Err(Reject::Blocked(input, crate::Block::Queue(cause))),
     };
-    let reply = match reply::raw::Receiver::try_new(reps, region, [], ()) {
+    let wake = cx.completion();
+    let (io, issue) = cx.driver().regions_mut();
+    let admit = groups::raw::Registration::new(reps, issue);
+    let reply = match admit.try_register(io, [], (None, Some(wake))) {
         Ok(reply) => reply,
         Err(cause) => return Err(Reject::Failed(input, crate::Error::Reply(cause))),
     };
-    let ((frame, alarm), _) = input.take();
-    slot.push(region, frame.into());
+    let alarm = slot.push_first(io, input);
     ready.wake();
     Ok(Response {
         token,

@@ -2,9 +2,7 @@ use crate::{
     protocol::parser::{self, frame},
     value::reply,
 };
-use cartel_core::reply::retain;
-use o3::buffer::{resident, storage::Shared};
-use std::convert::Infallible;
+use std::mem;
 
 #[derive(Clone)]
 pub(in crate::protocol::parser::frame) enum Fault {
@@ -13,14 +11,8 @@ pub(in crate::protocol::parser::frame) enum Fault {
         width: usize,
         actual: usize,
     },
-    ArrayLength {
-        expected: usize,
-        actual: usize,
-    },
-    Expected {
-        expected: reply::Expectation,
-        actual: parser::Kind,
-    },
+    PairLength(u32),
+    Expected(reply::Expectation, parser::Node<()>),
     Float {
         span: parser::Span,
         reason: reply::Float,
@@ -32,76 +24,85 @@ pub(in crate::protocol::parser::frame) enum Fault {
 }
 
 impl Fault {
-    pub(in crate::protocol::parser::frame) const fn expected(
-        expected: reply::Expectation,
-        actual: parser::Kind,
-    ) -> Self {
-        Self::Expected { expected, actual }
-    }
-
-    pub(in crate::protocol::parser::frame) fn into_reply<'arena, 'region, const ID: u8>(
+    pub(in crate::protocol::parser::frame) fn project<C, P: Payload>(
         self,
-        frame: Shared<resident::State<'region>>,
-        keep: retain::Held<'arena, 'region>,
-    ) -> reply::Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>> {
-        self.project((frame, keep))
-    }
-
-    pub(in crate::protocol::parser::frame) fn borrowed<'a>(
-        &self,
-        source: &'a frame::Array<'_, '_>,
-    ) -> reply::Failure<Infallible, &'a [u8]> {
-        self.clone().project(source)
-    }
-
-    fn project<C, P: Payload>(self, payload: P) -> reply::Failure<C, P::Bytes> {
+        payload: P,
+    ) -> reply::Failure<C, P::Bytes> {
         match self {
             Self::NegativeCursor(value) => reply::Decode::NegativeCursor(value).into(),
-            Self::ArrayLength { expected, actual } => {
-                reply::Decode::ArrayLength { expected, actual }.into()
+            Self::PairLength(actual) => reply::Decode::ArrayLength {
+                expected: 2,
+                actual: actual as usize,
             }
+            .into(),
             Self::ArrayMultiple { width, actual } => {
                 reply::Decode::ArrayMultiple { width, actual }.into()
             }
-            Self::Expected { expected, actual } => {
-                let actual = match actual {
+            Self::Expected(expected, actual) => {
+                let actual = match actual.kind() {
                     parser::Kind::Nil => reply::Actual::Nil,
                     parser::Kind::Ok => reply::Actual::Ok,
                     parser::Kind::Integer(value) => reply::Actual::Integer(value),
-                    parser::Kind::Status(span) => reply::Actual::Status(payload.get(span)),
-                    parser::Kind::Bulk(span) => reply::Actual::Bulk(payload.get(span)),
+                    parser::Kind::Status(span) => reply::Actual::Status(payload.bytes(span)),
+                    parser::Kind::Bulk(span) => reply::Actual::Bulk(payload.bytes(span)),
                     parser::Kind::Array(len) => reply::Actual::Array { len: len as usize },
-                    parser::Kind::Error(span) => return reply::Failure::Server(payload.get(span)),
+                    parser::Kind::Boolean(value) => reply::Actual::Boolean(value),
+                    parser::Kind::Double(value) => reply::Actual::Double(value),
+                    parser::Kind::BigNumber(span) => reply::Actual::BigNumber(payload.bytes(span)),
+                    parser::Kind::Verbatim(span) => reply::Actual::Verbatim(payload.bytes(span)),
+                    parser::Kind::Map(len) => reply::Actual::Aggregate {
+                        line: crate::protocol::Line::Map,
+                        len: len as usize,
+                    },
+                    parser::Kind::Set(len) => reply::Actual::Aggregate {
+                        line: crate::protocol::Line::Set,
+                        len: len as usize,
+                    },
+                    parser::Kind::Attribute(len) => reply::Actual::Aggregate {
+                        line: crate::protocol::Line::Attribute,
+                        len: len as usize,
+                    },
+                    parser::Kind::Error(span) => {
+                        return reply::Failure::Server(payload.bytes(span));
+                    }
                 };
                 actual.expected(expected)
             }
             Self::Float { span, reason } => reply::Failure::Number(reply::Number::Float {
-                value: payload.get(span),
+                value: payload.bytes(span),
                 cause: reason,
             }),
             Self::Integer { span, reason } => reply::Failure::Number(reply::Number::Integer {
-                value: payload.get(span),
+                value: payload.bytes(span),
                 cause: reason,
             }),
         }
     }
 }
 
-trait Payload {
+pub(in crate::protocol::parser::frame) trait Payload {
     type Bytes;
-    fn get(self, span: parser::Span) -> Self::Bytes;
+    fn bytes(self, span: parser::Span) -> Self::Bytes;
 }
 
 impl<'a> Payload for &'a frame::Array<'_, '_> {
     type Bytes = &'a [u8];
-    fn get(self, span: parser::Span) -> Self::Bytes {
+    fn bytes(self, span: parser::Span) -> Self::Bytes {
         self.slice(span)
     }
 }
 
-impl<'a, 'd> Payload for (Shared<resident::State<'d>>, retain::Held<'a, 'd>) {
+impl<'a, 'd> Payload for &mut crate::Bytes<'a, 'd> {
     type Bytes = crate::Bytes<'a, 'd>;
-    fn get(self, span: parser::Span) -> Self::Bytes {
-        frame::raw::project(crate::Bytes::new(self.0, self.1.into_parts().0), span)
+    fn bytes(self, span: parser::Span) -> Self::Bytes {
+        frame::raw::project(mem::take(self), span)
+    }
+}
+
+impl<'a, 'd> Payload for frame::ArrayNode<'_, 'a, 'd> {
+    type Bytes = crate::Bytes<'a, 'd>;
+    fn bytes(self, span: parser::Span) -> Self::Bytes {
+        let (array, keep) = self.into_parts();
+        frame::take(array, keep, span)
     }
 }

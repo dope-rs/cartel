@@ -1,39 +1,20 @@
 use crate::client;
 use crate::port::{Stop, sealed::failures::Failures};
 use dope::{
-    core::{
-        driver::schedule::app::Work,
-        executor::task::{context, wait},
-    },
+    core::{driver::schedule::app::Work, executor::task::wait},
     manifold::client::app,
 };
 use o3::base::cell::region;
-use std::{cell, pin};
+use std::cell;
 
 pub(crate) struct Activity<'d, const ID: u8> {
     pub(crate) dispatch: wait::Notifier<'d>,
-    pub(super) leases: wait::Notifier<'d>,
+    pub(crate) leases: wait::Notifier<'d>,
     pub(super) failures: region::Value<region::Identity<'d>, Failures<'d, ID>>,
     pub(super) terminal: cell::Cell<Option<Stop<'d, ID>>>,
 }
 
 impl<'d, const ID: u8> Activity<'d, ID> {
-    pub(crate) fn try_dispatch<'target, 'poll>(
-        &'target self,
-        waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        ctx: &context::Context<'poll, 'd>,
-    ) -> Result<(), wait::Error<'d>> {
-        self.dispatch.try_register(waiter, ctx)
-    }
-
-    pub(crate) fn try_lease<'target, 'poll>(
-        &'target self,
-        waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
-        ctx: &context::Context<'poll, 'd>,
-    ) -> Result<(), wait::Error<'d>> {
-        self.leases.try_register(waiter, ctx)
-    }
-
     pub(crate) fn fatal_cause(
         &self,
         region: &region::Token<region::Identity<'d>>,
@@ -59,13 +40,9 @@ impl<'d, const ID: u8> Activity<'d, ID> {
         self.dispatch.notify();
     }
 
-    pub(crate) fn wake_lease(&self) {
-        self.leases.notify();
-    }
-
     pub(crate) fn wake_all(&self) {
         self.wake_send();
-        self.wake_lease();
+        self.leases.notify();
     }
 
     pub(crate) fn flush(&self, work: Work<'_, 'd>) {

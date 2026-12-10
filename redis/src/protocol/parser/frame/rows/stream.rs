@@ -1,13 +1,14 @@
 use crate::{
     protocol::parser::{
-        Kind,
+        Span,
         frame::{
-            self, Iter, groups,
+            self, Iter,
             rows::{
-                Bulk, Bulks, Children, Fault, Field, Layout, Position, Raw, Scan, Shape, Text,
-                iter, skip,
+                Bulk, Children, Fault, Field, Position, Raw, Scan, Shape, Text, decode, group_iter,
+                iter,
             },
         },
+        storage::sealed::Tag,
     },
     value::{self, numeric::Numeric, reply},
 };
@@ -25,8 +26,8 @@ impl Stream for Bulk {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<&'a [u8], Fault<'a>> {
-        match input.event {
-            Kind::Bulk(span) => Ok(input.reader.source.slice(span)),
+        match input.node.bulk() {
+            Some(span) => Ok(input.reader.source.slice(span)),
             _ => Err(input.expected::<T>(reply::Expectation::Bulk)),
         }
     }
@@ -37,17 +38,12 @@ impl<C: Stream> Stream for Option<C> {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        match input.event {
-            Kind::Nil => Ok(None),
+        match input.node.tag() {
+            Tag::Nil => Ok(None),
             _ => C::field::<T>(input).map(Some).map_err(|mut fault| {
                 if let reply::Failure::Decode(reply::Decode::Expected { expected, .. }) = &mut fault
                 {
-                    *expected = match *expected {
-                        reply::Expectation::Bulk => reply::Expectation::BulkOrNil,
-                        reply::Expectation::Integer => reply::Expectation::IntegerOrNil,
-                        reply::Expectation::Float => reply::Expectation::FloatOrNil,
-                        other => other,
-                    };
+                    *expected = expected.or_nil();
                 }
                 fault
             }),
@@ -58,10 +54,12 @@ impl<C: Stream> Stream for Option<C> {
 impl<N: Numeric> Stream for N {
     type Value<'a, 's: 'a, 'd: 's> = N;
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(input: Field<'_, 'a, 's, 'd>) -> Result<N, Fault<'a>> {
-        match input.event {
-            Kind::Integer(n) => N::integer(n),
-            Kind::Bulk(span) | Kind::Status(span) => {
-                let bytes = input.reader.source.slice(span);
+        match input.node.tag() {
+            Tag::Integer => N::integer(input.node.payload() as i64),
+            Tag::Double => N::double(f64::from_bits(input.node.payload()))
+                .ok_or_else(|| input.expected::<T>(N::EXPECTED)),
+            Tag::Bulk | Tag::Status => {
+                let bytes = input.reader.source.slice(Span(input.node.payload()));
                 N::parse(bytes).map_err(|cause| N::failure(cause, bytes))
             }
             _ => Err(input.expected::<T>(N::EXPECTED)),
@@ -74,10 +72,10 @@ impl Stream for bool {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<bool, Fault<'a>> {
-        match input.event {
-            Kind::Integer(v) => Ok(v != 0),
-            Kind::Ok => Ok(true),
-            Kind::Nil => Ok(false),
+        match input.node.tag() {
+            Tag::Integer | Tag::Boolean => Ok(input.node.payload() != 0),
+            Tag::Ok => Ok(true),
+            Tag::Nil => Ok(false),
             _ => Err(input.expected::<T>(reply::Expectation::Boolean)),
         }
     }
@@ -86,17 +84,17 @@ impl Stream for bool {
 impl Stream for () {
     type Value<'a, 's: 'a, 'd: 's> = ();
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
-        Field { event, reader }: Field<'_, 'a, 's, 'd>,
+        Field { node, reader }: Field<'_, 'a, 's, 'd>,
     ) -> Result<(), Fault<'a>> {
-        let span = match event {
-            Kind::Error(span) => span,
-            Kind::Array(len) if let Some((span, left)) = skip::<true>(reader, len) => {
-                if T::Start::STREAM {
-                    skip::<false>(reader, left);
-                }
-                span
+        let span = if matches!(node.tag(), Tag::Error) {
+            Span(node.payload())
+        } else if let Some((span, left)) = reader.skip::<true>(node.children()) {
+            if T::Start::STREAM {
+                reader.skip::<false>(left);
             }
-            _ => return Ok(()),
+            span
+        } else {
+            return Ok(());
         };
         Err(reply::Failure::Server(reader.source.slice(span)))
     }
@@ -107,14 +105,10 @@ impl<const OK: bool> Stream for Text<OK> {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<&'a [u8], Fault<'a>> {
-        match input.event {
-            Kind::Bulk(span) | Kind::Status(span) => Ok(input.reader.source.slice(span)),
-            Kind::Ok if OK => Ok(b"OK"),
-            _ => Err(input.expected::<T>(if OK {
-                reply::Expectation::Status
-            } else {
-                reply::Expectation::TypeName
-            })),
+        match input.node.tag() {
+            Tag::Bulk | Tag::Status => Ok(input.reader.source.slice(Span(input.node.payload()))),
+            Tag::Ok if OK => Ok(b"OK"),
+            _ => Err(input.expected::<T>(value::Text::<OK>::EXPECTED)),
         }
     }
 }
@@ -122,43 +116,47 @@ impl<const OK: bool> Stream for Text<OK> {
 impl Stream for Raw {
     type Value<'a, 's: 'a, 'd: 's> = value::Event<&'a [u8], Children<'a, 's, 'd>>;
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
-        Field { event, reader }: Field<'_, 'a, 's, 'd>,
+        Field { node, reader }: Field<'_, 'a, 's, 'd>,
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        Ok(match event {
-            Kind::Ok => value::Event::Ok,
-            Kind::Nil => value::Event::Nil,
-            Kind::Bulk(span) => value::Event::Bulk(reader.source.slice(span)),
-            Kind::Status(span) => value::Event::Status(reader.source.slice(span)),
-            Kind::Integer(v) => value::Event::Integer(v),
-            Kind::Error(span) => return Err(reply::Failure::Server(reader.source.slice(span))),
-            Kind::Array(len) => {
-                let mut child = *reader;
-                if !T::EMPTY {
-                    skip::<false>(reader, len);
-                    child.cursor.remaining -= reader.cursor.remaining;
-                }
-                value::Event::Array(Children {
-                    reader: child,
-                    len: len as usize,
-                })
-            }
-        })
+        let source = reader.source;
+        if matches!(node.tag(), Tag::Error) {
+            return Err(reply::Failure::Server(source.slice(Span(node.payload()))));
+        }
+        Ok(node
+            .kind()
+            .map(|span| source.slice(span), |len| children::<T>(reader, len)))
     }
 }
 
-impl<const W: usize, const OPTIONAL: bool> Stream for Bulks<W, OPTIONAL>
-where
-    Self: Layout,
-    <Self as Layout>::Item: groups::Shape<W>,
-{
-    type Value<'a, 's: 'a, 'd: 's> = Iter<'a, 's, 'd, <Self as Layout>::Item>;
+fn children<'a, 's, 'd, T: Shape>(
+    reader: &mut frame::Reader<'a, 's, 'd>,
+    len: u32,
+) -> Children<'a, 's, 'd> {
+    let mut child = *reader;
+    if !T::EMPTY {
+        reader.skip::<false>(len);
+        child.cursor.remaining -= reader.cursor.remaining;
+    }
+    Children {
+        reader: child,
+        len: len as usize,
+    }
+}
+
+impl<const W: usize> Stream for frame::Bulk<W> {
+    type Value<'a, 's: 'a, 'd: 's> = Iter<'a, 's, 'd, Self>;
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        let source = input.reader.source;
-        input
-            .members::<T, W, <Self as Layout>::Item>()
-            .map(|cursor| iter(source, cursor))
+        group_iter::<T, W, Self>(input.reader, input.node)
+    }
+}
+impl Stream for frame::Maybe {
+    type Value<'a, 's: 'a, 'd: 's> = Iter<'a, 's, 'd, Self>;
+    fn field<'a, 's: 'a, 'd: 's, T: Shape>(
+        input: Field<'_, 'a, 's, 'd>,
+    ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
+        group_iter::<T, 1, Self>(input.reader, input.node)
     }
 }
 impl Stream for Scan {
@@ -166,9 +164,8 @@ impl Stream for Scan {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        let source = input.reader.source;
-        input
-            .members::<T, 2, Scan>()
-            .map(|(cursor, keys)| (cursor, iter(source, keys)))
+        let (cursor, keys, []) = decode::<T::Start, (), 2, Self>(input.reader, input.node)
+            .map_err(|fault| fault.project(input.reader.source))?;
+        Ok((cursor, iter(input.reader.source, keys)))
     }
 }

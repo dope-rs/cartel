@@ -1,60 +1,75 @@
-use crate::protocol::parser::{
-    self,
-    storage::{Raw, Region},
-};
-use std::{marker, mem, num};
+use crate::protocol::parser::{self, Span, storage::sealed::Tag};
+use std::{cell::Cell, marker, mem, num};
 
 pub(in crate::protocol::parser) struct Tape<'a> {
     pub(super) pool: mem::MaybeUninit<&'a parser::Pool>,
-    pub(super) tail: Option<parser::Key<parser::Occupied>>,
-    pub(in crate::protocol::parser) len: u32,
+    pub(super) ends: Option<parser::Ends>,
 }
 
 impl<'a> Tape<'a> {
-    pub(in crate::protocol::parser) fn read(
-        &self,
-        key: parser::Key<parser::Occupied>,
-    ) -> parser::Node {
+    pub(in crate::protocol::parser) fn into_ends(mut self) -> Option<parser::Ends> {
+        self.ends.take()
+    }
+    fn node(&self, key: parser::Key<parser::Occupied>) -> &Cell<parser::Node> {
         // SAFETY: every key comes from this same nonempty child chain; empty
         // cursors cannot yield a key, so their uninitialized pool is never read.
-        unsafe { self.pool.assume_init() }.node(key).get()
-    }
-
-    pub(in crate::protocol::parser) fn write(
-        &self,
-        key: parser::Key<parser::Occupied>,
-        node: parser::Node,
-    ) {
-        // SAFETY: validated numeric children keep their same chain and key.
-        unsafe { self.pool.assume_init() }.write(key, node);
+        unsafe { self.pool.assume_init() }.node(key)
     }
 
     pub(in crate::protocol::parser) fn empty() -> Self {
         Self {
             pool: mem::MaybeUninit::uninit(),
-            tail: None,
-            len: 0,
+            ends: None,
         }
     }
 
-    pub(in crate::protocol::parser) fn cursor(&self) -> Cursor {
-        match self.tail {
-            Some(tail) => Cursor::new(self.read(tail).next(), self.len),
+    pub(in crate::protocol::parser) fn first(&self) -> Option<parser::Key<parser::Occupied>> {
+        Some(self.ends.as_ref()?.first)
+    }
+
+    pub(in crate::protocol::parser) fn cursor(&self, len: u32) -> Cursor {
+        match self.first() {
+            Some(first) => Cursor::new(first, len),
             None => Cursor::empty(),
         }
     }
 
-    pub(in crate::protocol::parser) fn event(&self, cursor: &mut Cursor) -> Option<parser::Kind> {
-        Some(self.advance(cursor.pop()?).kind())
+    pub(in crate::protocol::parser) fn pop(&self, cursor: &mut Cursor) -> Option<parser::Node> {
+        Some(self.advance(cursor.pop()?))
+    }
+
+    pub(in crate::protocol::parser) fn skip<const ERRORS: bool>(
+        &self,
+        cursor: &mut Cursor,
+        mut left: u32,
+    ) -> Option<(Span, u32)> {
+        while left != 0
+            && let Some(node) = self.pop(cursor)
+        {
+            left -= 1;
+            if ERRORS && matches!(node.tag(), Tag::Error) {
+                return Some((Span(node.payload()), left));
+            }
+            left += node.children();
+        }
+        None
     }
 
     pub(in crate::protocol::parser) fn advance(
         &self,
         next: &mut parser::Key<parser::Occupied>,
     ) -> parser::Node {
-        let node = self.read(*next);
+        self.shift(next).1
+    }
+
+    pub(in crate::protocol::parser) fn shift(
+        &self,
+        next: &mut parser::Key<parser::Occupied>,
+    ) -> (&Cell<parser::Node>, parser::Node) {
+        let slot = self.node(*next);
+        let node = slot.get();
         *next = node.next();
-        node
+        (slot, node)
     }
 
     pub(in crate::protocol::parser) fn bulks<const N: usize>(
@@ -64,20 +79,33 @@ impl<'a> Tape<'a> {
         [(); N].map(|()| parser::Span(self.advance(next).payload()))
     }
 
+    pub(in crate::protocol::parser) fn try_bulks<const N: usize>(
+        &self,
+        next: &mut parser::Key<parser::Occupied>,
+    ) -> Result<[parser::Span; N], parser::Node> {
+        let mut spans = [parser::Span(0); N];
+        for span in &mut spans {
+            let node = self.advance(next);
+            *span = node.bulk().ok_or(node)?;
+        }
+        Ok(spans)
+    }
+
     pub(in crate::protocol::parser) fn scored(
         &self,
         next: &mut parser::Key<parser::Occupied>,
     ) -> (parser::Span, f64) {
-        let member = self.advance(next);
+        let first = self.advance(next);
+        let member = if matches!(first.tag(), Tag::Array) {
+            self.advance(next)
+        } else {
+            first
+        };
         let score = self.advance(next);
         (
             parser::Span(member.payload()),
             f64::from_bits(score.payload()),
         )
-    }
-
-    pub(in crate::protocol::parser) fn region<K>(self, start: Cursor<K>) -> Region<'a, K> {
-        Region { tape: self, start }
     }
 }
 
@@ -85,15 +113,15 @@ const _: [(); 16] = [(); mem::size_of::<Tape<'_>>()];
 
 impl Drop for Tape<'_> {
     fn drop(&mut self) {
-        if let Some(tail) = self.tail {
-            // SAFETY: a stored tail is minted only with this initialized pool.
-            unsafe { self.pool.assume_init() }.release(Some(tail));
+        if let Some(ends) = &self.ends {
+            // SAFETY: The endpoints were minted with this initialized pool.
+            unsafe { self.pool.assume_init() }.release(Some(ends));
         }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::protocol::parser) struct Cursor<K = Raw> {
+pub(in crate::protocol::parser) struct Cursor<K = ()> {
     pub(in crate::protocol::parser) next: mem::MaybeUninit<parser::Key<parser::Occupied>>,
     pub(in crate::protocol::parser) remaining: u32,
     pub(in crate::protocol::parser) state: marker::PhantomData<K>,
@@ -110,7 +138,7 @@ impl<K> Cursor<K> {
         Some(unsafe { self.next.assume_init_mut() })
     }
 
-    pub(in crate::protocol::parser) fn empty() -> Self {
+    pub(in crate::protocol::parser) const fn empty() -> Self {
         Self {
             next: mem::MaybeUninit::uninit(),
             remaining: 0,
@@ -126,8 +154,9 @@ impl<K> Cursor<K> {
         }
     }
 
-    pub(in crate::protocol::parser) fn remaining(&self) -> u32 {
-        self.remaining
+    pub(in crate::protocol::parser) fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining as usize;
+        (len, Some(len))
     }
 }
 

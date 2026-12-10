@@ -6,11 +6,11 @@ use o3::{
     alloc,
     depot::queue::indexed::{fifo::store, shared},
 };
-use std::{cell, iter, marker, mem, num, task::Poll};
+use std::{cell, iter, mem, num};
 
 use crate::{
     client::GeoCoord,
-    protocol::parser::{self, Cursor, Tape, capacity},
+    protocol::parser::{self, Cursor, Node, Tape, capacity, storage::sealed::Tag},
 };
 
 pub(super) mod sealed;
@@ -20,7 +20,7 @@ pub(super) mod sealed;
 pub struct Storage<'d> {
     pub(in crate::protocol::parser) tapes: parser::Pool,
     remaining: cell::Cell<usize>,
-    waiters: store::Store<ready::Target<'d>, cell::Cell<Option<ready::Target<'d>>>, 1, ()>,
+    waiters: store::Store<ready::Target<'d>, (), 1, ()>,
 }
 
 pub(super) enum Error {
@@ -29,14 +29,21 @@ pub(super) enum Error {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Raw {}
-
-#[derive(Clone, Copy)]
 pub enum Coordinate {}
 
-pub(crate) struct Region<'a, K> {
-    pub(super) tape: Tape<'a>,
-    pub(super) start: Cursor<K>,
+pub(crate) struct Region<'s> {
+    pub(in crate::protocol::parser) nodes: Tape<'s>,
+    pub(in crate::protocol::parser) cursor: Cursor<Coordinate>,
+}
+
+impl<'s> Region<'s> {
+    pub(crate) fn len(&self) -> usize {
+        self.cursor.remaining as usize
+    }
+
+    pub(crate) fn iter(&self) -> Iter<'_, 's> {
+        Iter::borrowed(&self.nodes, self.cursor)
+    }
 }
 
 /// An array length that does not satisfy the requested width.
@@ -64,20 +71,6 @@ impl Storage<'_> {
     pub(crate) const NODE_SIZE: usize = mem::size_of::<cell::Cell<parser::Node>>();
 }
 
-impl<K> Region<'_, K> {
-    pub(crate) fn len(&self) -> usize {
-        self.start.remaining() as usize
-    }
-
-    pub(in crate::protocol::parser) fn cursor(&self) -> Cursor<K> {
-        Cursor {
-            next: self.start.next,
-            remaining: self.start.remaining,
-            state: marker::PhantomData,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Iter<'a, 's> {
     source: &'a Tape<'s>,
@@ -85,12 +78,6 @@ pub struct Iter<'a, 's> {
 }
 
 impl<'a, 's> Iter<'a, 's> {
-    pub(crate) fn new(source: &'a Region<'s, Coordinate>) -> Self {
-        Self {
-            source: &source.tape,
-            cursor: source.cursor(),
-        }
-    }
     pub(in crate::protocol::parser) fn borrowed(
         source: &'a Tape<'s>,
         cursor: Cursor<Coordinate>,
@@ -105,147 +92,87 @@ impl Iterator for Iter<'_, '_> {
     /// Reads only validated shapes and float payloads.
     fn next(&mut self) -> Option<Self::Item> {
         let cursor = self.cursor.pop()?;
-        let member = self.source.read(*cursor);
-        let (value, next) = if member.is_nil() {
-            (None, member.next())
-        } else {
-            let lon = self.source.read(member.next());
-            let lat = self.source.read(lon.next());
-            (
-                Some([f64::from_bits(lon.payload()), f64::from_bits(lat.payload())]),
-                lat.next(),
-            )
-        };
-        *cursor = next;
-        Some(value.map(|[lng, lat]| GeoCoord::new(lng, lat)))
+        if matches!(self.source.advance(cursor).tag(), sealed::Tag::Nil) {
+            return Some(None);
+        }
+        Some(Some(GeoCoord::new(
+            f64::from_bits(self.source.advance(cursor).payload()),
+            f64::from_bits(self.source.advance(cursor).payload()),
+        )))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.cursor.remaining() as usize;
-        (len, Some(len))
+        self.cursor.size_hint()
     }
 }
 
 impl ExactSizeIterator for Iter<'_, '_> {}
 impl iter::FusedIterator for Iter<'_, '_> {}
 
-const _: [(); 4] = [(); mem::size_of::<Option<parser::Key<parser::Occupied>>>()];
-const _: [(); 16] = [(); mem::size_of::<cell::Cell<parser::Node>>()];
-
-pub(in crate::protocol::parser) struct Waiting<'a, 'd> {
-    slot: store::Entry<'a, ready::Target<'d>, cell::Cell<Option<ready::Target<'d>>>, 1, ()>,
-    target: ready::Target<'d>,
-}
-
-pub(in crate::protocol::parser) enum Phase<'a, 'd> {
-    Idle,
-    Held,
-    Waiting(Waiting<'a, 'd>),
-}
-
 /// An in-progress tape whose nodes are already in their final retained storage.
+/// A session keeps its waiter slot until admission or teardown.
 pub(crate) struct Builder<'a, 'd> {
     pub(in crate::protocol::parser) storage: &'a Storage<'d>,
-    pub(in crate::protocol::parser) phase: Phase<'a, 'd>,
-    pub(in crate::protocol::parser) tail: Option<parser::Key<parser::Occupied>>,
-    pub(in crate::protocol::parser) len: u32,
-    pub(in crate::protocol::parser) declared: u32,
-    pub(in crate::protocol::parser) retained: u32,
+    waiting: Option<store::Entry<'a, ready::Target<'d>, (), 1, ()>>,
+    pub(in crate::protocol::parser) ends: Option<parser::Ends>,
+    pub(in crate::protocol::parser) root: Option<Node<()>>,
+    pub(in crate::protocol::parser) retained: parser::Span,
 }
 
 impl<'d> Storage<'d> {
     pub(in crate::protocol::parser) fn builder(&self) -> Builder<'_, 'd> {
         Builder {
             storage: self,
-            phase: Phase::Idle,
-            tail: None,
-            len: 0,
-            declared: 0,
-            retained: 0,
+            waiting: None,
+            ends: None,
+            root: None,
+            retained: parser::Span(0),
         }
     }
 }
 
 impl<'d> Builder<'_, 'd> {
-    pub(in crate::protocol::parser) fn try_push(
+    pub(in crate::protocol::parser) fn try_root<const RESUME: bool>(
         &mut self,
-        slot: num::NonZero<u32>,
+        tag: Tag,
+        len: num::NonZero<u32>,
+    ) -> Result<(), Error> {
+        if RESUME && let Some(waiting) = &self.waiting {
+            if waiting.is_linked::<0>() {
+                return Err(Error::Blocked);
+            }
+            self.waiting = None;
+        } else {
+            let left = self.storage.remaining.get();
+            if left == 0 {
+                return Err(Error::Blocked);
+            }
+            self.storage.remaining.set(left - 1);
+        }
+        self.root = Some(Node::group(tag, len.get()));
+        Ok(())
+    }
+
+    pub(in crate::protocol::parser) fn try_append(
+        &mut self,
         value: parser::Node<()>,
     ) -> Result<(), Error> {
-        let storage = self.storage;
-        match self.tail {
-            Some(tail) => {
-                let Some(tail) = storage.tapes.append(tail, value, &mut self.retained) else {
-                    return Err(Error::Full);
-                };
-                self.tail = Some(tail);
-            }
-            None if self.len == 0 => {
-                let Some(len) = value.children() else {
-                    return Ok(());
-                };
-                if self.acquire().is_pending() {
-                    return Err(Error::Blocked);
-                }
-                self.declared = len.get();
-            }
-            None => {
-                let Some(tail) = storage.tapes.first(value, &mut self.retained) else {
-                    return Err(Error::Full);
-                };
-                self.tail = Some(tail);
-            }
-        }
-        self.len = slot.get();
-        Ok(())
+        self.storage.tapes.append(&mut self.ends, value)
     }
 
     pub(in crate::protocol::parser) fn reset(&mut self) {
         *self = self.storage.builder();
     }
 
-    fn acquire(&mut self) -> Poll<()> {
-        match &self.phase {
-            Phase::Idle => {
-                let gate = self.storage;
-                let left = gate.remaining.get();
-                if left == 0 {
-                    return Poll::Pending;
-                }
-                gate.remaining.set(left - 1);
-            }
-            Phase::Waiting(waiting) if self.storage.resume(waiting).is_pending() => {
-                return Poll::Pending;
-            }
-            Phase::Waiting(_) => {}
-            Phase::Held => return Poll::Ready(()),
-        }
-        self.phase = Phase::Held;
-        Poll::Ready(())
-    }
-
-    pub(crate) fn wait<const ID: u8>(
+    pub(super) fn wait<const ID: u8>(
         &mut self,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         target: ready::Target<'d>,
     ) -> Result<(), shared::Bounds> {
-        let index = conn.index().into_usize();
-        match &self.phase {
-            Phase::Held => return Ok(()),
-            Phase::Waiting(waiting)
-                if waiting.slot.index() == index && waiting.target == target =>
-            {
-                return Ok(());
-            }
-            Phase::Idle | Phase::Waiting(_) => {}
-        }
-        let slot = self.storage.waiters.try_entry(index)?;
-        if slot.get::<0>() != Some(target) {
+        if self.waiting.is_none() {
+            let slot = self.storage.waiters.try_entry(conn.index().into_usize())?;
             slot.push::<0>(target);
-        }
-        let next = Waiting { slot, target };
-        if let Phase::Waiting(waiting) = mem::replace(&mut self.phase, Phase::Waiting(next)) {
-            self.storage.cancel(waiting);
+            self.waiting = Some(slot);
         }
         Ok(())
     }
@@ -253,53 +180,25 @@ impl<'d> Builder<'_, 'd> {
 
 impl Drop for Builder<'_, '_> {
     fn drop(&mut self) {
-        self.storage.tapes.release(self.tail);
-        let phase = mem::replace(&mut self.phase, Phase::Idle);
-        match phase {
-            Phase::Idle => {}
-            Phase::Held => self.storage.release(),
-            Phase::Waiting(waiting) => self.storage.cancel(waiting),
+        self.storage.tapes.release(self.ends.as_ref());
+        if let Some(waiting) = &self.waiting {
+            if waiting.is_linked::<0>() {
+                waiting.clear::<0>();
+                return;
+            }
+        } else if self.root.is_none() {
+            return;
         }
-    }
-}
-
-impl<'d> Storage<'d> {
-    fn resume(&self, waiting: &Waiting<'_, 'd>) -> Poll<()> {
-        let granted = waiting.slot.state();
-        if granted.get() == Some(waiting.target) {
-            granted.set(None);
-            return Poll::Ready(());
-        }
-        let left = self.remaining.get();
-        if left == 0 {
-            return Poll::Pending;
-        }
-        if waiting.slot.get::<0>() == Some(waiting.target) {
-            waiting.slot.clear::<0>();
-        }
-        self.remaining.set(left - 1);
-        Poll::Ready(())
-    }
-
-    fn cancel(&self, waiting: Waiting<'_, 'd>) {
-        if waiting.slot.get::<0>() == Some(waiting.target) {
-            waiting.slot.clear::<0>();
-        }
-        let granted = waiting.slot.state();
-        if granted.get() == Some(waiting.target) {
-            granted.set(None);
-            self.release();
-        }
+        self.storage.release();
     }
 }
 
 impl Storage<'_> {
     pub(in crate::protocol::parser) fn release(&self) {
-        let Some((slot, target)) = self.waiters.queue::<0>().next() else {
+        let Some((_, target)) = self.waiters.queue::<0>().next() else {
             self.remaining.set(self.remaining.get().wrapping_add(1));
             return;
         };
-        slot.state().set(Some(target));
         target.wake();
     }
 }

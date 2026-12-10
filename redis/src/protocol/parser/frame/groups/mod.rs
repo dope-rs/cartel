@@ -2,13 +2,13 @@ use crate::{
     protocol::parser::{
         self,
         frame::{
-            self, Aggregate, Array, Bulk, Exact, Iter, Maybe, Reply, ReplyNode, Row, Scored,
-            members::Members, reply::sealed,
+            self, Array, Bulk, Exact, Iter, Maybe, ReplyNode, Row, Scored, reply::sealed::items,
         },
         storage,
     },
-    value::reply::{Decode, Expectation, Failure},
+    value::{list, reply::Decode},
 };
+use fault::Payload as _;
 use o3::mem::{Rejected, slot};
 use std::{marker, mem, ops::ControlFlow, ptr::NonNull, str};
 
@@ -24,9 +24,21 @@ pub struct Groups<'s, 'arena, 'region, const W: usize, K = Bulk<W>> {
     pub(super) cursor: parser::Cursor<K>,
 }
 
-impl<'s, 'region, const W: usize, K> Groups<'s, '_, 'region, W, K> {
+impl<'s, 'a, 'region, const W: usize, K> Groups<'s, 'a, 'region, W, K> {
+    fn reshape<const N: usize, T>(self, count: u32) -> Result<Groups<'s, 'a, 'region, N, T>, K> {
+        Ok(Groups {
+            owner: Ok(self.owner?),
+            source: self.source,
+            cursor: parser::Cursor {
+                next: self.cursor.next,
+                remaining: count,
+                state: marker::PhantomData,
+            },
+        })
+    }
+
     pub fn len(&self) -> usize {
-        self.cursor.remaining() as usize
+        self.cursor.remaining as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,16 +86,8 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
         if !actual.is_multiple_of(N) {
             return Err(Rejected::new(self, storage::Length { width: N, actual }));
         }
-        let Ok(owner) = self.owner;
-        Ok(Groups {
-            owner: Ok(owner),
-            source: self.source,
-            cursor: parser::Cursor {
-                next: self.cursor.next,
-                remaining: (actual / N) as u32,
-                state: marker::PhantomData,
-            },
-        })
+        let Ok(groups) = self.reshape((actual / N) as u32);
+        Ok(groups)
     }
 }
 
@@ -97,31 +101,17 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 2, Scored> {
                 return Err(Rejected::new(self, (index, error)));
             }
         }
-        let Ok(owner) = self.owner;
-        Ok(Groups {
-            owner: Ok(owner),
-            source: self.source,
-            cursor: parser::Cursor {
-                next: self.cursor.next,
-                remaining: self.cursor.remaining,
-                state: marker::PhantomData,
-            },
-        })
+        let count = self.cursor.remaining;
+        let Ok(groups) = self.reshape(count);
+        Ok(groups)
     }
 }
 
 impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
     pub fn into_bulks(self) -> Groups<'s, 'arena, 'region, 1> {
-        let Ok(owner) = self.owner;
-        Groups {
-            owner: Ok(owner),
-            source: self.source,
-            cursor: parser::Cursor {
-                next: self.cursor.next,
-                remaining: self.cursor.remaining() * W as u32,
-                state: marker::PhantomData,
-            },
-        }
+        let count = self.cursor.remaining * W as u32;
+        let Ok(groups) = self.reshape(count);
+        groups
     }
 
     pub fn first<'p>(
@@ -144,33 +134,29 @@ impl Default for Groups<'_, '_, '_, 1, Maybe> {
 }
 
 impl<'arena, 'region> Groups<'_, 'arena, 'region, 1, Maybe> {
+    pub fn into_member(self, index: usize) -> Option<Option<crate::Bytes<'arena, 'region>>> {
+        let ((batch, mut next), _) = frame::raw::optional(self, index)?;
+        let array = batch.get();
+        for _ in 0..index {
+            array.nodes.advance(&mut next);
+        }
+        let node = array.nodes.advance(&mut next);
+        Some(node.bulk().map(|span| batch.bytes(span)))
+    }
+
+    pub fn try_into_vec(self) -> Result<Vec<Option<crate::Bytes<'arena, 'region>>>, list::Error> {
+        match frame::raw::optional(self, 0) {
+            Some(((array, first), len)) => items::collect::<Maybe, _>(array, first, len),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn try_array<const N: usize>(
         &self,
     ) -> Result<[Option<&[u8]>; N], Decode<crate::Bytes<'arena, 'region>>> {
-        let (stored, mut next) =
-            frame::raw::exact::<N, _>(self).map_err(|length| Decode::ArrayLength {
-                expected: length.width,
-                actual: length.actual,
-            })?;
-        Ok(stored.optionals::<N>(&mut next))
-    }
-}
-
-impl<'s, 'arena, 'region: 'arena, const W: usize, const ID: u8, K: Shape<W>>
-    TryFrom<Reply<'s, 'arena, 'region, ID>> for Groups<'s, 'arena, 'region, W, K>
-{
-    type Error = Failure<crate::Error<'region, ID>, crate::Bytes<'arena, 'region>>;
-
-    fn try_from(wire: Reply<'s, 'arena, 'region, ID>) -> Result<Self, Self::Error> {
-        let array = match frame::raw::aggregate(wire) {
-            Aggregate::Array(array) => array,
-            Aggregate::Nil(nil) => return Ok(nil.groups()),
-            Aggregate::Other(wire) => return Err(sealed::actual(wire, Expectation::Array)),
-        };
-        let stored = array.get();
-        match Members::<false>::decode::<W, K>(&mut stored.reader(), stored.len) {
-            Ok(cursor) => Ok(array.groups(cursor)),
-            Err(fault) => Err(array.reject(fault)),
-        }
+        frame::raw::nullable_array::<N>(self).map_err(|length| Decode::ArrayLength {
+            expected: length.width,
+            actual: length.actual,
+        })
     }
 }

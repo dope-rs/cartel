@@ -9,7 +9,7 @@ pub(super) fn dispatch(prefixes: &BTreeSet<Vec<String>>) -> TokenStream {
         let mut state = 1;
         for (index, word) in path.iter().enumerate() {
             state = *edges.entry((state, word)).or_insert_with(|| {
-                if prefixes.contains(&path[..=index]) {
+                if index + 1 == path.len() {
                     0
                 } else {
                     states += 1;

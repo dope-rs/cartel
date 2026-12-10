@@ -1,7 +1,12 @@
 use crate::common::connect::{App, Request};
 use crate::common::session;
 use cartel_redis::protocol::parser::frame;
-use cartel_redis::{Bytes, client::connect, protocol::parser::storage::Storage, value::reply};
+use cartel_redis::{
+    Bytes, Value,
+    client::{connect, settings},
+    protocol::parser::storage::Storage,
+    value::{Event, reply},
+};
 use dope::core::executor::task::Join;
 use dope::manifold::network::listener::topology::Layout;
 use dope::{
@@ -29,6 +34,7 @@ use dope::{
 };
 use dope_fiber::net::server;
 use dope_test::{alloc::Tracker, fibers, harness::GUARD, reclaim::Reports};
+use o3::base::time::Positive;
 
 pub mod common;
 
@@ -49,32 +55,22 @@ fn keeps_first_refusal() {
         (),
         (plan, second),
         &mut reports,
-        |(plan, second), _, core| {
-            let connect::Plan {
-                config,
-                init,
-                layout,
-            } = plan;
+        |(plan, other), _, core| {
             let mut parser = Storage::default();
-            let first = connect::Endpoint::try_new(&config, &mut parser, core.driver())
+            let first = connect::Endpoint::try_new(&plan.config, &mut parser, core.driver())
                 .expect("first endpoint");
             let first = first
-                .try_bind(&config, init, layout, core.driver())
+                .try_bind(&plan.config, plan.init, plan.layout, core.driver())
                 .expect("first connector");
-            let connect::Plan {
-                config,
-                init,
-                layout,
-            } = second;
             let mut parser = Storage::default();
-            let second = connect::Endpoint::try_new(&config, &mut parser, core.driver())
+            let second = connect::Endpoint::try_new(&other.config, &mut parser, core.driver())
                 .expect("second endpoint");
             let second = second
-                .try_bind(&config, init, layout, core.driver())
+                .try_bind(&other.config, other.init, other.layout, core.driver())
                 .expect("second connector");
             assert!(
                 PROPAGATE
-                    .run_for(core, Pair::new(first, second), GUARD, |runtime| {
+                    .run(core, Pair::new(first, second), GUARD, |runtime| {
                         let target = StreamTarget::new(
                             &([127, 0, 0, 1], 0).into(),
                             socket::option::Set::EMPTY,
@@ -90,21 +86,20 @@ fn keeps_first_refusal() {
                             }) if cause.is_refused() => key,
                             _ => panic!("native refusal must retain its attempt"),
                         };
-                        let measured = Tracker::begin();
-                        let error: reply::Failure<cartel_redis::Error<'_>, Bytes<'_, '_>> =
+                        let error: reply::Failure<_, Bytes<'_, '_>> = Tracker::no_alloc(|| {
                             cartel_redis::Error::ConnectionExhausted {
                                 key,
                                 cause: Exhaustion::Identity,
                             }
-                            .into();
+                            .into()
+                        });
                         assert!(matches!(
                             error,
                             reply::Failure::Control(cartel_redis::Error::ConnectionExhausted {
                                 key: actual, cause: Exhaustion::Identity,
                             }) if actual == key
                         ));
-                        let counts = measured.finish();
-                        assert_eq!((counts.allocations, counts.allocated_bytes), (0, 0));
+                        assert_eq!(format!("{error:?}"), format!("{:?}", error.diagnostic()));
                     },)
                     .is_ok()
             );
@@ -116,6 +111,17 @@ fn keeps_first_refusal() {
 
 #[test]
 fn initialization_lifetime() {
+    const BYTES: &[u8] = &[0xff; 12 * 1024];
+    let wire = [b"$12288\r\n".as_slice(), BYTES, b"\r\n"].concat();
+    let wire = wire.as_slice();
+    let config = settings::Builder::new(settings::Capacities {
+        response_frame_bytes: wire.len(),
+        response_bytes: wire.len(),
+        ..session::CAPACITIES
+    })
+    .window(Positive::from_secs::<1>())
+    .build()
+    .expect("Redis config");
     for auth in [
         Some(b"+OK\r\n+OK\r\n".as_slice()),
         Some(b"+OK\r\n+OK".as_slice()),
@@ -124,7 +130,6 @@ fn initialization_lifetime() {
         Some(b"+OK\r\n".as_slice()),
     ] {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
-        let config = session::BASE.build().expect("Redis config");
         let init = frame::Plan::new()
             .user(b"user", b"secret")
             .expect("ACL auth")
@@ -142,16 +147,11 @@ fn initialization_lifetime() {
             (plan, peer, bound, auth),
             &mut reports,
             |(plan, peer, bound, auth), _, core| {
-                let connect::Plan {
-                    config,
-                    init,
-                    layout,
-                } = plan;
                 let mut parser = Storage::default();
-                let endpoint = connect::Endpoint::try_new(&config, &mut parser, core.driver())
+                let endpoint = connect::Endpoint::try_new(&plan.config, &mut parser, core.driver())
                     .expect("endpoint");
                 let host = endpoint
-                    .try_bind(&config, init, layout, core.driver())
+                    .try_bind(&plan.config, plan.init, plan.layout, core.driver())
                     .expect("connector");
                 let addr = bound.local_addr();
                 let port = peer
@@ -161,7 +161,7 @@ fn initialization_lifetime() {
                 let app = App::try_listen::<1>(host, &port, bound, &watch, core.driver())
                     .expect("install peer");
                 let peer = app.listener.handle();
-                assert!(PROPAGATE.run_for(
+                assert!(PROPAGATE.run(
                     core, app, GUARD, |runtime| {
                         let contact = runtime.client(App::connector);
                 let client = dope_fiber::fiber!('_ => async move {
@@ -178,11 +178,19 @@ fn initialization_lifetime() {
                             Err(connect::Error::Ready(cartel_redis::Error::UnexpectedResponse))
                         ), "buffered startup ACK must not authorize SELECT"),
                         Some(_) => {
-                            let connected = result.ok().expect("AUTH and SELECT ready");
+                            let connected = result.expect("AUTH and SELECT ready");
                             let redis = connected.redis();
-                            assert!(redis.command::<(), _>(&[b"PING"]).await.is_ok());
-                            let value = redis.get(b"key").await.ok().expect("GET reply").expect("present value");
-                            assert_eq!(value.as_ref(), b"foo");
+                            let raw = redis.cmd::<frame::Reply>(&[b"GET", b"key"]).await.expect("retained GET");
+                            let Event::Bulk(bytes) = raw.value() else { panic!("bulk") };
+                            let pointer = bytes.as_ref().as_ptr();
+                            let Err(reply::Failure::Decode(reply::Decode::Ownership { value, cause })) =
+                                Tracker::fail_after(0, || raw.decode::<Value>()) else { panic!("ownership") };
+                            assert!(matches!(cause, o3::buffer::storage::AllocError::Exhausted(_)));
+                            assert_eq!((value.as_ptr(), value.as_ref()), (pointer, BYTES));
+                            let Err((value, _)) = Tracker::fail_after(0, || value.try_own()) else {
+                                panic!("retained source");
+                            };
+                            assert_ne!(value.try_own().expect("independent bulk").as_ref().as_ptr(), pointer);
                         }
                     }
                 });
@@ -195,8 +203,7 @@ fn initialization_lifetime() {
                     if reply == b"+OK\r\n" {
                         for (request, response) in [
                             (b"*2\r\n$6\r\nSELECT\r\n$1\r\n3\r\n".as_slice(), b"+OK\r\n".as_slice()),
-                            (session::held::PING, b"+PONG\r\n"),
-                            (b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n", b"$3\r\nfoo\r\n"),
+                            (b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n", wire),
                         ] {
                             assert!(Request(request).try_read(&mut io).await.is_ok(), "peer read");
                             assert!(io.write_all(response).await.is_ok());
