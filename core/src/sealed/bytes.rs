@@ -30,20 +30,16 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
         input: buffer::raw::Input<&Self, (Offset, NonZero<u32>)>,
     ) -> Result<Self, rc::Error> {
         let (source, (start, length)) = input.into_parts();
-        // SAFETY: the input binds this positive extent to the unchanged source.
-        unsafe { source.try_share(start.into_usize(), length) }
-    }
-
-    /// # Safety
-    /// The positive extent at `start` must lie within this owner's visible bytes.
-    unsafe fn try_share(&self, start: usize, length: NonZero<u32>) -> Result<Self, rc::Error> {
+        let start = start.into_usize();
+        // SAFETY: the input binds this nonempty range to the unchanged source.
         let view = unsafe {
-            let view = buffer::raw::Source::view(&self.inner, start..start + length.get() as usize);
+            let view =
+                buffer::raw::Source::view(&source.inner, start..start + length.get() as usize);
             buffer::raw::Source::nonempty(view)
         };
         Ok(Self {
             inner: buffer::raw::Segment::try_share(&view)?,
-            credit: self.try_credit()?,
+            credit: source.try_credit()?,
         })
     }
 
@@ -69,6 +65,13 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
             Ok(bytes) => Ok(bytes),
             Err(inner) => Err(Self { inner, ..self }),
         }
+    }
+
+    pub fn try_own(self) -> Result<storage::Shared, (Self, storage::AllocError)> {
+        <Shared>::try_from(self.inner).map_err(|cause| {
+            let (inner, error) = cause.into_parts();
+            (Self { inner, ..self }, error)
+        })
     }
 }
 

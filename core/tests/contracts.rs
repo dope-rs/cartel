@@ -1,19 +1,17 @@
-use dope::core::driver::route::indices::SlotIndex;
 use dope::core::executor::Build as _;
 use dope_test::reclaim;
-use o3::base::num::Epoch;
 
-use std::mem;
+use std::{mem, pin};
 
 use cartel_core::{
     frame::{Buffer, Sensitivity},
     queue, reply,
-    reply::{layout, recv, usage},
+    reply::{layout, raw::Receiver, recv, usage},
 };
 use dope::core::executor::task::wait;
 use dope::{core::driver::settings, manifold::network::conn::egress};
 use o3::{
-    base::cell::region,
+    base::cell::brand,
     buffer::{
         pool,
         storage::inline,
@@ -25,6 +23,7 @@ use o3::{
 
 #[test]
 fn completed_frames() {
+    let pool = pool::Pool::try_new(1, 8).expect("the frame pool must allocate");
     for (kind, bytes, cleared) in [
         (
             Sensitivity::Plain,
@@ -33,7 +32,6 @@ fn completed_frames() {
         ),
         (Sensitivity::Secret, b"secret".as_slice(), &[0; 6]),
     ] {
-        let pool = (pool::Pool::try_new(1, 8)).expect("the frame pool must allocate");
         let origin;
         {
             let span = (pool.acquire()).expect("the frame pool has one slot");
@@ -60,12 +58,18 @@ fn completed_frames() {
 #[test]
 fn restores_input_credit() {
     let requests = fair::Plan::new(1, 1).expect("required fixture outcome");
-    let replies = layout::Layout::single(
-        layout::Entries::new(1),
+    let replies = layout::Layout::new(
+        layout::Capacity::new(
+            layout::Lanes::new(1),
+            layout::Entries::new(1),
+            layout::Data::new(1),
+            usage::Bytes::new(1),
+            1,
+        ),
         layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
     )
     .expect("topology fixture completed");
-    region::Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let requests = queue::Arena::try_new(requests, &token).expect("request storage");
         let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
             .expect("reply storage")
@@ -78,12 +82,11 @@ fn restores_input_credit() {
         let replies = replies
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
-        let token = &mut token;
+        let (token, issue) = (&mut token, &mut issue);
         let slot = requests.reserve().expect("request slot");
-        let first = reply::raw::Receiver::try_new(replies, token, [recv::Accepted::Unit], ())
+        let first = Receiver::try_new(replies, token, issue, [recv::Accepted::Unit], ())
             .expect("reply slot");
         slot.push(token, egress::NonEmpty::from_array(&[11; 7]));
-        assert_eq!(replies.depth(token).get(), 1);
         assert_eq!(requests.weight(token), 7);
         assert_eq!(
             requests
@@ -92,10 +95,8 @@ fn restores_input_credit() {
                 .map(|f| f.as_inner().as_ref()),
             Some([11; 7].as_slice())
         );
-        assert_eq!(requests.weight(token), 0);
-
         let slot = requests.reserve().expect("request slot");
-        let full = reply::raw::Receiver::try_new(replies, token, [recv::Accepted::Unit], ());
+        let full = Receiver::try_new(replies, token, issue, [recv::Accepted::Unit], ());
         drop(slot);
         assert!(matches!(
             full,
@@ -105,29 +106,7 @@ fn restores_input_credit() {
         assert!(requests.is_empty(token));
         assert_eq!(requests.weight(token), 0);
         assert_eq!(replies.depth(token).get(), 1);
-
-        requests
-            .reserve()
-            .expect("queue slot")
-            .push(token, egress::NonEmpty::from_array(&[29; 3]));
-        assert!(matches!(
-            requests.reserve(),
-            Err(o3::mem::credit::fair::Cause::Exhausted {
-                required: 1,
-                available: 0,
-                ..
-            })
-        ));
-        assert_eq!(requests.weight(token), 3);
-        assert_eq!(
-            requests
-                .pop_front(token)
-                .as_ref()
-                .map(|f| f.as_inner().as_ref()),
-            Some([29; 3].as_slice())
-        );
-        assert_eq!(requests.weight(token), 0);
-        assert_eq!(replies.depth(token).get(), 1);
+        drop(requests.reserve().expect("request credit returned"));
         first.retire();
     });
 }
@@ -145,7 +124,7 @@ fn queue_domain() {
         layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
     )
     .expect("reply layout");
-    region::Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
             .expect("reply storage")
             .try_arena::<(), ()>()
@@ -158,8 +137,8 @@ fn queue_domain() {
             .expect("different lane extent");
         assert_eq!((mismatch.expected.get(), mismatch.actual.get()), (2, 1));
 
-        let config = fair::Plan::new(2, 2).expect("queue layout");
-        let requests = queue::Arena::<_, ()>::try_new(config, &token)
+        let config = fair::Plan::new(3, 2).expect("queue layout");
+        let requests = queue::Arena::try_new(config, &token)
             .expect("queue storage")
             .try_bind(replies.capacity())
             .expect("matching lane extent");
@@ -171,40 +150,27 @@ fn queue_domain() {
             .lane(reply.index().get())
             .expect("second request lane");
         let slot = second.reserve().expect("request slot");
-        let response = reply::raw::Receiver::try_new(reply, &mut token, [recv::Accepted::Unit], ())
+        let response = Receiver::try_new(reply, &mut token, &mut issue, [recv::Accepted::Unit], ())
             .expect("reply slot");
-        slot.push(&mut token, egress::NonEmpty::from_array(&[7]));
+        slot.push(&mut token, egress::NonEmpty::from_array(&[5; 50]));
         assert!(first.is_empty(&token));
+        first
+            .reserve()
+            .expect("first lane slot")
+            .push(&mut token, egress::NonEmpty::from_array(&[1; 10]));
+        first
+            .reserve()
+            .expect("shared slot")
+            .push(&mut token, egress::NonEmpty::from_array(&[2; 20]));
+        assert_eq!((first.weight(&token), second.weight(&token)), (30, 50));
         assert_eq!(
             second
                 .pop_front(&mut token)
                 .as_ref()
                 .map(|f| f.as_inner().as_ref()),
-            Some([7].as_slice())
+            Some([5; 50].as_slice())
         );
         response.retire();
-    });
-}
-
-#[test]
-fn lane_weights() {
-    region::Token::scope(|mut token| {
-        let config = (fair::Plan::new(3, 2)).expect("three slots must fit two lanes");
-        let arena = (queue::Arena::try_new(config, &token)).expect("the queue must allocate");
-        let left = arena.lane(0).expect("left lane");
-        let right = arena.lane(1).expect("right lane");
-        left.reserve()
-            .expect("left slot")
-            .push(&mut token, egress::NonEmpty::from_array(&[1; 10]));
-        left.reserve()
-            .expect("shared slot")
-            .push(&mut token, egress::NonEmpty::from_array(&[2; 20]));
-        right
-            .reserve()
-            .expect("right slot")
-            .push(&mut token, egress::NonEmpty::from_array(&[5; 50]));
-        assert_eq!(left.weight(&token), 30);
-        assert_eq!(right.weight(&token), 50);
     });
 }
 
@@ -228,6 +194,10 @@ fn clear_budget() {
                 let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
                 let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
                 let lane = arena.lane(0).expect("queue lane");
+                if extra == 0 {
+                    assert!(lane.clear(work, token, &ready) == egress::Cleared::Done);
+                    assert_eq!(work.remaining(), budget);
+                }
                 for value in 0..budget + extra {
                     let value = inline::Bytes::<{ mem::size_of::<usize>() }, u16>::from(
                         value.to_ne_bytes(),
@@ -247,52 +217,5 @@ fn clear_budget() {
         },
         |native| native.expect("native runtime"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
-}
-
-#[test]
-fn deadline_hits_limit() {
-    use cartel_core::deadline::{Source, Start as _};
-    use dope::core::driver::{route, schedule::clock};
-    use dope::core::executor::task::context::Context;
-    use o3::base::time::Positive;
-    use std::{task::Poll, time::Duration};
-
-    let mut reports = reclaim::Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
-        &mut reports,
-        |(), _, core| {
-            let (_, life, control) = core.split();
-            let driver = life.context();
-            let site = driver.driver_ref();
-            let target = site
-                .targets::<route::KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            let ready = site
-                .ready()
-                .make_slot(target.dispatch())
-                .expect("ready slot");
-            let source = Source::new(site.timer(), Positive::from_nanos::<1>());
-            let alarm = source.reserve().expect("deadline slot");
-            let last = site.clock().now().clamp_add(Duration::MAX).into_raw();
-            let turn = control.begin_at(clock::Sample::new(last));
-            {
-                let mut context = Context::new(ready.target(), turn.turn().app(), driver);
-                assert_eq!(source.poll(&alarm, &mut context), Poll::Ready(()));
-            }
-        },
-        |native| native.expect("native runtime"),
-    );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

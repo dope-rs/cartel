@@ -1,4 +1,5 @@
-use std::{borrow::Borrow, task::Poll};
+use std::task::{Poll, ready};
+use std::{borrow::Borrow, time::Duration};
 
 use dope::core::driver::schedule::clock::timer;
 use dope::core::executor::task::context::Context;
@@ -44,7 +45,19 @@ impl<'d> Source<'d> {
     pub fn poll(&self, alarm: &timer::Alarm<'d>, cx: &mut Context<'_, 'd>) -> Poll<()> {
         let wake = cx.completion();
         let now = cx.driver().driver_ref().clock().now();
-        alarm.poll_after(self.window.borrow(), now, wake)
+        alarm.poll_start(Borrow::<Duration>::borrow(&self.window), now, wake)
+    }
+
+    pub fn poll_admit<E: From<Elapsed>>(
+        &self,
+        reserved: Poll<timer::Alarm<'d>>,
+        cx: &mut Context<'_, 'd>,
+    ) -> Poll<Result<timer::Alarm<'d, true>, E>> {
+        let alarm = ready!(reserved);
+        let wake = cx.completion();
+        let now = cx.driver().driver_ref().clock().now();
+        let pending = alarm.pending_in(self.window.borrow(), now, wake);
+        Poll::Ready(pending.ok_or_else(|| Elapsed::new(RequestPhase::Admission).into()))
     }
 }
 

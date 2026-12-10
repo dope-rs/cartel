@@ -71,6 +71,10 @@ impl Layout {
 }
 
 impl Ingress {
+    pub const fn plan(self) -> ingress::Plan<ingress::Local> {
+        ingress::Plan::local(ingress::Bytes::from_limit(self.retained), self.owners)
+    }
+
     pub fn try_staging(frame: usize) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(frame.min(16 * 1024), frame)
     }
