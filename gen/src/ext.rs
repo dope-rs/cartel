@@ -37,6 +37,22 @@ pub(super) fn referent(ty: &syn::Type) -> &syn::Type {
     }
 }
 
+pub(super) fn type_arg<'a, const SINGLE: bool>(
+    path: &'a syn::Path,
+    name: &str,
+) -> Option<&'a syn::Type> {
+    let segment = path.segments.pairs().next_back()?.into_value();
+    if let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && (!SINGLE || args.args.len() == 1)
+        && let syn::GenericArgument::Type(ty) = args.args.get(0)?
+        && segment.ident == name
+    {
+        Some(ty)
+    } else {
+        None
+    }
+}
+
 pub(super) fn list<T: ToTokens>(items: impl DoubleEndedIterator<Item = T>) -> TokenStream {
     items.rfold(quote!(()), |tail, item| quote!((#item, #tail)))
 }

@@ -70,7 +70,7 @@ fn dimension(
     }
     let position = elements
         .iter()
-        .position(|expr| !literal::is_contextual(expr))
+        .position(|expr| !literal::Literal::new(expr).is_inferred())
         .unwrap_or_default();
     let initial = member(fields, &elements[position], binds, inner)?;
     let base_ty = base(&initial.1);
@@ -80,12 +80,11 @@ fn dimension(
     let mut types = Vec::with_capacity(elements.len());
     let mut sql = String::from("ARRAY[");
     for (index, expr) in elements.iter().enumerate() {
-        let (value, ty) = if index == position {
-            let Some(value) = anchor.take() else {
-                unreachable!("anchor")
-            };
+        let (value, ty) = if index == position
+            && let Some(value) = anchor.take()
+        {
             value
-        } else if literal::is_contextual(expr) {
+        } else if literal::Literal::new(expr).is_inferred() {
             literal::lower(expr, binds, Some(&base_ty))?
         } else {
             let value = member(fields, expr, binds, inner)?;

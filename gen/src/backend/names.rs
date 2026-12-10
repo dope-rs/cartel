@@ -1,13 +1,17 @@
-use std::collections::BTreeSet;
-use syn::visit;
+use std::collections::BTreeMap;
+use syn::visit::Visit;
 
 #[derive(Default)]
-pub(crate) struct Names(BTreeSet<String>);
+pub(crate) struct Names<T> {
+    pub(super) saved: BTreeMap<String, T>,
+    issued: usize,
+}
 
-impl Names {
+impl<T> Names<T> {
     pub(crate) fn fresh(&mut self, prefix: &str) -> syn::Ident {
-        let mut name = format!("{prefix}{}", self.0.len());
-        while !self.0.insert(name.clone()) {
+        let mut name = format!("{prefix}{}", self.saved.len() + self.issued);
+        self.issued += 1;
+        while self.saved.contains_key(&name) {
             name.push('_');
         }
         syn::Ident::new(&name, proc_macro2::Span::mixed_site())
@@ -15,12 +19,15 @@ impl Names {
 
     pub(crate) fn lifetime(&mut self, prefix: &str) -> syn::Lifetime {
         let ident = self.fresh(prefix);
-        syn::Lifetime::new(&format!("'{ident}"), ident.span())
+        syn::Lifetime {
+            apostrophe: ident.span(),
+            ident,
+        }
     }
 }
 
-impl<'ast> visit::Visit<'ast> for Names {
+impl<'ast, T: Default> Visit<'ast> for Names<T> {
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-        self.0.insert(crate::ext::name(ident));
+        self.saved.entry(crate::ext::name(ident)).or_default();
     }
 }

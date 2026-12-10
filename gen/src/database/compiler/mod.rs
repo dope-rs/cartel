@@ -1,39 +1,51 @@
 use crate::backend::{self, Mode};
 use crate::database::{
-    Dialect,
+    Dialect, Models,
     bindings::{self, Bindings},
-    model::{self, Model, Scope},
+    fields::ordering,
+    imported,
+    model::{Model, Scope},
     one,
-    select::{Lock, Select, Write},
+    select::{JoinKind, Lock, Select, Write},
 };
-use crate::dialect::pg;
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use std::mem;
 
 mod bulk;
 mod expr;
 mod source;
-use source::Origin;
+use source::{Origin, resolve};
 
 pub(super) struct Compiler<'a> {
-    models: &'a [Model],
-    bindings: Bindings,
+    owner: (Option<usize>, &'a syn::Ident),
+    first: Option<(&'a Model, syn::Ident)>,
+    bindings: Bindings<'a>,
     select: Select,
-    ctes: Vec<(syn::Ident, &'a Model, String)>,
+    ctes: Vec<(String, &'a Model)>,
 }
 
 impl<'a> Compiler<'a> {
+    fn model(&mut self, name: &syn::Ident) -> syn::Result<(&'a Model, syn::Ident)> {
+        self.first
+            .take()
+            .or_else(|| resolve(self.bindings.models, self.owner, name))
+            .ok_or_else(|| syn::Error::new_spanned(name, "unknown database model"))
+    }
+
     pub(super) fn compile(
-        models: &'a [Model],
-        owner: &syn::Ident,
+        models: &'a Models,
+        owner: (Option<usize>, &'a syn::Ident),
         dialect: Dialect,
-        root: &TokenStream,
+        root: &'a TokenStream,
         fun: &mut syn::ImplItemFn,
-        proofs: &mut TokenStream,
-    ) -> syn::Result<backend::Query> {
+        checks: &'a mut TokenStream,
+    ) -> syn::Result<Option<backend::Query>> {
+        let Some(first) = super::first(&fun.block).and_then(|id| resolve(models, owner, id)) else {
+            return Ok(None);
+        };
         let sig = &mut fun.sig;
-        let (params, names) = backend::Parameters::parse(sig, &fun.attrs)?;
+        let params = backend::Parameters::parse(sig, &fun.attrs)?;
         let output: syn::Type = match mem::replace(&mut sig.output, syn::ReturnType::Default) {
             syn::ReturnType::Default => syn::parse_quote!(()),
             syn::ReturnType::Type(_, ty) => *ty,
@@ -45,30 +57,27 @@ impl<'a> Compiler<'a> {
             ));
         };
         let mut this = Self {
-            models,
+            owner,
+            first: Some(first),
             bindings: Bindings {
                 params,
-                checks: TokenStream::new(),
+                checks,
+                models,
+                root,
                 dialect,
                 fragments: Vec::new(),
             },
             select: Select::default(),
             ctes: Vec::new(),
         };
-        let origin = Origin {
-            owner,
-            outer: &[],
-            base: 0,
-        };
-        let result =
-            source::declare(&mut this, locals, origin).and_then(|()| this.query(expr, origin));
-        let checks = this.bindings.checks;
-        proofs.extend(quote!(const _: () = { #checks };));
-        let (scope, shape, mode) = result?;
-        let mode = match mode {
-            Some(mode) => mode,
-            None if let Some(mode) = this.select.group.mode => mode,
-            None if this.select.change.is_some() && !this.select.returning => Mode::Command,
+        let origin = Origin::default();
+        let mut with = String::new();
+        source::declare(&mut this, locals, origin, &mut with)?;
+        let (scope, shape) = this.query(expr, origin)?;
+        let selected = match this.select.terminal {
+            Some(done) => done,
+            None if let Some(kind) = this.select.group.mode => (kind, Span::call_site()),
+            None if this.select.is_command() => (Mode::Command, Span::call_site()),
             None => {
                 return Err(syn::Error::new_spanned(
                     expr,
@@ -76,64 +85,57 @@ impl<'a> Compiler<'a> {
                 ));
             }
         };
-        let mut sql = this.select.sql(&scope, mode, dialect, expr)?;
-        if !this.ctes.is_empty() {
-            let ctes = this
-                .ctes
-                .into_iter()
-                .map(|(id, _model, query)| {
-                    format!("{} AS ({query})", model::ident(&crate::ext::name(&id)))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            sql = format!("WITH {ctes} {sql}");
+        let (mode, _) = selected;
+        let single = matches!(
+            mode,
+            Mode::One | Mode::First | Mode::Value | Mode::OptionalValue
+        ) && this.select.change.is_none()
+            && this.select.group.mode.is_none();
+        let early = single || matches!(mode, Mode::Cursor) && this.select.change.is_none();
+        let mut sql = this.select.sql(&scope, single, dialect, expr, None)?;
+        if !with.is_empty() {
+            with.extend([" ", &sql]);
+            sql = with;
         }
-        let row = backend::Query::row(output, mode, root, owner);
+        let row = backend::Query::row(output, selected, dialect, root, owner.1);
         if !matches!(mode, Mode::Command | Mode::Required) {
             let decode = dialect.row();
-            let desc = if matches!(mode, Mode::Scalar) {
-                quote!(::core::option::Option<L::Description>)
-            } else {
-                quote!(L::Description)
-            };
-            proofs.extend(quote!(const _: () = {
-                fn projection<L: #decode, R: #decode<Description = #desc>>() {}
-                let _ = projection::<#row, #shape>;
-            };));
+            let mut desc = quote!(<#row as #decode>::Description);
+            if matches!(mode, Mode::Scalar) {
+                desc = quote!(::core::option::Option<#desc>);
+            }
+            this.bindings.checks.extend(quote! {
+                let _: *mut #desc = ::core::ptr::null_mut::< <#shape as #decode>::Description >();
+            });
         }
-        let sql = match dialect {
-            Dialect::Postgres => pg::sql(&sql, &this.bindings.fragments),
-            Dialect::Sqlite => quote!(#sql),
-        };
-        Ok(backend::Query {
+        let sql = imported::sql(&sql, &this.bindings);
+        Ok(Some(backend::Query {
             params: this.bindings.params,
             sql,
+            read_only: early,
             row,
-            mode,
-            names,
-        })
+            mode: selected,
+        }))
     }
 
     fn query(
         &mut self,
         expr: &syn::Expr,
         origin: Origin<'_>,
-    ) -> syn::Result<(Scope<'a>, TokenStream, Option<Mode>)> {
-        if let Some(id) = crate::ext::expr_ident(expr)
-            && let Some((_, model, _)) = self.ctes.iter().find(|cte| cte.0 == *id)
+    ) -> syn::Result<(Scope<'a>, TokenStream)> {
+        if !self.ctes.is_empty()
+            && let Some(name) = crate::ext::expr_ident(expr).map(crate::ext::name)
+            && let Some((_, model)) = self.ctes.iter().find(|cte| cte.0 == name)
         {
-            let scope = Scope::Model(model, origin.base, false);
-            self.select.source.table = Some(format!(
-                "{} AS q{}",
-                model::ident(&crate::ext::name(id)),
-                origin.base
-            ));
-            let shape = scope.columns(&mut self.select.fields, true);
-            return Ok((scope, shape, None));
+            let scope = Scope::Model((model, model.name.clone()), origin.base, false);
+            self.select.source.table = Some(format!("\"{name}\" AS q{}", origin.base));
+            let shape = scope.row(None);
+            return Ok((scope, shape));
         }
-        let (scope, mut shape, mode, name, args, types) = match expr {
+        let ((scope, mut shape), (name, op), args, types) = match expr {
             syn::Expr::MethodCall(call) if call.attrs.is_empty() => {
-                if call.method == "update"
+                let name = call.method.to_string();
+                if name == "update"
                     && let syn::Expr::Call(input) = &*call.receiver
                 {
                     let (table, method) = source::operation(input)?;
@@ -141,12 +143,9 @@ impl<'a> Compiler<'a> {
                         return bulk::update(self, origin, table, method, input, call);
                     }
                 }
-                let (scope, shape, mode) = self.query(&call.receiver, origin)?;
                 (
-                    scope,
-                    shape,
-                    mode,
-                    call.method.to_string(),
+                    self.query(&call.receiver, origin)?,
+                    (name, &call.method),
                     &call.args,
                     call.turbofish.as_ref(),
                 )
@@ -154,36 +153,14 @@ impl<'a> Compiler<'a> {
             syn::Expr::Call(call) if call.attrs.is_empty() => {
                 let (table, method) = source::operation(call)?;
                 let name = method.ident.to_string();
-                if !matches!(
-                    name.as_str(),
-                    "filter"
-                        | "select"
-                        | "join"
-                        | "left_join"
-                        | "right_join"
-                        | "full_join"
-                        | "lateral_join"
-                        | "lateral_left_join"
-                        | "all"
-                        | "insert"
-                        | "insert_from"
-                        | "insert_each"
-                        | "count"
-                        | "group_by"
-                        | "distinct"
-                        | "distinct_on"
-                        | "sum"
-                        | "min"
-                        | "max"
-                        | "avg"
-                ) {
+                if matches!(name.as_str(), "update" | "delete") {
                     return Err(syn::Error::new_spanned(
                         method,
                         "unsupported initial model operation",
                     ));
                 }
-                let scope = source::model(self, &table.ident, origin.owner, origin.base)?;
-                let shape = scope.columns(&mut self.select.fields, true);
+                let scope = Scope::Model(self.model(&table.ident)?, origin.base, false);
+                let shape = scope.row(None);
                 let types = match &method.arguments {
                     syn::PathArguments::None => None,
                     syn::PathArguments::AngleBracketed(types) => Some(types),
@@ -194,7 +171,7 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                 };
-                (scope, shape, None, name, &call.args, types)
+                ((scope, shape), (name, &method.ident), &call.args, types)
             }
             _ => {
                 return Err(syn::Error::new_spanned(
@@ -203,68 +180,69 @@ impl<'a> Compiler<'a> {
                 ));
             }
         };
-        if mode.is_some() {
+        if self.select.terminal.is_some() {
             return Err(syn::Error::new_spanned(expr, "result mode ends the query"));
         }
-        let join = matches!(
-            name.as_str(),
-            "join"
-                | "left_join"
-                | "right_join"
-                | "full_join"
-                | "lateral_join"
-                | "lateral_left_join"
-        );
-        if types.is_some() && !join {
+        let join = match name.as_str() {
+            "join" => Some((JoinKind::Inner, "Inner")),
+            "left_join" => Some((JoinKind::Left, "Left")),
+            "right_join" => Some((JoinKind::Right, "Right")),
+            "full_join" => Some((JoinKind::Full, "Full")),
+            "lateral_join" => Some((JoinKind::Lateral, "Lateral")),
+            "lateral_left_join" => Some((JoinKind::LeftLateral, "LeftLateral")),
+            _ => None,
+        };
+        if types.is_some() && join.is_none() {
             return Err(syn::Error::new_spanned(
                 expr,
                 "only join names a model type",
             ));
         }
-        let set = match name.as_str() {
-            "union" => Some("UNION"),
-            "union_all" => Some("UNION ALL"),
-            "except" => Some("EXCEPT"),
-            "except_all" if matches!(self.bindings.dialect, Dialect::Postgres) => {
-                Some("EXCEPT ALL")
-            }
-            "intersect_all" if matches!(self.bindings.dialect, Dialect::Postgres) => {
-                Some("INTERSECT ALL")
-            }
-            "intersect" => Some("INTERSECT"),
+        let set = match (name.as_str(), &self.bindings.dialect) {
+            ("union", _) => Some(" UNION "),
+            ("union_all", _) => Some(" UNION ALL "),
+            ("except", _) => Some(" EXCEPT "),
+            ("except_all", Dialect::Postgres) => Some(" EXCEPT ALL "),
+            ("intersect_all", Dialect::Postgres) => Some(" INTERSECT ALL "),
+            ("intersect", _) => Some(" INTERSECT "),
             _ => None,
         };
         if let Some(op) = set {
             let right = one(args, expr)?;
-            let left = mem::take(&mut self.select);
-            let fields = left.fields.clone();
-            let left = left.arm(&scope, self.bindings.dialect, expr)?;
-            let (other, right_ty, mode) = self.query(right, origin)?;
-            if mode.is_some() {
+            let dialect = self.bindings.dialect;
+            let mut left = mem::take(&mut self.select);
+            let mut fields = mem::take(&mut left.fields);
+            if fields.is_empty() && left.change.is_none() {
+                scope.columns(&mut fields, true);
+            }
+            let mut left = left.arm(&scope, dialect, expr, Some(&fields))?;
+            let (other, right_ty) = self.query(right, origin)?;
+            if self.select.terminal.is_some() {
                 return Err(syn::Error::new_spanned(
                     right,
                     "set operands are unfinished reads",
                 ));
             }
-            let right = mem::take(&mut self.select).arm(&other, self.bindings.dialect, right)?;
+            let right = mem::take(&mut self.select).arm(&other, dialect, right, None)?;
             self.bindings
                 .checks
                 .extend(bindings::same(&shape, &right_ty, expr));
-            self.select.source.compound = Some(format!("{left} {op} {right}"));
+            left.reserve(op.len() + right.len());
+            left.extend([op, &right]);
+            self.select.source.compound = Some(left);
             self.select.fields = fields;
-            return Ok((scope, shape, None));
+            return Ok((scope, shape));
         }
-        if self.select.source.compound.is_some()
+        let tail = if self.select.source.compound.is_some()
             && !matches!(name.as_str(), "order_by" | "limit" | "offset")
-            && Mode::named(&name).is_none()
         {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "use a CTE to query a compound result",
-            ));
-        }
-        let command = self.select.change.is_some() && !self.select.returning;
-        if command
+            Some(Mode::named(&name).ok_or_else(|| {
+                syn::Error::new_spanned(expr, "use a CTE to query a compound result")
+            })?)
+        } else {
+            None
+        };
+        if self.select.is_command()
             != matches!(
                 name.as_str(),
                 "returning"
@@ -280,14 +258,14 @@ impl<'a> Compiler<'a> {
                 "only a write may be followed by returning or required",
             ));
         }
+        let row =
+            |bindings: &mut Bindings| bindings.closure(one(args, expr)?, &[&scope], origin.outer);
         match name.as_str() {
             "distinct" if args.is_empty() => {
                 self.select.distinct = Some("DISTINCT".into());
             }
             "distinct_on" if matches!(self.bindings.dialect, Dialect::Postgres) => {
-                let (fields, body) =
-                    self.bindings
-                        .closure(one(args, expr)?, &scope, None, origin.outer)?;
+                let (fields, body) = row(&mut self.bindings)?;
                 let mut keys = Vec::new();
                 expr::project(self, origin, &fields, body, &mut keys)?;
                 self.select.distinct = Some(format!("DISTINCT ON ({})", keys.join(",")));
@@ -305,9 +283,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             "group_by" => {
-                let (fields, body) =
-                    self.bindings
-                        .closure(one(args, expr)?, &scope, None, origin.outer)?;
+                let (fields, body) = row(&mut self.bindings)?;
                 let (key, ty) = fields.expression(body, &mut self.bindings)?;
                 let ty = quote!(#ty);
                 if self.select.group.key.replace((key, ty)).is_some() {
@@ -317,9 +293,9 @@ impl<'a> Compiler<'a> {
             "having" if self.select.group.key.is_some() => {
                 let (mut fields, body) =
                     self.bindings
-                        .closure(one(args, expr)?, &scope, Some(&scope), origin.outer)?;
+                        .closure(one(args, expr)?, &[&scope, &scope], origin.outer)?;
                 fields.group = Some(fields.arguments.remove(1).0);
-                let cond = expr::predicate(self, origin, body, &fields)?;
+                let cond = expr::predicate(self, origin, body, &fields, None)?;
                 self.select.group.having.push(cond);
             }
             "count" | "sum" | "min" | "max" | "avg" => {
@@ -332,31 +308,36 @@ impl<'a> Compiler<'a> {
                     expr,
                 )?;
             }
-            "filter"
+            "filter" => {
+                let arg = one(args, expr)?;
                 if let syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Bool(value),
                     attrs,
-                }) = one(args, expr)?
-                    && attrs.is_empty() =>
-            {
-                if !value.value {
-                    self.select.predicates.push("FALSE".to_owned());
-                }
-            }
-            "filter" => {
-                let (fields, body) =
-                    self.bindings
-                        .closure(one(args, expr)?, &scope, None, origin.outer)?;
-                if !matches!(body, syn::Expr::Lit(syn::ExprLit {lit:syn::Lit::Bool(value), attrs}) if value.value && attrs.is_empty())
+                }) = arg
+                    && attrs.is_empty()
                 {
-                    let sql = expr::predicate(self, origin, body, &fields)?;
-                    self.select.predicates.push(sql);
+                    let filter = self.bindings.filter(op);
+                    self.bindings
+                        .checks
+                        .extend(quote!(let _ = #filter { rows: (), condition: #value };));
+                    if !value.value {
+                        self.select.predicates.push("FALSE".to_owned());
+                    }
+                } else {
+                    let (fields, body) = self.bindings.scope(arg, &[&scope], origin.outer)?;
+                    let mut ty = None;
+                    let literal = matches!(body, syn::Expr::Lit(syn::ExprLit {lit:syn::Lit::Bool(value), attrs}) if value.value && attrs.is_empty());
+                    let sql = (!literal)
+                        .then(|| expr::predicate(self, origin, body, &fields, Some(&mut ty)));
+                    self.bindings
+                        .references(&fields, body, Some((op, ty.as_ref())))?;
+                    if let Some(sql) = sql {
+                        self.select.predicates.push(sql?);
+                    }
                 }
             }
             "select" | "returning" => {
-                let (mut fields, body) =
-                    self.bindings
-                        .closure(one(args, expr)?, &scope, None, origin.outer)?;
+                let (mut fields, body) = row(&mut self.bindings)?;
                 if (name == "returning") != self.select.change.is_some() {
                     return Err(syn::Error::new_spanned(
                         expr,
@@ -366,32 +347,29 @@ impl<'a> Compiler<'a> {
                 fields.qualified =
                     name != "returning" || matches!(self.bindings.dialect, Dialect::Postgres);
                 let mut columns = Vec::new();
-                let row = expr::project(self, origin, &fields, body, &mut columns)?;
+                shape = expr::project(self, origin, &fields, body, &mut columns)?;
                 self.select.fields = columns;
-                self.select.returning = name == "returning";
-                shape = row;
             }
-            _ if join => {
+            _ if let Some((kind, variant)) = join => {
                 return source::join(
                     self,
                     origin,
                     (scope, shape),
-                    &name,
+                    (kind, variant, op.span()),
                     types,
                     one(args, expr)?,
                     expr,
                 );
             }
             "order_by" | "order_by_desc" => {
-                let (fields, body) =
-                    self.bindings
-                        .closure(one(args, expr)?, &scope, None, origin.outer)?;
-                let sql = if name == "order_by_desc" {
-                    format!("{} DESC", fields.expression(body, &mut self.bindings)?.0)
-                } else {
-                    fields.order(body, &mut self.bindings)?
-                };
-                self.select.order(sql, body)?;
+                let (fields, body) = row(&mut self.bindings)?;
+                let (expr, suffix) = ordering(body, name == "order_by_desc");
+                let (mut sql, _) = fields.expression(expr, &mut self.bindings)?;
+                if self.select.source.compound.is_some() {
+                    sql = imported::ordinal(&self.select.fields, &sql, body, &mut self.bindings)?;
+                }
+                sql.push_str(suffix);
+                self.select.page.ordering.push(sql);
             }
             "limit" | "offset" => {
                 let sql = self.bindings.count(one(args, expr)?, false)?;
@@ -416,14 +394,13 @@ impl<'a> Compiler<'a> {
             }
             "insert_from" if matches!(expr, syn::Expr::Call(_)) => {
                 source::insert_from(self, &scope, args, origin, expr)?;
-                return Ok((scope, quote!(()), None));
+                return Ok((scope, quote!(())));
             }
             "insert" | "insert_each" | "update" => {
-                let (fields, body) =
-                    self.bindings
-                        .closure(one(args, expr)?, &scope, None, origin.outer)?;
+                let (mut fields, body) = row(&mut self.bindings)?;
                 let mut columns = String::new();
                 let mut values = (name != "update").then(String::new);
+                fields.write_only = values.is_some().then_some(&scope);
                 if name == "insert_each" {
                     if !matches!(self.bindings.dialect, Dialect::Postgres) {
                         return Err(syn::Error::new_spanned(
@@ -437,10 +414,7 @@ impl<'a> Compiler<'a> {
                     self.bindings
                         .writes::<false>(body, &fields, &mut columns, values.as_mut())?;
                 }
-                if (values.is_some() && !matches!(expr, syn::Expr::Call(_)))
-                    || self.select.change.is_some()
-                    || !self.select.source.joins.is_empty()
-                {
+                if values.is_some() && !matches!(expr, syn::Expr::Call(_)) {
                     return Err(syn::Error::new_spanned(expr, "write targets one model"));
                 }
                 let table = scope.source();
@@ -451,23 +425,33 @@ impl<'a> Compiler<'a> {
                     Some(values) => {
                         Write::Insert(format!("INSERT INTO {table} ({columns}) VALUES ({values})"))
                     }
-                    None => Write::Final(format!("UPDATE {table} SET {columns}")),
+                    None => self.select.mutate(
+                        format!("UPDATE {table} SET {columns}"),
+                        " FROM ",
+                        self.bindings.dialect,
+                        expr,
+                    )?,
                 });
                 self.select.fields.clear();
-                return Ok((scope, quote!(()), None));
+                return Ok((scope, quote!(())));
             }
             "delete" if args.is_empty() => {
-                self.select.change = Some(Write::Final(format!("DELETE FROM {}", scope.source())));
+                self.select.change = Some(self.select.mutate(
+                    format!("DELETE FROM {}", scope.source()),
+                    " USING ",
+                    self.bindings.dialect,
+                    expr,
+                )?);
                 self.select.fields.clear();
-                return Ok((scope, quote!(()), None));
+                return Ok((scope, quote!(())));
             }
-            _ => match Mode::named(&name) {
+            _ => match tail.or_else(|| Mode::named(&name)) {
                 Some(mode) if args.is_empty() && !matches!(mode, Mode::Command) => {
-                    return Ok((scope, shape, Some(mode)));
+                    self.select.terminal = Some((mode, op.span()));
                 }
                 _ => return Err(syn::Error::new_spanned(expr, "unsupported query operation")),
             },
         }
-        Ok((scope, shape, None))
+        Ok((scope, shape))
     }
 }

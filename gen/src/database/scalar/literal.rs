@@ -1,30 +1,54 @@
 use crate::database::{
     Dialect,
     bindings::{Bindings, ungroup},
+    fields::Fields,
 };
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned as _;
 
-fn syntax(expr: &syn::Expr) -> Option<(&syn::Lit, bool)> {
-    let (expr, negative) = match ungroup(expr) {
-        syn::Expr::Unary(unary)
-            if unary.attrs.is_empty() && matches!(unary.op, syn::UnOp::Neg(_)) =>
-        {
-            (ungroup(&unary.expr), true)
-        }
-        expr => (expr, false),
-    };
-    let syn::Expr::Lit(value) = expr else {
-        return None;
-    };
-    value.attrs.is_empty().then_some((&value.lit, negative))
+pub(super) struct Literal<'a> {
+    expr: &'a syn::Expr,
+    atom: Option<(&'a syn::Lit, bool)>,
 }
 
-pub(super) fn is_contextual(expr: &syn::Expr) -> bool {
-    match syntax(expr) {
-        Some((syn::Lit::Int(n), _)) => n.suffix().is_empty(),
-        Some((syn::Lit::Float(n), _)) => n.suffix().is_empty(),
-        _ => false,
+impl<'a> Literal<'a> {
+    pub(super) fn new(expr: &'a syn::Expr) -> Self {
+        let expr = ungroup(expr);
+        let (value, negative) = match expr {
+            syn::Expr::Unary(unary)
+                if unary.attrs.is_empty() && matches!(unary.op, syn::UnOp::Neg(_)) =>
+            {
+                (ungroup(&unary.expr), true)
+            }
+            expr => (expr, false),
+        };
+        let atom = match value {
+            syn::Expr::Lit(value) if value.attrs.is_empty() => Some((&value.lit, negative)),
+            _ => None,
+        };
+        Self { expr, atom }
+    }
+
+    pub(super) fn is_inferred(&self) -> bool {
+        match self.atom {
+            Some((syn::Lit::Int(n), _)) => n.suffix().is_empty(),
+            Some((syn::Lit::Float(n), _)) => n.suffix().is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn operand(
+        &self,
+        fields: &Fields<'_>,
+        binds: &mut Bindings,
+        ty: Option<&syn::Type>,
+        divisor: Option<bool>,
+    ) -> syn::Result<(String, syn::Type, bool)> {
+        if let Some(atom) = self.atom {
+            return render(self.expr, atom, binds, ty, divisor);
+        }
+        let (sql, ty) = fields.operand(self.expr, binds)?;
+        Ok((sql, ty, false))
     }
 }
 
@@ -33,9 +57,23 @@ pub(in crate::database) fn lower(
     binds: &mut Bindings,
     expected: Option<&syn::Type>,
 ) -> syn::Result<(String, syn::Type)> {
+    let term = Literal::new(expr);
+    let atom = term
+        .atom
+        .ok_or_else(|| syn::Error::new_spanned(expr, "unsupported SQL literal"))?;
+    let (sql, ty, _) = render(term.expr, atom, binds, expected, None)?;
+    Ok((sql, ty))
+}
+
+fn render(
+    expr: &syn::Expr,
+    (lit, negative): (&syn::Lit, bool),
+    binds: &mut Bindings,
+    expected: Option<&syn::Type>,
+    divisor: Option<bool>,
+) -> syn::Result<(String, syn::Type, bool)> {
     let pg = matches!(binds.dialect, Dialect::Postgres);
     let invalid = || syn::Error::new_spanned(expr, "unsupported SQL literal");
-    let (lit, negative) = syntax(expr).ok_or_else(invalid)?;
     let (digits, suffix, float) = match lit {
         syn::Lit::Int(n) => (
             n.base10_digits(),
@@ -49,7 +87,7 @@ pub(in crate::database) fn lower(
                     .checks
                     .extend(quote_spanned!(expr.span()=> let _: #ty = #b;));
             }
-            return Ok((b.value.to_string(), syn::parse_quote!(bool)));
+            return Ok((b.value.to_string(), syn::parse_quote!(bool), false));
         }
         syn::Lit::Str(s) if !negative && s.suffix().is_empty() => {
             if let Some(ty) = expected {
@@ -75,17 +113,16 @@ pub(in crate::database) fn lower(
             } else {
                 format!("'{text}'")
             };
-            return Ok((sql, syn::parse_quote!(::std::string::String)));
+            return Ok((sql, syn::parse_quote!(::std::string::String), false));
         }
         _ => return Err(invalid()),
     };
 
     let kind = match (float, suffix) {
-        (false, "" | "i32") => "i32",
-        (false, "i64") => "i64",
-        (false, "i16") if pg => "i16",
-        (true, "" | "f64") => "f64",
-        (true, "f32") if pg => "f32",
+        (false, "") => "i32",
+        (true, "") => "f64",
+        (false, "i16" | "i32" | "i64") | (true, "f32" | "f64") => suffix,
+        (false, "i8" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize") if !pg => suffix,
         _ => return Err(invalid()),
     };
     let ty = match expected {
@@ -98,61 +135,63 @@ pub(in crate::database) fn lower(
     binds
         .checks
         .extend(quote_spanned!(expr.span()=> let _: #ty = #expr;));
-    let mut number = if negative {
+    let number = if negative {
         format!("-{digits}")
     } else {
         digits.to_owned()
     };
-    if !pg {
-        if float && !number.contains(['.', 'e', 'E']) {
-            number.push_str(".0");
-        }
-        return Ok((number, ty));
-    }
-
     let inferred = expected.is_some() && suffix.is_empty();
     let param = quote!(::cartel_pg::protocol::value::encode::Param);
-    let sql = if float {
-        if inferred {
-            let float4 = floating(expr, &number, true)?;
-            let float8 = floating(expr, &number, false)?;
-            binds.fragment(quote!(match <#ty as #param>::OID {
-                <f32 as #param>::OID => #float4,
-                _ => #float8,
-            }))
-        } else {
-            floating(expr, &number, kind == "f32")?
+    if float {
+        if !inferred {
+            let (sql, safe) = floating(expr, &number, kind == "f32", pg, divisor)?;
+            return Ok((sql, ty, safe));
         }
-    } else {
-        let n = number.parse::<i64>().map_err(|error| {
-            syn::Error::new_spanned(expr, format!("PostgreSQL bigint literal ({error})"))
-        })?;
-        let fits = i32::try_from(n).is_ok();
-        let small = i16::try_from(n).ok();
-        if inferred {
-            let small = integer_width(small.map(smallint).as_deref());
-            let integer = integer_width(fits.then_some(number.as_str()));
-            let big = bigint(n, number, fits);
-            binds.fragment(quote!(match <#ty as #param>::OID {
-                <i16 as #param>::OID => #small,
-                <i32 as #param>::OID => #integer,
-                _ => #big,
-            }))
+        let (float4, safe4) = floating(expr, &number, true, pg, divisor)?;
+        let (float8, safe8) = floating(expr, &number, false, pg, divisor)?;
+        let sql = if float4 == float8 {
+            float4
         } else {
-            match kind {
-                "i16" if let Some(n) = small => smallint(n),
-                "i32" if fits => number,
-                "i64" => bigint(n, number, fits),
-                _ => {
-                    return Err(syn::Error::new_spanned(
-                        expr,
-                        "integer literal exceeds its Rust type",
-                    ));
-                }
+            let narrow = if pg {
+                quote!(<#ty as #param>::OID == <f32 as #param>::OID)
+            } else {
+                quote!(<#ty>::MANTISSA_DIGITS == f32::MANTISSA_DIGITS)
+            };
+            binds.fragment(quote!(if #narrow { #float4 } else { #float8 }))
+        };
+        return Ok((sql, ty, safe4 && safe8));
+    }
+    let n = number.parse::<i64>().map_err(|error| {
+        syn::Error::new_spanned(expr, format!("SQL integer literal exceeds i64 ({error})"))
+    })?;
+    if !pg {
+        return Ok((number, ty, divisor.is_some() && n != 0));
+    }
+    let fits = i32::try_from(n).is_ok();
+    let small = i16::try_from(n).ok();
+    let sql = if inferred {
+        let small = integer_width(small.map(smallint).as_deref());
+        let integer = integer_width(fits.then_some(number.as_str()));
+        let big = bigint(n, number, fits);
+        binds.fragment(quote!(match <#ty as #param>::OID {
+            <i16 as #param>::OID => #small,
+            <i32 as #param>::OID => #integer,
+            _ => #big,
+        }))
+    } else {
+        match kind {
+            "i16" if let Some(n) = small => smallint(n),
+            "i32" if fits => number,
+            "i64" => bigint(n, number, fits),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    expr,
+                    "integer literal exceeds its Rust type",
+                ));
             }
         }
     };
-    Ok((sql, ty))
+    Ok((sql, ty, false))
 }
 
 fn smallint(n: i16) -> String {
@@ -174,23 +213,37 @@ fn integer_width(sql: Option<&str>) -> proc_macro2::TokenStream {
     }
 }
 
-fn floating(expr: &syn::Expr, number: &str, narrow: bool) -> syn::Result<String> {
+fn floating(
+    expr: &syn::Expr,
+    number: &str,
+    narrow: bool,
+    pg: bool,
+    divisor: Option<bool>,
+) -> syn::Result<(String, bool)> {
     let (value, cast) = if narrow {
         (number.parse::<f32>().map(f64::from), "float4")
     } else {
         (number.parse::<f64>(), "float8")
     };
     let value = value.map_err(|error| syn::Error::new_spanned(expr, error))?;
-    let text = if value == 0.0 {
-        if value.is_sign_negative() { "-0" } else { "0" }
-    } else if value.is_infinite() {
-        if value.is_sign_negative() {
-            "-Infinity"
+    let sql = if value.is_infinite() {
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        if pg {
+            format!("'{sign}Infinity'::{cast}")
         } else {
-            "Infinity"
+            format!("{sign}1e999")
         }
+    } else if !pg {
+        format!("{value:e}")
+    } else if value == 0.0 {
+        format!("'{value}'::{cast}")
     } else {
-        number
+        format!("'{number}'::{cast}")
     };
-    Ok(format!("'{text}'::{cast}"))
+    let safe = match divisor {
+        Some(true) => value.abs() >= 1.0,
+        Some(false) => value != 0.0 && value.is_finite(),
+        None => false,
+    };
+    Ok((sql, safe))
 }

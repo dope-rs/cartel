@@ -1,3 +1,4 @@
+use crate::{database::Dialect, ext};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use std::mem;
@@ -13,7 +14,9 @@ pub(super) enum Mode {
     One,
     First,
     All,
-    Stream,
+    Rows,
+    Stream(bool),
+    Cursor,
     Scalar,
     Value,
     OptionalValue,
@@ -27,7 +30,10 @@ impl Mode {
             "one" => Self::One,
             "first" => Self::First,
             "all" => Self::All,
-            "stream" => Self::Stream,
+            "rows" => Self::Rows,
+            "cursor" => Self::Cursor,
+            "stream" => Self::Stream(false),
+            "stream_owned" => Self::Stream(true),
             "scalar" => Self::Scalar,
             "value" => Self::Value,
             "optional_value" => Self::OptionalValue,
@@ -36,12 +42,10 @@ impl Mode {
             _ => return None,
         })
     }
-}
-
-impl parse::Parse for Mode {
-    fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
+    pub(crate) fn parse(input: parse::ParseStream<'_>) -> syn::Result<(Self, Span)> {
         let mode: syn::Ident = input.parse()?;
         Self::named(&mode.to_string())
+            .map(|kind| (kind, mode.span()))
             .ok_or_else(|| syn::Error::new_spanned(mode, "unknown query mode"))
     }
 }
@@ -49,22 +53,21 @@ impl parse::Parse for Mode {
 pub(super) struct Query {
     pub(super) params: Parameters,
     pub(super) sql: TokenStream,
-    pub(super) row: syn::Type,
-    pub(super) mode: Mode,
-    pub(super) names: Names,
+    pub(super) read_only: bool,
+    pub(super) row: TokenStream,
+    pub(super) mode: (Mode, Span),
 }
 
 pub(super) struct Parameters {
     pub(super) inputs: Vec<(syn::Ident, syn::Type)>,
     pub(super) args: syn::Ident,
+    pub(super) names: Names<Option<(usize, Option<usize>)>>,
     pub(super) captures: Vec<usize>,
+    uses: TokenStream,
 }
 
 impl Parameters {
-    pub(super) fn parse(
-        sig: &mut syn::Signature,
-        attrs: &[syn::Attribute],
-    ) -> syn::Result<(Self, Names)> {
+    pub(super) fn parse(sig: &mut syn::Signature, attrs: &[syn::Attribute]) -> syn::Result<Self> {
         Query::validate(sig, attrs)?;
         if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
             return Err(syn::Error::new_spanned(
@@ -72,22 +75,50 @@ impl Parameters {
                 "query parameters are concrete",
             ));
         }
-        let mut names = Names::default();
+        let mut names = Names::<Option<_>>::default();
+        let args = mem::take(&mut sig.inputs);
         names.visit_signature(sig);
-        let inputs = mem::take(&mut sig.inputs)
-            .into_iter()
-            .map(Query::fn_arg)
-            .collect::<syn::Result<_>>()?;
-        Ok((
-            Self {
-                inputs,
-                args: names.fresh("__cartel_arguments_"),
-                captures: Vec::new(),
-            },
+        let mut inputs = Vec::with_capacity(args.len());
+        for arg in args {
+            let syn::FnArg::Typed(param) = arg else {
+                return Err(syn::Error::new(
+                    arg.span(),
+                    "query methods do not support self",
+                ));
+            };
+            if let Some(attr) = param.attrs.first() {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "query parameter attributes are not supported",
+                ));
+            }
+            let id = match *param.pat {
+                syn::Pat::Ident(name) if ext::is_plain(&name) => name.ident,
+                pat => {
+                    return Err(syn::Error::new(
+                        pat.span(),
+                        "query params must be plain identifiers",
+                    ));
+                }
+            };
+            names.visit_type(&param.ty);
+            let slot = names.saved.entry(ext::name(&id)).or_default();
+            slot.get_or_insert((inputs.len(), None));
+            inputs.push((id, *param.ty));
+        }
+        let args = names.fresh("__cartel_arguments_");
+        Ok(Self {
+            args,
+            inputs,
             names,
-        ))
+            captures: Vec::new(),
+            uses: TokenStream::new(),
+        })
     }
 
+    pub(super) fn is_parameter(&self, name: &str) -> bool {
+        !self.inputs.is_empty() && matches!(self.names.saved.get(name), Some(Some(_)))
+    }
     pub(super) fn capture<const UNIQUE: bool>(
         &mut self,
         mut expr: &syn::Expr,
@@ -99,30 +130,39 @@ impl Parameters {
         {
             expr = &borrow.expr;
         }
-        let id = crate::ext::expr_ident(expr)
+        let id = ext::expr_ident(expr)
             .ok_or_else(|| syn::Error::new_spanned(expr, "capture names a query parameter"))?;
-        let name = crate::ext::name(id);
-        let (index, (_, ty)) = self
-            .inputs
-            .iter()
-            .enumerate()
-            .find(|(_index, (param, _ty))| crate::ext::name(param) == name)
-            .ok_or_else(|| syn::Error::new_spanned(id, "unknown query parameter"))?;
-        let ty = crate::ext::referent(ty);
-        if UNIQUE && let Some(slot) = self.captures.iter().position(|&i| i == index) {
-            return Ok((ty, slot + 1));
+        let Some(Some((index, first))) = self.names.saved.get_mut(&ext::name(id)) else {
+            return Err(syn::Error::new_spanned(id, "unknown query parameter"));
+        };
+        let ty = ext::referent(&self.inputs[*index].1);
+        self.uses.extend(quote!(&#id,));
+        if UNIQUE {
+            if let Some(slot) = *first {
+                return Ok((ty, slot + 1));
+            }
+            *first = Some(self.captures.len());
         }
-        self.captures.push(index);
+        self.captures.push(*index);
         Ok((ty, self.captures.len()))
     }
 
     pub(super) fn ty(&self, slot: usize) -> &syn::Type {
-        crate::ext::referent(&self.inputs[self.captures[slot]].1)
+        ext::referent(&self.inputs[self.captures[slot]].1)
+    }
+
+    pub(super) fn references(&self, proofs: &mut TokenStream) {
+        let uses = &self.uses;
+        if !uses.is_empty() {
+            let decls = self.inputs.iter().map(|(id, ty)| quote!(#id: #ty));
+            let names = self.inputs.iter().map(|input| &input.0);
+            proofs.extend(quote!(let _ = |#(#decls),*| {let _ = (#(&#names,)* #uses);};));
+        }
     }
 
     pub(super) fn bindings(&self) -> TokenStream {
         let args = &self.args;
-        crate::ext::list(self.captures.iter().map(|&index| {
+        ext::list(self.captures.iter().map(|&index| {
             let slot = syn::Index::from(index);
             match (self.inputs.len() == 1, &self.inputs[index].1) {
                 (true, syn::Type::Reference(_)) => quote!(&**#args),
@@ -150,17 +190,21 @@ impl visit_mut::VisitMut for Resolve<'_> {
 impl Query {
     pub(super) fn parse(
         fun: &mut syn::ImplItemFn,
-        mode: Mode,
+        mode: (Mode, Span),
+        dialect: Dialect,
         root: &TokenStream,
         owner: &syn::Ident,
     ) -> syn::Result<Self> {
         let sig = &mut fun.sig;
-        let (mut params, names) = Parameters::parse(sig, &fun.attrs)?;
+        let mut params = Parameters::parse(sig, &fun.attrs)?;
         let output = match (
-            mode,
+            mode.0,
             mem::replace(&mut sig.output, syn::ReturnType::Default),
         ) {
             (Mode::Command | Mode::Required, syn::ReturnType::Default) => syn::parse_quote!(()),
+            (Mode::Command, syn::ReturnType::Type(_, ty)) if matches!(dialect, Dialect::Sqlite) => {
+                *ty
+            }
             (Mode::Command | Mode::Required, output) => {
                 return Err(syn::Error::new_spanned(
                     output,
@@ -175,7 +219,7 @@ impl Query {
                 ));
             }
         };
-        let row = Self::row(output, mode, root, owner);
+        let row = Self::row(output, mode, dialect, root, owner);
         let (sql, captures) = if let [syn::Stmt::Expr(syn::Expr::Tuple(body), None)] =
             fun.block.stmts.as_slice()
             && body.elems.len() == 2
@@ -198,61 +242,55 @@ impl Query {
         Ok(Self {
             params,
             sql: quote!(#sql),
+            read_only: false,
             row,
             mode,
-            names,
         })
     }
 
     pub(crate) fn row(
         mut output: syn::Type,
-        mode: Mode,
+        (mode, span): (Mode, Span),
+        dialect: Dialect,
         root: &TokenStream,
         owner: &syn::Ident,
-    ) -> syn::Type {
+    ) -> TokenStream {
         visit_mut::VisitMut::visit_type_mut(&mut Resolve(owner), &mut output);
-        let name = match mode {
-            Mode::One | Mode::Value => return output,
-            Mode::First | Mode::OptionalValue => "First",
-            Mode::All => "Many",
-            Mode::Stream => "Stream",
-            Mode::Scalar => "Scalar",
-            Mode::Command | Mode::Required => "Command",
+        let (name, span) = match mode {
+            Mode::One | Mode::Value => return quote!(#output),
+            Mode::Command if matches!(dialect, Dialect::Sqlite) => return quote!(#output),
+            Mode::First | Mode::OptionalValue => ("First", span),
+            Mode::All => ("Many", span),
+            Mode::Rows => ("Stream", span),
+            Mode::Stream(_) | Mode::Cursor => ("Stream", Span::call_site()),
+            Mode::Scalar => ("Scalar", span),
+            Mode::Command | Mode::Required => ("Command", span),
         };
-        let kind = syn::Ident::new(name, Span::call_site());
-        syn::parse_quote!(<#output as #root::sql::Output<#root::sql::#kind>>::Row)
+        let kind = syn::Ident::new(name, span);
+        quote!(<#output as #root::sql::Output<#root::sql::#kind> >::Row)
     }
 
     pub(crate) fn validate(sig: &syn::Signature, attrs: &[syn::Attribute]) -> syn::Result<()> {
         if let syn::Safety::Unsafe(mark) = &sig.safety {
             return Err(syn::Error::new_spanned(mark, "query must not be unsafe"));
         }
-        let kind = if sig.asyncness.is_some() {
-            Some("async")
-        } else if sig.constness.is_some() {
-            Some("const")
-        } else if sig.abi.is_some() {
-            Some("extern")
-        } else if sig.variadic.is_some() {
-            Some("variadic")
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            return Err(syn::Error::new(
-                sig.span(),
-                format!("query must not be {kind}"),
-            ));
+        for (present, message) in [
+            (sig.asyncness.is_some(), "query must not be async"),
+            (sig.constness.is_some(), "query must not be const"),
+            (sig.abi.is_some(), "query must not be extern"),
+            (sig.variadic.is_some(), "query must not be variadic"),
+        ] {
+            if present {
+                return Err(syn::Error::new(sig.span(), message));
+            }
         }
         for attr in attrs {
-            let path = attr.path();
-            if !path.is_ident("doc")
-                && !path.is_ident("inline")
-                && !path.is_ident("cold")
-                && !path.is_ident("must_use")
-                && !path.is_ident("deprecated")
-                && !path.is_ident("track_caller")
-            {
+            if !attr.path().get_ident().is_some_and(|id| {
+                matches!(
+                    id.to_string().as_str(),
+                    "doc" | "inline" | "cold" | "must_use" | "deprecated" | "track_caller"
+                )
+            }) {
                 return Err(syn::Error::new_spanned(
                     attr,
                     "query functions support only doc, inline, cold, must_use, deprecated, and track_caller attributes",
@@ -260,27 +298,5 @@ impl Query {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn fn_arg(arg: syn::FnArg) -> syn::Result<(syn::Ident, syn::Type)> {
-        let syn::FnArg::Typed(param) = arg else {
-            return Err(syn::Error::new(
-                arg.span(),
-                "query methods do not support self",
-            ));
-        };
-        if let Some(attr) = param.attrs.first() {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "query parameter attributes are not supported",
-            ));
-        }
-        match *param.pat {
-            syn::Pat::Ident(name) if crate::ext::is_plain(&name) => Ok((name.ident, *param.ty)),
-            pat => Err(syn::Error::new(
-                pat.span(),
-                "query params must be plain identifiers",
-            )),
-        }
     }
 }

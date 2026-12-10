@@ -1,92 +1,105 @@
 use crate::database::{
     Argument, Dialect,
     bindings::{Bindings, same, ungroup},
-    model::{self, Scope},
-    scalar::{self, array, literal},
+    model::{self, Model, Scope},
+    scalar::{self, array, builtin, literal},
 };
+use crate::ext;
 use proc_macro2::TokenStream;
 use quote::quote;
-use std::ptr;
-use syn::punctuated::Punctuated;
+use std::{borrow::Cow, ptr};
+
+pub(super) enum Column<'a> {
+    Local(&'a str, &'a syn::Type),
+    Import(&'a Model, String),
+}
+
+impl Column<'_> {
+    pub(super) fn name(&self) -> Cow<'_, str> {
+        match self {
+            Self::Local(name, _) => Cow::Borrowed(name),
+            Self::Import(model, key) => Cow::Owned(format!("\0{}:{key}\0", model.table)),
+        }
+    }
+
+    pub(super) fn ty(&self) -> Cow<'_, syn::Type> {
+        match self {
+            Self::Local(_, ty) => Cow::Borrowed(ty),
+            Self::Import(model, key) => {
+                let name = &model.name;
+                let field = quote::format_ident!("__cartel_column_{key}");
+                Cow::Owned(
+                    syn::parse_quote!(<#name as ::cartel_pg::sql::Column<{ #name::#field().0 }>>::Value),
+                )
+            }
+        }
+    }
+}
 
 pub(super) struct Fields<'a> {
     pub(super) arguments: Vec<Argument<'a>>,
     pub(super) qualified: bool,
-    pub(super) group: Option<syn::Ident>,
+    pub(super) group: Option<Cow<'a, str>>,
+    pub(super) write_only: Option<&'a Scope<'a>>,
+}
+
+fn base(field: &syn::ExprField) -> syn::Result<&syn::Expr> {
+    field
+        .attrs
+        .is_empty()
+        .then_some(field.base.as_ref())
+        .ok_or_else(|| syn::Error::new_spanned(field, "expected a plain model field"))
 }
 
 impl<'a> Fields<'a> {
+    fn argument(&self, id: &syn::Ident) -> Option<&'a Scope<'a>> {
+        let key = ext::name(id);
+        self.arguments
+            .iter()
+            .find_map(|arg| (arg.0 == key).then_some(arg.2))
+    }
+
     pub(super) fn scope(&self, expr: &syn::Expr) -> syn::Result<&'a Scope<'a>> {
         match expr {
-            syn::Expr::Path(..) => {
-                let Some(name) = crate::ext::expr_ident(expr) else {
-                    return Err(syn::Error::new_spanned(expr, "expected a model argument"));
-                };
-                self.arguments
-                    .iter()
-                    .find_map(|(arg, scope)| (arg == name).then_some(*scope))
-                    .ok_or_else(|| syn::Error::new_spanned(name, "unknown model argument"))
-            }
+            syn::Expr::Path(..) if let Some(id) = ext::expr_ident(expr) => self
+                .argument(id)
+                .ok_or_else(|| syn::Error::new_spanned(id, "unknown model argument")),
             syn::Expr::Field(field) if field.attrs.is_empty() => {
-                let scope = self.scope(&field.base)?;
-                if let (syn::Member::Unnamed(index), Scope::Pair(pair)) = (&field.member, scope)
-                    && let Some(part) = pair.get(index.index as usize)
-                {
-                    Ok(part)
-                } else {
-                    Err(syn::Error::new_spanned(
-                        field,
-                        "expected a joined model component",
-                    ))
-                }
+                let part = match (self.scope(&field.base)?, &field.member) {
+                    (Scope::Pair(pair), syn::Member::Unnamed(i)) => pair.get(i.index as usize),
+                    _ => None,
+                };
+                part.ok_or_else(|| {
+                    syn::Error::new_spanned(field, "expected a joined model component")
+                })
             }
             _ => Err(syn::Error::new_spanned(expr, "expected a model argument")),
         }
     }
 
     pub(super) fn value(&self, expr: &syn::Expr) -> Option<(String, &'a syn::Type)> {
-        let id = crate::ext::expr_ident(expr)?;
-        self.arguments.iter().find_map(|(arg, scope)| match scope {
-            Scope::Value(slot, ty) if arg == id => Some((format!("input.f{slot}"), *ty)),
-            _ => None,
-        })
+        let Scope::Value(slot, ty) = self.argument(ext::expr_ident(expr)?)? else {
+            return None;
+        };
+        Some((format!("input.f{slot}"), *ty))
     }
 
-    pub(super) fn target(&self, expr: &syn::Expr) -> syn::Result<bool> {
-        match ungroup(expr) {
-            syn::Expr::Field(field) => Ok(ptr::eq(self.scope(&field.base)?, self.arguments[0].1)),
-            syn::Expr::Binary(op) => Ok(self.target(&op.left)? || self.target(&op.right)?),
-            syn::Expr::Unary(op) => self.target(&op.expr),
-            syn::Expr::Reference(borrow) => self.target(&borrow.expr),
-            syn::Expr::Index(index) => Ok(self.target(&index.expr)? || self.target(&index.index)?),
-            syn::Expr::Array(array) => self.targets(&array.elems),
-            syn::Expr::MethodCall(call) if self.target(&call.receiver)? => Ok(true),
-            syn::Expr::MethodCall(call) => self.targets(&call.args),
-            syn::Expr::Call(call) => self.targets(&call.args),
-            _ => Ok(false),
-        }
-    }
-
-    fn targets(&self, args: &Punctuated<syn::Expr, syn::Token![,]>) -> syn::Result<bool> {
-        for arg in args {
-            if self.target(arg)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    pub(super) fn field(&self, expr: &syn::Expr) -> syn::Result<(usize, &'a str, &'a syn::Type)> {
+    pub(super) fn field(&self, expr: &syn::Expr) -> syn::Result<Column<'a>> {
         let syn::Expr::Field(field) = expr else {
             return Err(syn::Error::new_spanned(expr, "expected a model field"));
         };
-        if !field.attrs.is_empty() {
+        let scope = self.scope(base(field)?)?;
+        let mut target = self.arguments[0].2;
+        while let Scope::Pair(pair) = target {
+            target = &pair[0];
+        }
+        if !ptr::eq(scope, target) {
             return Err(syn::Error::new_spanned(
                 field,
-                "expected a plain model field",
+                "expected a target model field",
             ));
         }
-        self.scope(&field.base)?.column(field)
+        Ok(scope.column(field)?.1)
     }
 
     pub(super) fn expression(
@@ -96,7 +109,7 @@ impl<'a> Fields<'a> {
     ) -> syn::Result<(String, syn::Type)> {
         let expr = ungroup(expr);
         match expr {
-            syn::Expr::Field(field) => self.column_type(field, bindings, false),
+            syn::Expr::Field(field) => self.column_type(expr, field, bindings, false),
             syn::Expr::Binary(binary) if binary.attrs.is_empty() => {
                 scalar::arithmetic(binary, self, bindings, None)
             }
@@ -113,9 +126,10 @@ impl<'a> Fields<'a> {
             }
             syn::Expr::Path(_) if let Some((sql, ty)) = self.value(expr) => Ok((sql, ty.clone())),
             syn::Expr::Reference(_) | syn::Expr::Path(_) => bindings
-                .capture(expr)
+                .capture::<false>(expr)
+                .map(|(ty, sql)| (sql, ty.clone()))
                 .map_err(|error| scalar::rejected(self, bindings, expr, error)),
-            _ => scalar::native(self, expr, bindings)?.ok_or_else(|| {
+            _ => builtin::native(self, expr, bindings)?.ok_or_else(|| {
                 scalar::rejected(
                     self,
                     bindings,
@@ -131,43 +145,44 @@ impl<'a> Fields<'a> {
         expr: &syn::Expr,
         bindings: &mut Bindings,
     ) -> syn::Result<(String, syn::Type)> {
-        match (bindings.dialect, ungroup(expr)) {
-            (Dialect::Postgres, syn::Expr::Field(field)) => self.column_type(field, bindings, true),
-            _ => self.expression(expr, bindings),
-        }
+        let expr = ungroup(expr);
+        let (Dialect::Postgres, syn::Expr::Field(field)) = (bindings.dialect, expr) else {
+            return self.expression(expr, bindings);
+        };
+        self.column_type(expr, field, bindings, true)
     }
 
     pub(super) fn column_type(
         &self,
+        expr: &syn::Expr,
         field: &syn::ExprField,
         bindings: &mut Bindings,
         describe: bool,
     ) -> syn::Result<(String, syn::Type)> {
-        if !field.attrs.is_empty() {
+        let scope = self
+            .scope(base(field)?)
+            .map_err(|error| scalar::rejected(self, bindings, expr, error))?;
+        if self.write_only.is_some_and(|target| ptr::eq(scope, target)) {
             return Err(syn::Error::new_spanned(
                 field,
-                "expected a plain model field",
+                "insert values read only source fields",
             ));
         }
-        let scope = self.scope(&field.base).map_err(|error| {
-            scalar::rejected(self, bindings, &syn::Expr::Field(field.clone()), error)
-        })?;
-        let (alias, name, declared) = scope.column(field)?;
-        let ty = if describe {
-            syn::parse_quote!(<#declared as ::cartel_pg::schema::Row>::Description)
-        } else {
-            declared.clone()
-        };
+        let (alias, column) = scope.column(field)?;
+        let declared = column.ty();
         let ty = match (scope, bindings.dialect) {
             (Scope::Model(_, _, true), Dialect::Postgres) => syn::parse_quote!(
                 ::core::option::Option<<<#declared as ::cartel_pg::schema::Row>::Description as ::cartel_pg::expr::input::Input>::Base>
             ),
-            (Scope::Model(_, _, true), Dialect::Sqlite) if some_type(&ty).is_none() => {
-                syn::parse_quote!(::core::option::Option<#ty>)
+            (Scope::Model(_, _, true), Dialect::Sqlite) if some_type(&declared).is_none() => {
+                syn::parse_quote!(::core::option::Option<#declared>)
             }
-            _ => ty,
+            _ if describe => {
+                syn::parse_quote!(<#declared as ::cartel_pg::schema::Row>::Description)
+            }
+            _ => declared.into_owned(),
         };
-        Ok((model::column(alias, name, self.qualified), ty))
+        Ok((model::column(alias, &column.name(), self.qualified), ty))
     }
 
     pub(super) fn window(
@@ -179,38 +194,29 @@ impl<'a> Fields<'a> {
         let syn::Expr::Call(fun) = &*call.receiver else {
             return Err(syn::Error::new_spanned(call, "expected a window function"));
         };
-        let syn::Expr::Path(path) = &*fun.func else {
-            return Err(syn::Error::new_spanned(
-                fun,
-                "expected Dialect window function",
-            ));
-        };
-        let name = function(path)
-            .ok_or_else(|| syn::Error::new_spanned(path, "expected a window function"))?;
+        let name = function(&fun.func)
+            .ok_or_else(|| syn::Error::new_spanned(&fun.func, "expected a window function"))?;
         let method = crate::ext::name(&name.ident);
-        let symbol = method.to_ascii_uppercase();
         let (sql, ty) = match method.as_str() {
             "row_number" | "rank" | "dense_rank"
                 if fun.args.is_empty() && name.arguments.is_none() =>
             {
-                (format!("{symbol}()"), quote!(i64))
+                (format!("{}()", method.to_ascii_uppercase()), quote!(i64))
             }
             "lag" | "lead" if fun.args.len() == 2 => {
                 let (field, ty) = self.expression(&fun.args[0], bindings)?;
                 let offset = bindings.count(&fun.args[1], true)?;
                 if let syn::PathArguments::AngleBracketed(types) = &name.arguments {
-                    if types.args.len() != 2
-                        || !matches!(
-                            &types.args[0],
-                            syn::GenericArgument::Type(syn::Type::Infer(_))
-                        )
+                    let args = &types.args;
+                    if args.len() != 2
+                        || !matches!(&args[0], syn::GenericArgument::Type(syn::Type::Infer(_)))
                     {
                         return Err(syn::Error::new_spanned(
                             types,
                             "lag and lead infer the input type",
                         ));
                     }
-                    let syn::GenericArgument::Type(out) = &types.args[1] else {
+                    let syn::GenericArgument::Type(out) = &args[1] else {
                         return Err(syn::Error::new_spanned(types, "expected a result type"));
                     };
                     bindings.checks.extend(same(&ty, out, &fun.args[0]));
@@ -219,15 +225,14 @@ impl<'a> Fields<'a> {
                 }
                 let cell = scalar::basis(&ty, bindings.dialect);
                 (
-                    format!("{symbol}({field},{offset})"),
+                    format!("{}({field},{offset})", method.to_ascii_uppercase()),
                     quote!(::core::option::Option<#cell>),
                 )
             }
-            "count" if name.arguments.is_none() => {
-                let field = self.expression(one(&fun.args, fun)?, bindings)?.0;
-                (format!("COUNT({field})"), quote!(i64))
+            "count" if name.arguments.is_none() && fun.args.is_empty() => {
+                ("COUNT(*)".into(), quote!(i64))
             }
-            "sum" | "avg" | "min" | "max" if name.arguments.is_none() => {
+            "count" | "sum" | "avg" | "min" | "max" if name.arguments.is_none() => {
                 self.aggregate(&method, one(&fun.args, fun)?, bindings)?
             }
             _ => return Err(syn::Error::new_spanned(fun, "unsupported window function")),
@@ -253,46 +258,35 @@ impl<'a> Fields<'a> {
             clauses.push(clause);
             body = &clause.receiver;
         }
-        if !crate::ext::is_plain(arg) || crate::ext::expr_ident(body) != Some(&arg.ident) {
+        if !ext::is_plain(arg)
+            || !ext::expr_ident(body).is_some_and(|id| ext::name(id) == ext::name(&arg.ident))
+        {
             return Err(syn::Error::new_spanned(body, "unknown window argument"));
         }
-        let (mut parts, mut order) = (Vec::new(), Vec::new());
+        let (mut parts, mut order) = (String::new(), String::new());
         for clause in clauses.into_iter().rev() {
             let expr = one(&clause.args, clause)?;
-            if clause.method == "order_by" {
-                order.push(self.order(expr, bindings)?);
-            } else if clause.method == "partition_by" {
-                parts.push(self.expression(expr, bindings)?.0);
-            } else {
-                return Err(syn::Error::new_spanned(
-                    &clause.method,
-                    "unknown window clause",
-                ));
-            }
+            let (target, prefix, (expr, suffix)) = match clause.method.to_string().as_str() {
+                "partition_by" => (&mut parts, "PARTITION BY ", (expr, "")),
+                name @ ("order_by" | "order_by_desc") => (
+                    &mut order,
+                    "ORDER BY ",
+                    ordering(expr, name == "order_by_desc"),
+                ),
+                _ => {
+                    return Err(syn::Error::new(
+                        clause.method.span(),
+                        "unknown window clause",
+                    ));
+                }
+            };
+            let (sql, _) = self.expression(expr, bindings)?;
+            target.extend([if target.is_empty() { prefix } else { "," }, &sql, suffix]);
         }
-        let clauses = [("PARTITION BY", parts), ("ORDER BY", order)]
-            .into_iter()
-            .filter(|clause| !clause.1.is_empty())
-            .map(|(kind, items)| format!("{kind} {}", items.join(",")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok((format!("{sql} OVER ({clauses})"), ty))
-    }
-
-    pub(super) fn order(&self, expr: &syn::Expr, bindings: &mut Bindings) -> syn::Result<String> {
-        if let syn::Expr::MethodCall(call) = expr
-            && call.attrs.is_empty()
-            && call.turbofish.is_none()
-            && call.args.is_empty()
-            && (call.method == "asc" || call.method == "desc")
-        {
-            let (sql, _) = self.expression(&call.receiver, bindings)?;
-            return Ok(format!(
-                "{sql} {}",
-                call.method.to_string().to_ascii_uppercase()
-            ));
+        if !parts.is_empty() && !order.is_empty() {
+            parts.push(' ');
         }
-        Ok(self.expression(expr, bindings)?.0)
+        Ok((format!("{sql} OVER ({parts}{order})"), ty))
     }
 
     pub(super) fn aggregate(
@@ -302,6 +296,10 @@ impl<'a> Fields<'a> {
         bindings: &mut Bindings,
     ) -> syn::Result<(String, TokenStream)> {
         use crate::database::Dialect;
+        if name == "count" {
+            let (sql, _) = self.expression(expr, bindings)?;
+            return Ok((format!("COUNT({sql})"), quote!(i64)));
+        }
         let (sql, operand) = self.operand(expr, bindings)?;
         let operand = scalar::basis(&operand, bindings.dialect);
         let ty = match (name, bindings.dialect) {
@@ -356,7 +354,28 @@ impl<'a> Fields<'a> {
     }
 }
 
-pub(super) fn function(path: &syn::ExprPath) -> Option<&syn::PathSegment> {
+pub(super) fn ordering(expr: &syn::Expr, desc: bool) -> (&syn::Expr, &str) {
+    if desc {
+        return (expr, " DESC");
+    }
+    if let syn::Expr::MethodCall(call) = expr
+        && call.attrs.is_empty()
+        && call.turbofish.is_none()
+        && call.args.is_empty()
+    {
+        match call.method.to_string().as_str() {
+            "asc" => return (&call.receiver, " ASC"),
+            "desc" => return (&call.receiver, " DESC"),
+            _ => {}
+        }
+    }
+    (expr, "")
+}
+
+pub(super) fn function(expr: &syn::Expr) -> Option<&syn::PathSegment> {
+    let syn::Expr::Path(path) = expr else {
+        return None;
+    };
     let parts = &path.path.segments;
     let head = parts.get(0)?;
     match (path.qself.as_ref(), parts.len()) {
@@ -367,20 +386,10 @@ pub(super) fn function(path: &syn::ExprPath) -> Option<&syn::PathSegment> {
 }
 
 pub(super) fn some_type(ty: &syn::Type) -> Option<&syn::Type> {
-    let syn::Type::Path(path) = ty else {
-        return None;
-    };
-    let segment = path.path.segments.last()?;
-    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return None;
-    };
-    if path.qself.is_none()
-        && segment.ident == "Option"
-        && args.args.len() == 1
-        && let syn::GenericArgument::Type(inner) = args.args.first()?
-    {
-        Some(inner)
-    } else {
-        None
+    match ty {
+        syn::Type::Path(path) if path.qself.is_none() => {
+            ext::type_arg::<true>(&path.path, "Option")
+        }
+        _ => None,
     }
 }

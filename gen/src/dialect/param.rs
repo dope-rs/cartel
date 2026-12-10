@@ -1,31 +1,30 @@
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{ToTokens, quote};
 use syn::visit_mut;
 use syn::visit_mut::VisitMut as _;
 
-struct Param<'a>(&'a syn::Lifetime, Option<&'a syn::Lifetime>);
+struct Param<'a, T>(&'a mut crate::backend::Names<T>, Option<syn::Lifetime>);
 
-pub(super) fn inputs<'a>(
+pub(super) fn lifetimes<T>(
     params: &mut [(syn::Ident, syn::Type)],
-    lifetime: &'a syn::Lifetime,
-    packed: Option<&syn::Ident>,
-) -> (TokenStream, TokenStream, Option<&'a syn::Lifetime>) {
-    let mut param = Param(lifetime, None);
-    for slot in &mut *params {
-        param.visit_type_mut(&mut slot.1);
+    names: &mut crate::backend::Names<T>,
+) -> Option<syn::Lifetime> {
+    let mut param = Param(names, None);
+    for (_, ty) in params {
+        param.visit_type_mut(ty);
     }
-    let ids = params.iter().map(|slot| &slot.0);
-    let types = params.iter().map(|slot| &slot.1);
-    let shape = quote!(#(#types),*);
-    if params.len() == 1 {
-        (shape, quote!(#(#ids)*), param.1)
+    param.1
+}
+
+pub(super) fn input<T: ToTokens>(parts: impl ExactSizeIterator<Item = T>) -> TokenStream {
+    if parts.len() == 1 {
+        quote!(#(#parts)*)
     } else {
-        let values = packed.map_or_else(|| quote!((#(#ids),*)), quote::ToTokens::to_token_stream);
-        (quote!((#shape)), values, param.1)
+        quote!((#(#parts),*))
     }
 }
 
-impl visit_mut::VisitMut for Param<'_> {
+impl<T> visit_mut::VisitMut for Param<'_, T> {
     fn visit_type_mut(&mut self, ty: &mut syn::Type) {
         if !matches!(ty, syn::Type::FnPtr(_)) {
             visit_mut::visit_type_mut(self, ty);
@@ -44,8 +43,10 @@ impl visit_mut::VisitMut for Param<'_> {
             .as_ref()
             .is_none_or(|lifetime| lifetime.ident == "_")
         {
-            ty.lifetime = Some(self.0.clone());
-            self.1 = Some(self.0);
+            let input = self
+                .1
+                .get_or_insert_with(|| self.0.lifetime("__cartel_input_"));
+            ty.lifetime = Some(input.clone());
         }
         visit_mut::visit_type_reference_mut(self, ty);
     }

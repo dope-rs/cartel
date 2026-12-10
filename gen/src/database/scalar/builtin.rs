@@ -1,141 +1,120 @@
+use crate::builtins::{FUNCTIONS, Output};
 use crate::database::{
-    bindings::{Bindings, ungroup},
-    fields::Fields,
-    scalar::{base, result, signature},
+    Dialect,
+    bindings::{Bindings, same, ungroup},
+    fields::{Fields, function},
+    scalar::result,
+    select::append,
 };
-use quote::quote;
-use syn::punctuated::Punctuated;
+use quote::{ToTokens, quote};
 
-enum Syntax<'a> {
-    Call(&'a str),
-    Keyword,
-    Position,
-    Operator(&'a str),
-}
-
-enum Output {
-    Known(proc_macro2::TokenStream),
-    Input,
-    Coalesce,
-    Truncated,
-}
-
-pub(super) fn lower(
+pub(in crate::database) fn native(
     fields: &Fields<'_>,
-    binds: &mut Bindings,
     expr: &syn::Expr,
-    name: &syn::Ident,
-    receiver: Option<&syn::Expr>,
-    args: &Punctuated<syn::Expr, syn::Token![,]>,
+    binds: &mut Bindings,
 ) -> syn::Result<Option<(String, syn::Type)>> {
-    use Output::{Coalesce, Input, Known, Truncated};
-    use Syntax::{Call, Keyword, Operator, Position};
-
-    let name_sql = crate::ext::name(name);
-    let symbol = name_sql.as_str();
-    let call = Call(symbol);
-    let cmp = |op| (2, Operator(op), Known(quote!(bool)));
-    let (arity, syntax, output) = match symbol {
-        "to_tsvector" => (1, call, Known(quote!(::cartel_pg::expr::TsVector))),
-        "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery" | "websearch_to_tsquery" => {
-            (1, call, Known(quote!(::cartel_pg::expr::TsQuery)))
+    if !matches!(binds.dialect, Dialect::Postgres) {
+        return Ok(None);
+    }
+    let (name, receiver, args, written) = match ungroup(expr) {
+        syn::Expr::Call(call) if call.attrs.is_empty() => {
+            let Some(last) = function(&call.func) else {
+                return Ok(None);
+            };
+            let types = match &last.arguments {
+                syn::PathArguments::None => None,
+                syn::PathArguments::AngleBracketed(types) => Some(types),
+                syn::PathArguments::Parenthesized(_) => return Ok(None),
+            };
+            (&last.ident, None, &call.args, types)
         }
-        "ts_rank" => (2, call, Known(quote!(f32))),
-        "fts_match" => cmp("@@"),
-        "pg_contains" | "is_ancestor_of" => cmp("@>"),
-        "pg_overlaps" => cmp("&&"),
-        "is_descendant_of" => cmp("<@"),
-        "like" => cmp("LIKE"),
-        "ilike" => cmp("ILIKE"),
-        "not_like" => cmp("NOT LIKE"),
-        "not_ilike" => cmp("NOT ILIKE"),
-        "regex_match" => cmp("~"),
-        "regex_imatch" => cmp("~*"),
-        "not_regex_match" => cmp("!~"),
-        "not_regex_imatch" => cmp("!~*"),
-        "array_length" => (2, call, Known(quote!(::core::option::Option<i32>))),
-        "cardinality" => (1, call, Known(quote!(i32))),
-        "lower" | "upper" | "trim" => (1, call, Known(quote!(::std::string::String))),
-        "char_length" | "length" => (1, call, Known(quote!(i32))),
-        "abs" => (1, call, Input),
-        "ceil" | "floor" | "round" | "sqrt" => (1, call, Known(quote!(f64))),
-        "power" => (2, call, Known(quote!(f64))),
-        "date_part" => (2, call, Known(quote!(::core::option::Option<f64>))),
-        "position" => (2, Position, Known(quote!(i32))),
-        "coalesce" => (2, call, Coalesce),
-        "date_trunc" => (2, call, Truncated),
-        "age" => (2, call, Known(quote!(::cartel_pg::expr::builtin::Interval))),
-        "substring" | "replace" | "regexp_replace" => {
-            (3, call, Known(quote!(::std::string::String)))
-        }
-        "regexp_match" => (
-            2,
-            call,
-            Known(quote!(
-                ::core::option::Option<
-                    ::std::vec::Vec<::core::option::Option<::std::string::String>>,
-                >
-            )),
-        ),
-        "concat" => (2, Operator("||"), Known(quote!(::std::string::String))),
-        "json" | "json_path" => (
-            2,
-            Operator(if symbol == "json" { "->" } else { "#>" }),
-            Known(quote!(::core::option::Option<::cartel_pg::Jsonb>)),
-        ),
-        "text" | "text_path" => (
-            2,
-            Operator(if symbol == "text" { "->>" } else { "#>>" }),
-            Known(quote!(::core::option::Option<::std::string::String>)),
-        ),
-        "now" => (0, call, Known(quote!(::cartel_pg::TimestampTz))),
-        "current_timestamp" => (0, Keyword, Known(quote!(::cartel_pg::TimestampTz))),
-        "current_date" => (0, Keyword, Known(quote!(::cartel_pg::Date))),
-        "current_time" => (
-            0,
-            Keyword,
-            Known(quote!(::cartel_pg::expr::builtin::TimeTz)),
+        syn::Expr::MethodCall(call) if call.attrs.is_empty() => (
+            &call.method,
+            Some(call.receiver.as_ref()),
+            &call.args,
+            call.turbofish.as_ref(),
         ),
         _ => return Ok(None),
     };
+
+    let symbol = crate::ext::name(name);
+    let Ok(index) = FUNCTIONS.binary_search_by_key(&symbol.as_str(), |op| op.0) else {
+        return Ok(None);
+    };
+    let (symbol, params, output, sep) = FUNCTIONS[index];
+    let arity = params.len();
     if args.len() + usize::from(receiver.is_some()) != arity {
         return Err(syn::Error::new_spanned(
             name,
             "wrong PostgreSQL expression arity",
         ));
     }
-    let (sql, types): (Vec<_>, Vec<_>) = receiver
+    let (values, types): (Vec<String>, Vec<_>) = receiver
         .into_iter()
         .chain(args)
         .map(|arg| fields.operand(arg, binds))
         .collect::<syn::Result<_>>()?;
-    let coalesce = matches!(output, Coalesce);
-    let out = match output {
-        Output::Known(ty) => syn::parse2(ty)?,
-        Output::Input => base(&types[0]),
-        Output::Coalesce => {
-            let ty = base(&types[0]);
-            syn::parse_quote!(<#ty as ::cartel_pg::expr::builtin::Value>::Owned)
+    let inputs: Vec<_> = types
+        .iter()
+        .map(|ty| quote!(<#ty as ::cartel_pg::expr::input::Input>::Base))
+        .collect();
+    let input = inputs.first().cloned().unwrap_or_else(|| quote!(()));
+    let dialect = quote!(::cartel_pg::expr::Dialect<#input>);
+    let coalesce = matches!(output, Output::Coalesce);
+    let out = output.ty(binds.root, &inputs)?;
+    let generics = if let Some(written) = written {
+        let mut types = Vec::new();
+        for arg in &written.args {
+            let syn::GenericArgument::Type(ty) = arg else {
+                return Err(syn::Error::new_spanned(arg, "expected an expression type"));
+            };
+            types.push(crate::ext::referent(ty).to_token_stream());
         }
-        Output::Truncated => {
-            let ty = base(&types[1]);
-            syn::parse_quote!(<#ty as ::cartel_pg::expr::builtin::DateTrunc>::Output)
+        if matches!(output, Output::Promoted)
+            && types.len() == arity + 1
+            && let Some(result) = types.pop()
+        {
+            binds.checks.extend(same(&out, &result, expr));
+        } else if coalesce && types.len() == 1 {
+            types.push(quote!(_));
+        } else if receiver.is_some() && arity == types.len() + 1 {
+            types.insert(0, quote!(_));
         }
+        quote!(::<#(#types),*>)
+    } else {
+        quote!()
     };
-    signature(binds, expr, name, &types, &out)?;
-    let result =
-        if symbol == "date_part" && receiver.or_else(|| args.first()).is_some_and(is_monotonic) {
-            result(syn::parse_quote!(f64), &types, false)
-        } else {
-            result(out, &types, coalesce)
+    let names: Vec<_> = (0..arity)
+        .map(|i| quote::format_ident!("operand{i}"))
+        .collect();
+    binds.checks.extend(quote!(
+        let _ = |dialect: #dialect, #(#names: &#inputs),*| -> #out {
+            dialect.#name #generics (#(#names),*)
         };
-    let sql = match syntax {
-        Call(func) => format!("{func}({})", sql.join(",")),
-        Keyword => symbol.to_ascii_uppercase(),
-        Position => format!("POSITION({} IN {})", sql[0], sql[1]),
-        Operator(op) => format!("({} {op} {})", sql[0], sql[1]),
+    ));
+    let out = if matches!(output, Output::DatePart)
+        && receiver.or_else(|| args.first()).is_some_and(is_monotonic)
+    {
+        syn::parse_quote!(f64)
+    } else {
+        out
     };
-    Ok(Some((sql, result)))
+    let sql = if arity == 0 {
+        sep.to_owned()
+    } else {
+        let prefix = match sep {
+            "," => symbol,
+            " IN " => "POSITION",
+            _ => "",
+        };
+        let bytes: usize = values.iter().map(String::len).sum();
+        let mut sql = String::with_capacity(prefix.len() + 2 + bytes + (arity - 1) * sep.len());
+        sql.push_str(prefix);
+        append(&mut sql, "(", sep, values);
+        sql.push(')');
+        sql
+    };
+    Ok(Some((sql, result(out, &types, coalesce))))
 }
 
 fn is_monotonic(unit: &syn::Expr) -> bool {

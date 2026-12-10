@@ -1,12 +1,12 @@
 use crate::database::{
     Dialect,
-    bindings::{Bindings, same, ungroup},
-    fields::{Fields, function, some_type},
+    bindings::{Bindings, same},
+    fields::{Fields, some_type},
 };
-use quote::quote;
+use quote::{quote, quote_spanned};
 
 pub(super) mod array;
-mod builtin;
+pub(super) mod builtin;
 pub(super) mod literal;
 
 pub(super) fn base(ty: &syn::Type) -> syn::Type {
@@ -34,70 +34,6 @@ fn result(ty: syn::Type, inputs: &[syn::Type], coalesce: bool) -> syn::Type {
         null = quote!(<#null as #root::Presence>::#join<<#other as #root::Input>::Null>);
     }
     syn::parse_quote!(<#null as #root::Presence>::Wrap<#ty>)
-}
-
-fn signature(
-    binds: &mut Bindings,
-    expr: &syn::Expr,
-    name: &syn::Ident,
-    args: &[syn::Type],
-    output: &syn::Type,
-) -> syn::Result<()> {
-    let written = match expr {
-        syn::Expr::Call(call) => match &*call.func {
-            syn::Expr::Path(path) => {
-                path.path
-                    .segments
-                    .last()
-                    .and_then(|last| match &last.arguments {
-                        syn::PathArguments::AngleBracketed(types) => Some(types),
-                        _ => None,
-                    })
-            }
-            _ => None,
-        },
-        syn::Expr::MethodCall(call) => call.turbofish.as_ref(),
-        _ => None,
-    };
-    let generics = if let Some(written) = written {
-        let mut types = Vec::new();
-        for arg in &written.args {
-            let syn::GenericArgument::Type(ty) = arg else {
-                return Err(syn::Error::new_spanned(arg, "expected an expression type"));
-            };
-            let ty = crate::ext::referent(ty);
-            types.push(quote!(#ty));
-        }
-        let op = crate::ext::name(name);
-        if matches!(op.as_str(), "floor" | "ceil" | "round" | "sqrt" | "power")
-            && types.len() == args.len() + 1
-            && let Some(result) = types.pop()
-        {
-            binds.checks.extend(same(output, &result, expr));
-        } else if op == "coalesce" && types.len() == 1 {
-            types.push(quote!(_));
-        } else if matches!(expr, syn::Expr::MethodCall(_)) && args.len() == types.len() + 1 {
-            types.insert(0, quote!(_));
-        }
-        quote!(::<#(#types),*>)
-    } else {
-        quote!()
-    };
-    let inputs = args.iter().map(base);
-    let receiver = args
-        .first()
-        .map(base)
-        .unwrap_or_else(|| syn::parse_quote!(()));
-    let dialect = quote!(::cartel_pg::expr::Dialect<#receiver>);
-    let names: Vec<_> = (0..args.len())
-        .map(|i| quote::format_ident!("operand{i}"))
-        .collect();
-    binds.checks.extend(quote!(
-        let _ = |dialect: #dialect, #(#names: &#inputs),*| -> #output {
-            dialect.#name #generics (#(#names),*)
-        };
-    ));
-    Ok(())
 }
 
 pub(super) fn rejected(
@@ -140,35 +76,6 @@ pub(super) fn rejected(
     error
 }
 
-pub(super) fn native(
-    fields: &Fields<'_>,
-    expr: &syn::Expr,
-    binds: &mut Bindings,
-) -> syn::Result<Option<(String, syn::Type)>> {
-    if !matches!(binds.dialect, Dialect::Postgres) {
-        return Ok(None);
-    }
-    let (name, receiver, args) = match ungroup(expr) {
-        syn::Expr::Call(call) if call.attrs.is_empty() => {
-            let syn::Expr::Path(path) = &*call.func else {
-                return Ok(None);
-            };
-            let Some(last) = function(path) else {
-                return Ok(None);
-            };
-            if matches!(last.arguments, syn::PathArguments::Parenthesized(_)) {
-                return Ok(None);
-            }
-            (&last.ident, None, &call.args)
-        }
-        syn::Expr::MethodCall(call) if call.attrs.is_empty() => {
-            (&call.method, Some(call.receiver.as_ref()), &call.args)
-        }
-        _ => return Ok(None),
-    };
-    builtin::lower(fields, binds, expr, name, receiver, args)
-}
-
 pub(super) fn arithmetic(
     binary: &syn::ExprBinary,
     fields: &Fields<'_>,
@@ -179,34 +86,30 @@ pub(super) fn arithmetic(
         syn::BinOp::Add(_) => ("+", quote!(Add)),
         syn::BinOp::Sub(_) => ("-", quote!(Sub)),
         syn::BinOp::Mul(_) => ("*", quote!(Mul)),
-        syn::BinOp::Div(_) => ("/", quote!(Div)),
-        syn::BinOp::Rem(_) => ("%", quote!(Rem)),
+        syn::BinOp::Div(token) => ("/", quote_spanned!(token.span=> Div)),
+        syn::BinOp::Rem(token) => ("%", quote_spanned!(token.span=> Rem)),
         _ => return Err(syn::Error::new_spanned(binary.op, "expected arithmetic")),
     };
-    let left = (&*binary.left, literal::is_contextual(&binary.left));
-    let right = (&*binary.right, literal::is_contextual(&binary.right));
-    let reverse = left.1 && !right.1;
-    let ((first, a_lit), (second, b_lit)) = if reverse {
-        (right, left)
+    let left = literal::Literal::new(&binary.left);
+    let right = literal::Literal::new(&binary.right);
+    let lhs_lit = left.is_inferred();
+    let rhs_lit = right.is_inferred();
+    let reverse = lhs_lit && !rhs_lit;
+    let divisor =
+        (matches!(binds.dialect, Dialect::Sqlite) && matches!(op, "/" | "%")).then_some(op == "%");
+    let ((first, head_op), (second, tail_op), at) = if reverse {
+        ((right, divisor), (left, None), &binary.left)
     } else {
-        (left, right)
+        ((left, None), (right, divisor), &binary.right)
     };
-    let (head, lhs) = if let Some(ty) = expected
-        && a_lit
-    {
-        (binds.operand(ty, first, fields)?, ty.clone())
-    } else {
-        fields.operand(first, binds)?
-    };
+    let head_ty = if lhs_lit && rhs_lit { expected } else { None };
+    let (head, lhs, head_ok) = first.operand(fields, binds, head_ty, head_op)?;
     let ty = basis(&lhs, binds.dialect);
-    let (tail, rhs) = if b_lit {
-        (binds.operand(&ty, second, fields)?, ty.clone())
-    } else {
-        fields.operand(second, binds)?
-    };
+    let tail_ty = (lhs_lit || rhs_lit).then_some(&ty);
+    let (tail, rhs, tail_ok) = second.operand(fields, binds, tail_ty, tail_op)?;
     binds
         .checks
-        .extend(same(&ty, &basis(&rhs, binds.dialect), second));
+        .extend(same(&ty, &basis(&rhs, binds.dialect), at));
     let bound = match (binds.dialect, op) {
         (Dialect::Postgres, "%") => quote!(::cartel_pg::expr::builtin::Integer),
         (Dialect::Postgres, _) => quote!(::cartel_pg::expr::builtin::Number),
@@ -218,7 +121,11 @@ pub(super) fn arithmetic(
     let (left, right) = if reverse { (tail, head) } else { (head, tail) };
     let result = match binds.dialect {
         Dialect::Postgres => result(ty, &[lhs, rhs], false),
-        Dialect::Sqlite if some_type(&lhs).is_some() || some_type(&rhs).is_some() => {
+        Dialect::Sqlite
+            if some_type(&lhs).is_some()
+                || some_type(&rhs).is_some()
+                || divisor.is_some() && !head_ok && !tail_ok =>
+        {
             syn::parse_quote!(::core::option::Option<#ty>)
         }
         Dialect::Sqlite => ty,

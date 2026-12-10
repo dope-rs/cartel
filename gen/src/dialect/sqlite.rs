@@ -1,4 +1,7 @@
-use crate::{backend, dialect::param};
+use crate::{
+    backend::{self, Mode},
+    dialect::param,
+};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::num::NonZeroI32;
@@ -29,9 +32,9 @@ pub(crate) fn schema(attr: &syn::Attribute) -> syn::Result<TokenStream> {
         ));
     };
     Ok(quote! {
-        const SCHEMA: ::core::option::Option<&::cartel_sqlite::Schema<'_>> = Some(&const {
-            if let Some(version) = ::core::num::NonZeroI32::new(#version)
-                && let Ok(schema) = ::cartel_sqlite::Schema::from_zero(version, #ddl)
+        const SCHEMA: ::core::option::Option<&::cartel_sqlite::Schema<'_>> = ::core::option::Option::Some(&const {
+            if let ::core::option::Option::Some(version) = ::core::num::NonZeroI32::new(#version)
+                && let ::core::result::Result::Ok(schema) = ::cartel_sqlite::Schema::from_zero(version, #ddl)
             {
                 schema
             } else {
@@ -62,97 +65,62 @@ pub(crate) fn catalogue(name: &syn::Ident, entries: &[Entry], schema: TokenStrea
 
 pub(crate) fn emit_query(
     mut code: backend::Query,
-    owner: &syn::Type,
     query: &syn::Ident,
     fun: &syn::ImplItemFn,
     access: &syn::Visibility,
     schema: &TokenStream,
     slot: usize,
+    methods: &mut TokenStream,
 ) -> syn::Result<TokenStream> {
     let method = &fun.sig.ident;
     let vis = &fun.vis;
     let attrs = &fun.attrs;
-    let names = &mut code.names;
-    let input = names.lifetime("__cartel_input_");
+    let (mode, _) = code.mode;
+    let names = &mut code.params.names;
     let call = names.lifetime("__cartel_call_");
-    let rows = names.lifetime("__cartel_rows_");
-    let storage = names.lifetime("__cartel_storage_");
+    let rows = matches!(mode, Mode::One | Mode::First | Mode::Rows)
+        .then(|| names.lifetime("__cartel_rows_"));
     let driver = names.lifetime("__cartel_driver_");
     let source = names.fresh("__CartelSource");
     let depth = names.fresh("__CARTEL_DEPTH_");
     let client = names.fresh("__cartel_client_");
+    let arena = rows.as_ref().map(|_rows| names.fresh("__cartel_rows_"));
+    let arg = arena
+        .as_ref()
+        .map(|arena| quote!(#arena: &#rows mut ::cartel_sqlite::row::Arena<'_>,));
     let args = &code.params.args;
-    let arena = names.fresh("__cartel_rows_");
-    let binding = code.params.bindings();
-    let row = if matches!(code.mode, backend::Mode::Scalar) {
-        let row = code.row;
-        syn::parse_quote!(Option<#row>)
-    } else {
-        code.row
-    };
+    let direct = code
+        .params
+        .captures
+        .iter()
+        .copied()
+        .eq(0..code.params.inputs.len());
+    let binding = (!direct).then(|| code.params.bindings());
+    let mut row = code.row;
+    if matches!(mode, Mode::Scalar) {
+        row = quote!(::core::option::Option<#row>);
+    }
     let sql = code.sql;
+    let first = code.read_only.then(|| quote!(.read_first()));
     let count = code.params.captures.len();
     let mut params = code.params.inputs;
-    let (output, result) = match code.mode {
-        backend::Mode::One => (
-            quote!(::cartel_sqlite::First<#rows, #row, true>),
-            quote!(<#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#rows>),
-        ),
-        backend::Mode::First => (
-            quote!(::cartel_sqlite::First<#rows, #row, false>),
-            quote!(Option<<#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#rows>>),
-        ),
-        backend::Mode::All => (
-            quote!(::cartel_sqlite::Collect<#rows, #row>),
-            quote!(&#rows [<#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#rows>]),
-        ),
-        backend::Mode::Value => (quote!(::cartel_sqlite::Value<#row, true>), quote!(#row)),
-        backend::Mode::OptionalValue | backend::Mode::Scalar => (
-            quote!(::cartel_sqlite::Value<#row, false>),
-            quote!(Option<#row>),
-        ),
-        backend::Mode::Command => (quote!(::cartel_sqlite::Command), quote!(())),
-        backend::Mode::Required | backend::Mode::Stream => {
-            return Err(syn::Error::new_spanned(
-                method,
-                "SQLite has no required-write or stream result mode",
-            ));
-        }
-    };
-    let (lives, arg, capture, target) = if matches!(
-        code.mode,
-        backend::Mode::One | backend::Mode::First | backend::Mode::All
-    ) {
-        (
-            quote!(#rows, #storage: #rows,),
-            quote!(#arena: &#rows mut ::cartel_sqlite::row::Arena<#storage>,),
-            quote!(#rows, #storage,),
-            quote!(#arena.reborrow()),
-        )
-    } else {
-        (
-            TokenStream::new(),
-            TokenStream::new(),
-            TokenStream::new(),
-            quote!(()),
-        )
-    };
-    let columns = if matches!(code.mode, backend::Mode::Command) {
+    let columns = if matches!(mode, Mode::Command) {
         quote!(0)
     } else {
         quote!(<#row as ::cartel_sqlite::row::raw::Decode>::N_COLS)
     };
-    let (shape, mut values, bound) = param::inputs(&mut params, &input, None);
-    let bound = bound.into_iter();
+    let input = param::lifetimes(&mut params, &mut code.params.names);
+    let lives = input.iter().chain(&rows);
+    let lives = quote!(#(#lives,)*);
     let decls = params.iter().map(|(id, ty)| quote!(#id: #ty));
-    let decl = if params.is_empty() {
-        quote!(#access struct #query;)
-    } else {
-        values = quote!(#query(#values));
-        quote! {
+    let (decl, values) = if let Some(binding) = binding {
+        let shape = param::input(params.iter().map(|slot| &slot.1));
+        let values = param::input(params.iter().map(|slot| &slot.0));
+        let bound = input.as_ref().map(|life| quote!(<#life>));
+        let decl = quote! {
             #access struct #query<P = ()>(P);
 
-            impl #(<#bound>)* ::cartel_sqlite::Query<::cartel_sqlite::Statement<#schema, #slot>, #row>
+            impl #bound ::cartel_sqlite::Query<::cartel_sqlite::Statement<#schema, #slot>, #row>
                 for #query<#shape>
             {
                 fn bindings(&self) -> impl ::cartel_sqlite::Bind {
@@ -160,29 +128,68 @@ pub(crate) fn emit_query(
                     #binding
                 }
             }
-        }
+        };
+        (decl, quote!(#query(#values)))
+    } else {
+        let values = crate::ext::list(params.iter().map(|(id, ty)| match ty {
+            syn::Type::Reference(r) if r.mutability.is_some() => quote!(&*#id),
+            _ => quote!(#id),
+        }));
+        (quote!(#access struct #query;), values)
     };
+    let (receiver, ret, run) = 'method: {
+        let required = matches!(mode, Mode::One | Mode::Value);
+        let output = match mode {
+            Mode::Cursor => {
+                let view = code.params.names.lifetime("__cartel_view_");
+                break 'method (
+                    quote!(mut),
+                    quote!(impl for<#view> ::cartel_sqlite::sql::Cursor<#view, #driver, Error = ::cartel_sqlite::Error, Row = <#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#view>>),
+                    quote!(cursor::<#row, #depth>(#client, #values)),
+                );
+            }
+            Mode::One | Mode::First => quote!(::cartel_sqlite::First<#rows, #row, #required>),
+            Mode::Rows => quote!(::cartel_sqlite::Collect<#rows, #row>),
+            Mode::All => quote!(::cartel_sqlite::All<#row>),
+            Mode::Value | Mode::OptionalValue | Mode::Scalar => {
+                quote!(::cartel_sqlite::Value<#row, #required>)
+            }
+            Mode::Command => quote!(::cartel_sqlite::Command<#row>),
+            Mode::Required | Mode::Stream(_) => {
+                return Err(syn::Error::new_spanned(
+                    method,
+                    "SQLite has no required-write or stream result mode",
+                ));
+            }
+        };
+        let target = arena.map_or_else(|| quote!(()), |arena| quote!(#arena.reborrow()));
+        (
+            quote!(),
+            quote!(impl ::cartel_sqlite::Fiber<#driver, Output = <#output as ::cartel_sqlite::QueryResult>::Output>),
+            quote!(run::<#output, #depth>(#client, #target, #values)),
+        )
+    };
+    methods.extend(quote! {
+        #[allow(clippy::too_many_arguments)]
+        #(#attrs)*
+        #vis fn #method<#call, #driver: #call, #lives #source, const #depth: usize>(
+            #client: &#call #receiver #source,
+            #arg
+            #(#decls,)*
+        ) -> #ret
+            + use<#call, #driver, #lives #source, #depth>
+        where
+            #source: ::cartel_sqlite::Source<#driver, #depth, Catalog = #schema>,
+        {
+            ::cartel_sqlite::Statement::<#schema, #slot>::of()
+                . #run
+        }
+    });
     Ok(quote! {
         #decl
         impl #query {
-            pub const ENTRY: ::cartel_sqlite::Entry<'_> = ::cartel_sqlite::Entry {
-                sql: #sql, parameters: #count, columns: #columns,
-            };
-        }
-        impl #owner {
-            #(#attrs)*
-            #vis fn #method<#input, #call, #driver: #call, #lives #source, const #depth: usize>(
-                #client: &#call mut #source,
-                #arg
-                #(#decls,)*
-            ) -> impl ::cartel_sqlite::Fiber<#driver, Output = Result<#result, ::cartel_sqlite::Error>>
-                + use<#input, #call, #driver, #capture #source, #depth>
-            where
-                #source: ::cartel_sqlite::Source<#driver, #depth, Catalog = #schema>,
-            {
-                ::cartel_sqlite::Statement::<#schema, #slot>::of()
-                    .run::<#output, #depth>(#client, #target, #values)
-            }
+            pub const ENTRY: ::cartel_sqlite::Entry<'_> =
+                ::cartel_sqlite::Entry::new(#sql, #count, #columns)#first;
         }
     })
 }

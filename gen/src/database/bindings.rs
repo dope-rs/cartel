@@ -1,23 +1,23 @@
 use crate::backend::Parameters;
-use crate::database::Argument;
 use crate::database::{
-    Dialect,
+    Argument, Dialect, Models,
     fields::Fields,
     model::Scope,
     one,
     scalar::{self, array, literal},
 };
+use crate::ext;
 use proc_macro2::TokenStream;
-use quote::{ToTokens, quote, quote_spanned};
-use std::iter;
+use quote::{ToTokens, quote};
 use syn::spanned::Spanned as _;
 use syn::token;
-use syn::visit::Visit;
+use syn::visit::{self, Visit};
 
 #[derive(Default)]
 struct FieldUses<'a> {
     fields: Vec<&'a syn::ExprField>,
-    hidden: Vec<&'a syn::Ident>,
+    window: Option<String>,
+    invalid: Option<&'a syn::Ident>,
 }
 
 impl<'a> Visit<'a> for FieldUses<'a> {
@@ -28,29 +28,51 @@ impl<'a> Visit<'a> for FieldUses<'a> {
         {
             base = &parent.base;
         }
-        if let Some(id) = crate::ext::expr_ident(base) {
-            if !self.hidden.contains(&id) {
-                self.fields.push(field);
+        if ext::expr_ident(base).is_some() {
+            self.fields.push(field);
+            if self.window.is_none() {
+                return;
             }
-        } else {
-            self.visit_expr(&field.base);
+        }
+        self.visit_expr(base);
+    }
+    fn visit_expr_path(&mut self, path: &'a syn::ExprPath) {
+        if let Some(window) = &self.window
+            && path.qself.is_none()
+            && let Some(id) = path.path.get_ident()
+            && *window == ext::name(id)
+        {
+            self.invalid.get_or_insert(id);
         }
     }
-    fn visit_expr_closure(&mut self, closure: &'a syn::ExprClosure) {
-        let start = self.hidden.len();
-        for input in &closure.inputs {
-            if let syn::Pat::Ident(pat) = input {
-                self.hidden.push(&pat.ident);
+
+    fn visit_expr(&mut self, expr: &'a syn::Expr) {
+        if let syn::Expr::MethodCall(call) = expr
+            && call.method == "over"
+            && let Some(syn::Expr::Closure(window)) = call.args.first()
+            && let Some(syn::Pat::Ident(arg)) = window.inputs.first()
+        {
+            self.visit_expr(&call.receiver);
+            let outer = self.window.replace(ext::name(&arg.ident));
+            let mut body = &*window.body;
+            while let syn::Expr::MethodCall(clause) = body {
+                for value in &clause.args {
+                    self.visit_expr(value);
+                }
+                body = &clause.receiver;
             }
+            self.window = outer;
+        } else if !matches!(expr, syn::Expr::Closure(_)) {
+            visit::visit_expr(self, expr);
         }
-        self.visit_expr(&closure.body);
-        self.hidden.truncate(start);
     }
 }
 
-pub(super) struct Bindings {
+pub(super) struct Bindings<'a> {
+    pub(super) models: &'a Models,
+    pub(super) root: &'a TokenStream,
     pub(super) params: Parameters,
-    pub(super) checks: TokenStream,
+    pub(super) checks: &'a mut TokenStream,
     pub(super) dialect: Dialect,
     pub(super) fragments: Vec<TokenStream>,
 }
@@ -74,87 +96,128 @@ pub(super) fn ungroup(mut expr: &syn::Expr) -> &syn::Expr {
     }
 }
 
-impl Bindings {
-    fn argument<'b>(&self, input: &'b syn::Pat) -> syn::Result<&'b syn::Ident> {
-        let key = match input {
-            syn::Pat::Ident(name) if crate::ext::is_plain(name) => &name.ident,
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    input,
-                    "model argument is an identifier",
-                ));
-            }
-        };
-        if self.params.inputs.iter().any(|param| param.0 == *key) {
-            return Err(syn::Error::new_spanned(
-                input,
-                "query argument shadows a parameter",
-            ));
-        }
-        Ok(key)
+fn borrow(source: &syn::Type, target: &syn::Type, at: &syn::Expr) -> TokenStream {
+    let cast = token::As(at.span());
+    quote!(let _ = <#source #cast ::core::borrow::Borrow<#target>>::borrow;)
+}
+
+fn push_fragment(parts: &mut Vec<TokenStream>, part: TokenStream) -> usize {
+    let index = parts.len();
+    parts.push(part);
+    index
+}
+
+impl Bindings<'_> {
+    pub(super) fn filter(&self, at: &syn::Ident) -> TokenStream {
+        let root = self.root;
+        let filter = syn::Ident::new("Filter", at.span());
+        quote!(#root::sql::#filter)
     }
 
-    pub(super) fn closure<'b, 's>(
+    pub(super) fn closure<'b: 's, 's>(
         &mut self,
         expr: &'b syn::Expr,
-        model: &'s Scope<'s>,
-        joined: Option<&'s Scope<'s>>,
-        outer: &[Argument<'s>],
+        sides: &[&'s Scope<'s>],
+        outer: &'s [Argument<'s>],
     ) -> syn::Result<(Fields<'s>, &'b syn::Expr)> {
-        let mut scopes = Vec::new();
-        let closure = declaration(expr)?;
-        let sides = iter::once(model).chain(joined);
-        if closure.inputs.len() == 1 + usize::from(joined.is_some()) {
-            scopes.extend(sides);
-        } else {
-            for side in sides {
-                side.leaves(&mut scopes);
-            }
-        }
-        self.bind(closure, &scopes, outer)
+        let (fields, body) = self.scope(expr, sides, outer)?;
+        self.references(&fields, body, None)?;
+        Ok((fields, body))
     }
 
-    pub(super) fn bind<'b, 's>(
+    pub(super) fn references(
         &mut self,
-        closure: &'b syn::ExprClosure,
-        scopes: &[&'s Scope<'s>],
-        outer: &[Argument<'s>],
+        fields: &Fields<'_>,
+        body: &syn::Expr,
+        filter: Option<(&syn::Ident, Option<&syn::Type>)>,
+    ) -> syn::Result<()> {
+        let types = fields
+            .arguments
+            .iter()
+            .map(|arg| arg.2.row(Some(self.dialect)));
+        let inputs = fields.arguments.iter().map(|arg| arg.1);
+        let names = inputs.clone();
+        let mut uses = FieldUses::default();
+        uses.visit_expr(body);
+        if let Some(id) = uses.invalid {
+            return Err(syn::Error::new(
+                id.span(),
+                "window builder is not a SQL value",
+            ));
+        }
+        let fields = uses.fields;
+        let refs = quote!(let _ = (#(#names,)* #(&#fields,)*););
+        let proof = if let Some((op, ty)) = filter {
+            let filter = self.filter(op);
+            let cond = ty.map(|ty| quote!(let _: #ty = proof.condition;));
+            quote!(|proof: #filter<(#(&#types,)*)>| {#cond let (#(#inputs,)*) = proof.rows; #refs})
+        } else {
+            quote!(|#(#inputs: &#types),*| {#refs})
+        };
+        self.checks.extend(quote!(let _ = #proof;));
+        Ok(())
+    }
+
+    pub(super) fn scope<'b: 's, 's>(
+        &self,
+        expr: &'b syn::Expr,
+        sides: &[&'s Scope<'s>],
+        outer: &'s [Argument<'s>],
     ) -> syn::Result<(Fields<'s>, &'b syn::Expr)> {
+        let syn::Expr::Closure(closure) = expr else {
+            return Err(syn::Error::new_spanned(
+                expr,
+                "expected a Rust declaration closure",
+            ));
+        };
+        let arity = closure.inputs.len();
+        let mut leaves;
+        let scopes =
+            if arity > sides.len() && sides.iter().any(|side| matches!(side, Scope::Pair(_))) {
+                leaves = Vec::new();
+                for side in sides {
+                    side.leaves(&mut leaves);
+                }
+                leaves.as_slice()
+            } else {
+                sides
+            };
         if !closure.attrs.is_empty()
             || closure.lifetimes.is_some()
             || closure.asyncness.is_some()
             || !matches!(closure.output, syn::ReturnType::Default)
             || closure.capture.is_some()
             || closure.constness.is_some()
-            || closure.inputs.len() != scopes.len()
+            || arity != scopes.len()
         {
             return Err(syn::Error::new_spanned(
                 closure,
                 "query closure takes its model arguments",
             ));
         }
-        let mut args = Vec::with_capacity(scopes.len());
+        let mut args: Vec<Argument<'s>> = Vec::with_capacity(arity);
         for (input, scope) in closure.inputs.iter().zip(scopes.iter().copied()) {
-            let name = self.argument(input)?;
-            if args.iter().any(|(other, _scope)| name == other) {
-                return Err(syn::Error::new_spanned(input, "duplicate model argument"));
-            }
-            args.push((name.clone(), scope));
+            let reason = match input {
+                syn::Pat::Ident(name) if ext::is_plain(name) => {
+                    let key = ext::name(&name.ident);
+                    if self.params.is_parameter(&key) {
+                        "query argument shadows a parameter"
+                    } else if args.iter().any(|arg| arg.0 == key) {
+                        "duplicate model argument"
+                    } else {
+                        args.push((key.into(), &name.ident, scope));
+                        continue;
+                    }
+                }
+                _ => "model argument is an identifier",
+            };
+            return Err(syn::Error::new_spanned(input, reason));
         }
-        for (name, scope) in outer {
-            if !args.iter().any(|(local, _scope)| local == name) {
-                args.push((name.clone(), *scope));
+        for (name, id, scope) in outer {
+            if args[..arity].iter().all(|arg| arg.0 != *name) {
+                args.push((name.as_ref().into(), *id, *scope));
             }
         }
-        let types = args.iter().map(|(_name, scope)| scope.input(self.dialect));
-        let inputs = args.iter().map(|(name, _scope)| name);
-        let names = inputs.clone();
-        let mut uses = FieldUses::default();
-        uses.visit_expr(&closure.body);
-        let fields = uses.fields;
-        self.checks.extend(quote! {
-            let _ = |#(#inputs: &#types),*| { let _ = (#(#names,)* #(&#fields,)*); };
-        });
         let mut body = ungroup(&closure.body);
         while let syn::Expr::Block(block) = body
             && block.attrs.is_empty()
@@ -168,28 +231,40 @@ impl Bindings {
                 arguments: args,
                 qualified: true,
                 group: None,
+                write_only: None,
             },
             body,
         ))
     }
 
     pub(super) fn fragment(&mut self, part: TokenStream) -> String {
-        let index = self.fragments.len();
-        self.fragments.push(part);
-        format!("\0{index}\0")
+        format!("\0{}\0", push_fragment(&mut self.fragments, part))
     }
 
-    pub(super) fn placeholder(&mut self, slot: usize) -> String {
-        match self.dialect {
+    pub(super) fn capture<const SLICE: bool>(
+        &mut self,
+        expr: &syn::Expr,
+    ) -> syn::Result<(&syn::Type, String)> {
+        let (ty, slot) = self.params.capture::<true>(expr)?;
+        let element = match (SLICE, ty) {
+            (false, _) => ty,
+            (true, syn::Type::Slice(slice)) => ext::referent(&slice.elem),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    expr,
+                    "expected an array slice parameter",
+                ));
+            }
+        };
+        let sql = match self.dialect {
             Dialect::Sqlite => format!("?{slot}"),
             Dialect::Postgres => {
-                let ty = self.params.ty(slot - 1);
-                let cast = self.fragment(
-                    quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::SQL_CAST),
-                );
-                format!("${slot}{cast}")
+                let cast = quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::SQL_CAST);
+                let index = push_fragment(&mut self.fragments, cast);
+                format!("${slot}\0{index}\0")
             }
-        }
+        };
+        Ok((element, sql))
     }
 
     pub(super) fn count(&mut self, expr: &syn::Expr, window: bool) -> syn::Result<String> {
@@ -213,46 +288,21 @@ impl Bindings {
                 Ok(value.base10_parse::<i64>()?.to_string())
             };
         }
-        let (ty, slot) = self.params.capture::<true>(expr)?;
-        let integer = syn::Ident::new(width, proc_macro2::Span::call_site());
-        self.checks.extend(same(&integer, ty, expr));
-        Ok(self.placeholder(slot))
-    }
-
-    fn parameter(&mut self, column: &syn::Type, expr: &syn::Expr) -> syn::Result<String> {
-        let (ty, slot) = self.params.capture::<true>(expr)?;
-        let ty = match self.dialect {
-            Dialect::Postgres => scalar::base(ty),
-            Dialect::Sqlite => ty.clone(),
-        };
-        self.checks.extend(quote_spanned!(expr.span()=>
-            let _ = <#column as ::core::borrow::Borrow<#ty>>::borrow;
-        ));
-        Ok(self.placeholder(slot))
-    }
-
-    pub(super) fn slice(&mut self, expr: &syn::Expr) -> syn::Result<(&syn::Type, usize)> {
-        let (array, slot) = self.params.capture::<true>(expr)?;
-        let syn::Type::Slice(slice) = array else {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "expected an array slice parameter",
-            ));
-        };
-        Ok((crate::ext::referent(&slice.elem), slot))
-    }
-
-    pub(super) fn capture(&mut self, expr: &syn::Expr) -> syn::Result<(String, syn::Type)> {
-        let (ty, slot) = self.params.capture::<true>(expr)?;
-        let ty = ty.clone();
-        Ok((self.placeholder(slot), ty))
+        let (ty, sql) = self.capture::<false>(expr)?;
+        let proof = same(
+            &syn::Ident::new(width, proc_macro2::Span::call_site()),
+            ty,
+            expr,
+        );
+        self.checks.extend(proof);
+        Ok(sql)
     }
 
     pub(super) fn array(&mut self, column: &syn::Type, expr: &syn::Expr) -> syn::Result<String> {
-        let (item, slot) = self.slice(expr)?;
-        let proof = quote_spanned!(expr.span()=> let _ = <#column as ::core::borrow::Borrow<#item>>::borrow;);
+        let (item, sql) = self.capture::<true>(expr)?;
+        let proof = borrow(column, item, expr);
         self.checks.extend(proof);
-        Ok(self.placeholder(slot))
+        Ok(sql)
     }
 
     pub(super) fn writes<const ARRAYS: bool>(
@@ -296,21 +346,16 @@ impl Bindings {
             }
             _ => return Err(syn::Error::new_spanned(expr, "expected a field assignment")),
         };
-        if !fields.target(target)? || values.is_some() && fields.target(operand)? {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "insert values read only source fields and write target fields",
-            ));
-        }
-        let (_, name, ty) = fields.field(target)?;
+        let field = fields.field(target)?;
+        let ty = field.ty();
         let value = if ARRAYS {
-            self.array(ty, operand)?
+            self.array(&ty, operand)?
         } else {
-            self.operand(ty, operand, fields)?
+            self.operand::<true>(&ty, operand, fields)?
         };
         let comma = if columns.is_empty() { "" } else { "," };
         columns.push_str(comma);
-        columns.push_str(name);
+        columns.push_str(&field.name());
         let target = match values {
             Some(values) => {
                 values.push_str(comma);
@@ -337,14 +382,14 @@ impl Bindings {
             | syn::Expr::MethodCall(_)
             | syn::Expr::Binary(_)
             | syn::Expr::Index(_) => fields.operand(expr, self)?,
-            _ => return self.operand(ty, expr, fields),
+            _ => return self.operand::<false>(ty, expr, fields),
         };
         let base = scalar::basis(&other, self.dialect);
         self.checks.extend(same(ty, &base, expr));
         Ok(sql)
     }
 
-    pub(super) fn operand(
+    fn operand<const WRITE: bool>(
         &mut self,
         ty: &syn::Type,
         expr: &syn::Expr,
@@ -353,10 +398,10 @@ impl Bindings {
         let expr = ungroup(expr);
         let (sql, actual) = match expr {
             syn::Expr::Path(_) if let Some((sql, item)) = fields.value(expr) => {
-                self.checks.extend(quote_spanned!(expr.span()=> let _ = <#ty as ::core::borrow::Borrow<#item>>::borrow;));
+                self.checks.extend(borrow(ty, item, expr));
                 return Ok(sql);
             }
-            syn::Expr::Field(field) => fields.column_type(field, self, false)?,
+            syn::Expr::Field(field) => fields.column_type(expr, field, self, false)?,
             syn::Expr::Lit(_) | syn::Expr::Unary(_) => {
                 return literal::lower(expr, self, Some(ty)).map(|value| value.0);
             }
@@ -367,19 +412,25 @@ impl Bindings {
                 fields.expression(expr, self)?
             }
             _ if array::syntax(expr).is_some() => fields.expression(expr, self)?,
-            _ => return self.parameter(ty, expr),
+            _ => {
+                let dialect = self.dialect;
+                let (param, sql) = self.capture::<false>(expr)?;
+                let proof = match dialect {
+                    Dialect::Postgres if WRITE => {
+                        let types = borrow(&scalar::base(ty), &scalar::base(param), expr);
+                        let input = quote!(::cartel_pg::expr::input);
+                        let null = |ty: &syn::Type| quote!(<<#ty as #input::Input>::Null as #input::Presence>::Wrap<()>);
+                        let (to, from) = (null(ty), null(param));
+                        quote!(#types let _ = <#to as ::core::convert::From<#from>>::from;)
+                    }
+                    Dialect::Postgres => borrow(ty, &scalar::base(param), expr),
+                    Dialect::Sqlite => borrow(ty, param, expr),
+                };
+                self.checks.extend(proof);
+                return Ok(sql);
+            }
         };
         self.checks.extend(same(ty, &actual, expr));
         Ok(sql)
     }
-}
-
-pub(super) fn declaration(expr: &syn::Expr) -> syn::Result<&syn::ExprClosure> {
-    let syn::Expr::Closure(closure) = expr else {
-        return Err(syn::Error::new_spanned(
-            expr,
-            "expected a Rust declaration closure",
-        ));
-    };
-    Ok(closure)
 }
