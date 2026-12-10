@@ -1,7 +1,8 @@
+use dope::core::executor::task::{Fiber, Task, context::PollCall};
 use dope_test::harness::peer;
 use hmac::digest;
 use startup::Stream as _;
-use std::str::Utf8Error;
+use std::{str::Utf8Error, task::Poll};
 pub mod accept;
 mod frame;
 pub use frame::Frame;
@@ -12,67 +13,44 @@ pub mod startup;
 
 type Notification<'a> = (u32, &'a str, &'a str);
 
-use dope::core::executor::root;
-use dope::core::executor::task::{
-    Fiber, Task,
-    context::{Context, PollResult},
-};
-use std::{pin::Pin, task::Poll};
-
 pub static SELECT_ONE_IDLE: [u8; 20] = *b"C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";
 
-pub struct Quarantine<F, C> {
-    query: Option<Pin<Box<Task<F>>>>,
+#[pin_project::pin_project]
+pub struct PendingGroup<F> {
+    #[pin]
+    task: Task<F>,
     admitted: bool,
-    quarantine: Option<C>,
 }
 
-#[derive(Debug)]
-pub enum RetireError {
-    Completed,
-    Consumed,
-}
-
-impl<F, C> Quarantine<F, C> {
-    pub fn new(query: Pin<Box<Task<F>>>, close: C) -> Self {
+impl<F> PendingGroup<F> {
+    pub fn new(group: F) -> Self {
         Self {
-            query: Some(query),
+            task: Task::new(group),
             admitted: false,
-            quarantine: Some(close),
         }
     }
 }
 
-impl<'d, F: Fiber<'d>, C: FnOnce() + Unpin> root::Root<'d> for Quarantine<F, C> {
-    type Output = Result<(), RetireError>;
+impl<'d, F: Fiber<'d>> Fiber<'d> for PendingGroup<F> {
+    type Output = ();
 
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, wake, work, driver) = context.into_parts();
-        let this = this.get_mut();
-        if !this.admitted {
-            let query = this.query.as_mut().ok_or(RetireError::Consumed)?;
-            let polled = {
-                let mut context = Context::new(wake, work, driver);
-                context.try_poll(query.as_mut())
-            };
-            this.admitted = match polled {
-                PollResult::Exhausted => false,
-                PollResult::Polled(Poll::Pending) => true,
-                PollResult::Polled(Poll::Ready(_)) => {
-                    return Poll::Ready(Err(RetireError::Completed));
-                }
-            };
-            wake.wake();
-            return Poll::Pending;
-        }
-        let _permit = work.permit();
-        if work.remaining() != 0 {
-            wake.wake();
-            return Poll::Pending;
-        }
-        drop(this.query.take());
-        this.quarantine.take().ok_or(RetireError::Consumed)?();
-        Poll::Ready(Ok(()))
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<()> {
+        let (this, mut admit) = call.into_admit();
+        let this = this.project();
+        let context = if *this.admitted {
+            let context = admit.context();
+            if context.work().remaining() == 0 {
+                return Poll::Ready(());
+            }
+            context
+        } else {
+            let (result, context) = admit.poll(this.task);
+            assert!(result.is_pending(), "group pending at cancellation");
+            *this.admitted = true;
+            context
+        };
+        context.wake();
+        Poll::Pending
     }
 }
 

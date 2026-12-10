@@ -3,16 +3,25 @@ use crate::common::{
     wire::queries::DIAGNOSTIC,
 };
 use dope::{
-    core::{driver::route::KeyTag, executor::task::Fiber},
+    core::{BranchError, driver::route::KeyTag, executor::task::Fiber},
     manifold::network::{listener::conn, wire::Identity},
 };
-use dope_fiber::net::{Io, error::read::Read};
+use dope_fiber::net::{
+    Io,
+    error::{Write, read::Read},
+    server::{Handle, accept},
+};
 use dope_test::harness::peer;
 use std::{convert::Infallible, time::Duration};
 
 pub const AUTHENTICATED: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 pub const IDLE: &[u8] = b"Z\0\0\0\x05I";
-const SELECT_ONE: &[u8] = b"C\0\0\0\x0dSELECT 1\0";
+pub(crate) const AUTH_OK: &[u8] = AUTHENTICATED.split_at(AUTHENTICATED.len() - IDLE.len()).0;
+
+type Socket<'scope, 'w, 'd> = Io<'scope, 'w, 'd, Identity, conn::Id<'d, KeyTag<1>>>;
+
+type ReplyError<'d> = BranchError<ReadError, Write<'d>>;
+type HandshakeError<'d> = BranchError<accept::Error<'d>, ReplyError<'d>>;
 
 pub enum Request {
     Startup,
@@ -30,9 +39,32 @@ pub enum ReadError {
 }
 
 impl Request {
+    pub fn try_accept<'scope, 'w, 'd: 'w>(
+        peer: Handle<'scope, 'w, 'd, Identity, KeyTag<1>>,
+        catalog: &'d [u8],
+    ) -> impl Fiber<'d, Output = Result<Socket<'scope, 'w, 'd>, HandshakeError<'d>>> {
+        dope_fiber::fiber!('d => async move {
+            let mut io = peer.accept().await.map_err(BranchError::First)?;
+            Self::Startup.try_reply(&mut io, AUTHENTICATED).await.map_err(BranchError::Second)?;
+            Self::Sync.try_reply(&mut io, catalog).await.map_err(BranchError::Second)?;
+            Ok(io)
+        })
+    }
+
+    pub(crate) fn try_reply<'io, 'scope, 'w, 'd: 'w>(
+        self,
+        io: &'io mut Socket<'scope, 'w, 'd>,
+        response: &'d [u8],
+    ) -> impl Fiber<'d, Output = Result<(), ReplyError<'d>>> + 'io {
+        dope_fiber::fiber!('d => async move {
+            self.try_read(io).await.map_err(BranchError::First)?;
+            io.write_all(response).await.map_err(BranchError::Second)
+        })
+    }
+
     pub fn try_read<'io, 'scope, 'w, 'd: 'w>(
         self,
-        io: &'io mut Io<'scope, 'w, 'd, Identity, conn::Id<'d, KeyTag<1>>>,
+        io: &'io mut Socket<'scope, 'w, 'd>,
     ) -> impl Fiber<'d, Output = Result<(), ReadError>> + 'io {
         dope_fiber::fiber!('d => async move {
             let startup = matches!(self, Self::Startup);
@@ -85,9 +117,9 @@ impl Request {
 
 pub trait Stream {
     fn prepare(&self) -> Result<(), peer::Error>;
-    fn try_start(&mut self, key: Option<(i32, i32)>) -> Result<(), Error>;
     fn frame(&self) -> Result<(u8, Vec<u8>), Error>;
     fn tagged(&self, expected: u8) -> Result<Vec<u8>, Error>;
+    fn sync(&self, response: &[u8]) -> Result<(), Error>;
     fn recover(&self) -> Result<(), Error>;
     fn read_closed(&self) -> Result<(), Error>;
     fn reject(&self) -> Result<(), Error>;
@@ -116,32 +148,13 @@ impl Stream for peer::Stream<'_> {
         read(self)
     }
 
-    fn try_start(&mut self, key: Option<(i32, i32)>) -> Result<(), Error> {
-        self.prepare()?;
-        read(self)?;
-
-        self.write_all(&Frame::new(b'R', &0_u32.to_be_bytes()).encode())?;
-        if let Some((pid, secret)) = key {
-            let mut bytes = [0_u8; 8];
-            bytes[..4].copy_from_slice(&pid.to_be_bytes());
-            bytes[4..].copy_from_slice(&secret.to_be_bytes());
-            self.write_all(&Frame::new(b'K', &bytes).encode())?;
-        }
-        self.write_all(IDLE)?;
-
-        let mut sync = [0_u8; 5];
-        self.read_exact(&mut sync)?;
-        if sync != [b'S', 0, 0, 0, 4] {
-            return Err(Error::UnexpectedRequest);
-        }
-        self.write_all(IDLE)?;
-        Ok(())
+    fn sync(&self, response: &[u8]) -> Result<(), Error> {
+        read_empty(self, b'S')?;
+        self.write_all(response).map_err(Error::Io)
     }
 
     fn recover(&self) -> Result<(), Error> {
-        read_empty(self, b'S')?;
-        self.write_all(SELECT_ONE)?;
-        self.write_all(IDLE).map_err(Error::Io)
+        self.sync(&super::SELECT_ONE_IDLE)
     }
 
     fn read_closed(&self) -> Result<(), Error> {
@@ -175,9 +188,7 @@ impl Stream for peer::Stream<'_> {
         self.write_all(b"1\0\0\0\x04")?;
         self.write_all(b"2\0\0\0\x04")?;
         self.notify(cases)?;
-        self.write_all(SELECT_ONE)?;
-        self.write_all(IDLE)?;
-        Ok(())
+        self.write_all(&super::SELECT_ONE_IDLE).map_err(Error::Io)
     }
 
     fn reject(&self) -> Result<(), Error> {

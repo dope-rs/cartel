@@ -1,7 +1,6 @@
 use o3::buffer;
 
 mod codec;
-pub(crate) mod raw;
 pub use codec::Codec;
 
 pub(crate) fn declared(header: &[u8; 5]) -> u32 {

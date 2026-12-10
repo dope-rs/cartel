@@ -1,8 +1,9 @@
 use crate::common::external::runtime::{Error, Limits, Operation};
 use crate::{
-    common::external::runtime::try_suffix,
-    common::{external::Db, port::Queries},
+    common::external::runtime::try_name,
+    common::{external::Db, port::Empty},
 };
+use cartel_pg::reply::Kind;
 use common::env::Env;
 use dope_test::fibers;
 use std::num::NonZero;
@@ -12,31 +13,24 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn deferred_commit_fails() -> Result<(), Error> {
-    let input = Env::try_load()?;
-    Limits::default().try_run::<Queries>("PostgreSQL runtime", input.address(), input.try_config()?, "public", false, |rt, client| {
-        rt.drive(client.wait_ready())??;
-        rt.drive(client.command(
+    let target = Env::try_load()?.try_target()?;
+    Limits::default().try_run::<Empty>("PostgreSQL runtime", target, None, |rt, client| {
+        rt.drive((), client.wait_ready())??;
+        let conflict = rt.drive((), client.migrate([
             "CREATE TEMP TABLE cartel_pg_deferred (id integer UNIQUE DEFERRABLE INITIALLY DEFERRED)",
-        ))??;
-
-        let conflict = rt.drive(client.command(
             "INSERT INTO cartel_pg_deferred VALUES (1), (1)",
-        ))?;
-        assert_eq!(
-            conflict
-                .as_ref()
-                .err()
-                .and_then(|error| error.as_server())
-                .map(|error| error.fields().code().as_str()),
-            Some("23505"),
-            "Sync must report its deferred constraint failure: {:?}",
-            conflict.as_ref().err().map(cartel_pg::reply::Error::kind),
+            "DROP TABLE cartel_pg_deferred",
+        ]))?;
+        assert!(
+            matches!(&conflict, Err(error) if matches!(error.kind(),
+                Kind::Server(fields) if fields.code.as_str() == "23505"
+            )),
+            "Sync must report its deferred constraint failure: {conflict:?}"
         );
         drop(conflict);
 
-        rt.drive(client.command(
-            "INSERT INTO cartel_pg_deferred VALUES (1)",
-        ))??;
+        rt.drive((), client.command(""))??;
+        rt.drive((), client.command("INSERT INTO cartel_pg_deferred VALUES (1)"))??;
         Ok(())
     })
 }
@@ -44,14 +38,15 @@ fn deferred_commit_fails() -> Result<(), Error> {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn failure_stops_retry() -> Result<(), Error> {
-    let input = Env::try_load()?;
-    let schema = format!("cartel_pg_missing_{}", try_suffix()?);
+    let (address, config) = Env::try_load()?.try_target()?;
+    let schema = try_name("cartel_pg_missing_")?;
     Limits::new(NonZero::<usize>::MIN.saturating_add(1)).try_run::<Db>(
         "PostgreSQL runtime",
-        input.address(),
-        input.try_config()?,
-        &schema,
-        false,
+        (
+            address,
+            config.try_schema(schema).map_err(Error::Identifier)?,
+        ),
+        None,
         |rt, client| {
             let ready = fibers::TEST
                 .try_run(rt, client.wait_ready())
@@ -69,24 +64,24 @@ fn failure_stops_retry() -> Result<(), Error> {
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn body_and_cleanup_fail() -> Result<(), Error> {
-    let input = Env::try_load()?;
-    let name = format!("cartel_pg_absent_{}", try_suffix()?);
-    let result = Limits::default().try_run::<Queries>(
+    let target = Env::try_load()?.try_target()?;
+    let name = try_name("cartel_pg_absent_")?;
+    let result = Limits::default().try_run::<Empty>(
         "PostgreSQL runtime",
-        input.address(),
-        input.try_config()?,
-        &name,
-        true,
+        target,
+        Some(&name),
         |rt, client| {
-            rt.drive(client.wait_ready())??;
-            rt.drive(client.command("SET default_transaction_read_only = on"))??;
-            rt.drive(client.command("SELECT 1 / 0"))??;
+            rt.drive((), client.wait_ready())??;
+            rt.drive(
+                (),
+                client.migrate(["SET default_transaction_read_only = on", "SELECT 1 / 0"]),
+            )??;
             Ok(())
         },
     );
     assert!(
-        matches!(&result, Err(Error::Body(Operation::Reply(body), Some(cleanup)))
-            if body.contains("22012") && matches!(&**cleanup, Operation::Reply(reply) if reply.contains("25006"))),
+        matches!(&result, Err(Error::Body(Operation::Server { code, .. }, Some(cleanup)))
+            if code == b"22012" && matches!(&**cleanup, Operation::Server { code, .. } if code == b"25006")),
         "{result:?}"
     );
     Ok(())

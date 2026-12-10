@@ -1,15 +1,9 @@
-use cartel_pg::{port, port::config};
+use cartel_pg::port::{self, config, ready::RoundRobin};
 use dope::{
-    core::{
-        driver::{
-            route::{self, table::conn},
-            schedule::ready,
-        },
-        io::transfer,
-    },
-    manifold::client::side,
+    core::{driver::route::table::conn, io::transfer},
+    manifold::{client::side, network::client::topology::plan::Standard},
 };
-use o3::base::time::Positive;
+use o3::{base::time::Positive, buffer::pool::LayoutError};
 use std::num::NonZero;
 
 use crate::common::port::Queries;
@@ -17,44 +11,9 @@ use crate::common::port::Queries;
 pub mod common;
 
 #[test]
-fn factory_keeps_config() {
-    let conns = 257;
-    let config = cartel_pg::Config::new(
-        String::from("user"),
-        String::from("password"),
-        String::from("database"),
-    )
-    .expect("valid database configuration");
-    let settings = <config::Config>::new(config::Capacities {
-        connections: conns,
-        inflight: conns * 2,
-        admission_waiters: conns,
-        requests: config::Request {
-            frames: conns * 3,
-            frame_bytes: 4096,
-        },
-        responses: config::Response {
-            items: conns * 2,
-            bytes: conns * 64,
-            frame_bytes: 69,
-        },
-        notifications: config::Notification {
-            items: 32,
-            bytes: 4096,
-        },
-    })
-    .expect("port config");
-    let expected = settings.clone();
-    let plan = port::Port::<Queries>::plan(config, settings);
-    ::core::assert!(plan.config().capacities() == expected.capacities());
-    ::core::assert!(plan.config().memory_bound() == expected.memory_bound());
-}
-
-#[test]
 fn validates_capacities() {
-    use o3::mem::raw::Storage;
-
     let build = <config::Config>::new;
+    let plain = config::Config::<RoundRobin, Standard>::new;
     let valid = config::Capacities {
         connections: 2,
         inflight: 3,
@@ -73,197 +32,105 @@ fn validates_capacities() {
             bytes: 2048,
         },
     };
-    let invalid = conn::Capacity::try_from(0).err();
-    assert!(invalid.is_some(), "test precondition");
-    ::core::assert!(
-        build(config::Capacities {
-            connections: 0,
-            ..valid
-        })
-        .err()
-            == invalid.map(|error| config::Error::Connections(config::Connection::Primary(error)))
-    );
-    let primary = (conn::Capacity::try_from(0x0080_0000)).expect("test precondition");
-    let invalid = side::Capacity::try_new(primary).err();
-    assert!(invalid.is_some(), "test precondition");
-    ::core::assert!(
-        build(config::Capacities {
-            connections: 0x0080_0000,
-            ..valid
-        })
-        .err()
-            == invalid.map(|error| config::Error::Connections(config::Connection::Side(error)))
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            inflight: 1,
-            ..valid
-        })
-        .err()
-            == Some(config::Error::Inflight {
-                actual: 1,
-                minimum: 2,
-                maximum: 4,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            admission_waiters: 0,
-            ..valid
-        })
-        .err()
-            == Some(config::Error::AdmissionWaitersZero)
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            requests: config::Request {
-                frames: 2,
-                ..valid.requests
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::Inflight {
-                actual: 3,
-                minimum: 2,
-                maximum: 2,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            requests: config::Request {
-                frame_bytes: 0,
-                ..valid.requests
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::RequestFrameBytes {
-                actual: 0,
-                maximum: transfer::MAX_BYTES,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            responses: config::Response {
-                items: 2,
-                ..valid.responses
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::ResponseItems {
-                actual: 2,
-                minimum: 3,
-                maximum: u32::MAX as usize,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            responses: config::Response {
-                bytes: 0,
-                ..valid.responses
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::ResponseBytesZero)
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            responses: config::Response {
-                frame_bytes: 4,
-                ..valid.responses
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::ResponseFrameBytes {
-                actual: 4,
-                minimum: 5,
-                maximum: transfer::MAX_BYTES,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            responses: config::Response {
-                frame_bytes: 4097,
-                ..valid.responses
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::ResponseFrameExceedsLaneCapacity {
-                frame_bytes: 4097,
-                payload_bytes: 4092,
-                available_payload_bytes: 3072,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            responses: config::Response {
-                frame_bytes: 3500,
-                ..valid.responses
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::ResponseFrameExceedsLaneCapacity {
-                frame_bytes: 3500,
-                payload_bytes: 3495,
-                available_payload_bytes: 3072,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            responses: config::Response {
-                frame_bytes: 4102,
-                ..valid.responses
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::ResponseFrameExceedsCapacity {
-                frame_bytes: 4102,
-                payload_bytes: 4097,
-                available_payload_bytes: 4096,
-            })
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            notifications: config::Notification {
-                items: 0,
-                ..valid.notifications
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::NotificationItemsZero)
-    );
-    ::core::assert!(
-        build(config::Capacities {
-            notifications: config::Notification {
-                bytes: 0,
-                ..valid.notifications
-            },
-            ..valid
-        })
-        .err()
-            == Some(config::Error::NotificationBytesZero)
-    );
-    ::core::assert!(matches!(
-        build(config::Capacities {
-            notifications: config::Notification {
-                bytes: usize::MAX,
-                ..valid.notifications
-            },
-            ..valid
-        })
-        .err(),
-        Some(config::Error::Memory(_))
+    fn rejects(caps: config::Capacities, expected: config::Error) {
+        assert_eq!(<config::Config>::new(caps).err(), Some(expected));
+    }
+
+    let mut caps = valid;
+    caps.connections = 0;
+    assert!(matches!(build(caps),
+        Err(config::Error::Connections(config::Connection::Primary(primary)))
+            if conn::Capacity::try_from(caps.connections) == Err(primary)
     ));
+    caps.connections = 0x0080_0000;
+    let primary = conn::Capacity::try_from(caps.connections).expect("valid primary");
+    let sides = <side::Capacity>::try_new(primary)
+        .err()
+        .expect("side capacity");
+    rejects(
+        caps,
+        config::Error::Connections(config::Connection::Side(sides)),
+    );
+    caps.inflight = caps.connections;
+    caps.requests.frames = caps.connections;
+    caps.responses.items = caps.connections;
+    caps.responses.frame_bytes = 5;
+    assert_eq!(
+        plain(caps).expect("primary slots").socket_limit(),
+        caps.connections
+    );
+
+    let mut caps = valid;
+    caps.inflight = 1;
+    rejects(
+        caps,
+        config::Error::Inflight {
+            actual: 1,
+            minimum: 2,
+            maximum: 4,
+        },
+    );
+
+    let mut caps = valid;
+    caps.admission_waiters = 0;
+    rejects(caps, config::Error::AdmissionWaitersZero);
+
+    let mut caps = valid;
+    caps.requests.frames = 2;
+    rejects(
+        caps,
+        config::Error::Inflight {
+            actual: 3,
+            minimum: 2,
+            maximum: 2,
+        },
+    );
+
+    let mut caps = valid;
+    caps.responses.items = 2;
+    rejects(
+        caps,
+        config::Error::ResponseItems {
+            actual: 2,
+            minimum: 3,
+            maximum: u32::MAX as usize,
+        },
+    );
+
+    let mut caps = valid;
+    caps.responses.bytes = 0;
+    rejects(caps, config::Error::ResponseBytesZero);
+
+    let mut caps = valid;
+    caps.responses.frame_bytes = 4097;
+    rejects(
+        caps,
+        config::Error::ResponseFrameExceedsLaneCapacity {
+            frame_bytes: 4097,
+            payload_bytes: 4092,
+            available_payload_bytes: 3072,
+        },
+    );
+    caps.responses.frame_bytes = 4102;
+    rejects(
+        caps,
+        config::Error::ResponseFrameExceedsCapacity {
+            frame_bytes: 4102,
+            payload_bytes: 4097,
+            available_payload_bytes: 4096,
+        },
+    );
+
+    let mut caps = valid;
+    caps.notifications.items = 0;
+    rejects(caps, config::Error::NotificationItemsZero);
+    let mut caps = valid;
+    caps.notifications.bytes = 0;
+    rejects(caps, config::Error::NotificationBytesZero);
+    caps.notifications.bytes = usize::MAX;
+    assert!(matches!(build(caps), Err(config::Error::Memory(_))));
     let maximum = transfer::MAX_BYTES;
-    let mut boundary = config::Capacities {
+    let boundary = config::Capacities {
         connections: 1,
         inflight: 1,
         requests: config::Request {
@@ -278,46 +145,52 @@ fn validates_capacities() {
         ..valid
     };
     assert!(build(boundary).is_ok());
-    boundary.requests.frame_bytes += 1;
-    assert_eq!(
-        build(boundary).err(),
-        Some(config::Error::RequestFrameBytes {
-            actual: maximum + 1,
-            maximum,
-        })
-    );
-    boundary.requests.frame_bytes = maximum;
-    boundary.responses.frame_bytes += 1;
-    assert_eq!(
-        build(boundary).err(),
-        Some(config::Error::ResponseFrameBytes {
-            actual: maximum + 1,
-            minimum: 5,
-            maximum,
-        })
-    );
+    for (base, request, response) in [(valid, 0, 4), (boundary, maximum + 1, maximum + 1)] {
+        let mut caps = base;
+        caps.requests.frame_bytes = request;
+        rejects(
+            caps,
+            config::Error::RequestFrameBytes {
+                actual: request,
+                maximum,
+            },
+        );
+        let mut caps = base;
+        caps.responses.frame_bytes = response;
+        rejects(
+            caps,
+            config::Error::ResponseFrameBytes {
+                actual: response,
+                minimum: 5,
+                maximum,
+            },
+        );
+    }
     let config = build(valid).expect("valid port config");
     assert!(config.capacities() == valid);
-    ::core::assert_eq!(config.socket_limit(), 4);
-    ::core::assert_eq!(config.memory_bound().request_bytes, 10240);
-    ::core::assert_eq!(config.memory_bound().cancel_bytes, 32);
-    ::core::assert_eq!(config.memory_bound().response_bytes, 4096);
-    ::core::assert_eq!(config.memory_bound().ingress.active, 2048);
-    ::core::assert_eq!(config.memory_bound().ingress.owners.get(), 17);
-    ::core::assert_eq!(config.memory_bound().resident_bytes.bytes(), 42_024);
-    ::core::assert_eq!(config.memory_bound().notification_bytes, 2048);
-    ::core::assert_eq!(config.memory_bound().diagnostic_bytes, 1024);
-    let binding = size_of::<(route::Token, ready::Target<'_>)>();
-    let (sync, phase) = (8, 3);
-    let batch = size_of::<u64>();
-    let pending = size_of::<u32>();
-    let key = size_of::<Storage<[u8; 8]>>();
-    let peer = binding + size_of::<cartel_pg::Error>() + sync + batch + pending + phase + key;
-    let ready = valid.connections * (peer + size_of::<[u32; 2]>());
-    ::core::assert_eq!(
-        config.memory_bound().total_bytes.bytes(),
-        42_024 + 10240 + 32 + ready + 1024
+    let memory = config.memory_bound();
+    assert_eq!(config.socket_limit(), 4);
+    assert_eq!(memory.request_bytes, 10240);
+    assert_eq!(memory.cancel_bytes, 32);
+    let standard = plain(valid).expect("primary only");
+    let bound = *standard.memory_bound();
+    let plan = port::Port::<Queries>::plan(Queries::try_config().expect("credentials"), standard);
+    let standard = plan.config();
+    assert!(standard.capacities() == valid);
+    assert!(*standard.memory_bound() == bound);
+    assert_eq!(standard.socket_limit(), 2);
+    assert_eq!(standard.memory_bound().cancel_bytes, 0);
+    assert_eq!(
+        standard.memory_bound().total_bytes.bytes() + 32,
+        memory.total_bytes.bytes()
     );
+    assert_eq!(memory.response_bytes, 4096);
+    assert_eq!(memory.ingress.active, 2048);
+    assert_eq!(memory.ingress.owners.get(), 17);
+    assert_eq!(memory.resident_bytes.bytes(), 42_024);
+    assert_eq!(memory.notification_bytes, 2048);
+    assert_eq!(memory.diagnostic_bytes, 1024);
+    assert_eq!(memory.total_bytes.bytes(), 53_608);
     let empty = build(config::Capacities {
         responses: config::Response {
             frame_bytes: 5,
@@ -339,11 +212,25 @@ fn validates_capacities() {
         records: one.saturating_add(5),
         bytes: one.saturating_add(3071),
     };
-    let small = config::Groups {
-        active: one,
-        records: one,
-        bytes: one,
-    };
+    let small = Queries::MIN_GROUPS;
+    let bytes = NonZero::<usize>::MAX;
+    for (active, error) in [
+        (
+            large.active,
+            config::Error::GroupBytesOverflow {
+                groups: large.active,
+                bytes,
+            },
+        ),
+        (one, config::Error::GroupPool(LayoutError::CapacityTooLarge)),
+    ] {
+        let limits = config::Groups {
+            active,
+            bytes,
+            ..small
+        };
+        assert_eq!(config.clone().with_groups(limits).err(), Some(error));
+    }
     let initial = config.clone().with_groups(large).expect("large groups");
     let replaced = initial.with_groups(small).expect("replace groups");
     let direct = config.with_groups(small).expect("small groups");

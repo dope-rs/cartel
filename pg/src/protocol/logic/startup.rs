@@ -10,15 +10,15 @@ use crate::{
             State, payloads,
             state::{self, Progress},
         },
-        messages::{self, Be},
+        messages::Be,
         scram,
     },
     reply::server,
     schema,
 };
-use cartel_core::{frame::Sensitivity, reply::order};
+use cartel_core::frame::Sensitivity;
 use dope::{
-    core::driver::{self, route::KeyTag},
+    core::driver::route::KeyTag,
     manifold::{client::conn, network::conn::egress::metadata},
 };
 use o3::{base::cell::region, buffer::write::Commit};
@@ -88,54 +88,36 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
     port: &'p port::Port<'d, I, ID>,
     id: conn::Id<'d, KeyTag<ID>>,
     sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
-    driver: &mut driver::Local<'d>,
-    typ: u8,
-    data: Wire<'_>,
-) {
-    let result = match typ {
-        messages::Be::NOTICE_RESPONSE => match server::Fields::try_classify(data) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(crate::Error::Protocol(error)),
-        },
-        _ => match state.phase {
-            state::Phase::Startup | state::Phase::AwaitingReady | state::Phase::Sasl { .. } => {
-                startup(state, port, id, sink, driver, typ, data)
-            }
-            state::Phase::Preparing { remaining: None } if typ == messages::Be::READY_FOR_QUERY => {
-                prepared(state, port, id, driver.region_token(), data)
-            }
-            state::Phase::Preparing {
-                remaining: ref mut rest,
-            } => Startup::receive(rest, typ, data),
-            state::Phase::Ready(entry)
-            | state::Phase::CopyInActive(entry)
-            | state::Phase::CopyOutActive(entry) => {
-                state.ready(port, id, driver.region_token(), typ, data, entry)
-            }
-            state::Phase::Retiring(_) | state::Phase::Failed => Ok(()),
-        },
-    };
-    if let Err(error) = result {
-        state.fail(&port.shared, id, driver.region_token(), error);
-    }
-}
-
-fn startup<'p, 'd, I: Instance, const ID: u8>(
-    state: &mut State<'p, 'd, I, ID>,
-    port: &'p port::Port<'d, I, ID>,
-    id: conn::Id<'d, KeyTag<ID>>,
-    sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
-    driver: &mut driver::Local<'d>,
+    region: &mut region::Token<region::Identity<'d>>,
     typ: u8,
     data: Wire<'_>,
 ) -> Result<(), crate::Error> {
-    use messages::Be;
     use payloads::AuthRequest;
     use state::Phase;
 
-    let region = driver.region_token();
     let phase = &mut state.phase;
     match (typ, &mut *phase) {
+        (Be::NOTICE_RESPONSE, _) => {
+            server::Fields::try_classify(data).map_err(crate::Error::Protocol)?;
+        }
+        (Be::READY_FOR_QUERY, Phase::Preparing { remaining: None }) => {
+            if !matches!(payloads::ready_status(data)?, Status::Idle) {
+                return Err(crate::Error::Protocol(Reason::ReadyUnknown));
+            }
+            let Some(entry) = ready::raw::Entry::lookup(&port.shared, id.index().into()) else {
+                return Err(crate::Error::Protocol(Reason::PrepareReplies));
+            };
+            entry
+                .try_ready(id, port.lane(id.lane()), region)
+                .map_err(crate::Error::Protocol)?;
+            *phase = Phase::Ready(entry);
+        }
+        (_, Phase::Preparing { remaining: rest }) => return Startup::receive(rest, typ, data),
+        (_, Phase::Ready(entry)) => {
+            let entry = *entry;
+            return state.ready(port, id, region, typ, data, entry);
+        }
+        (_, Phase::Retiring(_) | Phase::Failed) => {}
         (Be::AUTH, Phase::Startup | Phase::Sasl { .. }) => {
             match (AuthRequest::decode(data)?, &mut *phase) {
                 (AuthRequest::Ok, phase) => {
@@ -145,7 +127,7 @@ fn startup<'p, 'd, I: Instance, const ID: u8>(
                     *phase = Phase::AwaitingReady;
                 }
                 (AuthRequest::Sasl { mechanisms: set }, Phase::Startup) => {
-                    let mode = set.pick()?;
+                    set.select()?;
                     let slot = port
                         .shared
                         .scram
@@ -153,8 +135,8 @@ fn startup<'p, 'd, I: Instance, const ID: u8>(
                         .map_err(crate::Error::ScramSlot)?;
                     let nonce = scram::Scram::nonce()?;
                     let mut frame = port.requests.control(Sensitivity::Plain)?;
-                    let mut out = encode::Writer(frame.spare());
-                    let result = out.sasl_first(mode.as_str(), &nonce);
+                    let mut out = encode::Writer::new(frame.spare());
+                    let result = scram::Scram::write_first(&mut out, &nonce);
                     Commit::commit(out.0);
                     result?;
                     requests::try_insert(&sink, region, Body::Owned(frame).try_complete()?)?;
@@ -199,26 +181,5 @@ fn startup<'p, 'd, I: Instance, const ID: u8>(
         (Be::READY_FOR_QUERY, _) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
         _ => return Err(crate::Error::UnexpectedStartupMessage(typ)),
     }
-    Ok(())
-}
-
-fn prepared<'p, 'd, I: Instance, const ID: u8>(
-    state: &mut State<'p, 'd, I, ID>,
-    port: &'p port::Port<'d, I, ID>,
-    id: conn::Id<'d, KeyTag<ID>>,
-    token: &mut region::Token<region::Identity<'d>>,
-    data: Wire<'_>,
-) -> Result<(), crate::Error> {
-    if !matches!(payloads::ready_status(data)?, Status::Idle) {
-        return Err(crate::Error::Protocol(Reason::ReadyUnknown));
-    }
-    let Some(depth) = port.depth(id, token) else {
-        return Err(crate::Error::Protocol(Reason::PrepareReplies));
-    };
-    if depth != order::Depth::ZERO {
-        return Err(crate::Error::Protocol(Reason::PrepareRetained));
-    }
-    let entry = ready::raw::Entry::try_ready(&port.shared, id).map_err(crate::Error::Protocol)?;
-    state.phase = state::Phase::Ready(entry);
     Ok(())
 }

@@ -18,22 +18,9 @@ pub enum Error {
     ValueLength {
         actual: usize,
     },
-    ParseTypes {
-        actual: usize,
-    },
-    ParameterFormats {
-        actual: usize,
-    },
-    ResultFormats {
-        actual: usize,
-    },
     ParameterCount {
         declared: i16,
         types: usize,
-    },
-    ParameterStorage {
-        parameters: i16,
-        buffered: bool,
     },
     ParameterValueCount {
         expected: usize,
@@ -43,6 +30,9 @@ pub enum Error {
         index: usize,
         expected: u32,
         actual: u32,
+    },
+    ParameterOidZero {
+        index: usize,
     },
     ParameterEncoding {
         index: usize,

@@ -1,19 +1,20 @@
-use crate::{api::results::Storage, protocol::value::decode, schema};
-use o3::alloc::{self, VecExt as _};
+use crate::{api::results::Row, schema};
+use std::ptr;
 
-mod rows;
-pub(super) use rows::Rows;
+pub(super) mod rows;
 
-pub(super) fn owned<T: schema::Row>(mut batch: Storage<'_, '_>) -> Result<Vec<T>, crate::Error> {
-    let mut rows = Vec::try_new(batch.usage().values()).map_err(crate::Error::Allocation)?;
-    while let Some(front) = batch.front() {
-        for row in rows::Frames(front.as_ref().as_slice()) {
-            let mut reader = decode::RowReader::for_row::<T>(row)?;
-            let value = T::decode_owned(&mut reader)?;
-            // SAFETY: the batch's completed row credits bounded this allocation.
-            unsafe { alloc::raw::Vacant::new(&mut rows) }.insert(value);
-            reader.finish()?;
+pub(super) fn lend<'r, 'p, 'd, T: schema::Row>(
+    slot: &'r mut Option<Row<'p, 'd, T>>,
+    row: Row<'p, 'd, T>,
+) -> Result<T::View<'r>, crate::Error> {
+    let row = ptr::from_ref(slot.insert(row));
+    // SAFETY: the exclusive slot keeps the row and its credit through a successful loan.
+    // Only a failed decode releases it, when there is no outstanding view.
+    match unsafe { &*row }.decode() {
+        Ok(view) => Ok(view),
+        Err(error) => {
+            *slot = None;
+            Err(error)
         }
     }
-    Ok(rows)
 }

@@ -1,7 +1,7 @@
 use crate::{api::tx::control::error::Inactive, protocol::messages::Fe};
 use dope::{
     core::driver::route::{KeyTag, table::conn::Capacity},
-    manifold::client::conn,
+    manifold::client::{conn, side::registry},
     net::link::egress::data,
 };
 use o3::buffer::{
@@ -13,6 +13,11 @@ use zeroize::Zeroize;
 
 mod sealed;
 pub(crate) use sealed::keys::{Bound, Key};
+
+pub struct Control<'d, const ID: u8> {
+    pub(crate) cancel: registry::Table<'d, Payload, KeyTag<ID>>,
+    pub(crate) buffer: Storage,
+}
 
 pub(crate) enum Rejected<'a, 'd, const ID: u8> {
     Capacity {

@@ -9,7 +9,7 @@ use crate::{
     port::replies::{self, ReplyFailure, groups::Ledger},
     reply::Error,
 };
-use cartel_core::reply::{self, recv::groups::Members, usage::Counted};
+use cartel_core::reply::{self, usage::Counted};
 use o3::{base::cell::region, mem::slot};
 use std::{
     cell::Cell,
@@ -18,8 +18,9 @@ use std::{
 };
 
 type Command<'p, 'd, T> = Outcome<Row<'p, 'd, T>, ReplyFailure<'d>>;
-type Receiver<'p, 'd> = reply::raw::Receiver<
+type Receiver<'p, 'd, const N: usize> = reply::raw::Receiver<
     &'p reply::raw::Arena<'d, crate::ReplyRow<'d>, Counted, ReplyFailure<'d>, replies::Tag<'d>>,
+    N,
 >;
 // SAFETY: both views retain their non-padding bytes when a failure is moved.
 #[repr(C)]
@@ -70,32 +71,16 @@ impl<'o, 'p, 'd, T, const N: usize, const ID: u8> Collected<'o, 'p, 'd, T, N, ID
     /// Terminal observation owns the initialized output loan and consumes it once.
     pub(in crate::api) unsafe fn collect(
         output: &MaybeUninit<&'o mut MaybeUninit<Failure<'p, 'd, T, N, ID>>>,
-        commands: Members<impl Iterator<Item = Receiver<'p, 'd>>, N>,
+        group: slot::Occupied<'_, Receiver<'p, 'd, N>>,
         token: &mut region::Token<region::Identity<'d>>,
+        settled: bool,
     ) -> Self {
         let place = unsafe { output.assume_init_read() };
         let base = place.as_mut_ptr();
-        let rows = base.cast::<Cell<MaybeUninit<Row<'p, 'd, T>>>>();
-        let outcomes = base.cast::<Cell<MaybeUninit<Command<'p, 'd, T>>>>();
-        let mut commands = commands.into_iter().enumerate();
-        let prefix = loop {
-            let Some((index, command)) = commands.next() else {
-                return Self { place, prefix: N };
-            };
-            // SAFETY: the nested repr(C) first fields start here. Members supplies N indices; observe writes one destination.
-            let result =
-                unsafe { command.observe(token, &*rows.add(index), &*outcomes.add(index)) };
-            command.retire();
-            if result.is_break() {
-                break index;
-            }
-        };
-        for (index, command) in commands {
-            // SAFETY: each remaining tagged slot follows the packed prefix and is written once.
-            let tail = unsafe { &*outcomes.add(index) };
-            let _ = command.observe(token, tail, tail);
-            command.retire();
-        }
+        // SAFETY: the repr(C) union starts here. Its packed prefix and tagged suffix are disjoint.
+        let rows = unsafe { &*base.cast::<[Cell<MaybeUninit<Row<'p, 'd, T>>>; N]>() };
+        let outcomes = unsafe { &*base.cast::<[Cell<MaybeUninit<Command<'p, 'd, T>>>; N]>() };
+        let prefix = Receiver::collect(group, token, settled, rows, outcomes);
         Self { place, prefix }
     }
 

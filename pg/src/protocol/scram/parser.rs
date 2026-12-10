@@ -29,6 +29,7 @@ impl Attribute<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Parser<'a> {
     tail: Option<Wire<'a>>,
     length: Length,
@@ -74,11 +75,6 @@ pub(super) fn server_first<'a>(
 pub(super) fn server_final(input: Wire<'_>) -> Result<ServerFinal<'_>, Reason> {
     let mut attrs = Parser::new(input);
     let first = attrs.next()?.ok_or(Reason::MissingResult)?;
-    if first.name == b'm' {
-        return Err(Reason::Extension {
-            offset: first.offset(),
-        });
-    }
     let value = first.value;
     let result = match first.name {
         b'e' => {
@@ -95,20 +91,17 @@ pub(super) fn server_final(input: Wire<'_>) -> Result<ServerFinal<'_>, Reason> {
 }
 
 impl<'a> Parser<'a> {
-    const fn new(bytes: Wire<'a>) -> Self {
+    fn new(bytes: Wire<'a>) -> Self {
         Self {
-            tail: Some(bytes),
+            tail: (!bytes.is_empty()).then_some(bytes),
             length: bytes.length(),
         }
     }
 
     fn next(&mut self) -> Result<Option<Attribute<'a>>, Reason> {
-        let Some(bytes) = self.tail.take() else {
+        let Some(bytes) = self.tail else {
             return Ok(None);
         };
-        if bytes.is_empty() {
-            return Ok(None);
-        }
         let start = self.length.get() - bytes.length().get();
         let (head, body) = match bytes.split_array::<2>() {
             Some(parts) if !parts.1.is_empty() => parts,
@@ -132,7 +125,7 @@ impl<'a> Parser<'a> {
                 actual: equals,
             });
         }
-        let begin = self.length.get() - body.length().get();
+        let begin = start + 2;
         let (value, tail) = match body.split_byte(b',') {
             Some((value, tail)) => (value, Some(tail)),
             None => (body, None),
@@ -148,6 +141,11 @@ impl<'a> Parser<'a> {
                 offset: Offset::from_u32(self.length.get() - 1),
             });
         }
+        if name == b'm' {
+            return Err(Reason::Extension {
+                offset: Offset::from_u32(start),
+            });
+        }
         self.tail = tail;
         Ok(Some(Attribute {
             name,
@@ -160,11 +158,6 @@ impl<'a> Parser<'a> {
         let attr = self
             .next()?
             .ok_or(Reason::MissingAttribute { expected: name })?;
-        if attr.name == b'm' {
-            return Err(Reason::Extension {
-                offset: attr.offset(),
-            });
-        }
         if attr.name != name {
             return Err(Reason::AttributeOrder {
                 actual: attr.name,
@@ -174,52 +167,32 @@ impl<'a> Parser<'a> {
         Ok(attr)
     }
 
-    fn extensions(&mut self) -> Result<(), Reason> {
-        let mut names = Names::default();
-        while let Some(attr) = self.next()? {
-            if attr.name == b'm' {
-                return Err(Reason::Extension {
-                    offset: attr.offset(),
-                });
-            }
-            if is_scram_attribute(attr.name) {
-                return Err(Reason::StandardExtension {
-                    name: attr.name,
-                    offset: attr.offset(),
-                });
-            }
-            names.try_insert(&attr)?;
-            if let Some((offset, byte)) = attr.invalid_byte::<false>() {
-                return Err(Reason::ExtensionValue {
-                    name: attr.name,
-                    offset,
-                    byte,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct Names(u64);
-
-impl Names {
-    fn try_insert(&mut self, attr: &Attribute<'_>) -> Result<(), Reason> {
-        let name = attr.name;
-        let index = if name.is_ascii_lowercase() {
-            name - b'a'
-        } else {
-            name - b'A' + 26
-        };
-        let bit = 1u64 << index;
-        if self.0 & bit != 0 {
-            return Err(Reason::DuplicateAttribute {
+    fn extensions(&self) -> Result<(), Reason> {
+        let mut parser = *self;
+        let mut names = 0u64;
+        while let Some(attr) = parser.next()? {
+            let name = attr.name;
+            if matches!(
                 name,
-                offset: attr.offset(),
-            });
+                b'a' | b'c' | b'e' | b'i' | b'n' | b'p' | b'r' | b's' | b'v'
+            ) {
+                return Err(Reason::StandardExtension {
+                    name,
+                    offset: attr.offset(),
+                });
+            }
+            let bit = 1u64 << (name - b'A');
+            if names & bit != 0 {
+                return Err(Reason::DuplicateAttribute {
+                    name,
+                    offset: attr.offset(),
+                });
+            }
+            names |= bit;
+            if let Some((offset, byte)) = attr.invalid_byte::<false>() {
+                return Err(Reason::ExtensionValue { name, offset, byte });
+            }
         }
-        self.0 |= bit;
         Ok(())
     }
 }
@@ -295,13 +268,6 @@ fn parse_server_error(value: &[u8]) -> scram::Error {
         b"no-resources" => scram::Error::NoResources,
         _ => scram::Error::Other,
     }
-}
-
-const fn is_scram_attribute(name: u8) -> bool {
-    matches!(
-        name,
-        b'a' | b'c' | b'e' | b'i' | b'm' | b'n' | b'p' | b'r' | b's' | b'v'
-    )
 }
 
 const _: () = {

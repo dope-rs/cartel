@@ -13,19 +13,21 @@ pub(super) fn prepare(value: &mut Zeroizing<String>) -> Result<(), crate::Config
         Vec::<char>::try_new(length.saturating_add(scratch))
             .map_err(crate::ConfigError::Allocation)?,
     );
-    // SAFETY: this exact fresh allocation admits the measured prefix and scratch suffix.
-    let (source, scratch) = unsafe { chars.spare_capacity_mut().split_at_mut_unchecked(length) };
-    let mut cursor = source.as_mut_ptr();
+    let Some((source, scratch)) = chars.spare_capacity_mut().split_at_mut_checked(length) else {
+        return Err(crate::ConfigError::PasswordCapacity);
+    };
+    let mut vacant = source.iter_mut();
     for ch in mapped(value) {
         decompose_compatible(ch, |ch| {
-            // SAFETY: replay of the unchanged input fills exactly the measured prefix.
-            unsafe {
-                (*cursor).write(ch);
-                cursor = cursor.add(1);
+            if let Some(slot) = vacant.next() {
+                slot.write(ch);
             }
         });
     }
-    // SAFETY: every decomposed character is now initialized. Composition only
+    if vacant.len() != 0 {
+        return Err(crate::ConfigError::PasswordCapacity);
+    }
+    // SAFETY: the exhausted cursor initialized the whole measured prefix. Composition only
     // overwrites that prefix and publishes its final length once.
     let bytes = unsafe {
         let (written, bytes) = normalize(source.assume_init_mut(), scratch);
@@ -55,8 +57,8 @@ pub(super) fn prepare(value: &mut Zeroizing<String>) -> Result<(), crate::Config
     }
     Ok(())
 }
-// SAFETY: scratch fits every disordered segment, and is empty only for ordered input.
-unsafe fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) -> (usize, usize) {
+/// Scratch fits every disordered segment, and is empty only for ordered input.
+fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) -> (usize, usize) {
     let chars = Cell::from_mut(chars).as_slice_of_cells();
     let mut rest = chars;
     let mut written = 0;
@@ -80,9 +82,12 @@ unsafe fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) 
         }
         let (segment, tail) = rest.split_at(size);
         rest = tail;
-        let source = if ordered {
-            segment
+        let sorted = if ordered {
+            None
         } else {
+            scratch.get_mut(..size)
+        };
+        let source = if let Some(sorted) = sorted {
             let mut buckets = Zeroizing::new([0usize; 256]);
             for ch in segment {
                 buckets[canonical_combining_class(ch.get()) as usize] += 1;
@@ -95,13 +100,16 @@ unsafe fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) 
             for ch in segment {
                 let ch = ch.get();
                 let at = &mut buckets[canonical_combining_class(ch) as usize];
-                // SAFETY: class counts partition this segment's admitted scratch;
-                // source-order scatter initializes each position once and preserves ties.
-                unsafe { scratch.get_unchecked_mut(*at) }.write(ch);
+                if let Some(slot) = sorted.get_mut(*at) {
+                    slot.write(ch);
+                }
                 *at += 1;
             }
-            let sorted = unsafe { scratch.get_unchecked_mut(..size).assume_init_mut() };
-            Cell::from_mut(sorted).as_slice_of_cells()
+            // SAFETY: the class counts partition this segment-sized scratch. The source-order
+            // scatter initialized each position once and preserved ties.
+            Cell::from_mut(unsafe { sorted.assume_init_mut() }).as_slice_of_cells()
+        } else {
+            segment
         };
         for source in source {
             let ch = source.get();
@@ -113,8 +121,9 @@ unsafe fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) 
                 current.set(joined);
                 continue;
             }
-            // SAFETY: each input produces at most one output, written after reading it.
-            let target = unsafe { chars.get_unchecked(written) };
+            let Some(target) = chars.get(written) else {
+                continue;
+            };
             if class == 0 {
                 if let Some(last) = starter.replace(target) {
                     bytes += last.get().len_utf8();

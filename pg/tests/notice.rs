@@ -1,6 +1,5 @@
-use crate::common::postgres::{notice, startup::Stream};
-use cartel_pg::{api, port, port::config};
-use common::{port::Queries, topology};
+use crate::common::postgres::{accept::Listener as _, notice, startup::Stream};
+use common::{port::*, topology};
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::AcceptScript;
 use std::iter;
@@ -11,8 +10,7 @@ pub mod common;
 fn retains_fields_and_pid() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |peer| {
-            let mut socket = peer.accept().expect("notification peer connection");
-            Stream::try_start(&mut socket, None).expect("peer handshake");
+            let socket = peer.try_start(None, None).expect("peer handshake");
             socket.notify(&notice::SEED).expect("notification frames");
             for (cases, ..) in notice::BATCHES {
                 socket.notify_batch(cases).expect("notification fence");
@@ -22,99 +20,52 @@ fn retains_fields_and_pid() -> Result<(), topology::Failure> {
             }
         },
         |server| {
-            let limits = config::Capacities {
-                connections: 1,
-                inflight: 1,
-                admission_waiters: 1,
-                requests: config::Request {
-                    frames: 1,
-                    frame_bytes: 512,
-                },
-                responses: config::Response {
-                    items: 1,
-                    bytes: 512,
-                    frame_bytes: 128,
-                },
-                notifications: config::Notification {
-                    items: 3,
-                    bytes: 10,
-                },
-            };
-            let limits = <config::Config>::new(limits).expect("valid pg configuration");
+            let mut capacity = Queries::ONE_INFLIGHT;
+            capacity.admission_waiters = 1;
+            capacity.requests.frame_bytes = 512;
+            capacity.responses.bytes = 512;
+            capacity.notifications.items = 3;
+            capacity.notifications.bytes = 10;
+            let plan = try_plan::<Empty>(capacity).expect("notification configuration");
             let (_, channel, payload) = notice::BUDGET[0];
-            let attempts = limits.memory_bound().ingress.retained.bytes()
+            let attempts = plan.config().memory_bound().ingress.retained.bytes()
                 / (channel.len() + payload.len())
                 + 1;
-            let login = Queries::try_config().expect("valid PostgreSQL credentials");
-            {
-                let plan = port::Port::<Queries>::plan(login, limits);
-                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                    let client: api::Client<'_, '_, '_, _> = runtime.root_client();
-
-                    assert!(
-                        matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
-                        "notification connection ready"
-                    );
+            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                let client = runtime.root_client();
+                runtime.drive((), dope_fiber::fiber!('_ => async move {
+                    client.wait_ready().await?;
                     for (cases, range, dropped) in
                         iter::once((&notice::SEED[..], 0..notice::SEED.len(), 0))
                             .chain(notice::BATCHES)
                     {
                         if dropped != 0 {
-                            assert!(matches!(
-                                runtime.drive(client.command(notice::COMMAND)),
-                                Ok(Ok(()))
-                            ));
+                            client.command(notice::COMMAND).await?;
                         }
                         assert_eq!(client.dropped(), dropped);
                         for index in range {
-                            let (pid, channel, payload) = cases[index];
-                            let notice = runtime
-                                .drive(client.next())
-                                .expect("notification runtime")
-                                .ok()
-                                .expect("the public notification API must deliver every frame");
-                            assert_eq!(
-                                (notice.pid(), notice.channel(), notice.payload()),
-                                (pid, channel, payload)
-                            );
+                            let item = client.next().await?;
+                            assert_eq!((item.pid(), item.channel(), item.payload()), cases[index]);
                         }
                     }
                     let dropped = client.dropped();
                     let mut held = Vec::new();
                     for _ in 0..attempts {
-                        assert!(matches!(
-                            runtime.drive(client.command(notice::COMMAND)),
-                            Ok(Ok(()))
-                        ));
+                        client.command(notice::COMMAND).await?;
                         if client.dropped() != dropped {
                             break;
                         }
-                        held.push(
-                            runtime
-                                .drive(client.next())
-                                .expect("notification runtime")
-                                .ok()
-                                .expect("retained notification"),
-                        );
+                        held.push(client.next().await?);
                     }
                     assert_eq!(client.dropped(), dropped + 1);
                     drop(held);
-                    assert!(matches!(
-                        runtime.drive(client.command(notice::COMMAND)),
-                        Ok(Ok(()))
-                    ));
-                    let notice = runtime
-                        .drive(client.next())
-                        .expect("notification runtime")
-                        .ok()
-                        .expect("released notification budget");
-                    assert_eq!(
-                        (notice.pid(), notice.channel(), notice.payload()),
-                        notice::BUDGET[0]
-                    );
-                })?;
-            }
-            server.finish().expect("notification server");
+                    client.command(notice::COMMAND).await?;
+                    let item = client.next().await?;
+                    assert_eq!((item.pid(), item.channel(), item.payload()), notice::BUDGET[0]);
+                    Ok::<_, cartel_pg::reply::Error<'_>>(())
+                })).expect("notification driver").expect("notification exchange");
+            })?;
+            server.finish()?;
             Ok(())
         },
     )

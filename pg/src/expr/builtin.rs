@@ -1,6 +1,6 @@
 use crate::{
-    Date, Jsonb, Timestamp, TimestampTz,
-    expr::{Array, Dialect, Text, TsQuery, TsVector},
+    Date, Jsonb, Ltree, Timestamp, TimestampTz,
+    expr::{Array, Dialect, Document, Text, TsQuery, TsVector, input::Plain},
     protocol::value::encode::Element,
     schema::{Field, array::Kind, sealed::Sealed},
 };
@@ -26,8 +26,8 @@ pub trait DateTrunc: DatePart {
 }
 pub trait DateTime: DateTrunc {}
 
-impl Sealed for Interval {}
-impl Sealed for TimeTz {}
+impl Plain for Dialect<Interval> {}
+impl Plain for Dialect<TimeTz> {}
 impl DatePart for Date {}
 impl DatePart for Timestamp {}
 impl DatePart for TimestampTz {}
@@ -104,44 +104,4 @@ impl JsonPath for [&str] {}
 impl JsonPath for Vec<String> {}
 impl JsonPath for Vec<Option<String>> {}
 
-cartel_gen::pg_expressions! {
-    trait Dialect {
-        fn lower<T: Text + ?Sized>(self, _: &T) -> String;
-        fn upper<T: Text + ?Sized>(self, _: &T) -> String;
-        fn trim<T: Text + ?Sized>(self, _: &T) -> String;
-        fn char_length<T: Text + ?Sized>(self, _: &T) -> i32;
-        fn length<T: Text + ?Sized>(self, _: &T) -> i32;
-        fn abs<N: Number>(self, _: &N) -> N;
-        fn ceil<N: Number>(self, _: &N) -> f64;
-        fn floor<N: Number>(self, _: &N) -> f64;
-        fn round<N: Number>(self, _: &N) -> f64;
-        fn sqrt<N: Number>(self, _: &N) -> f64;
-        fn power<L: Number, R: Number>(self, _: &L, _: &R) -> f64;
-        fn concat<L: Text + ?Sized, R: Text + ?Sized>(self, _: &L, _: &R) -> String;
-        fn position<N: Text + ?Sized, H: Text + ?Sized>(self, _: &N, _: &H) -> i32;
-        fn coalesce<L: Value + ?Sized, R: Value<Owned = L::Owned> + ?Sized>(
-            self, _: &L, _: &R,
-        ) -> L::Owned;
-        fn substring<T: Text + ?Sized>(self, _: &T, _: &i32, _: &i32) -> String;
-        fn replace<T: Text + ?Sized, P: Text + ?Sized, R: Text + ?Sized>(
-            self, _: &T, _: &P, _: &R,
-        ) -> String;
-        fn regexp_replace<T: Text + ?Sized, P: Text + ?Sized, R: Text + ?Sized>(
-            self, _: &T, _: &P, _: &R,
-        ) -> String;
-        fn regexp_match<T: Text + ?Sized, P: Text + ?Sized>(
-            self, _: &T, _: &P,
-        ) -> Option<Vec<Option<String>>>;
-        fn json<K: JsonKey + ?Sized>(self, _: &Jsonb, _: &K) -> Option<Jsonb>;
-        fn text<K: JsonKey + ?Sized>(self, _: &Jsonb, _: &K) -> Option<String>;
-        fn json_path<P: JsonPath + ?Sized>(self, _: &Jsonb, _: &P) -> Option<Jsonb>;
-        fn text_path<P: JsonPath + ?Sized>(self, _: &Jsonb, _: &P) -> Option<String>;
-        fn now(self) -> TimestampTz;
-        fn current_timestamp(self) -> TimestampTz;
-        fn current_date(self) -> Date;
-        fn current_time(self) -> TimeTz;
-        fn date_part<F: Text + ?Sized, T: DatePart>(self, _: &F, _: &T) -> Option<f64>;
-        fn date_trunc<F: Text + ?Sized, T: DateTrunc>(self, _: &F, _: &T) -> T::Output;
-        fn age<L: DateTime, R: DateTime>(self, _: &L, _: &R) -> Interval;
-    }
-}
+cartel_gen::pg_expressions!(Dialect);

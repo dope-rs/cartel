@@ -1,5 +1,5 @@
 use crate::protocol::encode;
-use crate::schema::{self, desc};
+use crate::schema::{self, FrameLengths, desc, prepare::PROBE};
 
 mod member;
 pub(crate) use member::Member;
@@ -31,7 +31,8 @@ impl<'a, T: Copy> Entries<'a, T> {
     }
 }
 
-type Queries<'a> = Entries<'a, schema::QueryMeta<'a>>;
+type Statement<'a> = (schema::QueryMeta<'a>, Result<FrameLengths, encode::Error>);
+type Queries<'a> = Entries<'a, &'a Statement<'a>>;
 type Catalog<'a> = Entries<'a, Queries<'a>>;
 
 #[doc(hidden)]
@@ -64,7 +65,14 @@ impl List for () {
 }
 
 impl<Head: schema::TypedQuery, Tail: Items> Items for (Head, Tail) {
-    const ENTRIES: Queries<'_> = Entries::prepend(&(Head::BIND.metadata(), Tail::ENTRIES));
+    const ENTRIES: Queries<'_> = Entries::prepend(&(
+        &const {
+            let query = Head::BIND.metadata();
+            let lengths = statement_lengths(query.name, query.sql, query.param_oids);
+            (query, lengths)
+        },
+        Tail::ENTRIES,
+    ));
 
     fn validate(query: u32, payload: &[u8], registry: desc::Registry) -> Result<(), crate::Error> {
         if query == 0 {
@@ -128,7 +136,7 @@ impl<'a> Statements<'a> {
         Ok(count)
     }
 
-    pub(super) const fn next(&mut self) -> Option<(encode::Position, schema::QueryMeta<'a>)> {
+    pub(super) const fn next(&mut self) -> Option<(encode::Position, &'a Statement<'a>)> {
         loop {
             if let Some(item) = self.items.next() {
                 let at = encode::Position {
@@ -148,8 +156,6 @@ impl<'a> Statements<'a> {
     }
 }
 
-pub(super) const LTREE_PROBE_SQL: &str = "SELECT NULL::ltree";
-
 #[doc(hidden)]
 pub struct Layout {
     pub(super) bytes: usize,
@@ -165,10 +171,10 @@ impl Layout {
         };
         let mut flags = 0;
         let mut names = stmts;
-        while let Some((first, query)) = names.next() {
+        while let Some((first, (query, _))) = names.next() {
             let mut rest = names;
-            while let Some((second, other)) = rest.next() {
-                if schema::is_same_name(query.name, other.name) {
+            while let Some((second, (other, _))) = rest.next() {
+                if crate::sql::Parts::is_equal(query.name.as_bytes(), other.name.as_bytes()) {
                     return Err(encode::Error::DuplicateStatement { first, second });
                 }
             }
@@ -183,21 +189,14 @@ impl Layout {
                     additional: 1,
                 });
             }
-            let probe = match statement_lengths(schema::LTREE_PROBE_NAME, LTREE_PROBE_SQL, &[]) {
-                Ok(value) => value,
-                Err(error) => return Err(error),
-            };
-            bytes = match add(encode::Scope::Preparation, bytes, probe.wire) {
-                Ok(value) => value,
-                Err(error) => return Err(error),
-            };
+            bytes += PROBE.len();
         }
-        while let Some((_, query)) = stmts.next() {
-            let lengths = match statement_lengths(query.name, query.sql, query.param_oids) {
-                Ok(value) => value,
+        while let Some((_, (_, lengths))) = stmts.next() {
+            let size = match *lengths {
+                Ok(lengths) => wire_size(lengths),
                 Err(error) => return Err(error),
             };
-            bytes = match add(encode::Scope::Preparation, bytes, lengths.wire) {
+            bytes = match add(encode::Scope::Preparation, bytes, size) {
                 Ok(value) => value,
                 Err(error) => return Err(error),
             };
@@ -210,17 +209,11 @@ impl Layout {
     }
 }
 
-pub(super) struct Lengths {
-    pub(super) parse: i32,
-    pub(super) describe: i32,
-    wire: usize,
+pub(super) const fn wire_size((parse, describe): FrameLengths) -> usize {
+    parse as usize + describe as usize + 2
 }
 
-pub(super) const fn add(
-    scope: encode::Scope,
-    current: usize,
-    added: usize,
-) -> Result<usize, encode::Error> {
+const fn add(scope: encode::Scope, current: usize, added: usize) -> Result<usize, encode::Error> {
     match current.checked_add(added) {
         Some(total) => Ok(total),
         None => Err(encode::Error::LengthOverflow {
@@ -237,7 +230,7 @@ pub(super) const fn statement_lengths(
     name: &str,
     sql: &str,
     oids: &[u32],
-) -> Result<Lengths, encode::Error> {
+) -> Result<FrameLengths, encode::Error> {
     let fields = [name.len() + 1, sql.len() + 1, 2, mem::size_of_val(oids)];
     let mut rest = fields.as_slice();
     let mut parse = 4;
@@ -253,9 +246,5 @@ pub(super) const fn statement_lengths(
         Err(error) => return Err(error),
     };
     let describe = name.len() + 6;
-    Ok(Lengths {
-        parse: length,
-        describe: describe as i32,
-        wire: parse + describe + 2,
-    })
+    Ok((length, describe as i32))
 }

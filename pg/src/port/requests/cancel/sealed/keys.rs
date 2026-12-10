@@ -57,7 +57,7 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
                         observed: bound.token,
                     });
                 }
-                // SAFETY: cancel admitted this key. Only closing removes it, and the ready
+                // SAFETY: lookup admitted this key. Only closing removes it, and the ready
                 // epoch still matches. Packet admission cannot reenter or retain this borrow.
                 let key = unsafe { (&*self.slot.key.get()).project() };
                 return match pool.acquire(&key.0) {
@@ -98,7 +98,7 @@ impl Key {
         Ok(())
     }
 
-    pub(crate) fn cancel<'a, 'd, const ID: u8, P: ready::Policy>(
+    pub(crate) fn lookup<'a, 'd, const ID: u8, P: ready::Policy>(
         core: &'a Shared<'d, ID, P>,
         target: conn::Id<'d, KeyTag<ID>>,
     ) -> Option<(Bound<'a, 'd, ID>, i32)> {

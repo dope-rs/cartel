@@ -46,9 +46,7 @@ pub enum Kind<'a, 'd, const ID: u8> {
     },
 }
 
-pub struct Error<'tx, 'd: 'tx, const ID: u8 = 0> {
-    pub(super) failure: Failure<'tx, 'd, ID>,
-}
+pub struct Error<'tx, 'd: 'tx, const ID: u8 = 0>(pub(super) Failure<'tx, 'd, ID>);
 
 pub(super) enum Failure<'tx, 'd: 'tx, const ID: u8> {
     Backend(cancel::Rejected<'tx, 'd, ID>),
@@ -64,7 +62,7 @@ pub(super) enum Failure<'tx, 'd: 'tx, const ID: u8> {
 
 impl<'d, const ID: u8> Error<'_, 'd, ID> {
     pub fn kind(&self) -> Kind<'_, 'd, ID> {
-        match &self.failure {
+        match &self.0 {
             Failure::Backend(rejected) => match rejected {
                 cancel::Rejected::Capacity { owner, slots } => Kind::Capacity {
                     target: owner.target(),

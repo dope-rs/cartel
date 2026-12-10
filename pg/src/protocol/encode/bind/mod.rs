@@ -1,31 +1,58 @@
+use crate::port::{Instance, requests::Buffer};
 use crate::protocol::{
     encode::{EXECUTE, Error, SYNC, Writer, put, wire_length},
     messages,
-    value::encode::{bind, sealed::Sealed as _},
+    value::encode::{Parameters, bind, sealed::Sealed},
 };
 use crate::schema::{Bind, TypedQuery};
 use dope::manifold::network::conn::egress::NonEmpty;
 use o3::buffer::{
     pool,
-    write::{self, Sink as _, SpareExt as _, edit::Edit},
+    write::{self, Sink as _},
 };
 use std::borrow::Borrow;
 
 mod sealed;
 
-pub(crate) fn owned<'p, Q: TypedQuery, const CLOSE: bool, const N: usize>(
-    mut span: pool::Span,
+pub(crate) trait Minimum {
+    const MIN: usize;
+}
+
+impl Minimum for () {
+    const MIN: usize = 0;
+}
+
+impl<I: Instance> Minimum for I {
+    const MIN: usize = I::MIN_REQUEST_BYTES;
+}
+
+pub(crate) fn owned<'p, Q: TypedQuery, I: Minimum, const CLOSE: bool, const N: usize>(
+    slot: Buffer<I>,
     params: [impl Borrow<Q::Params<'p>>; N],
 ) -> Result<NonEmpty<pool::Span>, crate::Error> {
-    if Q::N_PARAMS == 0 {
+    let mut span = slot.into_span();
+    if Q::PARAM_OIDS.is_empty() {
         sealed::fixed::<Q, _, CLOSE, N>(&mut span, params)?;
+    } else if const { fits::<Q, Q::Params<'p>, I, CLOSE, N>() } {
+        fill::<Q, I, CLOSE, N, true>(&mut span, params)?;
     } else {
-        let mut out = Writer(write::SpareExt::spare(&mut span));
-        let result = write::<Q, CLOSE, N>(&mut out, params);
-        write::Commit::commit(out.0);
-        result?;
+        fill::<Q, I, CLOSE, N, false>(&mut span, params)?;
     }
     NonEmpty::try_new(span).map_err(Into::into)
+}
+
+const fn extent<Q: TypedQuery, A: Sealed, const CLOSE: bool, const N: usize>() -> usize {
+    Q::BIND
+        .wire::<false>()
+        .len()
+        .saturating_add(A::MAX_WIRE)
+        .saturating_mul(N)
+        .saturating_add(if CLOSE { SYNC.len() } else { 0 })
+}
+
+const fn fits<Q: TypedQuery, P: Parameters<Q>, I: Minimum, const CLOSE: bool, const N: usize>()
+-> bool {
+    extent::<Q, P::Values<'_>, CLOSE, N>() <= I::MIN
 }
 
 pub(crate) const fn size(name: &str, formats: &[u16], results: &[u16]) -> usize {
@@ -91,8 +118,18 @@ const fn command<const N: usize>(sql: &str) -> [u8; N] {
     wire
 }
 
-fn write<'p, Q: TypedQuery, const CLOSE: bool, const N: usize>(
-    out: &mut Writer<'_>,
+fn fill<'p, Q: TypedQuery, I: Minimum, const CLOSE: bool, const N: usize, const FITS: bool>(
+    span: &mut pool::Span,
+    params: [impl Borrow<Q::Params<'p>>; N],
+) -> Result<(), Error> {
+    let mut out = Writer::<FITS>(write::SpareExt::spare(span));
+    let result = write::<Q, I, CLOSE, N, FITS>(&mut out, params);
+    write::Commit::commit(out.0);
+    result
+}
+
+fn write<'p, Q: TypedQuery, I: Minimum, const CLOSE: bool, const N: usize, const FITS: bool>(
+    out: &mut Writer<'_, FITS>,
     params: [impl Borrow<Q::Params<'p>>; N],
 ) -> Result<(), Error> {
     let wire = Q::BIND.wire::<false>();
@@ -100,20 +137,38 @@ fn write<'p, Q: TypedQuery, const CLOSE: bool, const N: usize>(
     let end = wire.len() - EXECUTE.len();
     for param in params {
         out.write_byte(messages::Fe::BIND)?;
-        let mut edit = Edit::try_new(out.0.spare(), &[0; 4]).map_err(Error::capacity)?;
-        let (prefix, spare) = edit.parts();
-        let mut values = Writer(spare);
+        let mut head = out.header()?;
+        let mut values = Writer::<FITS>(head.spare());
         let result = (|| {
             values.write_slice(&wire[5..start])?;
-            bind::<Q>(param.borrow()).write::<Q>(&mut values)?;
+            write_args::<Q, Q::Params<'p>, _, I, CLOSE, N, FITS>(
+                bind::<Q>(param.borrow()),
+                &mut values,
+            )?;
             values.write_slice(&wire[start..end])
         })();
-        values.complete::<4, _>(prefix, result)?;
-        edit.commit();
+        let (_, len) = values.complete::<4, _>(result)?;
+        head.commit(len);
         out.write_slice(EXECUTE)?;
     }
     if CLOSE {
         out.sync()?;
     }
     Ok(())
+}
+
+fn write_args<
+    Q: TypedQuery,
+    P: Parameters<Q>,
+    A: Sealed,
+    I: Minimum,
+    const CLOSE: bool,
+    const N: usize,
+    const FITS: bool,
+>(
+    args: A,
+    out: &mut Writer<'_, FITS>,
+) -> Result<(), Error> {
+    const { assert!(!FITS || !fits::<Q, P, I, CLOSE, N>() || extent::<Q, A, CLOSE, N>() <= I::MIN) };
+    args.write::<Q, FITS>(out)
 }

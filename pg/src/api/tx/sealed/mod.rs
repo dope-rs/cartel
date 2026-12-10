@@ -2,7 +2,7 @@ mod ending;
 use crate::api::tx::End;
 use crate::{
     api::task::lease::{Lease, Target as _},
-    port::{self, Instance, ready::targets::Transaction, sessions::peers::Settlement},
+    port::{self, Instance, ready::targets::Transaction, sessions::peers::Lifecycle},
     reply::Error,
 };
 use cartel_core::deadline::{self, Start as _};
@@ -12,7 +12,9 @@ use dope::core::{
 };
 use ending::Ending;
 use std::{
+    mem::{self, ManuallyDrop},
     pin::Pin,
+    ptr,
     task::{Poll, ready},
 };
 
@@ -29,7 +31,7 @@ pub(super) fn finish<'app, 'port, 'd, I: Instance<Queries: 'd>, const ID: u8>(
     lease: Lease<'app, 'port, 'd, I, Transaction<'d, ID>, ID>,
     end: &'port End<'d>,
 ) -> Finish<'app, 'port, 'd, I, ID> {
-    let port = lease.port;
+    let port = lease.client.port;
     let reserved = port.deadline.reserve();
     let target = lease.settle();
     let (state, alarm) = match reserved {
@@ -66,72 +68,86 @@ where
         let Some(alarm) = this.alarm.as_ref() else {
             if let Ending::Rejected(target, error) = this.state {
                 let cause = crate::Error::Deadline(*error);
-                target.abort(port, cause);
+                target.abort::<true>(port, cause);
                 *this.state = Ending::Done;
-                waiter.unregister();
                 return Poll::Ready(Err(cause.into()));
             }
             return Poll::Pending;
         };
 
-        let failure = loop {
-            if port.deadline.poll(alarm, cx).is_ready() {
-                let point = match this.state {
-                    Ending::Encoded(_) => deadline::RequestPhase::Admission,
-                    Ending::Receiving(_) => deadline::RequestPhase::Response,
-                    _ => deadline::RequestPhase::Settlement,
-                };
-                let cause = crate::Error::RequestTimeout(deadline::Elapsed::new(point));
-                drop(this.alarm.take());
-                let first = this.state.abort(port, cause);
-                waiter.unregister();
-                return Poll::Ready(Err(match first {
-                    Some(error) => error,
-                    None => cause.into(),
-                }));
-            }
+        if port.deadline.poll(alarm, cx).is_ready() {
+            let point = match this.state {
+                Ending::Encoded(_) => deadline::RequestPhase::Admission,
+                Ending::Receiving(_) => deadline::RequestPhase::Response,
+                _ => deadline::RequestPhase::Settlement,
+            };
+            let cause = crate::Error::RequestTimeout(deadline::Elapsed::new(point));
+            drop(this.alarm.take());
+            let first = this.state.abort(port, cause);
+            waiter.unregister();
+            return Poll::Ready(Err(first.unwrap_or_else(|| cause.into())));
+        }
 
+        let failure = loop {
             match this.state {
                 Ending::Initial(target, end) => {
                     if let Err(error) = ready!(port.poll_idle(*target, waiter, cx)) {
-                        break error;
+                        waiter.unregister();
+                        drop(this.alarm.take());
+                        drop(this.state.abort(port, crate::Error::Closed));
+                        return Poll::Ready(Err(error));
                     }
                     *this.state = Ending::encoded(*target, end);
                 }
-                Ending::Encoded(_) | Ending::Receiving(_) => {
-                    if let Err(error) = ready!(this.state.poll(port, waiter, cx)) {
+                Ending::Encoded(encoded) => {
+                    // SAFETY: this phase owns the frame through every pending registration.
+                    if let Err(error) =
+                        ready!(unsafe { port::raw::register(port, encoded, cx, waiter) })
+                    {
                         drop(this.state.abort(port, crate::Error::Closed));
-                        drop(this.alarm.take());
-                        return Poll::Ready(Err(error));
+                        break error;
                     }
+                    // SAFETY: register has consumed the frame and installed the receiver in its place.
+                    *this.state =
+                        Ending::Receiving(unsafe { ManuallyDrop::take(&mut encoded.receiving) });
                 }
-                Ending::Settling(target, first) => {
-                    let outcome = ready!(port.shared.poll_settled(target.0, waiter, cx));
-                    let target = *target;
-                    let first = first.take();
+                Ending::Receiving(active) => {
+                    let wake = cx.completion();
+                    let outcome = ready!(active.terminal.poll_unit(cx.region_token(), Some(wake)));
+                    let target = active.target;
+                    // SAFETY: each outcome takes this sole terminal out of Receiving before retiring it.
+                    let terminal = unsafe { ptr::read(&active.terminal) };
+                    if let Err(error) = outcome {
+                        *this.state = Ending::Settling(target, error.into());
+                        terminal.retire();
+                        continue;
+                    }
                     *this.state = Ending::Done;
-                    waiter.unregister();
-                    drop(this.alarm.take());
-                    let result = match outcome {
-                        Ok(Settlement::Reusable) => Ok(()),
-                        Ok(Settlement::Lost) => Err(crate::Error::Closed.into()),
-                        Err(error) => {
-                            target.abort(port, crate::Error::Closed);
-                            Err(Error::Wait(error))
-                        }
+                    terminal.retire();
+                    if matches!(
+                        port.shared.connection(target.0.conn),
+                        Some((_, Lifecycle::Ready { .. }))
+                    ) {
+                        drop(this.alarm.take());
+                        return Poll::Ready(Ok(()));
+                    }
+                    break crate::Error::Closed.into();
+                }
+                Ending::Settling(target, _) => {
+                    if ready!(port.shared.poll_settled(*target, waiter, cx)).is_err() {
+                        target.abort::<true>(port, crate::Error::Closed);
+                    }
+                    let Ending::Settling(_, error) = mem::replace(this.state, Ending::Done) else {
+                        return Poll::Pending;
                     };
-                    return Poll::Ready(match first {
-                        Some(error) => Err(error),
-                        None => result,
-                    });
+                    waiter.unregister();
+                    break error;
                 }
                 Ending::Rejected(..) | Ending::Done => return Poll::Pending,
             }
         };
 
-        waiter.unregister();
         drop(this.alarm.take());
-        drop(this.state.abort(port, crate::Error::Closed));
         Poll::Ready(Err(failure))
     }
 }

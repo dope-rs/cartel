@@ -2,17 +2,17 @@ use crate::{
     api::{
         self,
         results::{group, owned::Project},
-        task::sealed::{Group, Phase, Query, Single},
+        task::sealed::{Group, Single},
     },
     port::{self, Instance, ready::targets::Route, replies::groups},
     reply::Error,
 };
-use dope::core::executor::task::{Fiber, context::PollCall};
-use o3::buffer::pool::Span;
-use std::{
-    ptr,
-    task::{Poll, ready},
+use dope::{
+    core::executor::task::{Fiber, context::PollCall},
+    manifold::network::conn::egress::NonEmpty,
 };
+use o3::buffer::pool::Span;
+use std::task::{Poll, ready};
 
 impl<'out, 'port, 'd, I: Instance, T, const ID: u8, const N: usize, D: Route<'d, ID>> Fiber<'d>
     for Group<'out, '_, 'port, 'd, I, T, D, ID, N>
@@ -20,75 +20,41 @@ impl<'out, 'port, 'd, I: Instance, T, const ID: u8, const N: usize, D: Route<'d,
     type Output = api::Group<'out, 'port, 'd, T, N, ID>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (mut this, cx) = call.into_parts();
-        let elapsed = match ready!(this.as_mut().admit::<false>(cx)) {
-            Ok(elapsed) => elapsed,
+        let (this, cx) = call.into_parts();
+        let this = this.project();
+        let port = *this.port;
+        let waiter = this.waiter.as_ref();
+        let (mut active, elapsed) = match ready!(Self::admit::<false>(this.state, port, cx, waiter))
+        {
+            Ok(admitted) => admitted,
             Err(error) => {
                 // SAFETY: admission consumed the failed phase. The output loan transfers exactly once.
                 return Poll::Ready(Err(unsafe {
-                    group::raw::Collected::reject(this.project().output, error)
+                    group::raw::Collected::reject(this.output, error)
                 }));
             }
         };
-        let this = this.project();
-        let port = *this.port;
-        let active = unsafe { &mut *this.value.active.receiving };
-        let lane = active.terminal.lane();
-        let cause = elapsed.map(crate::Error::RequestTimeout);
-        let mut sync = if cause.is_some() {
-            None
-        } else {
-            let wake = cx.completion();
-            Some(
-                ready!(active.terminal.poll_unit(cx.region_token(), Some(wake)))
-                    .map_err(Error::from),
-            )
+        let terminal = &active.parts().0.terminal;
+        let lane = terminal.lane();
+        let wake = elapsed.is_none().then(|| cx.completion());
+        let sync = match terminal.poll_unit(cx.region_token(), wake) {
+            Poll::Ready(result) => Some(result.map_err(Error::from)),
+            Poll::Pending if elapsed.is_some() => None,
+            Poll::Pending => return Poll::Pending,
         };
-        let port::raw::Receiving {
-            target: id,
-            observer,
-            terminal,
-        } = active;
-        let (terminal, commands) = unsafe { port::raw::split(terminal) };
-        let [observer] = observer;
+        let (id, [observer], group, alarm) = active.take();
         let (token, state) = cx.driver().regions_mut();
-        if sync.is_none()
-            && let Poll::Ready(result) = terminal.poll_unit(token, None)
-        {
-            sync = Some(result.map_err(Error::from));
-        }
-        let pending = if sync.is_some() {
-            terminal.retire();
-            None
-        } else {
-            Some(terminal)
-        };
         // SAFETY: no further poll can observe this output loan.
-        let built = unsafe { group::raw::Collected::collect(this.output, commands, token) };
+        let built =
+            unsafe { group::raw::Collected::collect(this.output, group, token, sync.is_some()) };
         // SAFETY: the terminal and observer come from the same received registration.
         let notes = unsafe { groups::raw::Collector::snapshot(state, observer, lane) };
-        if let Some(terminal) = pending {
-            terminal.retire();
-        }
-        let id = *id;
-        // SAFETY: command and Sync ownership is discharged; this is the sole observer edge.
-        let observer = unsafe { ptr::read(observer) };
-        *this.phase = Phase::Empty;
-        let cause = match cause {
-            Some(error) => {
-                // SAFETY: timeout retains the initialized alarm until this original release point.
-                unsafe { this.alarm.assume_init_drop() };
-                unsafe { groups::raw::Collector::release(observer, lane) };
-                port.shared.reconnect(id, error);
-                Some(Error::from(error))
-            }
-            None => {
-                unsafe { groups::raw::Collector::release(observer, lane) };
-                // SAFETY: ordinary completion drops the alarm after its observer.
-                unsafe { this.alarm.assume_init_drop() };
-                None
-            }
-        };
+        drop(alarm);
+        let cause = elapsed.map(|elapsed| {
+            let error = crate::Error::RequestTimeout(elapsed);
+            port.shared.reconnect::<false>(id, error);
+            Error::from(error)
+        });
         Poll::Ready(built.finish(notes, sync, cause))
     }
 }
@@ -107,9 +73,11 @@ impl<
     type Output = K::Output;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (mut this, cx) = call.into_parts();
-        let reply = match ready!(this.as_mut().receive::<false>(cx)) {
-            Ok(()) => Query::read(this, cx),
+        let (this, cx) = call.into_parts();
+        let this = this.project();
+        let waiter = this.waiter.as_ref();
+        let reply = match ready!(Self::receive::<false>(this.state, this.port, cx, waiter)) {
+            Ok(active) => active.read(cx),
             Err(error) => Poll::Ready(Err(error)),
         };
         K::finish(reply)
@@ -123,29 +91,28 @@ impl<
     D: Route<'d, ID>,
     G: port::raw::Start<'port, 'd, ID, I::Policy, D>,
     const ID: u8,
-> Fiber<'d> for Single<'_, 'port, 'd, I, D, api::ExtractUnit, true, ID, Span, (), G>
+> Fiber<'d> for Single<'_, 'port, 'd, I, D, api::ExtractUnit, true, ID, NonEmpty<Span>, (), G>
 {
     type Output = Result<G, Error<'d, ID>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (mut this, cx) = call.into_parts();
-        ready!(this.as_mut().receive::<false>(cx))?;
+        let (this, cx) = call.into_parts();
         let this = this.project();
-        let active = unsafe { &mut *this.value.active.receiving };
-        let wake = cx.completion();
-        let result: Result<(), Error<'d, ID>> =
-            ready!(active.terminal.poll_unit(cx.region_token(), Some(wake),)).map_err(Into::into);
         let port = *this.port;
-        let target = active.target;
-        let entry = unsafe { ptr::read(&active.terminal) };
-        entry.retire();
-        *this.phase = Phase::Empty;
-        unsafe { this.alarm.assume_init_drop() };
+        let waiter = this.waiter.as_ref();
+        let mut active = ready!(Self::receive::<false>(this.state, port, cx, waiter))?;
+        let wake = cx.completion();
+        let terminal = &active.parts().0.terminal;
+        let result: Result<(), Error<'d, ID>> =
+            ready!(terminal.poll_unit(cx.region_token(), Some(wake))).map_err(Into::into);
+        let (target, [], terminal, alarm) = active.take();
+        terminal.into_inner().retire();
+        drop(alarm);
         Poll::Ready(match result {
             Ok(()) => Ok(target),
             Err(error) => {
                 if G::BEGIN {
-                    target.abort(port, crate::Error::Closed);
+                    target.abort::<false>(port, crate::Error::Closed);
                 }
                 Err(error)
             }

@@ -122,7 +122,7 @@ impl<'d, const ID: u8> Scram<'d, ID> {
         self.waiters
             .lane(lane(index))
             .front()
-            .map(|front| front.1.owner)
+            .map(|front| front.owner)
     }
 
     pub(in crate::port) fn poll<'r, P: ready::Policy>(

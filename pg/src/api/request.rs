@@ -1,6 +1,6 @@
 use crate::api::{self, sql, tx};
 use crate::port::replies::groups;
-use crate::port::{self, Instance};
+use crate::port::{self, Instance, requests::Storage};
 use crate::protocol::encode::{
     self,
     bind::{BEGIN, UNNAMED_EXECUTE, owned},
@@ -8,7 +8,7 @@ use crate::protocol::encode::{
 use crate::schema::TypedQuery;
 use dope::manifold::network::conn::egress::NonEmpty;
 use o3::buffer::{
-    pool::{Pool, Span},
+    pool::Span,
     write::{Commit, Sink as _, SpareExt as _},
 };
 
@@ -22,10 +22,9 @@ pub(super) enum Quoted {
 }
 
 impl Quoted {
-    pub(super) fn request(self, name: &crate::Identifier) -> Request<'_> {
+    pub(super) fn request(self, name: &str) -> Request<'_> {
         Request {
             sql: Sql::Quoted(self, name),
-            extra: Extra::Plain,
         }
     }
 }
@@ -100,15 +99,14 @@ impl Sql<'_> {
 #[derive(Clone, Copy)]
 pub(super) struct Request<'a> {
     sql: Sql<'a>,
-    extra: Extra<'a>,
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn begin<const DEFAULT: bool>(
-        pool: &Pool,
+    pub(super) fn begin<I: Instance, const DEFAULT: bool>(
+        storage: &Storage<'_, I>,
         options: tx::Options,
     ) -> Result<NonEmpty<Span>, crate::Error> {
-        let mut span = pool.acquire().ok_or(crate::Error::RequestCapacity)?;
+        let mut span = storage.acquire()?.into_span();
         if DEFAULT && let Ok(append) = span.try_append(BEGIN) {
             append.commit();
             return NonEmpty::try_new(span).map_err(Into::into);
@@ -124,39 +122,30 @@ impl<'a> Request<'a> {
                 access: options.access_mode,
                 deferrable: options.deferrable,
             },
-            extra: Extra::Plain,
         }
         .encode_in(span)
     }
 
     pub(super) fn raw(sql: &'a str) -> Self {
-        Self::raw_extra(sql, Extra::Plain)
-    }
-
-    pub(super) fn raw_extra(sql: &'a str, extra: Extra<'a>) -> Self {
-        Self {
-            sql: Sql::Raw(sql),
-            extra,
-        }
+        Self { sql: Sql::Raw(sql) }
     }
 
     pub(super) fn timeout(timeout: sql::Timeout) -> Self {
         Self {
             sql: Sql::StatementTimeout(timeout),
-            extra: Extra::Plain,
         }
     }
 
-    pub(in crate::api) fn encode(
+    pub(in crate::api) fn encode<I: Instance>(
         self,
-        pool: &Pool,
+        storage: &Storage<'_, I>,
         frame: impl api::Frame,
     ) -> Result<NonEmpty<Span>, crate::Error> {
-        self.encode_in(frame.try_acquire(pool)?)
+        self.encode_in(frame.try_acquire(storage)?.into_span())
     }
 
     fn encode_in(self, mut span: Span) -> Result<NonEmpty<Span>, crate::Error> {
-        let mut out = encode::Writer(span.spare());
+        let mut out = encode::Writer::new(span.spare());
         let result = self.write(&mut out);
         Commit::commit(out.0);
         result?;
@@ -164,30 +153,14 @@ impl<'a> Request<'a> {
     }
 
     fn write(self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        let mut edit = out.unnamed()?;
-        let (prefix, spare) = edit.parts();
-        let mut sql = encode::Writer(spare);
+        let mut head = out.unnamed()?;
+        let mut sql = encode::Writer::new(head.spare());
         let result = self.sql.write(&mut sql);
-        sql.parsed(prefix, result)?;
-        edit.commit();
+        let len = sql.parsed(result)?;
+        head.commit(len);
         out.write_slice(UNNAMED_EXECUTE)?;
-        match self.extra {
-            Extra::Plain => {}
-            Extra::CopyIn { data } => {
-                out.copy_data(data)?;
-                out.copy_done()?;
-            }
-            Extra::CopyInOpen => return Ok(()),
-        }
         out.sync()
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Extra<'a> {
-    Plain,
-    CopyIn { data: &'a [u8] },
-    CopyInOpen,
 }
 
 pub(super) fn group<'port, 'd, Q: TypedQuery, I: Instance, const ID: u8, const N: usize>(
@@ -200,6 +173,6 @@ pub(super) fn group<'port, 'd, Q: TypedQuery, I: Instance, const ID: u8, const N
         .as_ref()
         .ok_or(crate::Error::GroupDisabled)?
         .prepare()?;
-    let span = frame.try_acquire(&port.requests.frames)?;
-    Ok((owned::<Q, true, N>(span, params)?, collect))
+    let span = frame.try_acquire(&port.requests)?;
+    Ok((owned::<Q, _, true, N>(span, params)?, collect))
 }

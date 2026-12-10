@@ -1,18 +1,18 @@
-use crate::common::{Runtime, topology};
+use crate::common::{Runtime, env, external::Tables, port::Empty, topology};
 use cartel_pg::{
     api,
     port::{self, ready::RoundRobin},
     schema,
 };
-use dope::{core::executor::task::Ready, manifold::timing::Throughput};
+use dope::manifold::{network::client::topology::plan::Mode, timing::Throughput};
 use std::net::SocketAddr;
 use std::num::NonZero;
 
 use cartel_pg::port::config;
 use o3::base::time::Positive;
 
-use crate::common::external::runtime::{Error, Operation};
-use std::convert::{Infallible, identity};
+use crate::common::external::runtime::{Error, Operation, try_name};
+use std::convert::Infallible;
 
 pub struct Limits {
     pub connections: NonZero<usize>,
@@ -37,7 +37,7 @@ impl Limits {
         }
     }
 
-    pub fn try_config(self) -> Result<config::Config, Error> {
+    pub fn try_config<M: Mode>(self) -> Result<config::Config<RoundRobin, M>, Error> {
         let frames = self
             .connections
             .checked_mul(NonZero::<usize>::MIN.saturating_add(15))
@@ -71,43 +71,76 @@ impl Limits {
         }
     }
 
+    pub fn try_database<I: Tables>(
+        self,
+        f: impl for<'app, 'life, 'port, 'd> FnOnce(
+            &mut Runtime<'app, 'life, 'port, 'd, I>,
+            api::Client<'app, 'port, 'd, I>,
+        ) -> Result<(), Operation>,
+    ) -> Result<(), Error> {
+        let input = env::Env::try_load()?;
+        let name: &str = &try_name("cartel_pg_test_")?;
+        let config = input
+            .try_database(input.database())?
+            .try_schema(name)
+            .map_err(Error::Identifier)?;
+        let (address, boot) = input.try_target()?;
+        let boot = boot.try_schema(name).map_err(Error::Identifier)?;
+        Self::default().try_run::<Empty>(
+            "PostgreSQL fixture",
+            (address, boot),
+            None,
+            |rt, client| {
+                rt.drive(
+                    (),
+                    dope_fiber::fiber!('_ => async move {
+                        client.wait_ready().await?;
+                        client.command(&format!("CREATE SCHEMA {name}")).await?;
+                        client.migrate(I::SETUP).await
+                    }),
+                )?
+                .map_err(Operation::from)
+            },
+        )?;
+        self.try_run::<I>(
+            "PostgreSQL fixture",
+            (address, config),
+            Some(name),
+            |rt, client| {
+                rt.drive((), client.wait_ready())??;
+                f(rt, client)
+            },
+        )
+    }
+
     pub fn try_run<I: schema::QuerySet>(
         self,
         context: &str,
-        address: SocketAddr,
-        config: cartel_pg::Config,
-        schema: &str,
-        cleanup: bool,
+        (address, config): (SocketAddr, cartel_pg::Config),
+        cleanup: Option<&str>,
         f: impl for<'app, 'life, 'port, 'd> FnOnce(
-            &mut Runtime<'app, 'life, 'port, 'd, (I, RoundRobin)>,
-            api::Client<'app, 'port, 'd, (I, RoundRobin)>,
+            &mut Runtime<'app, 'life, 'port, 'd, I>,
+            api::Client<'app, 'port, 'd, I>,
         ) -> Result<(), Operation>,
     ) -> Result<(), Error> {
         let settings = self.try_config()?;
-        let name =
-            cartel_pg::Identifier::try_from(&mut schema.to_owned()).map_err(Error::Identifier)?;
         let (body, cleanup) = topology::session::<false, _, _, _, Infallible, _>(
-            port::Port::<I>::plan(config.search_path(name), settings),
+            port::Port::<I>::plan(config, settings),
             address,
             (500, 512_000),
             Throughput,
-            move |runtime| {
+            move |runtime, _| {
                 let client = runtime.root_client();
-                let body = runtime
-                    .drive(Ready::new(()))
-                    .map_err(Operation::from)
-                    .and_then(|()| f(runtime, client));
-                let cleanup = if cleanup && !client.is_failed() {
-                    let sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
-                    runtime
-                        .drive(dope_fiber::fiber!('_ => async move {
-                            client.command(&sql).await.map_err(Operation::from)
-                        }))
-                        .map_err(Operation::from)
-                        .and_then(identity)
-                } else {
-                    Ok(())
-                };
+                let body = f(runtime, client);
+                let cleanup = cleanup
+                    .filter(|_| !client.is_failed())
+                    .map_or(Ok(()), |schema| {
+                        runtime.drive(
+                            (),
+                            client.command(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE")),
+                        )??;
+                        Ok(())
+                    });
                 Ok((body, cleanup))
             },
             |result| topology::reported(context, result),

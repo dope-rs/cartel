@@ -26,10 +26,10 @@ use dope::{
         driver::route::KeyTag,
         executor::task::{context, wait},
     },
-    manifold::{client::conn, network::conn::egress},
+    manifold::client::conn,
 };
 use o3::{
-    buffer::{bytes::bounded, hold, storage::Shared},
+    buffer::{bytes::bounded, hold, resident::State, storage::Shared},
     depot::{self, capacity},
     mem::{credit::fair, slot},
 };
@@ -71,23 +71,18 @@ pub(in crate::port) fn backing<'a, 'd>(
 pub(crate) fn try_report<'a, 'port, 'd>(
     slot: reply::raw::Failure<'_, 'port, 'd, replies::ReplyFailure<'d>, replies::Tag<'d>>,
     lane: Orders<'port, 'd>,
-    report: slot::Occupied<'a, Diagnostic<'d>>,
-) -> Result<order::Depth, (usage::Acquire, slot::Occupied<'a, Diagnostic<'d>>)> {
+    report: slot::Occupied<'a, Diagnostic<State<'d>>>,
+) -> Result<order::Depth, (usage::Acquire, slot::Occupied<'a, Diagnostic<State<'d>>>)> {
     let amount = usage::Footprint::footprint(&*report);
     // SAFETY: this open end reserves the footprint of this exact diagnostic.
-    let (lease, order, end, signal) = match unsafe { slot.try_reserve(amount) } {
+    let (lease, order) = match unsafe { slot.try_reserve(amount) } {
         Ok(admitted) => admitted,
         Err(cause) => return Err((cause, report)),
     };
+    let (_, amount) = lease.into_parts();
     // SAFETY: transfer the diagnostic and its unchanged charge to the admitted end.
-    unsafe {
-        end.fail(
-            replies::ReplyFailure::Server(report.into_inner()),
-            *lease.item(),
-        )
-    };
-    let _ = lease.into_parts();
-    Ok(replies::Tag::settle(order.completed(signal), lane))
+    let removed = unsafe { order.fail(replies::ReplyFailure::Server(report.into_inner()), amount) };
+    Ok(replies::raw::settle(removed, lane))
 }
 
 pub(crate) trait Mode<'p, 'd: 'p, const N: usize> {
@@ -153,7 +148,7 @@ impl<'p, 'd: 'p, S: Single> Mode<'p, 'd, 0> for S {
 }
 
 pub(crate) union Transfer<'p, 'd: 'p, R, B, M: Mode<'p, 'd, N>, A, const N: usize> {
-    pub(crate) encoded: mem::ManuallyDrop<(R, egress::NonEmpty<B>, M)>,
+    pub(crate) encoded: mem::ManuallyDrop<(R, B, M)>,
     pub(crate) receiving: mem::ManuallyDrop<Receiving<'p, 'd, A, M::Observer, N>>,
 }
 
@@ -161,6 +156,20 @@ pub(crate) struct Receiving<'p, 'd, T, O, const N: usize> {
     pub(crate) target: T,
     pub(crate) observer: O,
     pub(crate) terminal: Registration<'p, 'd, N>,
+}
+
+impl<'p, 'd, T: Copy, O, const N: usize> Receiving<'p, 'd, T, O, N> {
+    /// # Safety
+    /// The owner relinquishes this initialized value and never reads or drops it again.
+    pub(crate) unsafe fn take(&mut self) -> (T, O, slot::Occupied<'_, Registration<'p, 'd, N>>) {
+        unsafe {
+            (
+                self.target,
+                ptr::read(&self.observer),
+                slot::raw::Vacant::new(&mut *(&raw mut self.terminal).cast()).assume_init(),
+            )
+        }
+    }
 }
 
 /// # Safety
@@ -222,8 +231,12 @@ pub(crate) unsafe fn register<
                 let target = match A::prepare(origin, &ready) {
                     Ok(target) => target,
                     Err(error) => {
-                        selected =
-                            A::discard(error, view, ready, port, &mut rest, cx.region_token());
+                        selected = A::discard(error, view, ready, port, &mut rest);
+                        if selected.is_none()
+                            && let Some(error) = core.failure()
+                        {
+                            break 'failed error;
+                        }
                         continue 'select;
                     }
                 };
@@ -234,10 +247,9 @@ pub(crate) unsafe fn register<
                 };
                 let permit = ready.permit(change);
                 let batch = permit.current;
-                let queue = port
-                    .requests
-                    .lane(reply::raw::LaneIndex::from_conn(id.lane()));
-                let token = cx.region_token();
+                let lane = port.lane(id.lane());
+                let queue = port.requests.lane(lane.index());
+                let (token, issue) = cx.driver().regions_mut();
                 let cause = 'attempt: {
                     let reserved = match queue.reserve() {
                         Ok(reserved) => reserved,
@@ -260,38 +272,33 @@ pub(crate) unsafe fn register<
                             .into();
                         }
                     };
-                    let lane = port.lane(id.lane());
                     let rejected = 'reply: {
                         let credit = match mode.credit(lane) {
                             Ok(credit) => credit,
                             Err(cause) => break 'reply cause,
                         };
-                        let group = match lane.reserve::<N>(token) {
+                        let group = match lane.reserve::<N>(issue) {
                             Ok(admitted) => admitted,
                             Err(cause) => break 'reply cause,
                         };
                         let mode = unsafe { ptr::read(mode) };
                         // SAFETY: publication reuses the encoded union storage, so move its frame first.
-                        let frame = unsafe { ptr::read(frame) };
-                        let observer = unsafe {
-                            &mut *ptr::addr_of_mut!((*output).observer)
-                                .cast::<MaybeUninit<M::Observer>>()
-                        };
+                        let frame = unsafe { ptr::read(frame) }.into_frame();
+                        let observer = unsafe { &mut *(&raw mut (*output).observer).cast() };
                         let (commands, tag) = mode.publish(credit, observer, batch, boundary);
-                        let reply = unsafe {
-                            &mut *ptr::addr_of_mut!((*output).terminal).cast::<MaybeUninit<_>>()
-                        };
+                        let reply = unsafe { &mut *(&raw mut (*output).terminal).cast() };
                         group
-                            .publish(reply, (commands, [Accepted::First]), (tag, [M::ACCEPTED]))
+                            .publish(
+                                token,
+                                reply,
+                                (commands, [Accepted::First]),
+                                (tag, [M::ACCEPTED], None),
+                            )
                             .into_uninit();
-                        reserved.push_from::<B, 1>(
-                            token,
-                            slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(frame),
-                        );
-                        let place = unsafe {
-                            &mut *ptr::addr_of_mut!((*output).target).cast::<MaybeUninit<A>>()
-                        };
-                        target.commit(view, permit, port, lane.depth(token), place);
+                        reserved.push(token, frame);
+                        unsafe { (&raw mut (*output).target).write(target) };
+                        target.commit(view, permit, port, lane.depth(token));
+                        waiter.unregister();
                         return Poll::Ready(Ok(()));
                     };
                     match rejected {
@@ -323,9 +330,6 @@ pub(crate) unsafe fn register<
                 Some(cursor) => cursor.next(),
             };
         }
-        if A::BEGIN {
-            waiter.unregister();
-        }
         if pressure.is_none()
             && R::POOLED
             && let Some(count) = core.index.blocking()
@@ -337,10 +341,8 @@ pub(crate) unsafe fn register<
             }
             .into();
         }
-        if A::BEGIN
-            && let Some(error) = core.failure()
-        {
-            break 'failed error;
+        if A::BEGIN {
+            waiter.unregister();
         }
         let parked = match pressure {
             Some((cause, conn)) => core
@@ -361,16 +363,4 @@ pub(crate) unsafe fn register<
     };
     waiter.unregister();
     Poll::Ready(Err(error))
-}
-
-/// # Safety
-/// Receiving owns this initialized group, and its phase must be consumed before polling again.
-pub(crate) unsafe fn split<'a, 'p: 'a, 'd: 'p, const N: usize>(
-    group: &'a mut Registration<'p, 'd, N>,
-) -> (
-    Registration<'p, 'd>,
-    Members<impl ExactSizeIterator<Item = Registration<'p, 'd>> + 'a, N>,
-) {
-    let storage = ptr::from_mut(group).cast::<MaybeUninit<Registration<'p, 'd, N>>>();
-    reply::raw::Receiver::split(unsafe { slot::raw::Vacant::new(&mut *storage).assume_init() })
 }

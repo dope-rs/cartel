@@ -1,6 +1,6 @@
-use crate::common::Runtime;
+use crate::common::{Connector, Runtime, postgres, wire::Counted};
 use cartel_pg::port;
-use cartel_pg::port::{Node, config::setup::Plan};
+use cartel_pg::port::{Configured, Node, config::setup::Plan};
 use dope::{
     core::{
         BranchError,
@@ -9,6 +9,7 @@ use dope::{
         driver::{
             life::domain,
             route::{Id, KeyTag, table::conn::Capacity},
+            schedule::clock::timer::Timer,
             settings::{self, claim, errors::Claim},
         },
         executor::{
@@ -25,11 +26,13 @@ use dope::{
             env::{self, Bundle},
             receive,
         },
+        client::side::Disabled,
         network::{
+            client::topology::plan::Side,
             listener,
-            wire::{Identity, open},
+            wire::{Identity, domain::Local, open},
         },
-        service::{self, health},
+        service::{self, bindings::failures, health},
         timing::{self, Throughput},
     },
     net::{Transport, tcp::Tcp},
@@ -37,13 +40,14 @@ use dope::{
 };
 use dope_fiber::net::server;
 use dope_test::{
-    harness::GUARD,
+    harness::{GUARD, peer},
     reclaim::{self, Reports},
 };
 use listener::topology::Layout;
 use o3::alloc;
 use std::{
-    convert::Infallible, fmt::Debug, marker::PhantomData, net::SocketAddr, pin::Pin, time::Duration,
+    cell::Cell, convert::Infallible, fmt::Debug, marker::PhantomData, net::SocketAddr, pin::Pin,
+    time::Duration,
 };
 
 #[pin_project::pin_project]
@@ -83,6 +87,20 @@ pub enum Failure {
     Claim(Claim),
     Native(String),
     Reclaim(Result<Vec<<Reports<2> as Report>::Event>, reclaim::Error>),
+    Peer(peer::Finish),
+    Protocol(postgres::Error),
+}
+
+impl From<peer::Finish> for Failure {
+    fn from(error: peer::Finish) -> Self {
+        Self::Peer(error)
+    }
+}
+
+impl From<postgres::Error> for Failure {
+    fn from(error: postgres::Error) -> Self {
+        Self::Protocol(error)
+    }
 }
 
 fn snapshot<T: Clone>(address: T) -> service::Snapshot<service::Endpoint<T, T>> {
@@ -92,7 +110,7 @@ fn snapshot<T: Clone>(address: T) -> service::Snapshot<service::Endpoint<T, T>> 
     )
 }
 
-pub(crate) fn try_new<I: port::Instance, E>(
+fn try_new<I: port::Instance<Installation = Side>, E>(
     plan: Plan<I>,
     address: <E::Transport as Transport>::Addr,
     base: Duration,
@@ -137,10 +155,20 @@ impl Peer<()> {
     }
 }
 
+type Host<'pg, 'd, I> = Connector<
+    'pg,
+    'pg,
+    'd,
+    Configured<I>,
+    Bundle<Tcp, Counted, Throughput>,
+    Disabled,
+    failures::External<()>,
+>;
+
 impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
     pub fn try_run<I: port::Instance>(
         self,
-        plan: Plan<I>,
+        plan: Plan<Configured<I>>,
         maximum: Duration,
         scenario: impl for<'app, 'env, 'pg, 'scope, 'w, 'd> FnOnce(
             &mut session::App<
@@ -149,7 +177,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                 'd,
                 App<
                     'd,
-                    crate::common::Connector<'pg, 'd, I, 0, Bundle<Tcp, Identity, Throughput>>,
+                    Host<'pg, 'd, I>,
                     server::Listener<'scope, 'scope, 'w, 'd, KeyTag<1>, Tcp, Identity, F>,
                 >,
                 Reports<2>,
@@ -158,7 +186,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
     ) -> Result<(), Failure> {
         let address = self.bound.local_addr();
         let node = plan
-            .assemble::<Bundle<Tcp, Identity, Throughput>>(
+            .assemble::<Bundle<Tcp, Counted, Throughput>>(
                 snapshot(address),
                 Duration::from_millis(1),
                 maximum,
@@ -171,6 +199,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
             .map_err(Failure::Claim)?;
         let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
         let mut place = domain::Place::default();
+        let opens = Cell::new(0);
         match ().try_build(layout, &mut place) {
             Err(error) => reported::<Setup, (), Infallible>(
                 "peer driver",
@@ -181,10 +210,10 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                 (),
                 |(), _, stage| {
                     let (port, pending) = node
-                        .prepare(&mut (), stage.driver())
+                        .open(stage.driver())
                         .map_err(|error| Build(Setup::Port(error)))?;
-                    let host = port
-                        .bind(pending, stage.driver())
+                    let host = pending
+                        .bind_wire(&port, Local::new(&opens), (), stage.driver())
                         .map_err(|error| Build(Setup::Bind(error)))?;
                     let hash = HashState::new(stage.driver(), listener::Domain::DEFAULT);
                     let port = peer
@@ -215,7 +244,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                         scope: PhantomData,
                     };
                     OBSERVE
-                        .run_for(stage, app, GUARD, |runtime| {
+                        .run(stage, app, GUARD, |runtime| {
                             scenario(runtime);
                             Ok::<_, Infallible>(())
                         })
@@ -229,6 +258,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                 },
             ),
         }?;
+        assert!(opens.get() > 0);
         match reports.into_events() {
             Ok(events) if events.is_empty() => Ok(()),
             failure => Err(Failure::Reclaim(failure)),
@@ -246,7 +276,7 @@ pub(crate) fn reported<B: Debug, R, E: Debug>(
     })
 }
 
-pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R>(
+pub(crate) fn try_run<I: port::Instance<Installation = Side>, Timing: timing::Policy, R>(
     plan: Plan<I>,
     address: SocketAddr,
     backoff: (u64, u64),
@@ -260,7 +290,7 @@ pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R>(
         address,
         backoff,
         timing,
-        |runtime| Ok(scenario(runtime)),
+        |runtime, _| Ok(scenario(runtime)),
         |result| match result {
             Err(provider::Diagnostic {
                 cause: provider::Cause::Build(Error::Prepare(error)),
@@ -276,7 +306,7 @@ pub(crate) fn try_run<I: port::Instance, Timing: timing::Policy, R>(
 
 pub(crate) fn session<
     const RECLAIM_FIRST: bool,
-    I: port::Instance,
+    I: port::Instance<Installation = Side>,
     Timing: timing::Policy,
     R,
     E,
@@ -288,6 +318,7 @@ pub(crate) fn session<
     _: Timing,
     scenario: impl for<'app, 'life, 'port, 'd> FnOnce(
         &mut Runtime<'app, 'life, 'port, 'd, I, Timing>,
+        Timer<'d>,
     ) -> Result<R, E>,
     finish: impl for<'a> FnOnce(Result<R, provider::Diagnostic<'a, Error<'a>, R, E>>) -> T,
 ) -> T {
@@ -317,7 +348,10 @@ pub(crate) fn session<
             let host = port
                 .bind(pending, stage.driver())
                 .map_err(|error| Build(Error::Install(manifold::BuildError::Create(error))))?;
-            OBSERVE.run_for(stage, host, GUARD, scenario).map_err(Run)
+            let timer = stage.driver().driver_ref().timer();
+            OBSERVE
+                .run(stage, host, GUARD, |runtime| scenario(runtime, timer))
+                .map_err(Run)
         },
         &mut reports,
         |reports, result| {

@@ -1,4 +1,4 @@
-use crate::protocol::{Length, Offset, Reason, Wire, encode};
+use crate::protocol::{Length, Offset, Reason, Wire, encode, messages::Fe};
 use crate::scram::Base64;
 use base64::Engine as _;
 use base64::engine::general_purpose;
@@ -44,14 +44,13 @@ impl Mechanisms {
         match name {
             MECH => *self = Self::Sha256,
             PLUS if matches!(self, Self::None) => *self = Self::Plus,
-            PLUS => {}
             _ => {}
         }
     }
 
-    pub(super) fn pick(self) -> Result<Mechanism, crate::Error> {
+    pub(super) fn select(self) -> Result<(), crate::Error> {
         match self {
-            Self::Sha256 => Ok(Mechanism::Sha256),
+            Self::Sha256 => Ok(()),
             Self::Plus => Err(crate::Error::Auth(Reason::SaslPlus)),
             Self::None => Err(crate::Error::Auth(Reason::NoSasl)),
         }
@@ -62,18 +61,6 @@ const _: () = {
     assert!(mem::size_of::<Mechanisms>() == mem::size_of::<bool>());
     assert!(mem::align_of::<Mechanisms>() == mem::align_of::<bool>());
 };
-
-pub(super) enum Mechanism {
-    Sha256,
-}
-
-impl Mechanism {
-    pub(super) const fn as_str(&self) -> &str {
-        match self {
-            Self::Sha256 => MECH,
-        }
-    }
-}
 
 pub(crate) struct Signature(Secret32);
 
@@ -119,6 +106,24 @@ pub(crate) struct Scram {
 }
 
 impl Scram {
+    pub(super) fn write_first(
+        out: &mut encode::Writer<'_>,
+        nonce: &[u8; CLIENT_NONCE_BYTES],
+    ) -> Result<(), encode::Error> {
+        const FIRST: &[u8] = b"n,,n=,r=";
+        const BODY: i32 = (FIRST.len() + CLIENT_NONCE_BYTES) as i32;
+        const FRAME: i32 = 4 + MECH.len() as i32 + 1 + 4 + BODY;
+        out.write_byte(Fe::PASSWORD)?;
+        out.write_slices([
+            &FRAME.to_be_bytes(),
+            MECH.as_bytes(),
+            &[0],
+            &BODY.to_be_bytes(),
+            FIRST,
+            nonce,
+        ])
+    }
+
     pub(super) fn nonce() -> Result<[u8; CLIENT_NONCE_BYTES], crate::Error> {
         let mut bytes = mem::MaybeUninit::uninit();
         let raw = Backend::entropy::<18>(&mut bytes).map_err(crate::Error::Random)?;
@@ -224,10 +229,7 @@ impl Deriving {
         let mut expected = Secret32::new([0; 32]);
         hmac_auth_message(keys.server.as_array(), client, first, nonce, &mut expected);
 
-        out.write_slice(b"c=biws,r=")?;
-        out.write_slice(nonce)?;
-        out.write_slice(b",p=")?;
-        out.write_slice(encoded.as_slice())?;
+        out.write_slices([b"c=biws,r=", nonce, b",p=", encoded.as_slice()])?;
         Ok(Signature(expected))
     }
 }
@@ -247,19 +249,9 @@ fn decode_base64(encoded: Wire<'_>, hash: &mut Sha256) -> Result<(), crate::Erro
         let len = general_purpose::STANDARD
             .decode_slice(chunk, &mut decoded)
             .map_err(|error| {
-                let mut error = Base64::from(error);
-                let offset = match &mut error {
-                    Base64::InvalidByte { index, .. }
-                    | Base64::InvalidLength(index)
-                    | Base64::InvalidLastSymbol { offset: index, .. } => index,
-                    Base64::InvalidPadding | Base64::OutputSliceTooSmall => {
-                        return crate::Error::ServerFirstBase64(error);
-                    }
-                };
-                *offset += (index * 4) as usize;
-                crate::Error::ServerFirstBase64(error)
+                crate::Error::ServerFirstBase64(Base64::at(error, (index * 4) as usize))
             })?;
-        hash.update(&decoded[..len]);
+        hash.update(decoded.get(..len).unwrap_or(&decoded));
     }
     Ok(())
 }

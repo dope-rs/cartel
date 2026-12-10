@@ -3,6 +3,7 @@ pub mod frame;
 pub mod logic;
 pub(crate) mod messages;
 pub(crate) mod scram;
+mod sealed;
 pub mod value;
 mod wire;
 
@@ -93,9 +94,6 @@ pub enum Reason {
     WireLength {
         actual: usize,
     },
-    RequiredLength {
-        required: usize,
-    },
     AttributeEquals {
         offset: Offset,
         actual: u8,
@@ -149,11 +147,18 @@ pub enum Reason {
         actual: Length,
         expected: Length,
     },
+    RangeFlags {
+        column: u16,
+        actual: u8,
+    },
+    RangeBoundWidth {
+        column: u16,
+        upper: bool,
+        actual: i32,
+        expected: u8,
+    },
     ControlPayload {
         tag: u8,
-        actual: Length,
-    },
-    CopyFormat {
         actual: Length,
     },
     CommandData,
@@ -279,16 +284,6 @@ pub enum Reason {
         column: u16,
         actual: i32,
     },
-    NotificationChannelRange {
-        start: Offset,
-        end: Offset,
-        actual: Length,
-    },
-    NotificationPayloadRange {
-        start: Offset,
-        end: Offset,
-        actual: Length,
-    },
     NotificationTerminator {
         field: u8,
         actual: Length,
@@ -366,7 +361,6 @@ pub enum Reason {
     TrailingComma {
         offset: Offset,
     },
-    TransactionLane,
     TransactionLease,
     TransactionOpen,
     TextUtf8 {

@@ -1,6 +1,6 @@
 use crate::common::postgres::startup;
-use crate::common::postgres::{Frame, read_empty, startup::Stream};
-use cartel_pg::{api, api::tx::control::error::Kind};
+use crate::common::postgres::{Frame, accept::Listener as _, read_empty, retire, startup::Stream};
+use cartel_pg::api::tx::control::error::Kind;
 use common::{port::*, topology};
 use dope::core::platform::thread;
 use dope::manifold::{client::side, network::conn::oneshot, timing::Throughput};
@@ -71,25 +71,13 @@ fn cancel_errno() -> Result<(), topology::Failure> {
         move || {
             let listener =
                 peer::TcpAcceptor::try_adopt(listener.into()).expect("listener admission");
-            let mut primary = listener
-                .accept_in(Some(Duration::from_secs(1)))
-                .expect("peer connection");
-            Stream::try_start(&mut primary, Some((0, 0))).expect("backend key handshake");
+            let primary = listener
+                .try_start(Some(Duration::from_secs(1)), Some((0, 0)))
+                .expect("backend key handshake");
             read_empty(&primary, b'S').expect("BEGIN request");
             drop(listener);
-            primary
-                .write_all(&Frame::new(b'C', b"BEGIN\0").encode())
-                .expect("BEGIN CommandComplete");
-            primary
-                .write_all(&Frame::new(b'Z', b"T").encode())
-                .expect("tx ReadyForQuery");
-            read_empty(&primary, b'S').expect("ROLLBACK request");
-            primary
-                .write_all(&Frame::new(b'C', b"ROLLBACK\0").encode())
-                .expect("ROLLBACK CommandComplete");
-            primary
-                .write_all(&Frame::new(b'Z', b"I").encode())
-                .expect("idle ReadyForQuery");
+            primary.write_all(retire::BEGUN).expect("transaction begun");
+            primary.sync(retire::ROLLED_BACK).expect("rollback");
             primary
                 .read_closed()
                 .expect("rollback and native shutdown observed");
@@ -97,19 +85,18 @@ fn cancel_errno() -> Result<(), topology::Failure> {
         process::STACK,
         |join| {
             let result = {
-                let plan = try_plan::<Queries>(Queries::CAPACITY).expect("cancel config");
+                let plan = try_plan::<Empty>(Queries::CAPACITY).expect("cancel config");
                 topology::try_run(plan, addr, (1, 1_024), Throughput, |runtime| {
-                    let client: api::Client<'_, '_, '_, _> = runtime.root_client();
-
-                    assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
                     let tx = runtime
-                        .drive(client.begin())
+                        .drive((), client.begin())
                         .expect("runtime")
-                        .ok()
                         .expect("tx");
                     let token = tx.cancel_token().expect("backend key data");
-                    assert_eq!(token.pid(), 0);
-                    let failure = runtime.drive(token.cancel()).expect("cancellation runtime");
+                    assert_eq!((tx.backend_pid(), token.pid()), (Some(0), 0));
+                    let failure = runtime
+                        .drive((), token.cancel())
+                        .expect("cancellation runtime");
                     assert!(
                         failure.as_ref().is_err_and(
                             |error| matches!(error.kind(), Kind::Delivery { target, cause }
@@ -119,7 +106,7 @@ fn cancel_errno() -> Result<(), topology::Failure> {
                         ),
                         "exact cancellation target and native refusal"
                     );
-                    assert!(matches!(runtime.drive(tx.rollback()), Ok(Ok(()))));
+                    assert!(matches!(runtime.drive((), tx.rollback()), Ok(Ok(()))));
                 })
             };
             (result, join.finish())

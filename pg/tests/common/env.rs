@@ -7,6 +7,7 @@ use clap::{
 };
 use dope::core::Errno;
 use std::{
+    mem,
     net::{AddrParseError, SocketAddr},
     str::Utf8Error,
 };
@@ -117,8 +118,10 @@ impl Env {
         self.address
     }
 
-    pub fn try_config(&self) -> Result<Config, Error> {
-        self.try_database(&self.database)
+    pub fn try_target(mut self) -> Result<(SocketAddr, Config), Error> {
+        let config = Config::new(self.user, mem::take(&mut *self.password), self.database)
+            .map_err(Error::Config)?;
+        Ok((self.address, config))
     }
 
     pub fn try_database(&self, database: &str) -> Result<Config, Error> {

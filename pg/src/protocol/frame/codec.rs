@@ -12,7 +12,7 @@ pub struct Codec {
 }
 
 impl Codec {
-    pub fn new<P: ready::Policy>(config: &config::Config<P>) -> Self {
+    pub fn new<P: ready::Policy, M>(config: &config::Config<P, M>) -> Self {
         Self {
             max_frame_bytes: config.frame_limit(),
         }
@@ -25,7 +25,7 @@ impl Codec {
         Self::length(limit, header, bytes.len())
     }
 
-    fn length(
+    pub(in crate::protocol) fn length(
         limit: u32,
         header: &[u8; 5],
         buffered: usize,

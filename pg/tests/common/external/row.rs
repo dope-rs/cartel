@@ -1,14 +1,44 @@
-use cartel_pg::{Date, Timestamp, Uuid};
+use cartel_pg::{Binary, Date, Range, Timestamp, Uuid};
+
+pub(super) const SETUP: &[&str] = &["CREATE TABLE cartel_pg_types (
+        id BIGINT PRIMARY KEY,
+        v_i16 SMALLINT NOT NULL,
+        v_i32 INTEGER NOT NULL,
+        v_i64 BIGINT NOT NULL,
+        v_f32 REAL NOT NULL,
+        v_f64 DOUBLE PRECISION NOT NULL,
+        v_bool BOOLEAN NOT NULL,
+        v_string TEXT NOT NULL,
+        v_bytes BYTEA NOT NULL,
+        v_uuid UUID NOT NULL,
+        v_ts TIMESTAMP NOT NULL,
+        v_date DATE NOT NULL,
+        v_ltree LTREE NOT NULL,
+        o_i32 INTEGER,
+        o_i64 BIGINT,
+        o_bool BOOLEAN,
+        o_string TEXT,
+        o_bytes BYTEA,
+        o_uuid UUID,
+        arr_i32 INTEGER[] NOT NULL,
+        arr_i64 BIGINT[] NOT NULL,
+        arr_str TEXT[] NOT NULL,
+        narrow INT4RANGE NOT NULL DEFAULT 'empty',
+        wide INT8RANGE NOT NULL DEFAULT 'empty'
+     )"];
 
 type Ltree = str;
-type NullableText = Option<String>;
 
 cartel_pg::pg_database! {
-    pub enum AllTypes {}
+    #[model]
+    pub use crate::common::types::Nullable as r#Optional;
+
+    #[catalog]
+    pub struct AllTypes;
 
     #[derive(PartialEq)]
     #[table("cartel_pg_types")]
-    pub struct Numbers {
+    pub struct r#Numbers {
         pub id: i64,
         pub v_i16: i16,
         pub v_i32: i32,
@@ -32,18 +62,6 @@ cartel_pg::pg_database! {
 
     #[derive(PartialEq)]
     #[table("cartel_pg_types")]
-    pub struct Optional {
-        pub id: i64,
-        pub o_i32: Option<i32>,
-        pub o_i64: Option<i64>,
-        pub o_bool: Option<bool>,
-        pub o_string: NullableText,
-        pub o_bytes: Option<Vec<u8>>,
-        pub o_uuid: Option<Uuid>,
-    }
-
-    #[derive(PartialEq)]
-    #[table("cartel_pg_types")]
     pub struct Arrays {
         pub id: i64,
         pub arr_i32: Vec<i32>,
@@ -51,30 +69,32 @@ cartel_pg::pg_database! {
         pub arr_str: Vec<String>,
     }
 
-    pub enum Copy {}
-
-    impl Copy {
-        #[query(one)]
-        pub fn count_all() -> i64 {
-            (
-                r#"SELECT COUNT(*) FROM "cartel_pg_copy" AS q0_0 WHERE TRUE"#,
-                (),
-            )
-        }
+    #[table("cartel_pg_types")]
+    pub struct Ranges {
+        pub id: i64,
+        pub narrow: Range<i32>,
+        pub wide: Range<i64>,
     }
 
-    impl AllTypes {
+    impl r#AllTypes {
+        pub fn ranges(id: i64, narrow: Range<i32>, wide: Range<i64>) -> (Range<i32>, Range<i64>) {
+            Ranges::filter(|row| row.id == id).update(|row| {
+                row.narrow = narrow;
+                row.wide = wide;
+            }).returning(|row| (row.narrow, row.wide)).value()
+        }
+
         pub fn patterns(
             id: i64, prefix: &Ltree, upper: &str,
         ) -> (Option<bool>, Option<bool>, Option<bool>, Option<bool>) {
             Optional::filter(|row| row.id == id).select(|row| (
-                row.o_string.regex_match(prefix), row.o_string.regex_imatch(upper),
-                row.o_string.not_regex_match(upper), row.o_string.not_regex_imatch(prefix),
-            )).one()
+                row.label.regex_match(prefix), row.label.regex_imatch(upper),
+                row.label.not_regex_match(upper), row.label.not_regex_imatch(prefix),
+            )).value()
         }
 
         pub fn paths(
-            ancestor: &cartel_pg::Ltree, descendant: &cartel_pg::Ltree, pattern: &str,
+            ancestor: cartel_pg::Ltree<&str>, descendant: cartel_pg::Ltree<&str>, pattern: &str,
         ) -> Vec<(i64, String)> {
             Payload::join::<Numbers>(|row, n| row.id == n.id)
                 .filter(|row, n| row.v_ltree.is_descendant_of(ancestor)
@@ -85,12 +105,20 @@ cartel_pg::pg_database! {
         }
 
         pub fn by_id(id: i64) -> ((Numbers, Payload), (Optional, Arrays)) {
-            Numbers::join::<Payload>(|numbers, payload| numbers.id.eq(payload.id))
+            Numbers::join::<r#Payload>(|numbers, payload| numbers.id.eq(payload.id))
                 .join::<Optional>(|pair, optional| pair.0.id.eq(optional.id))
                 .join::<Arrays>(|triple, arrays| triple.0.0.id.eq(arrays.id))
                 .filter(|all| all.0.0.0.id.eq(id))
                 .select(|all| ((all.0.0.0, all.0.0.1), (all.0.1, all.1)))
-                .one()
+                .value()
+        }
+
+        pub fn r#ordered_optional() -> Vec<(Optional, i64)> {
+            let lo = Optional::filter(|row| row.id <= 2).cte();
+            let hi = Optional::filter(|row| row.id >= 2).cte();
+            lo.select(|row| (row, 0_i64 - row.id))
+                .union(hi.select(|row| (row, 0_i64 - row.id)))
+                .order_by(|row| 0_i64 - row.id).all()
         }
 
         pub fn search(ints: &[i32], names: &[&str], query: &str) -> Vec<(i64, f32)> {
@@ -104,10 +132,10 @@ cartel_pg::pg_database! {
         pub fn sizes(id: i64, values: &[i32], dimension: i32) -> (Option<i32>, i32, Option<i32>, i32) {
             Arrays::filter(|a| a.id == id)
                 .select(|a| (array_length(a.arr_i32, dimension), cardinality(a.arr_str),
-                             array_length(values, dimension), cardinality(values))).one()
+                             array_length(values, dimension), cardinality(values))).value()
         }
 
-        #[query(one)]
+        #[query(value)]
         pub fn arrays(
             ints: &[i32],
             longs: &[i64],
@@ -120,27 +148,20 @@ cartel_pg::pg_database! {
         }
 
         #[query(command)]
-        pub fn set_ints(id: i64, v_i16: i16, v_i32: i32, v_i64: i64, v_bool: bool) {
+        pub fn set_values(id: i64, v_i16: i16, v_i32: i32, v_i64: i64, v_bool: bool,
+            v_f32: f32, v_f64: f64, text: &str, bytes: Vec<u8>, oid: Option<Binary<26, [u8; 4]>>) {
             (
-                r#"UPDATE "cartel_pg_types" AS q0_0 SET "v_i16" = $2, "v_i32" = $3, "v_i64" = $4, "v_bool" = $5 WHERE q0_0."id" = $1"#,
-                (id, v_i16, v_i32, v_i64, v_bool),
+                "UPDATE cartel_pg_types SET v_i16=$2, v_i32=$3, v_i64=$4, v_bool=$5,
+                 v_f32=$6, v_f64=$7, v_string=$8, v_bytes=$9, o_i64=$10::bigint WHERE id=$1",
+                (id, v_i16, v_i32, v_i64, v_bool, v_f32, v_f64, text, bytes, oid),
             )
         }
 
-        #[query(command)]
-        pub fn set_scalars(id: i64, v_f32: f32, v_f64: f64, v_string: &str) {
-            (
-                r#"UPDATE "cartel_pg_types" AS q0_0 SET "v_f32" = $2, "v_f64" = $3, "v_string" = $4 WHERE q0_0."id" = $1"#,
-                (id, v_f32, v_f64, v_string),
-            )
-        }
-
-        #[query(command)]
-        pub fn set_bytes(id: i64, v_bytes: Vec<u8>) {
-            (
-                r#"UPDATE "cartel_pg_types" AS q0_0 SET "v_bytes" = $2 WHERE q0_0."id" = $1"#,
-                (id, v_bytes),
-            )
+        pub fn set_optional(id: i64, text: Option<&str>, bytes: Option<&[u8]>) {
+            Optional::filter(|row| row.id == id).update(|row| {
+                row.label = text;
+                row.o_bytes = bytes;
+            })
         }
 
         pub fn set_temporal(

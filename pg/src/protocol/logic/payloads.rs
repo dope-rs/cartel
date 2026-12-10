@@ -60,39 +60,16 @@ pub(super) fn update(bytes: Wire<'_>) -> Result<bool, crate::Error> {
     }))
 }
 
-pub(super) fn copy_format(bytes: Wire<'_>) -> Result<(), crate::Error> {
-    let [overall, count0, count1, formats @ ..] = bytes.as_slice() else {
-        return Err(copy_error(bytes));
-    };
-    let count = i16::from_be_bytes([*count0, *count1]);
-    if *overall > 1 || count < 0 || formats.len() != count as usize * 2 {
-        return Err(copy_error(bytes));
-    }
-    if formats
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .any(|pair| u16::from_be_bytes(*pair) > 1)
-    {
-        return Err(copy_error(bytes));
-    }
-    Ok(())
-}
-
 pub(super) fn parameter(bytes: Wire<'_>) -> Result<(), crate::Error> {
-    let (name, rest) = cstr_bytes(bytes).map_err(|error| {
-        crate::Error::Protocol(Reason::ParameterNameTerminator {
-            actual: error.actual,
-        })
-    })?;
+    let (name, rest) = cstr_bytes(bytes)
+        .map_err(|actual| crate::Error::Protocol(Reason::ParameterNameTerminator { actual }))?;
     if name.is_empty() {
         return Err(crate::Error::Protocol(Reason::ParameterNameEmpty));
     }
-    let at = bytes.length().get() - rest.length().get();
-    let (_, trailing) = cstr_bytes(rest).map_err(|error| {
+    let (_, trailing) = cstr_bytes(rest).map_err(|actual| {
         crate::Error::Protocol(Reason::ParameterValueTerminator {
-            offset: Offset::from_u32(at),
-            actual: error.actual,
+            offset: Offset::from_u32(bytes.length().get() - rest.length().get()),
+            actual,
         })
     })?;
     if !trailing.is_empty() {
@@ -104,27 +81,16 @@ pub(super) fn parameter(bytes: Wire<'_>) -> Result<(), crate::Error> {
     Ok(())
 }
 
-fn copy_error(bytes: Wire<'_>) -> crate::Error {
-    crate::Error::Protocol(Reason::CopyFormat {
-        actual: bytes.length(),
-    })
-}
-
-#[derive(Clone, Copy)]
-struct Terminator {
-    actual: Length,
-}
-
 #[derive(Clone, Copy)]
 enum Cstring {
-    Terminator(Terminator),
+    Terminator(Length),
     Utf8(TextError),
 }
 
 impl Cstring {
     fn into_sasl(self) -> crate::Error {
         let reason = match self {
-            Self::Terminator(Terminator { actual }) => Reason::SaslMechanismTerminator { actual },
+            Self::Terminator(actual) => Reason::SaslMechanismTerminator { actual },
             Self::Utf8(TextError { valid, error }) => Reason::SaslMechanismUtf8 { valid, error },
         };
         crate::Error::Protocol(reason)
@@ -132,9 +98,7 @@ impl Cstring {
 
     fn into_note(self, field: u8) -> crate::Error {
         let reason = match self {
-            Self::Terminator(Terminator { actual }) => {
-                Reason::NotificationTerminator { field, actual }
-            }
+            Self::Terminator(actual) => Reason::NotificationTerminator { field, actual },
             Self::Utf8(TextError { valid, error }) => Reason::NotificationUtf8 {
                 field,
                 valid,
@@ -145,10 +109,8 @@ impl Cstring {
     }
 }
 
-fn cstr_bytes(bytes: Wire<'_>) -> Result<(Wire<'_>, Wire<'_>), Terminator> {
-    bytes.split_byte(0).ok_or(Terminator {
-        actual: bytes.length(),
-    })
+fn cstr_bytes(bytes: Wire<'_>) -> Result<(Wire<'_>, Wire<'_>), Length> {
+    bytes.split_byte(0).ok_or(bytes.length())
 }
 
 fn cstr(bytes: Wire<'_>) -> Result<(Text<'_>, Wire<'_>), Cstring> {
@@ -211,13 +173,13 @@ impl<'a> AuthRequest<'a> {
     }
 }
 
-pub(super) fn channel_len(body: Wire<'_>) -> Result<usize, crate::Error> {
+pub(super) fn notification(body: Wire<'_>) -> Result<[&str; 2], crate::Error> {
     let (name, rest) = cstr(body).map_err(|error| error.into_note(0))?;
-    let (_, tail) = cstr(rest).map_err(|error| error.into_note(1))?;
+    let (payload, tail) = cstr(rest).map_err(|error| error.into_note(1))?;
     if !tail.is_empty() {
         return Err(crate::Error::Protocol(Reason::NotificationTrailing {
             actual: tail.length(),
         }));
     }
-    Ok(name.as_str().len())
+    Ok([name.as_str(), payload.as_str()])
 }

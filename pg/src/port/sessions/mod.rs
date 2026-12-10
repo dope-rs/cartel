@@ -1,20 +1,16 @@
 pub mod peers;
 mod sealed;
 use crate::port::{
-    Disposition, config, notify,
+    Disposition, Row, config, notify,
     ready::{
         self,
-        targets::{Generation, Table, Transaction},
+        targets::{Finalizing, Transaction},
     },
-    sessions::peers::{Lifecycle, Settlement, Slot, State},
+    sessions::peers::{Lifecycle, Slot},
 };
 use dope::{
     core::{
-        driver::{
-            self,
-            route::{self, KeyTag},
-            schedule::ready::Target,
-        },
+        driver::{self, route::KeyTag},
         executor::task::{context::Context, wait},
     },
     manifold::client::conn,
@@ -27,32 +23,29 @@ pub struct Shared<'d, const ID: u8, P: ready::Policy> {
     pub(crate) database: crate::Config,
     pub(crate) index: ready::raw::Index<'d, ID, P>,
     pub(super) next: cell::Cell<Step>,
-    pub(super) transactions: Table<'d, ID>,
     pub(crate) notifications: notify::Queue<'d>,
     pub(crate) signals: Signals<'d, ID>,
     pub(crate) scram: crate::port::raw::Scram<'d, ID>,
 }
 
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
-    pub(crate) fn try_new(
+    pub(crate) fn try_new<M>(
         db: crate::Config,
-        config: &config::Config<P>,
+        config: &config::Config<P, M>,
         driver: driver::Reference<'d>,
         proof: region::Identity<'d>,
     ) -> Result<Self, alloc::Error> {
-        let caps = config.capacities();
-        let cap = config.side().primary();
-        let wait = wait::Capacity::new(caps.admission_waiters);
-        let layouts = config.layouts();
+        let layouts = &config.layouts;
+        let cap = layouts.ready.capacity;
+        let wait = wait::Capacity::new(config.admission_waiters);
         Ok(Self {
             database: db,
-            index: ready::raw::Index::try_new(layouts.ready)?,
+            index: ready::raw::Index::try_new(layouts.ready, driver)?,
             next: cell::Cell::new(Step::Retire),
-            transactions: Table::try_new(driver, cap)?,
             notifications: notify::Queue::try_new(
                 driver,
                 layouts.notifications,
-                caps.notifications.bytes,
+                config.memory_bound().notification_bytes,
                 wait,
                 proof,
             )?,
@@ -79,22 +72,15 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         self.signals.egress.notify();
     }
 
-    pub(crate) fn try_close(
+    pub(crate) fn reconnect<const WAKE: bool>(
         &self,
-        conn: conn::Id<'d, route::KeyTag<ID>>,
-        cause: &mut crate::Error,
-        mode: Disposition,
-    ) -> Option<Target<'d>> {
-        ready::raw::Entry::lookup(self, conn.index().into())?.close(conn, cause, mode)
+        conn: conn::Id<'d, KeyTag<ID>>,
+        mut cause: crate::Error,
+    ) {
+        ready::raw::Entry::close::<WAKE, false>(self, conn, &mut cause, Disposition::Reconnect);
     }
 
-    pub(crate) fn reconnect(&self, conn: conn::Id<'d, route::KeyTag<ID>>, mut cause: crate::Error) {
-        if let Some(wake) = self.try_close(conn, &mut cause, Disposition::Reconnect) {
-            wake.wake();
-        }
-    }
-
-    pub(in crate::port) fn slot(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Option<&Slot<'d, ID>> {
+    pub(in crate::port) fn slot(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Option<&Row<'d, ID>> {
         self.index.values().get(lane.slot().index().into_usize())
     }
 
@@ -107,17 +93,6 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         Some((slot, phase))
     }
 
-    pub(crate) fn abort<const FINAL: bool>(
-        &self,
-        conn: conn::Id<'d, KeyTag<ID>>,
-        epoch: Generation,
-        cause: &crate::Error,
-    ) {
-        if let Some(entry) = ready::raw::Entry::lookup(self, conn.index().into()) {
-            entry.abort::<FINAL>(conn, epoch, cause);
-        }
-    }
-
     pub(crate) fn wake(&self, id: conn::Id<'d, KeyTag<ID>>) {
         if let Some((bound, _)) = self.slot(id.lane()).and_then(|slot| slot.current(id)) {
             bound.ready.wake();
@@ -125,10 +100,8 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     }
 
     pub(crate) fn wake_all(&self) {
-        self.signals.ready.notify();
-        self.transactions.wake_all();
+        self.wake_ready();
         self.notifications.waiters.notify();
-        self.signals.egress.notify();
         self.signals.frames.notify();
     }
 
@@ -140,24 +113,17 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
 
     pub(crate) fn poll_settled<'target>(
         &'target self,
-        target: Transaction<'d, ID>,
+        Finalizing(target): Finalizing<'d, ID>,
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         ctx: &Context<'_, 'd>,
-    ) -> Poll<Result<Settlement, wait::Error<'d>>> {
-        if let Some(entry) = ready::raw::Entry::lookup(self, target.conn.index().into()) {
-            let slot = entry.slot();
-            if let Some((kind, _)) = slot.access(target.conn) {
-                if matches!(slot.access_value(kind),
-                    State::Reserved(epoch) | State::Held(epoch) | State::Finalizing(epoch)
-                        if epoch == target.generation)
-                {
-                    entry.try_register(target, waiter, ctx)?;
-                    return Poll::Pending;
-                }
-                return Poll::Ready(Ok(Settlement::Reusable));
-            }
+    ) -> Poll<Result<(), wait::Error<'d>>> {
+        if let Some(entry) = ready::raw::Entry::lookup(self, target.conn.index().into())
+            && entry.slot().owner::<true>(&target).is_some()
+        {
+            entry.try_register(waiter, ctx)?;
+            return Poll::Pending;
         }
-        Poll::Ready(Ok(Settlement::Lost))
+        Poll::Ready(Ok(()))
     }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]

@@ -1,16 +1,28 @@
 use crate::protocol::{Reason, value::decode::RowReader};
 use crate::schema::{self, Row, result};
-use std::{mem, num};
+use std::{marker::PhantomData, mem, num};
 mod formats;
 mod registry;
 
 #[doc(hidden)]
 pub use formats::Formats;
+
+#[doc(hidden)]
+pub struct Encoding<R, const N: usize>(PhantomData<fn() -> R>);
+
+impl<R: Row, const N: usize> Encoding<R, N> {
+    pub const CODES: &[u16] = Formats::codes::<false>(
+        &const {
+            let mut codes = [1; N];
+            R::Description::FORMATS.write(&mut codes, 0);
+            codes
+        },
+    );
+}
 #[doc(hidden)]
 pub use registry::Registry;
 pub(crate) const DYNAMIC_LTREE: u8 = 1;
 
-pub(crate) const BOOL: u32 = 16;
 pub(crate) const BYTEA: u32 = 17;
 pub(crate) const NAME: u32 = 19;
 pub(crate) const TEXT: u32 = 25;
@@ -20,7 +32,6 @@ pub(crate) const NAME_ARRAY: u32 = 1003;
 pub(crate) const TEXT_ARRAY: u32 = 1009;
 pub(crate) const BPCHAR_ARRAY: u32 = 1014;
 pub(crate) const VARCHAR_ARRAY: u32 = 1015;
-pub(crate) const UUID: u32 = 2950;
 pub(crate) const JSONB: u32 = 3802;
 
 #[doc(hidden)]
@@ -140,6 +151,7 @@ const _: () = assert!(mem::size_of::<Types<'_>>() == mem::size_of::<(&[u8], [u16
 #[doc(hidden)]
 pub trait Validate {
     const DYNAMIC_TYPES: u8 = 0;
+    const FIXED_BYTES: usize = 0;
     const FORMAT: u16 = 1;
     const FORMATS: Formats<'_> = Formats::Value(Self::FORMAT);
 
@@ -161,6 +173,7 @@ impl Validate for () {
 
 impl<A: Validate, B: Validate> Validate for (A, B) {
     const DYNAMIC_TYPES: u8 = A::DYNAMIC_TYPES | B::DYNAMIC_TYPES;
+    const FIXED_BYTES: usize = A::FIXED_BYTES + B::FIXED_BYTES;
     const FORMATS: Formats<'_> = Formats::Row(&[A::FORMATS, B::FORMATS]);
 
     fn validate(types: &mut Types<'_>) -> Result<(), crate::Error> {
@@ -176,6 +189,7 @@ impl<A: Validate, B: Validate> Validate for (A, B) {
 
 impl<T: schema::Field> Validate for T {
     const DYNAMIC_TYPES: u8 = T::DYNAMIC_TYPES;
+    const FIXED_BYTES: usize = T::FIXED_BYTES;
     const FORMAT: u16 = T::FORMAT;
 
     fn values(reader: &mut RowReader<'_>) -> Result<(), crate::Error> {

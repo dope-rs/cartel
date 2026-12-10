@@ -6,11 +6,12 @@ use dope::{
     },
     manifold::client::{attempt, conn::open},
 };
+use o3::buffer::resident;
 use std::cell;
 enum Failure<'d, const ID: u8> {
     Driver(crate::Error),
     Open(crate::reply::Open<'d, ID>),
-    Server(server::Diagnostic<'d>),
+    Server(server::Diagnostic<resident::State<'d>>),
 }
 
 pub(crate) struct Signals<'d, const ID: u8> {
@@ -37,7 +38,7 @@ impl<'d, const ID: u8> Signals<'d, ID> {
         self.record_cause(Failure::Driver(error));
     }
 
-    pub(crate) fn record_reply(&self, error: server::Diagnostic<'d>) {
+    pub(crate) fn record_reply(&self, error: server::Diagnostic<resident::State<'d>>) {
         self.record_cause(Failure::Server(error));
     }
 
@@ -77,15 +78,13 @@ impl<'d, const ID: u8> Signals<'d, ID> {
 
     pub(crate) fn clear_open(&self) {
         if matches!(self.cause(), Some(Failure::Open(_))) {
-            // SAFETY: Open is Copy and holds no diagnostic owner to destroy.
-            unsafe { self.cause.as_ptr().write(None) };
+            self.cause.set(None);
         }
     }
 
     fn record_cause(&self, failure: Failure<'d, ID>) {
         if matches!(self.cause(), None | Some(Failure::Open(_))) {
-            // SAFETY: the old state is empty or a copy-only open failure.
-            unsafe { self.cause.as_ptr().write(Some(failure)) };
+            self.cause.set(Some(failure));
         }
     }
 }

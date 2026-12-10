@@ -22,16 +22,25 @@ pub enum Base64 {
 
 impl From<base64::DecodeSliceError> for Base64 {
     fn from(error: base64::DecodeSliceError) -> Self {
+        Self::at(error, 0)
+    }
+}
+
+impl Base64 {
+    pub(crate) fn at(error: base64::DecodeSliceError, start: usize) -> Self {
         match error {
             base64::DecodeSliceError::DecodeError(error) => match error {
-                base64::DecodeError::InvalidByte(index, byte) => Self::InvalidByte { index, byte },
-                base64::DecodeError::InvalidLength(len) => Self::InvalidLength(len),
+                base64::DecodeError::InvalidByte(index, byte) => Self::InvalidByte {
+                    index: start + index,
+                    byte,
+                },
+                base64::DecodeError::InvalidLength(len) => Self::InvalidLength(start + len),
                 base64::DecodeError::InvalidLastSymbol {
                     offset,
                     symbol,
                     symbol_value: value,
                 } => Self::InvalidLastSymbol {
-                    offset,
+                    offset: start + offset,
                     symbol,
                     symbol_value: value,
                 },

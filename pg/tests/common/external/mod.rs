@@ -1,91 +1,25 @@
-use crate::common::{Runtime, env, port::Queries};
-use cartel_pg::{api, port::ready::RoundRobin, reply, schema};
-use dope::core::executor::task::Fiber;
-use runtime::Limits;
-use seed::{ROWS, SCHEMA};
-use std::iter;
-pub mod observer;
+use cartel_pg::schema::QuerySet;
 
-mod seed;
+pub mod observer;
 
 pub mod reports;
 pub mod row;
 pub mod user;
 
-pub struct Db;
+cartel_pg::pg_database! {
+    #[catalog(user::Lookup, user::Write, user::Aggregate, user::Copy)]
+    pub struct Db;
+}
 
-impl schema::QuerySet for Db {
-    type Groups = (
-        user::Lookup,
-        (
-            user::Write,
-            (user::Aggregate, (row::Copy, (row::AllTypes, ()))),
-        ),
-    );
-    const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
-        { schema::Prepare::<Self>::size() },
-        { schema::Prepare::<Self>::QUERIES },
-    >();
+pub trait Tables: QuerySet {
+    const SETUP: &'static [&'static str] = user::SETUP;
+}
+
+impl Tables for Db {}
+impl Tables for user::Basic {}
+
+impl Tables for row::AllTypes {
+    const SETUP: &'static [&'static str] = row::SETUP;
 }
 
 pub mod runtime;
-
-impl Db {
-    pub fn seed<'app, 'port: 'app, 'd: 'port>(
-        client: api::Client<'app, 'port, 'd, (Self, RoundRobin)>,
-    ) -> impl Fiber<'d, Output = Result<(), reply::Error<'d>>> {
-        client.command(
-            "INSERT INTO cartel_pg_types
-            (id, v_i16, v_i32, v_i64, v_f32, v_f64, v_bool, v_string, v_bytes,
-             v_uuid, v_ts, v_date, v_ltree,
-             arr_i32, arr_i64, arr_str)
-         VALUES
-            (42, 0, 0, 0, 0.0, 0.0, TRUE, 'init', E'\\\\x00',
-             '11111111-1111-1111-1111-111111111111'::uuid,
-             NOW(), CURRENT_DATE, 'root'::ltree,
-             ARRAY[]::int4[], ARRAY[]::int8[], ARRAY[]::text[])",
-        )
-    }
-    pub fn try_run(
-        limits: Limits,
-        f: impl for<'app, 'life, 'port, 'd> FnOnce(
-            &mut Runtime<'app, 'life, 'port, 'd, (Db, RoundRobin)>,
-            api::Client<'app, 'port, 'd, (Db, RoundRobin)>,
-        ) -> Result<(), runtime::Operation>,
-    ) -> Result<(), runtime::Error> {
-        let input = env::Env::try_load()?;
-        let config = input.try_config()?;
-        let boot = input.try_config()?;
-        let name = format!("cartel_pg_test_{}", runtime::try_suffix()?);
-        let address = input.address();
-        Limits::default().try_run::<Queries>(
-            "PostgreSQL fixture",
-            address,
-            boot,
-            &name,
-            false,
-            |rt, client| {
-                rt.drive(client.wait_ready())??;
-                let create = format!("CREATE SCHEMA {name}");
-                rt.drive(dope_fiber::fiber!('_ => async move {
-                for sql in iter::once(create.as_str()).chain(SCHEMA.iter().chain(ROWS).copied()) {
-                    client.command(sql).await?;
-                }
-                Ok::<(), reply::Error<'_>>(())
-            }))??;
-                Ok(())
-            },
-        )?;
-        limits.try_run::<Db>(
-            "PostgreSQL fixture",
-            address,
-            config,
-            &name,
-            true,
-            |rt, client| {
-                rt.drive(client.wait_ready())??;
-                f(rt, client)
-            },
-        )
-    }
-}

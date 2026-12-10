@@ -26,12 +26,6 @@ impl Formats<'_> {
         }
     }
 
-    pub const fn array<const N: usize>(&self) -> [u16; N] {
-        let mut codes = [1; N];
-        self.write(&mut codes, 0);
-        codes
-    }
-
     pub(crate) const fn write(&self, codes: &mut [u16], mut at: usize) -> usize {
         match self {
             Self::Value(code) => {

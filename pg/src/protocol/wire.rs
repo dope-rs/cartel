@@ -1,29 +1,13 @@
-use std::{num::NonZero, str};
+use std::num::NonZero;
 
 use o3::buffer::bytes::bounded;
 
-use crate::protocol::{Length, Number, Offset, Reason, Text, TextError, Utf8, frame};
+use crate::protocol::{Length, Number, Offset, Reason, Text, TextError, Utf8, frame, sealed};
 
 /// Borrowed wire bytes whose original admission bounds every projection by u32.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct Wire<'a>(&'a [u8]);
-
-trait Positive: Sized {
-    fn new(value: u32) -> Option<Self>;
-}
-
-impl Positive for () {
-    fn new(value: u32) -> Option<Self> {
-        (value != 0).then_some(())
-    }
-}
-
-impl Positive for NonZero<u32> {
-    fn new(value: u32) -> Option<Self> {
-        NonZero::new(value)
-    }
-}
 
 impl<'a> From<Text<'a>> for Wire<'a> {
     fn from(text: Text<'a>) -> Self {
@@ -87,18 +71,19 @@ impl<'a> Wire<'a> {
     }
 
     pub(crate) fn try_position(self, kind: u8) -> Result<(), Reason> {
-        self.try_positive::<false, _>(kind, 0)
+        self.try_positive::<false>(kind, 0)?;
+        Ok(())
     }
 
     pub(super) fn try_rounds(self, start: u32) -> Result<NonZero<u32>, Reason> {
-        self.try_positive::<true, _>(b'i', start)
+        self.try_positive::<true>(b'i', start)
     }
 
-    fn try_positive<const ITERATION: bool, T: Positive>(
+    fn try_positive<const ITERATION: bool>(
         self,
         kind: u8,
         start: u32,
-    ) -> Result<T, Reason> {
+    ) -> Result<NonZero<u32>, Reason> {
         let reason = |error| {
             if ITERATION {
                 Reason::Iteration { error }
@@ -132,11 +117,11 @@ impl<'a> Wire<'a> {
             };
             value = next;
         }
-        T::new(value).ok_or_else(|| reason(Number::Zero))
+        NonZero::new(value).ok_or_else(|| reason(Number::Zero))
     }
 
     pub fn try_text(self) -> Result<Text<'a>, TextError> {
-        match str::from_utf8(self.as_slice()) {
+        match sealed::text(self.as_slice()) {
             Ok(text) => Ok(Text(text)),
             Err(error) => {
                 let valid = Length::from_u32(error.valid_up_to() as u32);

@@ -4,19 +4,21 @@
 //!
 
 use crate::{
-    Identifier,
+    Name,
     api::{
         task::{lease::Lease, sealed},
         traits::Sealed,
     },
     port::{
         Instance, Port,
-        ready::targets::{Route, Transaction},
-        replies, requests,
+        ready::{
+            PickPolicy,
+            targets::{Route, Transaction},
+        },
+        requests,
     },
-    protocol::{encode::bind::owned, value::encode::bind},
     reply::{self, Error},
-    schema::{self, groups, result},
+    schema::{self, result},
 };
 use cartel_core::deadline;
 use dope::{
@@ -28,13 +30,9 @@ use dope::{
     manifold::network::conn::egress::NonEmpty,
     net::link::egress::data,
 };
-use o3::{
-    buffer::pool,
-    mem::{self, slot::Occupied},
-};
+use o3::mem::{self, slot::Occupied};
 use results::group::Failure;
-use results::owned;
-use std::{borrow::Borrow, marker, mem::MaybeUninit, task::Poll};
+use std::{cell::Cell, marker, mem::MaybeUninit, task::Poll};
 
 type Group<'out, 'port, 'd, T, const N: usize, const ID: u8> = Result<
     Occupied<'out, [results::Row<'port, 'd, T>; N]>,
@@ -55,7 +53,7 @@ pub mod traits;
 pub mod tx;
 
 impl Sealed for Pooled {}
-impl Sealed for Acquired<'_> {}
+impl<I> Sealed for Acquired<'_, I> {}
 
 #[doc(hidden)]
 pub struct ExtractAll<T>(marker::PhantomData<fn() -> T>);
@@ -64,29 +62,8 @@ pub struct ExtractUnit<const REQUIRED: bool = false>;
 #[doc(hidden)]
 pub struct ExtractFirst<T>(marker::PhantomData<fn() -> T>);
 
-impl<T> ExtractFirst<T> {
-    pub fn value<'app, 'port, 'd, Q, GroupPath, ItemPath, I, R, S, const ID: u8>(
-        client: Client<'app, 'port, 'd, I, ID, R, S>,
-        params: Q::Params<'_>,
-    ) -> impl Fiber<
-        'd,
-        Output = Result<<Result<T, Error<'d, ID>> as owned::Convert>::Owned, owned::Error<'d, ID>>,
-    > + use<'app, 'port, 'd, Q, GroupPath, ItemPath, T, I, R, S, ID>
-    where
-        T: results::First<'port, 'd>,
-        Q: schema::TypedQuery<Row = T::Row, Result = T::Shape>,
-        I: Instance<Queries: 'd>,
-        R: Route<'d, ID>,
-        S: Input<'d>,
-        <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
-        Result<T, Error<'d, ID>>: owned::Convert<Error = owned::Error<'d, ID>>,
-    {
-        sealed::typed::<I, R, Q, S, Self, ID, _>(client, params, owned::Value)
-    }
-}
-
-pub struct Acquired<'d> {
-    pub(in crate::api) frame: pool::Span,
+pub struct Acquired<'d, I> {
+    pub(in crate::api) frame: requests::Buffer<I>,
     pub(in crate::api) alarm: timer::Alarm<'d, true>,
 }
 
@@ -106,8 +83,8 @@ impl<'d> Input<'d> for () {
     }
 }
 
-impl<'d> Input<'d> for Acquired<'d> {
-    type Frame = pool::Span;
+impl<'d, I: Instance> Input<'d> for Acquired<'d, I> {
+    type Frame = requests::Buffer<I>;
     type Clock = timer::Alarm<'d, true>;
 
     fn into_parts(self, _: deadline::Source<'d>) -> (Self::Frame, Self::Clock) {
@@ -118,56 +95,20 @@ impl<'d> Input<'d> for Acquired<'d> {
 mod frame;
 pub use frame::Frame;
 
-pub trait Wire<'d>:
-    Sealed + data::raw::Contiguous<'d> + mem::raw::Convert<requests::Frame<'d>> + Sized
+pub trait Wire<'d>: Sized {
+    type Body: data::raw::Contiguous<'d> + mem::raw::Convert<requests::Frame<'d>>;
+
+    fn into_frame(self) -> NonEmpty<Self::Body>;
+}
+
+impl<'d, B> Wire<'d> for NonEmpty<B>
+where
+    B: data::raw::Contiguous<'d> + mem::raw::Convert<requests::Frame<'d>>,
 {
-    const BUFFERED: bool;
+    type Body = B;
 
-    fn encode<
-        'p,
-        Q: schema::TypedQuery<Wire<'d> = Self>,
-        P: Borrow<Q::Params<'p>>,
-        const CLOSE: bool,
-    >(
-        pool: &pool::Pool,
-        params: P,
-    ) -> Result<NonEmpty<Self>, crate::Error>;
-}
-
-impl<'d> Wire<'d> for pool::Span {
-    const BUFFERED: bool = true;
-
-    fn encode<
-        'p,
-        Q: schema::TypedQuery<Wire<'d> = Self>,
-        P: Borrow<Q::Params<'p>>,
-        const CLOSE: bool,
-    >(
-        pool: &pool::Pool,
-        params: P,
-    ) -> Result<NonEmpty<Self>, crate::Error> {
-        owned::<Q, CLOSE, 1>(
-            pool.acquire().ok_or(crate::Error::RequestCapacity)?,
-            [params],
-        )
-    }
-}
-
-impl<'d> Wire<'d> for &'d [u8] {
-    const BUFFERED: bool = false;
-
-    fn encode<
-        'p,
-        Q: schema::TypedQuery<Wire<'d> = Self>,
-        P: Borrow<Q::Params<'p>>,
-        const CLOSE: bool,
-    >(
-        _: &pool::Pool,
-        params: P,
-    ) -> Result<NonEmpty<Self>, crate::Error> {
-        let _ = bind::<Q>(params.borrow());
-        drop(params);
-        NonEmpty::<Self>::try_new(const { Q::BIND.wire::<CLOSE>() }).map_err(Into::into)
+    fn into_frame(self) -> Self {
+        self
     }
 }
 
@@ -192,6 +133,14 @@ impl<I: Instance, const ID: u8, R: Copy, S: Copy> From<&Self> for Client<'_, '_,
     }
 }
 
+impl<'port, I: Instance<Policy = PickPolicy>, const ID: u8, R, S>
+    Client<'_, 'port, '_, I, ID, R, S>
+{
+    pub const fn policy(&self) -> &'port Cell<PickPolicy> {
+        self.port.shared.index.policy()
+    }
+}
+
 impl<'app, 'port, 'd, I: Instance<Queries: 'd>, const ID: u8, R, S>
     Client<'app, 'port, 'd, I, ID, R, S>
 where
@@ -200,7 +149,7 @@ where
 {
     pub fn acquire(
         self,
-    ) -> impl Fiber<'d, Output = Result<Client<'app, 'port, 'd, I, ID, R, Acquired<'d>>, Error<'d, ID>>>
+    ) -> impl Fiber<'d, Output = Result<Client<'app, 'port, 'd, I, ID, R, Acquired<'d, I>>, Error<'d, ID>>>
     where
         Self: Copy,
     {
@@ -215,7 +164,7 @@ where
     + use<'out, 'app, 'port, 'd, I, Q, GroupPath, ItemPath, ID, N, R, S>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
-        <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
+        I::Queries: schema::Contains<(Q, GroupPath, ItemPath)>,
     {
         const { assert!(N > 0 && N < u32::MAX as usize) };
         let (frame, clock) = self.input.into_parts(self.port.deadline);
@@ -236,105 +185,35 @@ where
     where
         T: results::First<'port, 'd>,
         Q: schema::TypedQuery<Row = T::Row, Result = T::Shape>,
-        <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
+        I::Queries: schema::Contains<(Q, GroupPath, ItemPath)>,
     {
         sealed::typed::<I, R, Q, S, ExtractFirst<T>, ID, _>(self, params, ())
-    }
-
-    pub fn run_all<Q, GroupPath, ItemPath>(
-        self,
-        params: Q::Params<'_>,
-    ) -> impl Fiber<'d, Output = Result<results::Collection<'port, 'd, Q::Row>, Error<'d, ID>>>
-    + use<'app, 'port, 'd, I, ID, R, S, Q, GroupPath, ItemPath>
-    where
-        Q: schema::TypedQuery<Result = result::Rows>,
-        <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
-    {
-        sealed::typed::<I, R, Q, S, ExtractAll<Q::Row>, ID, _>(self, params, ())
-    }
-
-    pub fn run_command<Q, GroupPath, ItemPath, const REQUIRED: bool>(
-        self,
-        params: Q::Params<'_>,
-    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>>
-    + use<'app, 'port, 'd, I, ID, R, S, Q, GroupPath, ItemPath, REQUIRED>
-    where
-        Q: schema::TypedQuery<Row = (), Result = result::Command>,
-        <I::Queries as schema::QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
-    {
-        sealed::typed::<I, R, Q, S, ExtractUnit<REQUIRED>, ID, _>(self, params, ())
-    }
-
-    pub fn copy_stream(
-        self,
-        sql: &str,
-    ) -> impl traits::Sink<'d, ID> + use<'app, 'port, 'd, I, ID, R, S> {
-        let req = request::Request::raw_extra(sql, request::Extra::CopyInOpen);
-        let (frame, clock) = self.input.into_parts(self.port.deadline);
-        task::Stream::<I, R, (), ID, true, false>::new(
-            self.port,
-            self.bound,
-            self.target,
-            req,
-            frame,
-            clock,
-        )
-    }
-
-    pub fn copy_out(
-        self,
-        sql: &str,
-    ) -> impl traits::Stream<'d, ID, Item = replies::Payload<'port, 'd>>
-    + use<'app, 'port, 'd, I, ID, R, S> {
-        let (frame, clock) = self.input.into_parts(self.port.deadline);
-        let stmt = request::Request::raw(sql);
-        task::Stream::<I, R, replies::Payload<'port, 'd>, ID, false, false>::new(
-            self.port,
-            self.bound,
-            self.target,
-            stmt,
-            frame,
-            clock,
-        )
     }
 }
 
 impl<'app, 'port, 'd, I: Instance, const ID: u8, R: Route<'d, ID>, S: Input<'d>>
     Client<'app, 'port, 'd, I, ID, R, S>
 {
+    #[dope_fiber::fiber_fn('d)]
+    pub async fn migrate(
+        self,
+        script: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<(), Error<'d, ID>>
+    where
+        Self: Copy,
+    {
+        for sql in script {
+            self.command(sql.as_ref()).await?;
+        }
+        Ok(())
+    }
+
     pub fn command(
         self,
         sql: &str,
     ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'app, 'port, 'd, I, ID, R, S>
     {
-        let (frame, clock) = self.input.into_parts(self.port.deadline);
-        let stmt = request::Request::raw(sql);
-        sealed::request::<I, R, ExtractUnit, false, ID>(
-            self.port,
-            self.bound,
-            self.target,
-            stmt,
-            frame,
-            clock,
-        )
-    }
-
-    pub fn copy_in(
-        self,
-        sql: &str,
-        data: &[u8],
-    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'app, 'port, 'd, I, ID, R, S>
-    {
-        let (frame, clock) = self.input.into_parts(self.port.deadline);
-        let stmt = request::Request::raw_extra(sql, request::Extra::CopyIn { data });
-        sealed::request::<I, R, ExtractUnit, false, ID>(
-            self.port,
-            self.bound,
-            self.target,
-            stmt,
-            frame,
-            clock,
-        )
+        sealed::request::<false, _, _, ID>(self, request::Request::raw(sql))
     }
 }
 
@@ -353,18 +232,17 @@ where
         }
     }
 
-    pub fn listen(
+    pub fn listen<N: Name>(
         self,
-        channel: Identifier,
+        channel: N,
     ) -> impl Fiber<
         'd,
         Output = Result<
-            tx::Guard<Lease<'app, 'port, 'd, I, R::Pinned, ID>, Identifier, true>,
+            tx::Guard<Lease<'app, 'port, 'd, I, R::Pinned, ID>, N, true>,
             Error<'d, ID>,
         >,
     > {
-        let opening = tx::opening::<_, _, true, ID>(self, &channel);
-        tx::opened(self, channel, opening)
+        tx::opened(self, channel, request::Quoted::Listen)
     }
 }
 

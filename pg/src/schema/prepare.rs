@@ -1,14 +1,25 @@
 use std::marker::PhantomData;
 
-mod sealed;
-
 use crate::{
     protocol::{Reason, encode},
     schema::{
-        self, desc,
-        groups::{LTREE_PROBE_SQL, Layout, Lengths, List, Statements, statement_lengths},
+        self, FrameLengths, desc,
+        groups::{self, Layout, List, Statements},
         result,
     },
+};
+
+pub(super) const PROBE: &[u8] = &{
+    const SQL: &str = "SELECT NULL::ltree";
+    const LENGTHS: FrameLengths = const {
+        match groups::statement_lengths(schema::LTREE_PROBE_NAME, SQL, &[]) {
+            Ok(value) => value,
+            Err(_) => panic!("probe"),
+        }
+    };
+    let mut bytes = [0; groups::wire_size(LENGTHS)];
+    write_statement(&mut bytes, schema::LTREE_PROBE_NAME, SQL, &[], LENGTHS);
+    bytes
 };
 
 #[derive(Clone, Copy)]
@@ -22,64 +33,6 @@ pub struct Prepare<'a, I> {
     wire: &'a [u8],
     replies: &'a [Reply<'a>],
     set: PhantomData<fn(I) -> I>,
-}
-
-struct Wire<'a, const B: usize, const N: usize> {
-    bytes: [u8; B],
-    replies: [Reply<'a>; N],
-}
-
-impl<'a, const B: usize, const N: usize> Wire<'a, B, N> {
-    const fn build(mut stmts: Statements<'a>, layout: Layout) -> Result<Self, encode::Error> {
-        if B != layout.bytes {
-            return Err(encode::Error::PreparationSize {
-                expected: layout.bytes,
-                actual: B,
-            });
-        }
-        if N != layout.queries as usize {
-            return Err(encode::Error::PreparationSize {
-                expected: layout.queries as usize,
-                actual: N,
-            });
-        }
-        let mut wire = Self {
-            bytes: [0; B],
-            replies: [Reply {
-                param_oids: &[],
-                result: result::Kind::Command,
-            }; N],
-        };
-        let mut tail = wire.bytes.as_mut_slice();
-        if layout.flags & desc::DYNAMIC_LTREE != 0 {
-            let lengths = match statement_lengths(schema::LTREE_PROBE_NAME, LTREE_PROBE_SQL, &[]) {
-                Ok(value) => value,
-                Err(error) => return Err(error),
-            };
-            tail = write_statement(
-                tail,
-                schema::LTREE_PROBE_NAME,
-                LTREE_PROBE_SQL,
-                &[],
-                lengths,
-            );
-        }
-        let mut at = 0;
-        while let Some((_, query)) = stmts.next() {
-            let lengths = match statement_lengths(query.name, query.sql, query.param_oids) {
-                Ok(value) => value,
-                Err(error) => return Err(error),
-            };
-            tail = write_statement(tail, query.name, query.sql, query.param_oids, lengths);
-            wire.replies[at] = Reply {
-                param_oids: query.param_oids,
-                result: query.result,
-            };
-            at += 1;
-        }
-        tail.copy_from_slice(encode::SYNC);
-        Ok(wire)
-    }
 }
 
 impl<'a, I: schema::QuerySet> Prepare<'a, I> {
@@ -96,17 +49,59 @@ impl<'a, I: schema::QuerySet> Prepare<'a, I> {
         Self::LAYOUT.bytes
     }
 
+    const fn try_build<const B: usize, const N: usize>()
+    -> Result<([u8; B], [Reply<'a>; N]), encode::Error> {
+        let layout = Self::LAYOUT;
+        if B != layout.bytes {
+            return Err(encode::Error::PreparationSize {
+                expected: layout.bytes,
+                actual: B,
+            });
+        }
+        if N != layout.queries as usize {
+            return Err(encode::Error::PreparationSize {
+                expected: layout.queries as usize,
+                actual: N,
+            });
+        }
+        let mut bytes = [0; B];
+        let mut replies = [Reply {
+            param_oids: &[],
+            result: result::Kind::Command,
+        }; N];
+        let mut tail = bytes.as_mut_slice();
+        if layout.flags & desc::DYNAMIC_LTREE != 0 {
+            tail = encode::put(tail, PROBE);
+        }
+        let mut stmts = Statements::new(I::Groups::ENTRIES);
+        let mut at = 0;
+        while let Some((_, (query, lengths))) = stmts.next() {
+            let lengths = match *lengths {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            tail = write_statement(tail, query.name, query.sql, query.param_oids, lengths);
+            replies[at] = Reply {
+                param_oids: query.param_oids,
+                result: query.result,
+            };
+            at += 1;
+        }
+        tail.copy_from_slice(encode::SYNC);
+        Ok((bytes, replies))
+    }
+
     /// Encodes one static query set; invalid metadata fails compilation.
     pub const fn fixed<const B: usize, const N: usize>() -> Self {
-        let wire = &const {
-            match Wire::<B, N>::build(Statements::new(I::Groups::ENTRIES), Self::LAYOUT) {
-                Ok(wire) => wire,
+        let parts = &const {
+            match Self::try_build::<B, N>() {
+                Ok(parts) => parts,
                 Err(_) => panic!("prepare"),
             }
         };
         Self {
-            wire: &wire.bytes,
-            replies: &wire.replies,
+            wire: &parts.0,
+            replies: &parts.1,
             set: PhantomData,
         }
     }
@@ -121,12 +116,12 @@ const fn write_statement<'a>(
     name: &str,
     sql: &str,
     oids: &[u32],
-    lengths: Lengths,
+    (parse, describe): FrameLengths,
 ) -> &'a mut [u8] {
     use encode::put;
 
-    let mut out = put(encode::parse(out, name, sql, oids, lengths.parse), b"D");
-    out = put(out, &lengths.describe.to_be_bytes());
+    let mut out = put(encode::parse(out, name, sql, oids, parse), b"D");
+    out = put(out, &describe.to_be_bytes());
     out = put(out, b"S");
     out = put(out, name.as_bytes());
     put(out, &[0])
@@ -155,10 +150,9 @@ impl<I: schema::QuerySet> Cursor<I> {
     }
 
     pub(crate) fn parameters(&self, payload: &[u8]) -> Result<(), crate::Error> {
-        let expected = if self.query_types().is_some() {
-            sealed::metadata(self).param_oids
-        } else {
-            &[]
+        let expected = match I::PREPARE.replies.get(self.index as usize) {
+            Some(reply) if self.query_types().is_some() => reply.param_oids,
+            _ => &[],
         };
         desc::Types::parameters(payload, expected)
     }
@@ -171,13 +165,22 @@ impl<I: schema::QuerySet> Cursor<I> {
             self.registry.ltree = Some(desc::Types::ltree_oid(payload)?);
             return Ok(true);
         };
+        let index = if Prepare::<I>::QUERIES == 1 {
+            0
+        } else {
+            self.index
+        };
         if has_rows {
-            I::Groups::validate(self.index, payload, registry)?;
-        } else if matches!(sealed::metadata(self).result, result::Kind::Rows) || !payload.is_empty()
+            I::Groups::validate(index, payload, registry)?;
+        } else if !payload.is_empty()
+            || I::PREPARE
+                .replies
+                .get(self.index as usize)
+                .is_some_and(|reply| matches!(reply.result, result::Kind::Rows))
         {
             return Err(crate::Error::Protocol(Reason::NoDataMismatch));
         }
-        let next = self.index + 1;
+        let next = index + 1;
         if next == Prepare::<I>::LAYOUT.queries {
             return Ok(false);
         }

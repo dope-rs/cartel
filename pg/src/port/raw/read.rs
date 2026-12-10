@@ -33,7 +33,7 @@ impl<'port, 'd: 'port, T: schema::Row> Read<'port, 'd> for api::ExtractAll<T> {
     ) -> Poll<Result<Self::Output, Error<'d, ID>>> {
         let wake = cx.completion();
         unsafe { terminal.poll_all(cx.region_token(), Some(wake)) }
-            .map_ok(results::Collection::new)
+            .map_ok(|batch| unsafe { results::Collection::new(batch) })
             .map_err(Into::into)
     }
 }

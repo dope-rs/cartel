@@ -1,11 +1,24 @@
 use crate::{
-    protocol::{Length, Reason, Text, Wire},
+    Range,
+    protocol::{
+        Length, Reason, Text, Wire,
+        value::{EMPTY, INCLUDED, UNBOUNDED},
+    },
     schema::{
-        Field, Row,
+        Field, Row, Scalar,
         array::{self, Element as _},
     },
 };
-use std::{mem, ops};
+use std::{
+    mem,
+    ops::{self, Bound},
+};
+
+#[doc(hidden)]
+pub mod plans;
+
+const COUNT_BYTES: usize = size_of::<i16>();
+const LENGTH_BYTES: usize = size_of::<i32>();
 
 pub struct RowReader<'a> {
     buf: Wire<'a>,
@@ -23,14 +36,19 @@ pub(crate) enum ArrayElement {
     String,
 }
 
-fn width<const N: usize>() -> Result<Length, Reason> {
-    match u32::try_from(N) {
-        Ok(width) => Ok(Length::from_u32(width)),
-        Err(_) => Err(Reason::RequiredLength { required: N }),
-    }
+fn width<const N: usize>() -> Length {
+    const { assert!(N <= u32::MAX as usize) };
+    Length::from_u32(N as u32)
 }
 
 impl<'a> RowReader<'a> {
+    pub(crate) const fn overhead<P: Row>() -> usize {
+        use crate::schema::desc::Validate as _;
+        COUNT_BYTES
+            + P::Description::FORMATS.write(&mut [], 0) * LENGTH_BYTES
+            + P::Description::FIXED_BYTES
+    }
+
     pub(crate) fn for_row<P: Row>(bytes: Wire<'a>) -> Result<Self, crate::Error> {
         use crate::schema::desc::Validate as _;
         Self::new(
@@ -39,31 +57,39 @@ impl<'a> RowReader<'a> {
         )
     }
 
-    pub(crate) fn view<P: Row>(mut self) -> Result<P::View<'a>, crate::Error> {
+    fn complete<P: Row>(mut self) -> Result<P::View<'a>, crate::Error> {
         let fields = P::decode(&mut self)?;
-        self.finish()?;
+        self.finish().map_err(crate::Error::Protocol)?;
         Ok(fields)
     }
 
     pub(crate) fn into_owned<P: Row>(mut self) -> Result<P, crate::Error> {
         let fields = P::decode_owned(&mut self)?;
-        self.finish()?;
+        self.finish().map_err(crate::Error::Protocol)?;
         Ok(fields)
     }
 
     pub(crate) fn validate<P: Row>(mut self) -> Result<(), crate::Error> {
         use crate::schema::desc::Validate as _;
         P::Description::values(&mut self)?;
-        self.finish()
+        self.finish().map_err(crate::Error::Protocol)
     }
 
     pub(crate) fn new(bytes: Wire<'a>, want: u16) -> Result<Self, crate::Error> {
-        let Some((head, tail)) = bytes.split_array::<2>() else {
+        let Some((head, tail)) = bytes.split_array::<COUNT_BYTES>() else {
             return Err(crate::Error::Protocol(Reason::RowTruncated {
                 actual: bytes.length(),
             }));
         };
-        let count = i16::from_be_bytes(*head);
+        Self::check_count(*head, want)?;
+        Ok(Self {
+            buf: tail,
+            columns: 0..want,
+        })
+    }
+
+    fn check_count(head: [u8; COUNT_BYTES], want: u16) -> Result<(), crate::Error> {
+        let count = i16::from_be_bytes(head);
         if i32::from(count) != i32::from(want) {
             return Err(crate::Error::Protocol(if count < 0 {
                 Reason::NegativeColumnCount { actual: count }
@@ -74,77 +100,164 @@ impl<'a> RowReader<'a> {
                 }
             }));
         }
-        Ok(Self {
-            buf: tail,
-            columns: 0..want,
-        })
+        Ok(())
     }
 
     pub(crate) fn nullable(bytes: Wire<'a>) -> Result<Option<Self>, crate::Error> {
         let mut reader = Self::new(bytes, 1)?;
-        if let Some((head, tail)) = reader.buf.split_array::<4>()
-            && *head == [u8::MAX; 4]
+        if let Some((head, tail)) = reader.buf.split_array::<LENGTH_BYTES>()
+            && *head == [u8::MAX; LENGTH_BYTES]
         {
             reader.buf = tail;
             reader.columns.start = 1;
-            reader.finish()?;
+            reader.finish().map_err(crate::Error::Protocol)?;
             return Ok(None);
         }
         Ok(Some(reader))
     }
 
-    pub(crate) fn finish(self) -> Result<(), crate::Error> {
+    pub(crate) fn finish(self) -> Result<(), Reason> {
         if !self.columns.is_empty() {
-            return Err(crate::Error::Protocol(Reason::RowUnread {
+            return Err(Reason::RowUnread {
                 remaining: self.columns.end - self.columns.start,
-            }));
+            });
         }
-        if !self.buf.is_empty() {
-            return Err(crate::Error::Protocol(Reason::RowTrailing {
-                actual: self.buf.length(),
-            }));
-        }
-        Ok(())
+        no_trailing(self.buf)
+    }
+
+    fn read_header(&self) -> Result<(&'a [u8; LENGTH_BYTES], Wire<'a>), Reason> {
+        self.buf.split_array().ok_or_else(|| Reason::ColumnLength {
+            column: self.columns.start,
+            actual: self.buf.length(),
+        })
     }
 
     pub(crate) fn read<T: Field>(&mut self) -> Result<T::View<'a>, Reason> {
-        let index = self.columns.start;
         if self.columns.is_empty() {
             return Err(Reason::RowDecoderColumns {
                 declared: self.columns.end,
             });
         }
-        let Some((head, tail)) = self.buf.split_array::<4>() else {
-            return Err(Reason::ColumnLength {
-                column: index,
-                actual: self.buf.length(),
-            });
-        };
-        self.columns.start += 1;
-        let length = i32::from_be_bytes(*head);
-        if length >= 0
-            && let Some((buf, rest)) = tail.split_at(length as usize)
+        let index = self.columns.start;
+        if const { T::FIXED_BYTES != 0 && T::FIXED_BYTES <= i32::MAX as usize }
+            && let Some((head, tail)) = self.buf.split_array::<LENGTH_BYTES>()
+            && let Some((buf, rest)) = tail.split_at(T::FIXED_BYTES)
         {
+            self.columns.start += 1;
+            if *head != const { (T::FIXED_BYTES as i32).to_be_bytes() } {
+                return Self::read_len::<T>(&mut self.buf, tail, index, i32::from_be_bytes(*head));
+            }
             self.buf = rest;
             return T::read(Column { buf, index });
         }
-        self.buf = tail;
+        let (head, tail) = self.read_header()?;
+        self.columns.start += 1;
+        Self::read_len::<T>(&mut self.buf, tail, index, i32::from_be_bytes(*head))
+    }
+
+    #[cold]
+    fn tail_err<T: Field>(tail: Wire<'a>, index: u16, length: i32) -> Result<T::View<'a>, Reason> {
+        let mut rest = tail;
+        let value = Self::read_len::<T>(&mut rest, tail, index, length)?;
+        no_trailing(rest)?;
+        Ok(value)
+    }
+
+    fn read_len<T: Field>(
+        bytes: &mut Wire<'a>,
+        tail: Wire<'a>,
+        index: u16,
+        length: i32,
+    ) -> Result<T::View<'a>, Reason> {
+        if (usize::BITS >= i32::BITS || length >= 0)
+            && let Some((buf, rest)) = tail.split_at(length as usize)
+        {
+            *bytes = rest;
+            return T::read(Column { buf, index });
+        }
+        *bytes = tail;
         match length {
             -1 => T::null(index),
             ..0 => Err(Reason::NegativeColumnLength {
                 column: index,
                 actual: length,
             }),
-            _ => Err(Reason::ColumnBytes {
-                column: index,
-                actual: tail.length(),
-                required: Length::from_u32(length.cast_unsigned()),
-            }),
+            _ => Err(column_bytes(index, tail, length.cast_unsigned())),
         }
     }
 }
 
+fn no_trailing(buf: Wire<'_>) -> Result<(), Reason> {
+    if buf.is_empty() {
+        Ok(())
+    } else {
+        Err(Reason::RowTrailing {
+            actual: buf.length(),
+        })
+    }
+}
+
+fn column_bytes(column: u16, tail: Wire<'_>, required: u32) -> Reason {
+    Reason::ColumnBytes {
+        column,
+        actual: tail.length(),
+        required: Length::from_u32(required),
+    }
+}
+
 impl<'row> Column<'row> {
+    pub(super) fn range<T, const N: usize>(
+        mut self,
+        number: impl Fn([u8; N]) -> T,
+    ) -> Result<Range<T>, Reason> {
+        let length = self.buf.length();
+        let [flags] = self.take_fixed::<1, false>()?;
+        let value = if flags == EMPTY {
+            Range::Empty
+        } else {
+            let both = INCLUDED | UNBOUNDED;
+            if flags & !(both | both << 1) != 0
+                || flags & both == both
+                || (flags >> 1) & both == both
+            {
+                return Err(Reason::RangeFlags {
+                    column: self.index,
+                    actual: flags,
+                });
+            }
+            let mut bound = |upper: bool| {
+                let side = flags >> u8::from(upper);
+                if side & UNBOUNDED != 0 {
+                    return Ok(Bound::Unbounded);
+                }
+                let actual = i32::from_be_bytes(self.take_fixed::<4, false>()?);
+                if actual != N as i32 {
+                    return Err(Reason::RangeBoundWidth {
+                        column: self.index,
+                        upper,
+                        actual,
+                        expected: N as u8,
+                    });
+                }
+                let value = number(self.take_fixed::<N, false>()?);
+                Ok(if side & INCLUDED != 0 {
+                    Bound::Included(value)
+                } else {
+                    Bound::Excluded(value)
+                })
+            };
+            Range::Bounds(bound(false)?, bound(true)?)
+        };
+        if !self.buf.is_empty() {
+            return Err(Reason::ColumnWidth {
+                column: self.index,
+                actual: length,
+                expected: Length::from_u32(length.get() - self.buf.length().get()),
+            });
+        }
+        Ok(value)
+    }
+
     pub(crate) fn fixed<const N: usize>(self) -> Result<&'row [u8; N], Reason> {
         if let Ok(bytes) = self.buf.as_slice().try_into() {
             return Ok(bytes);
@@ -152,25 +265,36 @@ impl<'row> Column<'row> {
         Err(Reason::ColumnWidth {
             column: self.index,
             actual: self.buf.length(),
-            expected: width::<N>()?,
+            expected: width::<N>(),
         })
     }
 
     pub(crate) fn read_bool(self) -> Result<bool, Reason> {
         let column = self.index;
-        match *self.fixed::<1>()? {
+        match *self.fixed::<{ <bool as Scalar>::WIDTH }>()? {
             [0] => Ok(false),
             [1] => Ok(true),
             [actual] => Err(Reason::Bool { column, actual }),
         }
     }
 
-    fn take_fixed<const N: usize>(&mut self) -> Result<[u8; N], Reason> {
+    fn take_fixed<const N: usize, const ARRAY_HEADER: bool>(&mut self) -> Result<[u8; N], Reason> {
         let Some((head, tail)) = self.buf.split_array::<N>() else {
-            return Err(Reason::ArrayHeader {
-                column: self.index,
-                actual: self.buf.length(),
-                required: width::<N>()?,
+            let column = self.index;
+            let actual = self.buf.length();
+            let required = width::<N>();
+            return Err(if ARRAY_HEADER {
+                Reason::ArrayHeader {
+                    column,
+                    actual,
+                    required,
+                }
+            } else {
+                Reason::ColumnBytes {
+                    column,
+                    actual,
+                    required,
+                }
             });
         };
         self.buf = tail;
@@ -180,7 +304,7 @@ impl<'row> Column<'row> {
     pub(crate) fn array<T: array::Kind>(
         mut self,
     ) -> Result<array::Array<'row, T::View<'row>>, Reason> {
-        let [a, b, c, d, e, f, g, h, i, j, k, l] = self.take_fixed::<12>()?;
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = self.take_fixed::<12, true>()?;
         let ndim = i32::from_be_bytes([a, b, c, d]);
         let nulls = i32::from_be_bytes([e, f, g, h]);
         let oid = u32::from_be_bytes([i, j, k, l]);
@@ -215,7 +339,7 @@ impl<'row> Column<'row> {
                 actual: ndim,
             });
         }
-        let [a, b, c, d, _, _, _, _] = self.take_fixed::<8>()?;
+        let [a, b, c, d, _, _, _, _] = self.take_fixed::<8, true>()?;
         let dim = i32::from_be_bytes([a, b, c, d]);
         if dim < 0 {
             return Err(Reason::NegativeArrayDimension {

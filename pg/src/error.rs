@@ -31,6 +31,7 @@ use std::{mem::size_of, num};
 #[derive(Clone, Copy, Debug)]
 pub enum Error {
     Input(scope::Error),
+    Identifier(crate::ParseError),
     Closed,
     Retirement {
         slot: bounded::raw::U32<0, { route::SLOT_MASK as u32 }>,
@@ -150,22 +151,6 @@ pub enum Error {
     GroupOpen {
         depth: num::NonZero<u32>,
     },
-    RequestCloseDuringCopy {
-        depth: num::NonZero<u32>,
-    },
-    RequestOpenDuringCopy {
-        depth: num::NonZero<u32>,
-    },
-    CopyDuringPipeline {
-        depth: num::NonZero<u32>,
-    },
-    CopyAlreadyOpen {
-        depth: num::NonZero<u32>,
-    },
-    CopyFinishWithoutStart,
-    CopyFinishDuringPipeline {
-        depth: num::NonZero<u32>,
-    },
     RequestQueue {
         queued: usize,
         cause: fair::Cause<usize>,
@@ -227,9 +212,7 @@ impl Error {
             | Self::UnexpectedEagerPrepareMessage(_)
             | Self::UnexpectedReadyMessage(_)
             | Self::ReplyFront(_) => close::Reason::Protocol,
-            Self::CopyFinishWithoutStart
-            | Self::CopyFinishDuringPipeline { .. }
-            | Self::ReplyCapacity(_)
+            Self::ReplyCapacity(_)
             | Self::GroupDiagnosticRecords { .. }
             | Self::GroupDiagnosticBytes(_) => {
                 close::Reason::Capacity(close::Capacity::IngressRetention)
@@ -288,6 +271,7 @@ impl Error {
                 Some(SubmitCause::Full) | None => port::Disposition::Reconnect,
             },
             Self::Input(_)
+            | Self::Identifier(_)
             | Self::Retirement { .. }
             | Self::Scram(
                 scram::Error::InvalidEncoding
@@ -337,8 +321,6 @@ impl Error {
             | Self::UnexpectedEagerPrepareMessage(_)
             | Self::UnexpectedReadyMessage(_)
             | Self::Request(_)
-            | Self::CopyFinishWithoutStart
-            | Self::CopyFinishDuringPipeline { .. }
             | Self::ReplyCapacity(_)
             | Self::GroupDiagnosticRecords { .. }
             | Self::GroupDiagnosticBytes(_)
@@ -370,10 +352,6 @@ impl Error {
             | Self::GroupOwnerCapacity
             | Self::GroupRecordCapacity
             | Self::GroupBytesCapacity
-            | Self::RequestCloseDuringCopy { .. }
-            | Self::RequestOpenDuringCopy { .. }
-            | Self::CopyDuringPipeline { .. }
-            | Self::CopyAlreadyOpen { .. }
             | Self::RequestQueue { .. }
             | Self::Reply(_)
             | Self::ResponseRetention(

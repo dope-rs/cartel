@@ -1,5 +1,5 @@
 use crate::{
-    port::{Disposition, Instance, Port, requests},
+    port::{Instance, Port, ready, requests},
     protocol::{Codec, encode},
 };
 use cartel_core::frame::Sensitivity;
@@ -123,13 +123,7 @@ where
     ) -> Option<conn::Transmit> {
         let mut cause = crate::Error::Transmit(failure);
         let mode = cause.startup();
-        let shared = &self.port.shared;
-        if let Some(wake) = shared.try_close(id, &mut cause, mode) {
-            if matches!(mode, Disposition::Permanent) {
-                shared.fail(cause);
-            }
-            wake.wake();
-        }
+        ready::raw::Entry::close::<true, true>(&self.port.shared, id, &mut cause, mode);
         None
     }
 
@@ -141,7 +135,9 @@ where
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) {
-        self.port.shared.reconnect(id, crate::Error::Receive(error));
+        self.port
+            .shared
+            .reconnect::<true>(id, crate::Error::Receive(error));
     }
 
     fn clear_recv(
@@ -237,7 +233,7 @@ where
         let port = self.port;
         let frame = (|| {
             let mut frame = port.requests.control(Sensitivity::Plain)?;
-            let mut out = encode::Writer(frame.spare());
+            let mut out = encode::Writer::new(frame.spare());
             let result = out.startup(&port.shared.database);
             Commit::commit(out.0);
             result?;

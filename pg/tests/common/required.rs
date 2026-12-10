@@ -1,4 +1,4 @@
-use dope_test::harness::{GUARD, peer};
+use dope_test::harness::peer;
 
 use crate::common::postgres::{
     Error, Frame, read_empty,
@@ -26,12 +26,11 @@ pub enum Case {
     Settle,
     Malformed,
     Empty,
+    Copy,
 }
 
 impl Case {
     pub fn serve(self, socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
-        socket.prepare()?;
-        socket.read_wait(Some(GUARD))?;
         startup::read(socket)?;
         socket.write_all(startup::AUTHENTICATED)?;
         read_empty(socket, b'S')?;
@@ -45,14 +44,15 @@ impl Case {
         read_empty(socket, b'S')?;
         match self {
             Self::Settle => {
+                let empty = Frame::new(b'C', b"UPDATE 0\0").encode();
+                let pending = Frame::new(b'A', b"\0\0\0\x01required\0pending\0").encode();
                 for (late, count) in [
                     (false, b"1".as_slice()),
                     (true, b"18446744073709551615"),
                     (false, b"1"),
                 ] {
-                    socket.write_all(&Frame::new(b'C', b"UPDATE 0\0").encode())?;
-                    socket
-                        .write_all(&Frame::new(b'A', b"\0\0\0\x01required\0pending\0").encode())?;
+                    socket.write_all(&empty)?;
+                    socket.write_all(&pending)?;
                     read_empty(socket, b'S')?;
                     if late {
                         socket.write_all(
@@ -66,11 +66,12 @@ impl Case {
                     socket.write_all(startup::IDLE)?;
                     read_empty(socket, b'S')?;
                 }
-                socket.write_all(&Frame::new(b'C', b"UPDATE 0\0").encode())?;
+                socket.write_all(&empty)?;
                 socket.write_all(startup::IDLE)?;
             }
             Self::Malformed => socket.write_all(&Frame::new(b'C', b"UPDATE 0x\0").encode())?,
-            Self::Empty => socket.write_all(&Frame::new(b'I', b"").encode())?,
+            Self::Empty => socket.write_all(&Frame::header(b'I', 0))?,
+            Self::Copy => socket.write_all(&Frame::new(b'G', b"\0\0\0").encode())?,
         }
         socket.read_closed()
     }

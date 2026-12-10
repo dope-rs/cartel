@@ -1,8 +1,8 @@
 use crate::{
-    port::{self, Instance, Port, ready, replies, sessions::peers::Status},
+    port::{self, Instance, replies, sessions::peers::Status},
     protocol::{
         Reason,
-        logic::{Session, State, drain},
+        logic::{Session, State, drain::try_settle},
     },
     reply::server::Diagnostic,
 };
@@ -29,7 +29,7 @@ pub struct Pending<'d>(Kind<'d>);
 #[repr(u8)]
 enum Kind<'d> {
     Row(Stored<crate::ReplyRow<'d>>),
-    Diagnostic(Stored<Diagnostic<'d>>),
+    Diagnostic(Stored<Diagnostic<resident::State<'d>>>),
     Ready(Status),
 }
 
@@ -76,7 +76,7 @@ impl<'d> Pending<'d> {
     }
 
     pub(in crate::protocol::logic) fn blocked(
-        report: Diagnostic<'d>,
+        report: Diagnostic<resident::State<'d>>,
     ) -> response::raw::Pending<Self> {
         response::raw::Pending::Blocked(Self(Kind::Diagnostic(Stored(MaybeUninit::new(report)))))
     }
@@ -100,7 +100,8 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
             Kind::Row(row) => Either::Left(row),
             Kind::Diagnostic(report) => Either::Right(report),
             Kind::Ready(status) => {
-                match drain::try_settle::<false, _, ID>(port, id, native, driver, *status, work) {
+                let entry = native.entry();
+                match try_settle::<false, _, ID>(port, id, entry, native, driver, *status, work) {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(error) => native.fail(&port.shared, id, driver.region_token(), error),
@@ -120,95 +121,79 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
             );
             return pending.clear();
         };
-        // SAFETY: the active field belongs to this live Ready. It transfers exactly once
-        // or comes back in the same occupied slot on backpressure.
-        let owned = unsafe {
-            match fields {
-                Either::Left(row) => Either::Left(slot::raw::Vacant::new(&mut row.0).assume_init()),
-                Either::Right(report) => {
-                    Either::Right(slot::raw::Vacant::new(&mut report.0).assume_init())
+        let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
+        let lane = queue.lane;
+        let mut selected = queue.ordered();
+        'blocked: {
+            let cause = 'published: {
+                match fields {
+                    Either::Left(row) => {
+                        // SAFETY: this Ready owns the initialized row in its original slot.
+                        let row = unsafe { slot::raw::Vacant::new(&mut row.0).assume_init() };
+                        let (error, row) = match selected.try_push(row) {
+                            Ok(())
+                            | Err(usage::InsertError::Front {
+                                front: Front::Detached,
+                                ..
+                            }) => {
+                                break 'published None;
+                            }
+                            Err(usage::InsertError::Backpressure { value, .. }) => {
+                                value.into_uninit();
+                                break 'blocked;
+                            }
+                            Err(usage::InsertError::Front { front, value }) => {
+                                (crate::Error::ReplyFront(front), value)
+                            }
+                            Err(usage::InsertError::Capacity { cause, value }) => {
+                                (crate::Error::ReplyCapacity(cause), value)
+                            }
+                        };
+                        native.fail(&port.shared, id, driver.region_token(), error);
+                        drop(row);
+                    }
+                    Either::Right(report) => {
+                        // SAFETY: this Ready owns the initialized diagnostic in its original slot.
+                        let report = unsafe { slot::raw::Vacant::new(&mut report.0).assume_init() };
+                        match selected.try_failure() {
+                            Ok(slot) => match port::raw::try_report(slot, lane, report) {
+                                Ok(depth) => queue.reindex(depth),
+                                Err((usage::Acquire::Backpressure(_), report)) => {
+                                    report.into_uninit();
+                                    break 'blocked;
+                                }
+                                Err((usage::Acquire::Capacity(cause), report)) => {
+                                    drop(report);
+                                    break 'published Some(cause);
+                                }
+                            },
+                            Err(Front::Detached) => {
+                                let depth = replies::Tag::complete(selected, lane);
+                                queue.reindex(depth);
+                            }
+                            Err(front) => native.fail(
+                                &port.shared,
+                                id,
+                                driver.region_token(),
+                                crate::Error::ReplyFront(front),
+                            ),
+                        }
+                    }
                 }
-            }
-        };
-        let cause = 'published: {
-            match publish(owned, port, id, native, entry, driver) {
-                Ok(cause) => break 'published cause,
-                Err(Either::Left(row)) => {
-                    row.into_uninit();
-                }
-                Err(Either::Right(report)) => {
-                    report.into_uninit();
-                }
-            }
-            return pending.block();
-        };
-        // SAFETY: publication or in-place Drop consumed the only live field.
-        unsafe { pending.release() };
-        if let Some(cause) = cause {
-            native.fail(
-                &port.shared,
-                id,
-                driver.region_token(),
-                crate::Error::ReplyCapacity(cause),
-            );
-        }
-    }
-}
-
-type Field<'a, 'd> =
-    Either<slot::Occupied<'a, crate::ReplyRow<'d>>, slot::Occupied<'a, Diagnostic<'d>>>;
-
-fn publish<'a, 'p, 'd, I: Instance, const ID: u8>(
-    field: Field<'a, 'd>,
-    port: &'p Port<'d, I, ID>,
-    id: conn::Id<'d, KeyTag<ID>>,
-    native: &mut State<'p, 'd, I, ID>,
-    mut entry: ready::raw::Entry<'p, 'd, ID, I::Policy>,
-    driver: &mut driver::Local<'d>,
-) -> Result<Option<usage::Capacity>, Field<'a, 'd>> {
-    let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
-    let lane = queue.lane;
-    let selected = queue.ordered();
-    match field {
-        Either::Left(row) => {
-            let (error, row) = match selected.try_insert(row) {
-                Ok(())
-                | Err(usage::InsertError::Front {
-                    front: Front::Detached,
-                    ..
-                }) => return Ok(None),
-                Err(usage::InsertError::Backpressure { value, .. }) => {
-                    return Err(Either::Left(value));
-                }
-                Err(usage::InsertError::Front { front, value }) => {
-                    (crate::Error::ReplyFront(front), value)
-                }
-                Err(usage::InsertError::Capacity { cause, value }) => {
-                    (crate::Error::ReplyCapacity(cause), value)
-                }
+                None
             };
-            native.fail(&port.shared, id, driver.region_token(), error);
-            drop(row);
+            // SAFETY: publication or in-place Drop consumed the only live field.
+            unsafe { pending.release() };
+            if let Some(cause) = cause {
+                native.fail(
+                    &port.shared,
+                    id,
+                    driver.region_token(),
+                    crate::Error::ReplyCapacity(cause),
+                );
+            }
+            return;
         }
-        Either::Right(report) => match selected.try_failure() {
-            Ok(slot) => match port::raw::try_report(slot, lane, report) {
-                Ok(depth) => entry.reindex(depth),
-                Err((usage::Acquire::Backpressure(_), report)) => {
-                    return Err(Either::Right(report));
-                }
-                Err((usage::Acquire::Capacity(cause), report)) => {
-                    drop(report);
-                    return Ok(Some(cause));
-                }
-            },
-            Err(Front::Detached) => queue.complete(),
-            Err(front) => native.fail(
-                &port.shared,
-                id,
-                driver.region_token(),
-                crate::Error::ReplyFront(front),
-            ),
-        },
+        pending.block();
     }
-    Ok(None)
 }

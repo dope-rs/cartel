@@ -1,16 +1,19 @@
-use crate::common::topology;
+use crate::common::{Runtime, external::runtime::Operation, topology, wire::checked::Database};
 use cartel_pg::port::config::setup::Plan;
-use cartel_pg::port::{self, ready::RoundRobin};
-use cartel_pg::{port::config, reply, schema};
+use cartel_pg::port::{self, Instance, ready::RoundRobin};
+use cartel_pg::{api::Client, port::config, reply};
 use dope::core::{BranchError, executor::task::wait};
-use dope::{core::executor::drive, manifold::timing::Throughput};
+use dope::{
+    core::executor::drive,
+    manifold::{network::client::topology::plan::Standard, timing},
+};
 use o3::base::time::Positive;
 use std::net::SocketAddr;
 use std::num::NonZero;
 
 #[derive(Debug)]
 pub struct Reply<'a, 'd> {
-    pub kind: reply::Kind<'a, 'd>,
+    pub kind: &'a reply::Error<'d>,
     pub wake: Option<(NonZero<u32>, u32)>,
 }
 
@@ -25,33 +28,38 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
             },
             _ => None,
         };
-        Self {
-            kind: error.kind(),
-            wake,
-        }
+        Self { kind: error, wake }
     }
+}
+
+cartel_pg::pg_database! {
+    #[catalog()]
+    pub struct Empty;
 }
 
 pub struct Queries;
 
+impl Instance for Queries {
+    type Queries = Empty;
+    type Policy = RoundRobin;
+    type Installation = Standard;
+}
+
 type Startup = Result<Option<cartel_pg::Error>, drive::Error>;
 type PlanError = BranchError<cartel_pg::ConfigError, config::Error>;
 
-pub(crate) fn try_plan<Q: schema::QuerySet>(
-    capacity: config::Capacities,
-) -> Result<Plan<(Q, RoundRobin)>, PlanError> {
-    Ok(port::Port::<Q>::plan(
-        Queries::try_config().map_err(BranchError::First)?,
-        <config::Config>::new(capacity).map_err(BranchError::Second)?,
-    ))
+pub(crate) fn try_plan<I: Instance>(capacity: config::Capacities) -> Result<Plan<I>, PlanError> {
+    plan(config::Config::new(capacity))
 }
 
-impl schema::QuerySet for Queries {
-    type Groups = ();
-    const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
-        { schema::Prepare::<Self>::size() },
-        { schema::Prepare::<Self>::QUERIES },
-    >();
+fn plan<I: Instance>(
+    config: Result<config::Config<I::Policy, I::Installation>, config::Error>,
+) -> Result<Plan<I>, PlanError> {
+    let config = config.map_err(BranchError::Second)?;
+    Ok(port::Port::<I>::plan(
+        Queries::try_config().map_err(BranchError::First)?,
+        config,
+    ))
 }
 
 impl Queries {
@@ -117,11 +125,11 @@ impl Queries {
         )
     }
 
-    pub fn try_groups(
+    pub fn try_groups<I: Instance<Queries = Database>>(
         limits: config::Groups,
         window: Positive,
-    ) -> Result<config::Config, config::Error> {
-        config::Config::with_window(
+    ) -> Result<Plan<I>, PlanError> {
+        let config = config::Config::with_window(
             config::Capacities {
                 inflight: 8,
                 requests: config::Request {
@@ -136,8 +144,8 @@ impl Queries {
                 ..Self::CAPACITY
             },
             window,
-        )?
-        .with_groups(limits)
+        );
+        plan(config.and_then(|config| config.with_groups(limits)))
     }
 
     #[track_caller]
@@ -145,14 +153,22 @@ impl Queries {
         address: SocketAddr,
         capacity: config::Capacities,
     ) -> Result<Startup, BranchError<PlanError, topology::Failure>> {
-        let plan = try_plan::<Self>(capacity).map_err(BranchError::First)?;
-        topology::try_run(plan, address, (1, 1_000), Throughput, |runtime| {
+        let plan = try_plan::<Empty>(capacity).map_err(BranchError::First)?;
+        topology::try_run(plan, address, (1, 1_000), timing::Throughput, |runtime| {
             let client = runtime.root_client();
-            match runtime.drive(client.wait_ready())? {
+            match runtime.drive((), client.wait_ready())? {
                 Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
                 _ => Ok(None),
             }
         })
         .map_err(BranchError::Second)
+    }
+
+    pub fn try_ready<'app, 'port: 'app, 'd: 'port, I: port::Instance + 'port, P: timing::Policy>(
+        runtime: &mut Runtime<'app, '_, 'port, 'd, I, P>,
+    ) -> Result<Client<'app, 'port, 'd, I>, Operation> {
+        let client = runtime.root_client();
+        runtime.drive((), client.wait_ready())??;
+        Ok(client)
     }
 }

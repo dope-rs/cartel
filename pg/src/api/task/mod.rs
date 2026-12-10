@@ -1,6 +1,7 @@
 use crate::{
     api::{
-        self, request,
+        self,
+        results::owned::Project,
         traits::{self, Sealed},
     },
     port::{self, Instance, ready::targets::Route, replies, requests},
@@ -13,11 +14,18 @@ use cartel_core::{
 };
 use dope::core::{
     client::Bound,
-    driver::schedule::clock::timer,
+    driver::{
+        route::KeyTag,
+        schedule::{
+            clock::{self, timer},
+            ready::wake::Waker,
+        },
+    },
     executor::task::{Fiber, context::Context, wait},
 };
-use dope::manifold::network::conn::egress::NonEmpty;
+use dope::manifold::{client::conn, network::conn::egress::NonEmpty};
 use o3::buffer::pool::Span;
+use sealed::{Active, Phase, Storage};
 use std::{marker::PhantomData, pin::Pin, task::Poll};
 
 mod due;
@@ -26,26 +34,43 @@ pub(crate) mod sealed;
 
 pub(crate) use due::Due;
 
-struct Mode<const COPY: bool, const OPEN: bool>;
+type Reservation<'d> = Result<Option<timer::Alarm<'d>>, timer::Exhausted>;
 
-impl<const COPY: bool, const OPEN: bool> traits::Sync for Mode<COPY, OPEN> {
-    const BOUNDARY: requests::Boundary = if COPY {
-        requests::Boundary::External
-    } else if OPEN {
-        requests::Boundary::Open
-    } else {
-        requests::Boundary::Close
-    };
-    const ACCEPTED: Accepted = if COPY {
-        Accepted::Unit
-    } else {
-        Accepted::Payload
-    };
+struct Wait<'a, 'd>(&'a timer::Alarm<'d>, clock::Deadline<'d>);
+
+impl<'d> Wait<'_, 'd> {
+    fn pending<T>(self, wake: Waker<'d>) -> Poll<T> {
+        self.0.arm_once(self.1, wake);
+        Poll::Pending
+    }
 }
 
-enum Finishing {
-    Opening,
-    Response,
+type StreamRequest<'p, 'd, D, B, const ID: u8, M> =
+    port::raw::Transfer<'p, 'd, D, B, PhantomData<fn() -> M>, conn::Id<'d, KeyTag<ID>>, 0>;
+
+type Receive<'stream, 'alarm, 'port, 'd, D, B, const ID: u8, M> = Poll<
+    Result<
+        (
+            Active<'stream, Storage<StreamRequest<'port, 'd, D, B, ID, M>>>,
+            Wait<'alarm, 'd>,
+        ),
+        Error<'d, ID>,
+    >,
+>;
+
+fn is_due(_: &(), _: &mut Context<'_, '_>) -> bool {
+    false
+}
+
+struct Mode<const CLOSE: bool>;
+
+impl<const CLOSE: bool> traits::Sync for Mode<CLOSE> {
+    const BOUNDARY: requests::Boundary = if CLOSE {
+        requests::Boundary::Close
+    } else {
+        requests::Boundary::Open
+    };
+    const ACCEPTED: Accepted = Accepted::Payload;
 }
 
 pub(crate) struct Stream<
@@ -56,57 +81,38 @@ pub(crate) struct Stream<
     D,
     T,
     const ID: u8,
-    const COPY: bool,
-    const OPEN: bool,
-    B = Span,
+    const CLOSE: bool,
+    B = NonEmpty<Span>,
 > {
     port: &'port port::Port<'d, I, ID>,
-    state: sealed::Storage<'port, 'd, D, B, ID, COPY, OPEN>,
+    state: Storage<StreamRequest<'port, 'd, D, B, ID, Mode<CLOSE>>>,
     _bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     budget: Due<'d>,
     item: PhantomData<fn() -> T>,
 }
 
-impl<I: Instance, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B> Sealed
-    for Stream<'_, '_, '_, I, D, T, ID, COPY, OPEN, B>
+impl<I: Instance, D, T, const ID: u8, const CLOSE: bool, B> Sealed
+    for Stream<'_, '_, '_, I, D, T, ID, CLOSE, B>
 {
 }
 
-impl<'port, 'd, I, D, T, const ID: u8, const OPEN: bool, B: api::Wire<'d>> traits::Stream<'d, ID>
-    for Stream<'_, 'port, 'd, I, D, T, ID, false, OPEN, B>
+impl<'port, 'd, I, D, T, P, V, const ID: u8, const CLOSE: bool, B: api::Wire<'d>>
+    traits::Stream<'d, ID> for Stream<'_, 'port, 'd, I, D, (T, P), ID, CLOSE, B>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,
     T: From<replies::Payload<'port, 'd>>,
+    P: Project<Result<Option<T>, Error<'d, ID>>, Output = Result<Option<V>, Error<'d, ID>>>,
 {
-    type Item = T;
+    type Item = V;
 
-    fn next(&mut self) -> impl Fiber<'d, Output = Result<Option<T>, Error<'d, ID>>> + '_ {
-        Step::new(self.try_alarm(), self, ())
+    fn next(&mut self) -> impl Fiber<'d, Output = Result<Option<V>, Error<'d, ID>>> + '_ {
+        Step::new(self.try_alarm(), self)
     }
 }
 
-impl<'app, 'port, 'd, I, D, T, const ID: u8, const COPY: bool, const OPEN: bool>
-    Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN>
-where
-    I: Instance<Queries: 'd>,
-    D: Route<'d, ID>,
-{
-    pub(in crate::api) fn new(
-        port: &'port port::Port<'d, I, ID>,
-        bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
-        target: D,
-        stmt: request::Request<'_>,
-        frame: impl api::Frame,
-        clock: impl Into<Due<'d>>,
-    ) -> Self {
-        let encoded = stmt.encode(&port.requests.frames, frame);
-        Self::encoded(port, bound, target, encoded, clock)
-    }
-}
-
-impl<'app, 'port, 'd, I, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B: api::Wire<'d>>
-    Stream<'app, 'port, 'd, I, D, T, ID, COPY, OPEN, B>
+impl<'app, 'port, 'd, I, D, T, const ID: u8, const CLOSE: bool, B: api::Wire<'d>>
+    Stream<'app, 'port, 'd, I, D, T, ID, CLOSE, B>
 where
     I: Instance<Queries: 'd>,
     D: Route<'d, ID>,
@@ -115,22 +121,24 @@ where
         port: &'port port::Port<'d, I, ID>,
         bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
         target: D,
-        frame: Result<NonEmpty<B>, crate::Error>,
+        frame: Result<B, crate::Error>,
         clock: impl Into<Due<'d>>,
     ) -> Self {
         Self {
             port,
             budget: clock.into(),
-            state: sealed::Storage::new(target, frame),
+            state: match frame {
+                Ok(frame) => Storage::encoded(target, frame, PhantomData, ()),
+                Err(error) => Storage::failed(error),
+            },
             _bound: bound,
             item: PhantomData,
         }
     }
 
-    fn try_alarm(&self) -> Result<Option<timer::Alarm<'d>>, timer::Exhausted> {
+    fn try_alarm(&self) -> Reservation<'d> {
         match self.state.phase() {
-            sealed::Phase::Failed => Ok(None),
-            sealed::Phase::Empty if !COPY => Ok(None),
+            Phase::Failed | Phase::Empty => Ok(None),
             _ => self.port.deadline.reserve().map(Some),
         }
     }
@@ -141,98 +149,78 @@ where
     ) -> Self
     where
         Q: schema::TypedQuery,
-        S: api::Input<'d, Frame: api::Frame<Body<'d, Q> = B>>,
+        S: api::Input<'d, Frame: api::Frame<Body<'d, Q, CLOSE> = B>>,
     {
         let port = client.port;
         let (frame, clock) = client.input.into_parts(port.deadline);
-        let encoded = api::Frame::typed::<Q, _, false>(frame, &port.requests.frames, params);
+        let encoded = api::Frame::typed::<Q, I, CLOSE>(frame, &port.requests, params);
         Self::encoded(port, client.bound, client.target, encoded, clock)
     }
 
-    fn receive<'target>(
+    fn receive<'target, 'alarm>(
         &mut self,
-        alarm: &mut Result<Option<timer::Alarm<'d>>, timer::Exhausted>,
+        alarm: &'alarm Reservation<'d>,
         waiter: Pin<&wait::Waiter<'target, 'd>>,
         cx: &mut Context<'_, 'd>,
-    ) -> Poll<
-        Result<sealed::Active<'_, sealed::Storage<'port, 'd, D, B, ID, COPY, OPEN>>, Error<'d, ID>>,
-    >
+    ) -> Receive<'_, 'alarm, 'port, 'd, D, B, ID, Mode<CLOSE>>
     where
         'port: 'target,
     {
-        let cause = match alarm {
-            Ok(Some(timer)) => {
-                if self
-                    .budget
-                    .poll_expired(timer, self.port.deadline, cx)
-                    .is_pending()
-                {
-                    return self.state.admit(self.port, alarm, waiter, cx);
-                }
-                let phase = match self.state.phase() {
-                    sealed::Phase::Receiving => deadline::RequestPhase::Response,
-                    _ => deadline::RequestPhase::Admission,
+        let port = self.port;
+        let failure = match alarm {
+            Ok(Some(timer)) => 'budget: {
+                let now = cx.driver().driver_ref().clock().now();
+                let due = match self.budget {
+                    Due::Elapsed => break 'budget None,
+                    Due::Armed(due) => due,
+                    Due::Fresh => {
+                        let due = now.clamp_add(port.deadline.window);
+                        self.budget = Due::Armed(due);
+                        due
+                    }
                 };
-                crate::Error::RequestTimeout(deadline::Elapsed::new(phase))
+                if !due.is_due(now) {
+                    let wait = Wait(timer, due);
+                    return match self.state.admit(port, cx, waiter, is_due) {
+                        Poll::Ready(Ok((active, _))) => Poll::Ready(Ok((active, wait))),
+                        Poll::Ready(Err(error)) => {
+                            Poll::Ready(Err(error.unwrap_or(crate::Error::Closed.into())))
+                        }
+                        Poll::Pending => wait.pending(cx.completion()),
+                    };
+                }
+                self.budget = Due::Elapsed;
+                None
             }
-            Err(error) => crate::Error::Deadline(*error),
-            Ok(None) => return self.state.admit(self.port, alarm, waiter, cx),
+            Err(error) => Some(crate::Error::Deadline(*error)),
+            Ok(None) => return Poll::Ready(Err(self.state.unavailable().into())),
         };
         waiter.unregister();
-        if let Some(entry) = self.state.take() {
-            let restart = if COPY {
-                entry.terminal.retire();
-                true
+        let entry = self.state.end();
+        let cause = failure.unwrap_or_else(|| {
+            let phase = if entry.is_some() {
+                deadline::RequestPhase::Response
             } else {
-                entry.terminal.retire_order(cx.region_token()) == order::State::Linked
+                deadline::RequestPhase::Admission
             };
-            if restart {
-                self.port.shared.reconnect(entry.target, cause);
-            }
+            crate::Error::RequestTimeout(deadline::Elapsed::new(phase))
+        });
+        if let Some((target, [], terminal, ())) = entry
+            && terminal.into_inner().retire_order(cx.region_token()) == order::State::Linked
+        {
+            port.shared.reconnect::<false>(target, cause);
         }
-        *alarm = Ok(None);
         Poll::Ready(Err(cause.into()))
     }
 }
 
-impl<I: Instance, D, T, const ID: u8, const COPY: bool, const OPEN: bool, B> Drop
-    for Stream<'_, '_, '_, I, D, T, ID, COPY, OPEN, B>
+impl<I: Instance, D, T, const ID: u8, const CLOSE: bool, B> Drop
+    for Stream<'_, '_, '_, I, D, T, ID, CLOSE, B>
 {
     fn drop(&mut self) {
-        if let Some(entry) = self.state.take() {
-            if COPY {
-                self.port
-                    .shared
-                    .reconnect(entry.target, crate::Error::Closed);
-            }
-            entry.terminal.retire();
+        if let Some((_, [], terminal, ())) = self.state.end() {
+            terminal.into_inner().retire();
         }
-    }
-}
-
-impl<'d, I, D, const ID: u8> traits::Sink<'d, ID> for Stream<'_, '_, 'd, I, D, (), ID, true, false>
-where
-    I: Instance<Queries: 'd>,
-    D: Route<'d, ID>,
-{
-    fn write<'a>(
-        &'a mut self,
-        chunk: &'a [u8],
-    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + 'a {
-        Step::new(self.try_alarm(), self, chunk)
-    }
-
-    fn cancel(mut self) {
-        if let Some(entry) = self.state.take() {
-            entry.terminal.retire();
-            self.port
-                .shared
-                .reconnect(entry.target, crate::Error::Closed);
-        }
-    }
-
-    fn finish(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
-        Step::new(self.try_alarm(), self, Finishing::Opening)
     }
 }
 

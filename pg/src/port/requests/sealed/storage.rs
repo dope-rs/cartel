@@ -1,14 +1,13 @@
 use crate::{
-    api, error,
+    error,
     port::{
         self, ready,
         requests::Frame,
         sessions::{
             Shared,
-            peers::{Lifecycle, Ready, Slot},
+            peers::{Lifecycle, Slot},
         },
     },
-    protocol::encode,
 };
 use cartel_core::{frame, queue, reply};
 use dope::{
@@ -16,31 +15,49 @@ use dope::{
         driver::route::KeyTag,
         executor::task::{context::Context, wait},
     },
-    manifold::{
-        client::{app::request, close, conn},
-        network::conn::egress::NonEmpty,
-    },
+    manifold::client::{app::request, close},
 };
-use o3::{base::cell::region, buffer::pool, depot, mem::slot};
-use std::{mem::MaybeUninit, pin::Pin, task::Poll};
+use o3::{buffer::pool, depot};
+use std::{marker::PhantomData, pin::Pin, task::Poll};
 
-pub(crate) struct Storage<'d> {
+#[doc(hidden)]
+pub struct Buffer<I = ()>(pool::Span, PhantomData<fn(I) -> I>);
+
+impl<I> Buffer<I> {
+    pub(crate) fn erase(self) -> Buffer {
+        Buffer(self.0, PhantomData)
+    }
+
+    pub(crate) fn into_span(self) -> pool::Span {
+        self.0
+    }
+}
+
+#[doc(hidden)]
+pub struct Storage<'d, I> {
+    pub(in crate::port) instance: PhantomData<fn(I) -> I>,
     pub(in crate::port) queue: queue::Arena<'d, Frame<'d>>,
-    pub(crate) frames: pool::Pool,
+    pub(in crate::port) frames: pool::Pool,
     pub(in crate::port) controls: pool::Pool,
 }
 
-impl<'d> Storage<'d> {
+impl<'d, I> Storage<'d, I> {
+    pub(crate) fn acquire(&self) -> Result<Buffer<I>, error::Error> {
+        self.frames
+            .acquire()
+            .map(|span| Buffer(span, PhantomData))
+            .ok_or(error::Error::RequestCapacity)
+    }
+
     pub(crate) fn poll_frame<'a, const ID: u8, P: ready::Policy>(
         &'a self,
         shared: &'a Shared<'d, ID, P>,
         cx: &Context<'_, 'd>,
         waiter: Pin<&wait::Waiter<'a, 'd>>,
-    ) -> Poll<Result<pool::Span, crate::reply::Error<'d, ID>>> {
+    ) -> Poll<Result<Buffer<I>, crate::reply::Error<'d, ID>>> {
         shared.failure().map_or(Ok(()), Err)?;
         if let Some(frame) = self.frames.acquire() {
-            waiter.unregister();
-            return Poll::Ready(Ok(frame));
+            return Poll::Ready(Ok(Buffer(frame, PhantomData)));
         }
         shared
             .signals
@@ -56,48 +73,6 @@ impl<'d> Storage<'d> {
             .acquire()
             .ok_or(error::Error::RequestCapacity)?;
         Ok(frame::Buffer::new(span, kind))
-    }
-
-    pub(crate) fn try_enqueue<B: api::Wire<'d>, const ID: u8, P: ready::Policy>(
-        &self,
-        shared: &Shared<'d, ID, P>,
-        token: conn::Id<'d, KeyTag<ID>>,
-        bytes: slot::Occupied<'_, NonEmpty<B>>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), error::Error> {
-        let ready = Ready::try_new(shared, token)?;
-        self.reserve(reply::raw::LaneIndex::from_conn(token.lane()), region)?
-            .push_from::<B, 1>(region, bytes);
-        ready.wake();
-        Ok(())
-    }
-
-    fn reserve(
-        &self,
-        index: reply::raw::LaneIndex,
-        token: &region::Token<region::Identity<'d>>,
-    ) -> Result<queue::Reservation<'_, 'd, Frame<'d>, usize>, error::Error> {
-        let lane = self.lane(index);
-        lane.reserve().map_err(|cause| error::Error::RequestQueue {
-            queued: lane.weight(token),
-            cause,
-        })
-    }
-
-    pub(crate) fn try_sync<const ID: u8, P: ready::Policy>(
-        &self,
-        shared: &Shared<'d, ID, P>,
-        token: conn::Id<'d, KeyTag<ID>>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), error::Error> {
-        let mut storage = MaybeUninit::uninit();
-        let bytes = const { NonEmpty::fixed(encode::COPY_DONE_SYNC) };
-        let bytes = slot::raw::Vacant::new(&mut storage).insert(bytes);
-        let sync = Ready::try_new(shared, token)?.try_finish()?;
-        self.reserve(reply::raw::LaneIndex::from_conn(token.lane()), region)?
-            .push_from::<_, 1>(region, bytes);
-        sync.commit(shared).wake();
-        Ok(())
     }
 
     pub(crate) fn lane(&self, index: reply::raw::LaneIndex) -> queue::raw::Lane<'_, 'd, Frame<'d>> {
@@ -133,7 +108,7 @@ impl<'d> Storage<'d> {
         let Err(cause) = result else {
             return;
         };
-        shared.reconnect(token, crate::Error::RequestReserve(cause));
+        shared.reconnect::<true>(token, crate::Error::RequestReserve(cause));
         requests.close(close::Directive::cut_retry(crate::error::resource_failure()));
     }
 }

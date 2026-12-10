@@ -38,16 +38,16 @@ impl Plan {
                     records: limits.records,
                 })?;
         let records = array::Plan::try_new(records).map_err(Error::GroupRecordsLayout)?;
-        limits
+        let bytes = Layout::new(groups.get(), limits.bytes.get()).map_err(|error| match limits
             .active
-            .get()
-            .checked_mul(limits.bytes.get())
-            .ok_or(Error::GroupBytesOverflow {
+            .checked_mul(limits.bytes)
+        {
+            Some(_) => Error::GroupPool(error),
+            None => Error::GroupBytesOverflow {
                 groups: limits.active,
                 bytes: limits.bytes,
-            })?;
-        let bytes =
-            Layout::new(limits.active.get(), limits.bytes.get()).map_err(Error::GroupPool)?;
+            },
+        })?;
         Ok(Self {
             limits,
             groups,
@@ -79,7 +79,7 @@ impl Ledger<'_> {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.as_ref().map_or(0, raw::Retained::len)
+        self.iter().len()
     }
 
     pub fn is_empty(&self) -> bool {

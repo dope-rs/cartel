@@ -1,8 +1,8 @@
 use crate::common::postgres;
-use cartel_pg::{api, port, port::config};
+use cartel_pg::{port, port::config};
 use common::{
     port::*,
-    postgres::{SELECT_ONE_IDLE, startup::Stream},
+    postgres::{SELECT_ONE_IDLE, accept::Listener as _, startup::Stream},
     topology,
 };
 use dope::core::Backend;
@@ -25,7 +25,7 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
     use common::{
         postgres::{
             group::{CATALOG_READY, DUPLICATE_AND_NOTIFY, MIXED_ROW_AND_NOTIFY},
-            startup::{self, Request},
+            startup::Request,
         },
         wire::checked::{Database, MixedRow},
     };
@@ -39,9 +39,12 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
     capacity.inflight = 3;
     capacity.requests.frames = 3;
     capacity.responses.items = 3;
-    let config = <config::Config>::with_window(capacity, Positive::from_millis::<300>())
+    let config = config::Config::with_window(capacity, Positive::from_millis::<300>())
         .expect("request window");
-    let plan = port::Port::<Database>::plan(Queries::try_config().expect("database"), config);
+    let plan = port::Port::<port::Configured<Database>>::plan(
+        Queries::try_config().expect("database"),
+        config,
+    );
     let peer = topology::Peer::try_bind(Capacity::fixed::<3>()).expect("listener");
     peer.try_run(plan, Duration::from_secs(1), |runtime| {
         let client = runtime.client(topology::App::connector);
@@ -49,12 +52,8 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
         let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &[(); 3])));
         let mut peers = array::from_fn::<_, 3, _>(|index| {
             runtime
-                .drive(dope_fiber::fiber!('_ => async move {
-                    let mut io = peer.accept().await.ok().expect("peer");
-                    Request::Startup.try_read(&mut io).await.expect("startup");
-                    assert!(io.write_all(startup::AUTHENTICATED).await.is_ok());
-                    Request::Sync.try_read(&mut io).await.expect("prepare");
-                    assert!(io.write_all(CATALOG_READY).await.is_ok());
+                .drive((), dope_fiber::fiber!('_ => async move {
+                    let io = Request::try_accept(peer, CATALOG_READY).await.ok().expect("peer handshake");
                     while client.live_count() != index + 1 {
                         fibers::Yield::new().await;
                     }
@@ -63,13 +62,13 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
                 .expect("handshake")
         });
         let results = runtime
-            .drive(dope_fiber::fiber!('_ => async move {
+            .drive((), dope_fiber::fiber!('_ => async move {
                 assert!(fibers::TEST.poll_once(batch.as_mut()).await.is_none());
                 for io in &mut peers {
                     Request::Sync.try_read(io).await.expect("one query per peer");
                 }
                 assert!(peers[2].write_all(MIXED_ROW_AND_NOTIFY).await.is_ok());
-                assert_eq!(client.next().await.ok().expect("third reply").payload(), "f");
+                assert_eq!(client.next().await.expect("third reply").payload(), "f");
                 PollFn::new(|cx| {
                     let work = cx.work();
                     while work.remaining() > 2 {
@@ -79,7 +78,7 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
                     Poll::Ready(())
                 }).await;
                 assert!(peers[1].write_all(DUPLICATE_AND_NOTIFY).await.is_ok());
-                assert_eq!(client.next().await.ok().expect("second reply").payload(), "f");
+                assert_eq!(client.next().await.expect("second reply").payload(), "f");
                 batch.as_mut().await
             }))
             .expect("batch");
@@ -92,8 +91,8 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
             error
                 .as_server()
                 .expect("server error")
-                .fields()
-                .code()
+                .primary()
+                .code
                 .as_str(),
             "23505"
         );
@@ -132,24 +131,23 @@ fn batch_cancel_late_reply() -> Result<(), topology::Failure> {
         };
         let plan = try_plan::<Database>(capacity).expect("database");
         topology::try_run(plan, peer.addr(), (1, 1_024), Throughput, |runtime| {
-            let client: api::Client<'_, '_, '_, _> = runtime.root_client();
-            assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+            let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
             let input = [(); 3];
             let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &input)));
-            assert!(matches!(runtime.drive(fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
-            assert!(matches!(runtime.drive(client.next()), Ok(Ok(marker)) if marker.payload() == "first"));
-            assert!(matches!(runtime.drive(fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
+            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
+            assert!(matches!(runtime.drive((), client.next()), Ok(Ok(marker)) if marker.payload() == "first"));
+            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
             let mut fence = pin!(task::Task::new(client.command("SELECT 1")));
-            assert!(matches!(runtime.drive(fibers::TEST.poll_once(fence.as_mut())), Ok(None)));
-            assert!(matches!(runtime.drive(client.next()), Ok(Ok(marker)) if marker.payload() == "second"));
+            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(fence.as_mut())), Ok(None)));
+            assert!(matches!(runtime.drive((), client.next()), Ok(Ok(marker)) if marker.payload() == "second"));
             batch.as_mut().set(task::Task::new(MixedRow::all_rows_each(client, &input)));
-            let mut results = runtime.drive(batch.as_mut()).expect("replacement batch");
-            assert!(matches!(runtime.drive(fence.as_mut()), Ok(Ok(()))));
+            let mut results = runtime.drive((), batch.as_mut()).expect("replacement batch");
+            assert!(matches!(runtime.drive((), fence.as_mut()), Ok(Ok(()))));
             assert!(matches!(results.next(), Some(Err(error))
-                if matches!(error.as_server(), Some(report) if report.fields().code().as_str() == "23505")));
+                if matches!(error.as_server(), Some(report) if report.primary().code.as_str() == "23505")));
             assert!(matches!(results.next(), Some(Ok(rows)) if rows.is_empty()));
         })?;
-        peer.finish().expect("peer").expect("wire");
+        peer.finish()??;
         Ok(())
     }).expect("listener")
 }
@@ -185,21 +183,20 @@ fn batch_native_deadline() -> Result<(), topology::Failure> {
             .expect("request window");
         let plan = port::Port::<Database>::plan(Queries::try_config().expect("database"), config);
         topology::try_run(plan, peer.addr(), (1, 1_024), Throughput, |runtime| {
-            let client: api::Client<'_, '_, '_, _> = runtime.root_client();
-            assert!(matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))));
+            let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
             let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &[(); 3])));
-            assert!(matches!(runtime.drive(fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
-            assert!(matches!(runtime.drive(client.next()), Ok(Ok(marker)) if marker.payload() == "early"));
+            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
+            assert!(matches!(runtime.drive((), client.next()), Ok(Ok(marker)) if marker.payload() == "early"));
             fibers::TEST.try_pause(runtime, Duration::from_millis(225)).expect("deadline");
-            assert!(matches!(runtime.drive(client.command("SELECT 1")), Ok(Ok(()))));
-            let mut results = runtime.drive(batch.as_mut()).expect("batch");
+            assert!(matches!(runtime.drive((), client.command("SELECT 1")), Ok(Ok(()))));
+            let mut results = runtime.drive((), batch.as_mut()).expect("batch");
             assert!(matches!(results.next(), Some(Ok(rows)) if rows.is_empty()));
             assert!(matches!(results.next(), Some(Err(error))
-                if matches!(error.as_server(), Some(report) if report.fields().code().as_str() == "23505")));
+                if matches!(error.as_server(), Some(report) if report.primary().code.as_str() == "23505")));
             assert!(matches!(results.next(), Some(Err(cartel_pg::reply::Error::Driver(
                 cartel_pg::Error::RequestTimeout(elapsed)))) if elapsed.phase() == cartel_pg::RequestPhase::Response));
         })?;
-        peer.finish().expect("peer").expect("wire");
+        peer.finish()??;
         Ok(())
     }).expect("listener")
 }
@@ -209,11 +206,9 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |listener| {
             let sockets = [(); 3].map(|()| {
-                let mut socket = listener
-                    .accept_in(Some(Duration::from_secs(1)))
-                    .expect("peer connection");
-                Stream::try_start(&mut socket, None).expect("peer handshake");
-                socket
+                listener
+                    .try_start(Some(Duration::from_secs(1)), None)
+                    .expect("peer handshake")
             });
 
             let mut entries = sockets
@@ -263,40 +258,19 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
             }
         },
         |server| {
-            let capacity = config::Capacities {
-                connections: 3,
-                inflight: 4,
-                admission_waiters: 2,
-                requests: config::Request {
-                    frames: 6,
-                    frame_bytes: 512,
-                },
-                responses: config::Response {
-                    items: 4,
-                    bytes: 512,
-                    frame_bytes: 128,
-                },
-                notifications: config::Notification {
-                    items: 1,
-                    bytes: 128,
-                },
-            };
-            let config = <config::Config>::new(capacity).expect("valid pg configuration");
+            let mut capacity = Queries::CAPACITY;
+            capacity.connections = 3;
+            capacity.inflight = 4;
+            capacity.requests.frames = 6;
+            capacity.responses.items = 4;
+            capacity.responses.bytes = 512;
             {
-                let plan = port::Port::<Queries>::plan(
-                    Queries::try_config().expect("database config"),
-                    config,
-                );
+                let plan = try_plan::<Empty>(capacity).expect("valid pg configuration");
                 topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                    let client: api::Client<'_, '_, '_, _> = runtime.root_client();
-
-                    assert!(
-                        matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
-                        "all PostgreSQL connections ready"
-                    );
+                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
 
                     let mut pool = runtime
-                        .drive(batch::Pool::<4>::acquire())
+                        .drive((), batch::Pool::<4>::acquire())
                         .expect("batch driver")
                         .expect("batch slots");
                     let queries = batch::Join::from_map(&mut pool, [0, 1, 2, 3], |index| {
@@ -314,22 +288,25 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
                     });
                     let mut queries = pin!(task::Task::new(queries));
                     runtime
-                        .drive(PollFn::new(|context| {
-                            let result = context.poll(queries.as_mut());
-                            let work = context.work();
-                            while work.remaining() > 1 {
-                                let _ = work.permit();
-                            }
-                            if result.is_pending() {
-                                context.waker().wake();
-                            }
-                            result
-                        }))
+                        .drive(
+                            (),
+                            PollFn::new(|context| {
+                                let result = context.poll(queries.as_mut());
+                                let work = context.work();
+                                while work.remaining() > 1 {
+                                    let _ = work.permit();
+                                }
+                                if result.is_pending() {
+                                    context.waker().wake();
+                                }
+                                result
+                            }),
+                        )
                         .expect("saturated driver")
                         .expect("independent query wakes");
                 })?;
             }
-            server.finish().expect("server");
+            server.finish()?;
             Ok(())
         },
     )

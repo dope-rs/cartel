@@ -12,7 +12,7 @@ use dope::{
         driver::route::table::{self, conn},
         io::transfer,
     },
-    manifold::client::side,
+    manifold::{client::side, network::client::topology::plan},
 };
 pub use error::Error;
 use o3::{
@@ -26,16 +26,16 @@ pub(crate) const FRAME_HEADER_BYTES: usize = 5;
 pub const DEFAULT_OPERATION_WINDOW: Positive = Positive::from_secs::<30>();
 
 #[derive(Clone)]
-pub struct Config<P: ready::Policy = ready::RoundRobin> {
-    connections: side::Capacity,
-    admission_waiters: usize,
+pub struct Config<P: ready::Policy = ready::RoundRobin, M = plan::Side> {
+    connections: side::Capacity<M>,
+    pub(super) admission_waiters: usize,
     request_frame_bytes: usize,
     response_items: usize,
     response_wire:
         bounded::raw::NonZeroU32<{ FRAME_HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
     pub(super) operation_window: Positive,
     memory_bound: Memory,
-    layouts: Layouts<P>,
+    pub(super) layouts: Layouts<P>,
 }
 
 #[derive(Clone)]
@@ -102,7 +102,7 @@ pub struct Memory {
     pub total_bytes: limits::Bound,
 }
 
-impl<P: ready::Policy> Config<P> {
+impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
     pub fn new(caps: Capacities) -> Result<Self, Error> {
         Self::with_window(caps, DEFAULT_OPERATION_WINDOW)
     }
@@ -131,10 +131,8 @@ impl<P: ready::Policy> Config<P> {
         } = caps;
         let primary = conn::Capacity::try_from(conns)
             .map_err(|error| Error::Connections(Connection::Primary(error)))?;
-        let sides = side::Capacity::try_new(primary)
+        let sockets = side::Capacity::<M>::try_new(primary)
             .map_err(|error| Error::Connections(Connection::Side(error)))?;
-        let capacity = sides.primary();
-        let conns = capacity.entries().get();
         if inflight < conns || inflight > frames {
             return Err(Error::Inflight {
                 actual: inflight,
@@ -160,7 +158,7 @@ impl<P: ready::Policy> Config<P> {
         }
         let pool = pool::Layout::new(frames, frame).map_err(Error::RequestPool)?;
         let control =
-            pool::Layout::new(capacity.scale::<3>().get(), frame).map_err(Error::RequestPool)?;
+            pool::Layout::new(primary.scale::<3>().get(), frame).map_err(Error::RequestPool)?;
         let queue = fair::Plan::new(frames, conns).map_err(Error::RequestQueue)?;
         if items < inflight || items > u32::MAX as usize {
             return Err(Error::ResponseItems {
@@ -202,7 +200,7 @@ impl<P: ready::Policy> Config<P> {
             items,
         );
         let arena = layout::Layout::bounded(capacity).map_err(Error::Arena)?;
-        let ready = ready::Plan::<P>::new(sides.primary(), arena).map_err(Error::Ready)?;
+        let ready = ready::Plan::<P>::new(primary, arena).map_err(Error::Ready)?;
         let limit = arena.limit().bytes().get();
         if payload > limit {
             return Err(Error::ResponseFrameExceedsLaneCapacity {
@@ -212,34 +210,24 @@ impl<P: ready::Policy> Config<P> {
             });
         }
         let request = pool.bytes() + control.bytes();
-        let cancel = conns
-            .checked_mul(16)
-            .ok_or(Error::CancelBytesOverflow { connections: conns })?;
+        let cancel = if M::SIDE_SOCKETS {
+            primary.scale::<16>().get()
+        } else {
+            0
+        };
         let retained = Layout::try_framed(memory::RETENTION, bytes, conns, wire, notice)
             .map_err(Error::Memory)?;
-        let slots = items.checked_add(conns).ok_or(Error::OwnerSlotsOverflow {
-            items,
-            connections: conns,
-        })?;
-        let owners = slots
-            .checked_add(notices.get() as usize)
-            .ok_or(Error::OwnersOverflow {
-                slots,
-                notifications: notices.get() as usize,
-            })?;
-        let owners = capacity::Count::try_from(owners).map_err(Error::Owners)?;
+        let owners = capacity::Count::try_from(items + conns + notices.get() as usize)
+            .map_err(Error::Owners)?;
         let headroom = if payload < FRAME_HEADER_BYTES {
             0
         } else {
             retained.admitted().bytes()
         };
         let mut ingress = retained.ingress(owners);
-        let headers = limits::Bound::new(items)
-            .try_mul(FRAME_HEADER_BYTES)
-            .map_err(Error::ResponseHeaders)?;
         ingress.retained = ingress
             .retained
-            .try_add(headers.bytes())
+            .try_add(items * FRAME_HEADER_BYTES)
             .map_err(Error::ResponseHeaders)?;
         ingress.retained = ingress
             .retained
@@ -252,16 +240,15 @@ impl<P: ready::Policy> Config<P> {
                 request_bytes: request,
                 cancel_bytes: cancel,
             })?;
-        let fixed = base
-            .checked_add(ready.bytes())
-            .ok_or(Error::FixedReadyOverflow {
-                base_bytes: base,
-                ready_bytes: ready.bytes(),
-            })?;
+        let size = ready.allocation.size();
+        let fixed = base.checked_add(size).ok_or(Error::FixedReadyOverflow {
+            base_bytes: base,
+            ready_bytes: size,
+        })?;
         let total = resident.try_add(fixed).map_err(Error::ResidentFixed)?;
         let total = total.try_add(wire).map_err(Error::ResidentDiagnostic)?;
         Ok(Self {
-            connections: sides,
+            connections: sockets,
             admission_waiters: waiters,
             request_frame_bytes: frame,
             response_items: items,
@@ -292,7 +279,9 @@ impl<P: ready::Policy> Config<P> {
             },
         })
     }
+}
 
+impl<P: ready::Policy, M> Config<P, M> {
     pub const fn capacities(&self) -> Capacities {
         Capacities {
             connections: self.connections.primary().entries().get(),
@@ -332,16 +321,11 @@ impl<P: ready::Policy> Config<P> {
                 available: limit.bytes().get(),
             });
         }
-        let prior = match self.layouts.groups {
-            Some(layout) => layout.allocated(),
-            None => 0,
-        };
+        let prior = self.layouts.groups.map_or(0, groups::Plan::allocated);
+        let added = layout.allocated();
         let base = limits::Bound::new(self.memory_bound.total_bytes.bytes() - prior);
-        let total = base
-            .try_add(layout.allocated())
-            .map_err(Error::ResidentDiagnostic)?;
-        let bytes = self.memory_bound.diagnostic_bytes - prior + layout.allocated();
-        self.memory_bound.diagnostic_bytes = bytes;
+        let total = base.try_add(added).map_err(Error::ResidentDiagnostic)?;
+        self.memory_bound.diagnostic_bytes = self.response_wire.into_usize() + added;
         self.memory_bound.total_bytes = total;
         self.layouts.groups = Some(layout);
         Ok(self)
@@ -362,18 +346,9 @@ impl<P: ready::Policy> Config<P> {
         self.response_wire.get()
     }
 
-    /// Maximum connector sockets reserved by this port: one session and one
-    /// bounded cancellation socket for every logical connection.
+    /// Maximum connector sockets reserved by this port.
     pub const fn socket_limit(&self) -> usize {
-        self.connections.primary().scale::<2>().get()
-    }
-
-    pub(crate) const fn side(&self) -> side::Capacity {
-        self.connections
-    }
-
-    pub(super) const fn layouts(&self) -> &Layouts<P> {
-        &self.layouts
+        self.connections.total().entries().get()
     }
 }
 

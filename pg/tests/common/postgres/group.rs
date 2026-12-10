@@ -15,7 +15,7 @@ pub const SCOPES: [(&[u8], bool, Position); 3] = [
     ),
 ];
 
-pub const CATALOG_READY: &[u8] = b"1\0\0\0\x04t\0\0\0\x06\0\0\
+const CATALOG_WIRE: &[u8] = b"1\0\0\0\x04t\0\0\0\x06\0\0\
     T\0\0\0\x2c\0\x02\
     \0\0\0\0\0\0\0\0\0\0\x14\xff\xff\xff\xff\xff\xff\0\0\
     \0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0\
@@ -30,6 +30,35 @@ pub const CATALOG_READY: &[u8] = b"1\0\0\0\x04t\0\0\0\x06\0\0\
     1\0\0\0\x04t\0\0\0\x06\0\0T\0\0\0\x19\0\x01\
     \0\0\0\0\0\0\0\0\0\x03\xf1\xff\xff\xff\xff\xff\xff\0\0\
     Z\0\0\0\x05I";
+
+pub const CATALOG: [&[u8]; 13] = {
+    let mut frames = [b"".as_slice(); 13];
+    let mut rest = CATALOG_WIRE;
+    let mut index = 0;
+    while index < frames.len() {
+        let [_, a, b, c, d] = rest.as_chunks::<5>().0[0];
+        (frames[index], rest) = rest.split_at(1 + u32::from_be_bytes([a, b, c, d]) as usize);
+        index += 1;
+    }
+    frames
+};
+
+pub const CATALOG_READY: &[u8] = &{
+    const TEXT: usize = CATALOG[0].len() + CATALOG[1].len() + CATALOG[2].len();
+    let mut ready = [0; CATALOG_WIRE.len() + TEXT];
+    let (recover, catalog) = ready.split_at_mut(TEXT);
+    recover.copy_from_slice(CATALOG_WIRE.split_at(TEXT).0);
+    catalog.copy_from_slice(CATALOG_WIRE);
+    ready
+};
+
+pub(crate) const fn scalar(oid: u32) -> [u8; 26] {
+    let mut row = CATALOG[8].as_chunks::<26>().0[0];
+    let (field, _) = row.split_at_mut(5 + 2 + 1 + 4 + 2).1.split_at_mut(4);
+    field.copy_from_slice(&oid.to_be_bytes());
+    row
+}
+
 pub const ROWS_COMPLETED: &[u8] = b"2\0\0\0\x04\
     D\0\0\0\x1b\0\x02\0\0\0\x08\0\0\0\0\0\0\0\x03\0\0\0\x05first\
     C\0\0\0\x0dSELECT 1\0\

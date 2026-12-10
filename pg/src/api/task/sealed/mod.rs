@@ -20,14 +20,12 @@ use dope::{
     },
     manifold::network::conn::egress::NonEmpty,
 };
-use each::Query;
 use std::{
     array::IntoIter,
     borrow::Borrow,
     marker::PhantomData,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::MaybeUninit,
     pin::Pin,
-    ptr,
     task::{Poll, ready},
 };
 pub(in crate::api::task) use storage::{Active, Storage};
@@ -41,13 +39,8 @@ pub(super) enum Phase {
     Failed,
 }
 
-union Values<'p, 'd: 'p, D, B, M: port::raw::Mode<'p, 'd, N>, G, const N: usize> {
-    active: ManuallyDrop<port::raw::Transfer<'p, 'd, D, B, M, G, N>>,
-    failed: crate::Error,
-}
-
 #[pin_project::pin_project(PinnedDrop)]
-pub(in crate::api) struct Operation<
+pub(crate) struct Operation<
     'app,
     'port: 'app,
     'd: 'port,
@@ -62,13 +55,14 @@ pub(in crate::api) struct Operation<
     K,
 > {
     port: &'port port::Port<'d, I, ID>,
-    phase: Phase,
-    value: Values<'port, 'd, D, B, M, G, N>,
-    alarm: MaybeUninit<timer::Alarm<'d>>,
+    state: State<'port, 'd, D, B, M, G, N>,
     output: K,
     #[pin]
     waiter: wait::Waiter<'app, 'd>,
 }
+
+type State<'port, 'd, D, B, M, G, const N: usize> =
+    Storage<port::raw::Transfer<'port, 'd, D, B, M, G, N>, timer::Alarm<'d>>;
 
 impl<
     'port,
@@ -91,9 +85,7 @@ impl<
     ) -> Self {
         Self {
             port,
-            phase: Phase::Failed,
-            value: Values { failed: error },
-            alarm: MaybeUninit::uninit(),
+            state: Storage::failed(error),
             output,
             waiter: wait::Waiter::new(),
         }
@@ -102,7 +94,7 @@ impl<
     pub(in crate::api) fn encoded(
         port: &'port port::Port<'d, I, ID>,
         target: D,
-        frame: NonEmpty<B>,
+        frame: B,
         mode: M,
         clock: impl deadline::Start<'d>,
         output: K,
@@ -110,13 +102,7 @@ impl<
         match clock.reserve() {
             Ok(alarm) => Self {
                 port,
-                phase: Phase::Encoded,
-                value: Values {
-                    active: ManuallyDrop::new(port::raw::Transfer {
-                        encoded: ManuallyDrop::new((target, frame, mode)),
-                    }),
-                },
-                alarm: MaybeUninit::new(alarm),
+                state: Storage::encoded(target, frame, mode, alarm),
                 output,
                 waiter: wait::Waiter::new(),
             },
@@ -127,126 +113,89 @@ impl<
             }
         }
     }
-}
 
-impl<
-    'port,
-    'd,
-    I: Instance,
-    D: Route<'d, ID>,
-    B: api::Wire<'d>,
-    M: port::raw::Mode<'port, 'd, N>,
-    G: lease::Target<'d, ID>,
-    const RECOVER: bool,
-    const ID: u8,
-    const N: usize,
-    K,
-> Operation<'_, 'port, 'd, I, D, B, M, G, RECOVER, ID, N, K>
-{
-    fn admit<const EXPIRED: bool>(
-        self: Pin<&mut Self>,
+    fn admit<'s, 'target, const EXPIRED: bool>(
+        state: &'s mut State<'port, 'd, D, B, M, G, N>,
+        port: &'port port::Port<'d, I, ID>,
         cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<Option<deadline::Elapsed>, crate::reply::Error<'d, ID>>>
+        waiter: Pin<&wait::Waiter<'target, 'd>>,
+    ) -> Poll<Result<Admitted<'s, 'port, 'd, D, B, M, G, N>, crate::reply::Error<'d, ID>>>
     where
+        'port: 'target,
+        D: Route<'d, ID>,
+        B: api::Wire<'d>,
         G: port::raw::Start<'port, 'd, ID, I::Policy, D>,
     {
-        let this = self.project();
-        let port = *this.port;
-        let waiter = this.waiter.as_ref();
-        match *this.phase {
-            Phase::Receiving => {
-                let expired = EXPIRED
-                    || port
-                        .deadline
-                        .poll(unsafe { this.alarm.assume_init_ref() }, cx)
-                        .is_ready();
-                return Poll::Ready(Ok(
-                    expired.then_some(deadline::Elapsed::new(deadline::RequestPhase::Response))
-                ));
-            }
-            Phase::Failed => {
-                *this.phase = Phase::Empty;
-                return Poll::Ready(Err(unsafe { this.value.failed }.into()));
-            }
-            Phase::Empty => unreachable!("phase"),
-            Phase::Encoded => {}
-        }
-        let alarm = unsafe { this.alarm.assume_init_ref() };
-        let error = if EXPIRED || port.deadline.poll(alarm, cx).is_ready() {
-            waiter.unregister();
-            crate::Error::RequestTimeout(deadline::Elapsed::new(deadline::RequestPhase::Admission))
-                .into()
-        } else {
-            match ready!(unsafe {
-                port::raw::register::<I, D, B, M, G, ID, N>(
-                    port,
-                    &mut *this.value.active,
-                    cx,
-                    waiter,
-                )
-            }) {
-                Ok(()) => {
-                    *this.phase = Phase::Receiving;
-                    waiter.unregister();
-                    return Poll::Ready(Ok(None));
-                }
-                Err(error) => error,
-            }
+        let due = |alarm: &timer::Alarm<'d>, cx: &mut Context<'_, 'd>| {
+            EXPIRED || port.deadline.poll(alarm, cx).is_ready()
         };
-        *this.phase = Phase::Empty;
-        unsafe {
-            ManuallyDrop::drop(&mut this.value.active.encoded);
-            this.alarm.assume_init_drop();
-        }
-        Poll::Ready(Err(error))
+        Poll::Ready(match ready!(state.admit(port, cx, waiter, due)) {
+            Ok((active, late)) => {
+                let phase = deadline::RequestPhase::Response;
+                Ok((active, late.then_some(deadline::Elapsed::new(phase))))
+            }
+            Err(Some(error)) => Err(error),
+            Err(None) => {
+                let phase = deadline::RequestPhase::Admission;
+                Err(crate::Error::RequestTimeout(deadline::Elapsed::new(phase)).into())
+            }
+        })
     }
 }
 
+type Admitted<'s, 'port, 'd, D, B, M, G, const N: usize> = (
+    Active<'s, State<'port, 'd, D, B, M, G, N>>,
+    Option<deadline::Elapsed>,
+);
+
 impl<
     'port,
     'd,
     I: Instance,
     D: Route<'d, ID>,
     B: api::Wire<'d>,
-    M: port::raw::Mode<'port, 'd, 0>,
+    X: Sync,
     G: lease::Target<'d, ID>,
     const RECOVER: bool,
     const ID: u8,
     K,
-> Operation<'_, 'port, 'd, I, D, B, M, G, RECOVER, ID, 0, K>
+> Single<'_, 'port, 'd, I, D, X, RECOVER, ID, B, K, G>
 {
-    fn receive<const EXPIRED: bool>(
-        mut self: Pin<&mut Self>,
+    fn receive<'s, 'target, const EXPIRED: bool>(
+        state: &'s mut Marked<'port, 'd, D, B, X, G>,
+        port: &'port port::Port<'d, I, ID>,
         cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<(), crate::reply::Error<'d, ID>>>
+        waiter: Pin<&wait::Waiter<'target, 'd>>,
+    ) -> Poll<Result<Received<'s, 'port, 'd, D, B, X, G>, crate::reply::Error<'d, ID>>>
     where
+        'port: 'target,
         G: port::raw::Start<'port, 'd, ID, I::Policy, D>,
     {
-        let Some(elapsed) = ready!(self.as_mut().admit::<EXPIRED>(cx))? else {
-            return Poll::Ready(Ok(()));
+        let (active, elapsed) = ready!(Self::admit::<EXPIRED>(state, port, cx, waiter))?;
+        let Some(elapsed) = elapsed else {
+            return Poll::Ready(Ok(active));
         };
-        let this = self.project();
-        *this.phase = Phase::Empty;
-        let received = unsafe { &mut *this.value.active.receiving };
-        let target = received.target;
-        for owner in unsafe { ptr::read(&received.observer) } {
-            unsafe { groups::raw::Collector::release(owner, received.terminal.lane()) };
-        }
-        let entry = unsafe { ptr::read(&received.terminal) };
+        let (target, [], terminal, alarm) = active.take();
+        let entry = terminal.into_inner();
         let restart = if RECOVER {
             entry.retire();
             true
         } else {
             entry.retire_order(cx.region_token()) == order::State::Linked
         };
-        unsafe { this.alarm.assume_init_drop() };
+        drop(alarm);
         let cause = crate::Error::RequestTimeout(elapsed);
         if restart {
-            target.abort(*this.port, cause);
+            target.abort::<false>(port, cause);
         }
         Poll::Ready(Err(cause.into()))
     }
 }
+
+type Marked<'port, 'd, D, B, X, G> = State<'port, 'd, D, B, PhantomData<fn() -> X>, G, 0>;
+
+type Received<'s, 'port, 'd, D, B, X, G> =
+    Active<'s, State<'port, 'd, D, B, PhantomData<fn() -> X>, G, 0>>;
 
 #[pin_project::pinned_drop]
 impl<
@@ -264,28 +213,19 @@ impl<
 > PinnedDrop for Operation<'_, 'port, 'd, I, D, B, M, G, RECOVER, ID, N, K>
 {
     fn drop(self: Pin<&mut Self>) {
+        use cartel_core::reply::raw::Receiver;
         let this = self.project();
-        // SAFETY: the final pinned owner holds exactly the resources of its active phase.
-        match *this.phase {
-            Phase::Empty | Phase::Failed => return,
-            Phase::Encoded => unsafe { ManuallyDrop::drop(&mut this.value.active.encoded) },
-            Phase::Receiving => {
-                let received = unsafe { &mut *this.value.active.receiving };
-                if RECOVER {
-                    received.target.abort(*this.port, crate::Error::Closed);
-                }
-                let lane = received.terminal.lane();
-                for owner in unsafe { ptr::read(&received.observer) } {
-                    unsafe { groups::raw::Collector::release(owner, lane) };
-                }
-                let (terminal, commands) = unsafe { port::raw::split(&mut received.terminal) };
-                for command in commands {
-                    command.retire();
-                }
-                terminal.retire();
+        if let Some((target, observer, group, alarm)) = this.state.end() {
+            if RECOVER {
+                target.abort::<false>(*this.port, crate::Error::Closed);
             }
+            for owner in observer {
+                // SAFETY: the final pinned owner releases the observer of its own lane.
+                unsafe { groups::raw::Collector::release(owner, group.lane()) };
+            }
+            Receiver::retire_group(group);
+            drop(alarm);
         }
-        unsafe { this.alarm.assume_init_drop() };
     }
 }
 
@@ -302,7 +242,7 @@ type Group<'out, 'app, 'port, 'd, I, T, D, const ID: u8, const N: usize> = Opera
     'd,
     I,
     D,
-    Span,
+    NonEmpty<Span>,
     groups::raw::Writer<'port, 'd>,
     conn::Id<'d, KeyTag<ID>>,
     false,
@@ -320,7 +260,7 @@ type Single<
     X,
     const RECOVER: bool,
     const ID: u8,
-    B = Span,
+    B = NonEmpty<Span>,
     K = (),
     G = conn::Id<'d, KeyTag<ID>>,
 > = Operation<'app, 'port, 'd, I, D, B, PhantomData<fn() -> X>, G, RECOVER, ID, 0, K>;
@@ -359,7 +299,7 @@ where
     })
 }
 
-pub(in crate::api) fn typed<
+pub(crate) fn typed<
     'p,
     'app,
     'port,
@@ -375,10 +315,10 @@ pub(in crate::api) fn typed<
     client: api::Client<'app, 'port, 'd, I, ID, D, S>,
     params: impl Borrow<Q::Params<'p>>,
     output: K,
-) -> Single<'app, 'port, 'd, I, D, X, false, ID, <S::Frame as api::Frame>::Body<'d, Q>, K> {
+) -> Single<'app, 'port, 'd, I, D, X, false, ID, <S::Frame as api::Frame>::Body<'d, Q, true>, K> {
     let port = client.port;
     let (frame, clock) = client.input.into_parts(port.deadline);
-    match api::Frame::typed::<Q, _, true>(frame, &port.requests.frames, params) {
+    match api::Frame::typed::<Q, I, true>(frame, &port.requests, params) {
         Ok(frame) => Operation::encoded(port, client.target, frame, PhantomData, clock, output),
         Err(error) => Operation::failed(port, error, output),
     }
@@ -388,21 +328,18 @@ pub(in crate::api) fn request<
     'app,
     'port,
     'd,
+    const RECOVER: bool,
     I: Instance,
     D: Route<'d, ID>,
-    X: Sync,
-    const RECOVER: bool,
     const ID: u8,
 >(
-    port: &'port port::Port<'d, I, ID>,
-    _bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
-    target: D,
+    client: api::Client<'app, 'port, 'd, I, ID, D, impl api::Input<'d>>,
     stmt: request::Request<'_>,
-    frame: impl api::Frame,
-    clock: impl deadline::Start<'d>,
-) -> Single<'app, 'port, 'd, I, D, X, RECOVER, ID> {
-    match stmt.encode(&port.requests.frames, frame) {
-        Ok(frame) => Operation::encoded(port, target, frame, PhantomData, clock, ()),
+) -> Single<'app, 'port, 'd, I, D, api::ExtractUnit, RECOVER, ID> {
+    let port = client.port;
+    let (frame, clock) = client.input.into_parts(port.deadline);
+    match stmt.encode(&port.requests, frame) {
+        Ok(frame) => Operation::encoded(port, client.target, frame, PhantomData, clock, ()),
         Err(error) => Operation::failed(port, error, ()),
     }
 }
@@ -420,7 +357,7 @@ pub(in crate::api) fn begin<'app, 'port, 'd, I: Instance<Queries: 'd>, const ID:
     api::ExtractUnit,
     true,
     ID,
-    Span,
+    NonEmpty<Span>,
     (),
     Transaction<'d, ID>,
 > {

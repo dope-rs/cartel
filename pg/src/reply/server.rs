@@ -1,66 +1,60 @@
-use crate::{
-    protocol,
-    reply::{self, owned},
-};
+use crate::{port::Disposition, protocol, reply};
 use cartel_core::reply::usage;
 use o3::buffer::storage::Shared;
 use o3::{
-    buffer::{Residency as _, resident, storage},
+    buffer::{Residency as _, resident::State, storage},
     mem::rc,
 };
 use protocol::{Length, Offset, Wire};
-use std::mem;
 
-pub struct Diagnostic<'d> {
-    pub(crate) payload: Shared<resident::State<'d>>,
+pub struct Diagnostic<O = Option<storage::raw::Tag>> {
+    pub(super) payload: Shared<O>,
 }
 
-impl<'d> Diagnostic<'d> {
+impl<O> Diagnostic<O> {
+    pub fn primary(&self) -> Fields<'_, 0> {
+        reply::raw::fields(self)
+    }
+
+    pub fn fields(&self) -> Fields<'_> {
+        reply::raw::fields(self)
+    }
+}
+
+impl<'d> Diagnostic<State<'d>> {
     pub(crate) fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
             payload: self.payload.try_clone()?,
         })
     }
 
-    pub(crate) fn kind<const ID: u8>(&self) -> reply::Kind<'_, 'd, ID> {
-        reply::Kind::Server(reply::raw::primary(self))
-    }
-
-    pub fn fields(&self) -> Fields<'_> {
-        reply::raw::diagnostic(self)
-    }
-
-    pub fn try_own(self) -> Result<owned::Server, (Self, storage::AllocError)> {
-        let Self { payload } = self;
-        match payload.try_owned() {
-            Ok(payload) => Ok(owned::Server::new(payload)),
-            Err(payload) => match storage::Shared::try_copy(payload.as_ref()) {
-                Ok(payload) => Ok(owned::Server::new(payload)),
-                Err(error) => Err((Self { payload }, error)),
-            },
-        }
+    pub fn try_own(self) -> Result<Diagnostic, (Self, storage::AllocError)> {
+        <Shared>::try_from(self.payload)
+            .map(|payload| Diagnostic { payload })
+            .map_err(|cause| {
+                let (payload, error) = cause.into_parts();
+                (Self { payload }, error)
+            })
     }
 }
 
-const _: () =
-    assert!(mem::size_of::<Diagnostic<'_>>() == mem::size_of::<Shared<resident::State<'_>>>());
+const _: () = {
+    assert!(size_of::<Diagnostic<State<'_>>>() == size_of::<Shared<State<'_>>>());
+    assert!(size_of::<Diagnostic>() == size_of::<Shared>());
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Fields<'a, C = reply::Context<'a>> {
-    pub(super) severity: &'a str,
-    pub(super) code: reply::Code<'a>,
-    pub(super) message: &'a str,
-    pub(super) context: C,
+pub struct Fields<'a, const CONTEXT: usize = 1> {
+    pub severity: &'a str,
+    pub code: reply::Code<'a>,
+    pub message: &'a str,
+    pub(super) context: [reply::Context<'a>; CONTEXT],
 }
 
 impl<'a> Fields<'a> {
-    pub fn from_owned(server: &'a owned::Server) -> Self {
-        reply::raw::owned(server)
-    }
-
     pub(crate) fn try_classify(
         payload: Wire<'a>,
-    ) -> Result<(reply::Scope, crate::port::Disposition), protocol::Reason> {
+    ) -> Result<(reply::Scope, Disposition), protocol::Reason> {
         let mut severity = None;
         let mut code = None;
         let mut seen = 0u32;
@@ -99,25 +93,17 @@ impl<'a> Fields<'a> {
                     });
                 }
             };
-            if let Some(field) = Field::new(kind) {
-                let mask = field.mask();
-                if seen & mask != 0 {
-                    return Err(protocol::Reason::DuplicateDiagnostic { kind });
-                }
-                seen |= mask;
-                if field == Field::NonlocalizedSeverity
-                    || field == Field::Severity && seen & Field::NonlocalizedSeverity.mask() == 0
-                {
-                    severity = Some(value.as_str());
-                } else {
-                    match field {
-                        Field::Code => code = Some(value),
-                        Field::Position | Field::InnerPosition | Field::Line => {
-                            Wire::from(value).try_position(kind)?;
-                        }
-                        _ => {}
-                    }
-                }
+            let bit = field_mask(kind);
+            if seen & bit != 0 {
+                return Err(protocol::Reason::DuplicateDiagnostic { kind });
+            }
+            seen |= bit;
+            match kind {
+                b'V' => severity = Some(value.as_str()),
+                b'S' if seen & field_mask(b'V') == 0 => severity = Some(value.as_str()),
+                b'C' => code = Some(value),
+                kind if is_number(kind) => Wire::from(value).try_position(kind)?,
+                _ => {}
             }
             cursor = rest;
         }
@@ -130,7 +116,7 @@ impl<'a> Fields<'a> {
             });
         };
         let code = reply::Code::try_new(code)?;
-        if seen & Field::Message.mask() == 0 {
+        if seen & field_mask(b'M') == 0 {
             return Err(protocol::Reason::DiagnosticMessage);
         }
         let scope = match severity {
@@ -138,81 +124,48 @@ impl<'a> Fields<'a> {
             "FATAL" | "PANIC" => reply::Scope::Connection,
             _ => reply::Scope::Unknown,
         };
-        Ok((scope, code.disposition()))
+        let fate = if code.is_transient() {
+            Disposition::Reconnect
+        } else {
+            Disposition::Permanent
+        };
+        Ok((scope, fate))
     }
 
     pub const fn context(self) -> reply::Context<'a> {
-        self.context
+        self.context[0]
     }
 }
 
-impl<'a, C: Copy> Fields<'a, C> {
-    pub const fn severity(self) -> &'a str {
-        self.severity
-    }
+pub(super) const fn is_number(kind: u8) -> bool {
+    matches!(kind, b'P' | b'p' | b'L')
+}
 
-    pub const fn code(self) -> reply::Code<'a> {
-        self.code
-    }
-
-    pub const fn message(self) -> &'a str {
-        self.message
+const fn field_mask(kind: u8) -> u32 {
+    1 << match kind {
+        b'S' => 0,
+        b'V' => 1,
+        b'C' => 2,
+        b'M' => 3,
+        b'D' => 4,
+        b'H' => 5,
+        b'P' => 6,
+        b'p' => 7,
+        b'q' => 8,
+        b'W' => 9,
+        b's' => 10,
+        b't' => 11,
+        b'c' => 12,
+        b'd' => 13,
+        b'n' => 14,
+        b'F' => 15,
+        b'L' => 16,
+        b'R' => 17,
+        _ => return 0,
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Field {
-    Severity,
-    NonlocalizedSeverity,
-    Code,
-    Message,
-    Detail,
-    Hint,
-    Position,
-    InnerPosition,
-    InnerQuery,
-    Location,
-    Schema,
-    Table,
-    Column,
-    DataType,
-    Constraint,
-    File,
-    Line,
-    Routine,
-}
-
-impl Field {
-    pub(super) fn new(kind: u8) -> Option<Self> {
-        Some(match kind {
-            b'S' => Self::Severity,
-            b'V' => Self::NonlocalizedSeverity,
-            b'C' => Self::Code,
-            b'M' => Self::Message,
-            b'D' => Self::Detail,
-            b'H' => Self::Hint,
-            b'P' => Self::Position,
-            b'p' => Self::InnerPosition,
-            b'q' => Self::InnerQuery,
-            b'W' => Self::Location,
-            b's' => Self::Schema,
-            b't' => Self::Table,
-            b'c' => Self::Column,
-            b'd' => Self::DataType,
-            b'n' => Self::Constraint,
-            b'F' => Self::File,
-            b'L' => Self::Line,
-            b'R' => Self::Routine,
-            _ => return None,
-        })
-    }
-
-    const fn mask(self) -> u32 {
-        1 << self as u32
-    }
-}
-
-impl usage::Footprint for Diagnostic<'_> {
+impl usage::Footprint for Diagnostic<State<'_>> {
     type Amount = usage::Usage;
 
     fn footprint(&self) -> usage::Usage {

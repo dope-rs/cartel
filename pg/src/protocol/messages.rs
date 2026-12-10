@@ -9,8 +9,6 @@ impl Fe {
     pub(super) const EXECUTE: u8 = b'E';
     pub(super) const SYNC: u8 = b'S';
     pub(super) const PASSWORD: u8 = b'p';
-    pub(super) const COPY_DATA: u8 = b'd';
-    pub(super) const COPY_DONE: u8 = b'c';
 }
 
 pub(super) struct Be;
@@ -32,10 +30,6 @@ impl Be {
     pub(super) const EMPTY_QUERY_RESPONSE: u8 = b'I';
     pub(super) const PARAMETER_DESCRIPTION: u8 = b't';
     pub(super) const PORTAL_SUSPENDED: u8 = b's';
-    pub(super) const COPY_IN_RESPONSE: u8 = b'G';
-    pub(super) const COPY_OUT_RESPONSE: u8 = b'H';
-    pub(super) const COPY_DATA: u8 = b'd';
-    pub(super) const COPY_DONE: u8 = b'c';
 }
 
 pub(super) struct Auth;

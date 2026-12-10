@@ -1,20 +1,29 @@
+use crate::protocol::value::decode::plans;
 use crate::protocol::{
     Reason,
-    encode::{Error, Scope, put},
-    value::{decode, encode, encode::Param},
+    encode::Error,
+    value::{
+        decode, encode,
+        encode::{Param, Parameters, sealed::Sealed as _},
+    },
 };
 use crate::{
     Fiber,
     api::{
-        Client, Input, Wire, results,
-        task::{self, sealed::repeat},
+        Client, Input,
+        results::{self, owned::Project},
+        task::{
+            self,
+            sealed::{repeat, typed},
+        },
         traits,
     },
+    expr::input,
     port::{self, Instance, ready::targets::Route},
     reply,
 };
 use desc::Validate as _;
-use std::{array::IntoIter, mem};
+use std::mem;
 
 pub mod array;
 mod bind;
@@ -35,6 +44,7 @@ pub(crate) use prepare::Cursor;
 pub use prepare::Prepare;
 
 const LTREE_PROBE_NAME: &str = "__cartel_type_ltree";
+type FrameLengths = (i32, i32);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct QueryMeta<'a> {
@@ -47,31 +57,7 @@ pub struct QueryMeta<'a> {
 
 const _: () = assert!(mem::size_of::<QueryMeta<'_>>() == 7 * mem::size_of::<usize>());
 
-impl QueryMeta<'_> {
-    #[doc(hidden)]
-    pub const fn try_sql<const N: usize>(mut parts: &[&str]) -> Result<[u8; N], Error> {
-        let mut bytes = [0; N];
-        let mut tail = bytes.as_mut_slice();
-        let mut len = 0;
-        while let Some((&part, rest)) = parts.split_first() {
-            len = match groups::add(Scope::Preparation, len, part.len()) {
-                Ok(next) => next,
-                Err(error) => return Err(error),
-            };
-            if len <= N {
-                tail = put(tail, part.as_bytes());
-            }
-            parts = rest;
-        }
-        if len != N {
-            return Err(Error::PreparationSize {
-                expected: len,
-                actual: N,
-            });
-        }
-        Ok(bytes)
-    }
-
+impl<'a> QueryMeta<'a> {
     pub(crate) const fn check<Q: TypedQuery>() -> Result<(), Error> {
         let result = <Q::Result as result::Shape>::KIND;
         if matches!(result, result::Kind::Rows) != (Q::N_RESULT_COLS != 0)
@@ -85,7 +71,7 @@ impl QueryMeta<'_> {
         if Q::STATEMENT_NAME.is_empty() {
             return Err(Error::StatementNameEmpty);
         }
-        if is_same_name(Q::STATEMENT_NAME, LTREE_PROBE_NAME) {
+        if crate::sql::Parts::is_equal(Q::STATEMENT_NAME.as_bytes(), LTREE_PROBE_NAME.as_bytes()) {
             return Err(Error::StatementNameReserved);
         }
         if let Some(position) = nul(Q::STATEMENT_NAME) {
@@ -99,58 +85,58 @@ impl QueryMeta<'_> {
                 declared: Q::N_RESULT_COLS,
             });
         }
-        if Q::N_PARAMS < 0 || Q::N_PARAMS as usize != Q::PARAM_OIDS.len() {
+        let params = Q::PARAM_OIDS.len();
+        if params > i16::MAX as usize {
             return Err(Error::ParameterCount {
-                declared: Q::N_PARAMS,
-                types: Q::PARAM_OIDS.len(),
+                declared: params as i16,
+                types: params,
             });
         }
-        if <Q::Wire<'_> as Wire<'_>>::BUFFERED != (Q::N_PARAMS != 0) {
-            return Err(Error::ParameterStorage {
-                parameters: Q::N_PARAMS,
-                buffered: <Q::Wire<'_> as Wire<'_>>::BUFFERED,
+        let actual = <Q::Params<'a> as Parameters<Q>>::Values::<'a>::COUNT;
+        if actual != params {
+            return Err(Error::ParameterValueCount {
+                expected: params,
+                actual,
             });
         }
-        let params = Q::N_PARAMS as usize;
-        if let Err(error) = Self::check_codes(Q::PARAM_FORMAT_CODES, params, FormatKind::Parameter)
-        {
-            return Err(error);
+        let mut index = 0;
+        while index < params {
+            if Q::PARAM_OIDS[index] == 0 {
+                return Err(Error::ParameterOidZero { index });
+            }
+            index += 1;
         }
-        if let Err(error) = Self::check_codes(
-            Q::RESULT_FORMAT_CODES,
-            Q::N_RESULT_COLS as usize,
-            FormatKind::Result,
-        ) {
+        if let Err(error) = Self::check_codes::<true>(Q::PARAM_FORMAT_CODES, params) {
             return Err(error);
         }
         if let Err(error) =
-            <Q::Row as Row>::Description::FORMATS.validate(Q::RESULT_FORMAT_CODES, Q::N_RESULT_COLS)
+            Self::check_codes::<false>(Q::RESULT_FORMAT_CODES, Q::N_RESULT_COLS as usize)
         {
             return Err(error);
         }
-        Ok(())
+        <Q::Row as Row>::Description::FORMATS.validate(Q::RESULT_FORMAT_CODES, Q::N_RESULT_COLS)
     }
 
-    const fn check_codes(formats: &[u16], expected: usize, kind: FormatKind) -> Result<(), Error> {
-        if formats.len() > 1 && formats.len() != expected {
-            return Err(match kind {
-                FormatKind::Parameter => Error::ParameterFormatCount {
-                    actual: formats.len(),
-                    expected,
-                },
-                FormatKind::Result => Error::ResultFormatCount {
-                    actual: formats.len(),
-                    expected,
-                },
+    const fn check_codes<const PARAMETERS: bool>(
+        formats: &[u16],
+        expected: usize,
+    ) -> Result<(), Error> {
+        let actual = formats.len();
+        if actual > 1 && actual != expected {
+            return Err(if PARAMETERS {
+                Error::ParameterFormatCount { actual, expected }
+            } else {
+                Error::ResultFormatCount { actual, expected }
             });
         }
         let mut index = 0;
         while index < formats.len() {
             let actual = formats[index];
             if actual > 1 {
-                return Err(match kind {
-                    FormatKind::Parameter => Error::ParameterFormat { index, actual },
-                    FormatKind::Result => Error::ResultFormat { index, actual },
+                return Err(if PARAMETERS {
+                    Error::ParameterFormat { index, actual }
+                } else {
+                    Error::ResultFormat { index, actual }
                 });
             }
             index += 1;
@@ -159,32 +145,12 @@ impl QueryMeta<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum FormatKind {
-    Parameter,
-    Result,
-}
-
 pub(crate) const fn format_at(codes: &[u16], index: usize) -> u16 {
     match codes {
         [] => 0,
         [code] => *code,
         _ => codes[index],
     }
-}
-
-const fn is_same_name(left: &str, right: &str) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left.as_bytes()[index] != right.as_bytes()[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 const fn nul(value: &str) -> Option<usize> {
@@ -200,68 +166,105 @@ const fn nul(value: &str) -> Option<usize> {
 }
 
 pub trait TypedQuery {
-    type Params<'p>: encode::Parameters<Self>;
+    type Params<'p>: encode::Parameters<Self> + 'p;
     type Row: Row;
     type Result: result::Shape;
-    type Wire<'d>: Wire<'d>;
 
     const STATEMENT_NAME: &str;
     const SQL: &str;
-    const PARAM_OIDS: &[u32];
-    const N_PARAMS: i16 = Self::PARAM_OIDS.len() as i16;
+    const PARAM_OIDS: &[u32] = &[];
     const BIND: Bind<'static, Self>;
     const N_RESULT_COLS: u16 = <Self::Row as Row>::Description::FORMATS.write(&mut [], 0) as u16;
 
     const PARAM_FORMAT_CODES: &[u16] = &[1];
     const RESULT_FORMAT_CODES: &[u16] = &[1];
-
-    fn stream<'app, 'port: 'app, 'd: 'port, GroupPath, ItemPath, I, R, S, const ID: u8>(
+    fn cursor<'app, 'port: 'app, 'd: 'port, G, Q, I, R, S, const ID: u8>(
         client: Client<'app, 'port, 'd, I, ID, R, S>,
         params: Self::Params<'_>,
-    ) -> impl traits::Stream<'d, ID, Item = results::Row<'port, 'd, Self::Row>>
-    + use<'app, 'port, 'd, Self, GroupPath, ItemPath, I, R, S, ID>
+    ) -> impl for<'r> crate::sql::Cursor<
+        'r,
+        'd,
+        Error = reply::Error<'d, ID>,
+        Row = <Self::Row as Row>::View<'r>,
+    > + use<'app, 'port, 'd, Self, G, Q, I, R, S, ID>
     where
         Self: Sized + TypedQuery<Result = result::Rows>,
-        I: Instance<Queries: 'd>,
+        I: Instance<Queries: Contains<(Self, G, Q)> + 'd>,
         R: Route<'d, ID>,
         S: Input<'d>,
-        <I::Queries as QuerySet>::Groups: groups::List<(Self, GroupPath, ItemPath)>,
     {
-        task::Stream::<_, _, results::Row<'port, 'd, Self::Row>, ID, false, true, _>::typed::<Self, S>(
+        let stream = task::Stream::<_, _, (QueryRow<'port, 'd, Self>, ()), ID, true, _>::typed::<
+            Self,
+            S,
+        >(client, params);
+        results::Cursor::new(stream)
+    }
+
+    fn stream<'app, 'port: 'app, 'd: 'port, GroupPath, ItemPath, I, R, S, P, const ID: u8, V>(
+        client: Client<'app, 'port, 'd, I, ID, R, S>,
+        params: Self::Params<'_>,
+    ) -> impl traits::Stream<'d, ID, Item = V>
+    + use<'app, 'port, 'd, Self, P, GroupPath, ItemPath, I, R, S, ID, V>
+    where
+        Self: Sized + TypedQuery<Result = result::Rows>,
+        I: Instance<Queries: Contains<(Self, GroupPath, ItemPath)> + 'd>,
+        R: Route<'d, ID>,
+        S: Input<'d>,
+        P: Project<
+                Result<Option<QueryRow<'port, 'd, Self>>, reply::Error<'d, ID>>,
+                Output = Result<Option<V>, reply::Error<'d, ID>>,
+            >,
+    {
+        task::Stream::<_, _, (QueryRow<'port, 'd, Self>, P), ID, false, _>::typed::<Self, S>(
             client, params,
         )
     }
 
+    fn run<'app, 'port, 'd, GroupPath, ItemPath, I, R, S, X, P, const ID: u8>(
+        client: Client<'app, 'port, 'd, I, ID, R, S>,
+        params: Self::Params<'_>,
+    ) -> impl Fiber<'d, Output = P::Output>
+    + use<'app, 'port, 'd, Self, GroupPath, ItemPath, X, I, R, S, P, ID>
+    where
+        Self: Sized,
+        I: Instance<Queries: Contains<(Self, GroupPath, ItemPath)> + 'd>,
+        R: Route<'d, ID>,
+        S: Input<'d>,
+        X: port::raw::Read<'port, 'd, Row = Self::Row, Shape = Self::Result>,
+        P: Project<Result<X::Output, reply::Error<'d, ID>>>,
+    {
+        typed::<I, R, Self, S, X, ID, _>(client, params, P::default())
+    }
+
     #[doc(hidden)]
     fn each<
-        'a,
-        'p,
         'app,
         'port: 'app,
         'd: 'port,
         GroupPath,
         ItemPath,
-        X,
         I,
         R,
-        O,
+        X,
+        P,
         const ID: u8,
         const N: usize,
     >(
         client: Client<'app, 'port, 'd, I, ID, R>,
-        params: &'a [Self::Params<'p>; N],
-    ) -> impl Fiber<'d, Output = O>
+        params: &[Self::Params<'_>; N],
+    ) -> impl Fiber<'d, Output = P::Batch<N>>
     where
         Self: Sized,
-        I: Instance<Queries: 'd>,
+        I: Instance<Queries: Contains<(Self, GroupPath, ItemPath)> + 'd>,
         R: Route<'d, ID>,
         X: port::raw::Read<'port, 'd, Row = Self::Row, Shape = Self::Result>,
-        O: From<IntoIter<Result<X::Output, reply::Error<'d, ID>>, N>>,
-        <I::Queries as QuerySet>::Groups: groups::List<(Self, GroupPath, ItemPath)>,
+        P: Project<Result<X::Output, reply::Error<'d, ID>>>,
     {
-        repeat::<I, R, Self, X, O, ID, N>(client, params)
+        repeat::<I, R, Self, X, _, ID, N>(client, params)
     }
 }
+
+type QueryRow<'p, 'd, Q, const S: bool = false> = results::Row<'p, 'd, <Q as TypedQuery>::Row, S>;
 
 pub trait QueryGroup {
     #[doc(hidden)]
@@ -275,8 +278,13 @@ pub trait QuerySet: Sized {
     const PREPARE: Prepare<'static, Self>;
 }
 
+#[doc(hidden)]
+pub trait Contains<P>: QuerySet<Groups: groups::List<P>> {}
+impl<P, S: QuerySet<Groups: groups::List<P>>> Contains<P> for S {}
+
 pub trait Row: Sized {
     type Description: desc::Validate;
+    type Decoder: plans::Decoder<Self>;
     type View<'row>;
 
     fn decode<'row>(reader: &mut decode::RowReader<'row>)
@@ -287,6 +295,7 @@ pub trait Row: Sized {
 
 impl Row for () {
     type Description = Self;
+    type Decoder = ();
     type View<'row> = ();
 
     fn decode<'row>(_: &mut decode::RowReader<'row>) -> Result<Self::View<'row>, crate::Error> {
@@ -302,6 +311,7 @@ cartel_gen::pg_rows!(A, B, C, D);
 
 impl<T: Field> Row for T {
     type Description = Self;
+    type Decoder = plans::Leaf;
     type View<'row> = T::View<'row>;
 
     fn decode<'row>(reader: &mut decode::RowReader<'row>) -> Result<T::View<'row>, crate::Error> {
@@ -314,12 +324,13 @@ impl<T: Field> Row for T {
 }
 
 #[doc(hidden)]
-pub trait Field: sealed::Sealed + Sized {
+pub trait Field: input::Input + Sized {
     type View<'row>;
     type Storage: retained::Store<Self>;
     const TARGET: desc::Target;
     const FORMAT: u16 = 1;
     const DYNAMIC_TYPES: u8 = 0;
+    const FIXED_BYTES: usize = 0;
 
     fn read<'row>(column: decode::Column<'row>) -> Result<Self::View<'row>, Reason>;
     fn null<'row>(column: u16) -> Result<Self::View<'row>, Reason> {
@@ -331,7 +342,7 @@ pub trait Field: sealed::Sealed + Sized {
     fn into_owned<'row>(value: Self::View<'row>) -> Result<Self, crate::Error>;
 }
 
-impl<T: Field + Nullable> Field for Option<T> {
+impl<T: Field<Null = ()>> Field for Option<T> {
     type View<'row> = Option<T::View<'row>>;
     type Storage = retained::Optional;
     const TARGET: desc::Target = T::TARGET;
@@ -355,17 +366,8 @@ impl<T: Field + Nullable> Field for Option<T> {
     }
 }
 
-pub(crate) trait Nullable {}
-
-impl<T: Scalar> Nullable for T {}
-impl Nullable for String {}
-impl Nullable for crate::Text {}
-impl Nullable for crate::Jsonb {}
-impl Nullable for crate::Ltree {}
-impl Nullable for Vec<u8> {}
-impl<T: crate::expr::Item> Nullable for Vec<T> {}
-
-pub(crate) trait Scalar: Copy {
+pub(crate) trait Scalar: Copy + input::Input<Null = ()> {
+    const WIDTH: usize;
     fn read(column: decode::Column<'_>) -> Result<Self, Reason>;
 }
 
@@ -373,6 +375,7 @@ impl<T: Scalar + Param> Field for T {
     type View<'row> = Self;
     type Storage = retained::Owned;
     const TARGET: desc::Target = desc::Target::Exact(T::OID);
+    const FIXED_BYTES: usize = T::WIDTH;
 
     fn read<'row>(column: decode::Column<'row>) -> Result<Self, Reason> {
         <T as Scalar>::read(column)
@@ -382,14 +385,6 @@ impl<T: Scalar + Param> Field for T {
         Ok(value)
     }
 }
-
-impl Scalar for bool {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        column.read_bool()
-    }
-}
-
-cartel_gen::pg_scalars!(Scalar);
 
 impl Field for String {
     type View<'row> = &'row str;
@@ -416,12 +411,6 @@ impl Field for Vec<u8> {
 
     fn into_owned(value: &[u8]) -> Result<Self, crate::Error> {
         crate::Error::try_copy(value)
-    }
-}
-
-impl Scalar for crate::Uuid {
-    fn read(column: decode::Column<'_>) -> Result<Self, Reason> {
-        Ok(Self::from_bytes(*column.fixed()?))
     }
 }
 

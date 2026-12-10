@@ -40,10 +40,10 @@ impl<'a, Q: TypedQuery> Bind<'a, Q> {
     pub const fn fixed<const N: usize>() -> Self {
         Self {
             wire: &const {
-                match match QueryMeta::check::<Q>() {
+                match match QueryMeta::<'a>::check::<Q>() {
                     Ok(()) => bind::build::<N>(
                         Q::STATEMENT_NAME,
-                        Q::N_PARAMS,
+                        Q::PARAM_OIDS.len() as i16,
                         Q::PARAM_FORMAT_CODES,
                         Q::RESULT_FORMAT_CODES,
                     ),

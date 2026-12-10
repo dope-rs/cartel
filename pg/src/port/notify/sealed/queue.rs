@@ -61,7 +61,7 @@ impl<'d> Queue<'d> {
         if bytes > buffer.capacity {
             return self.try_drop();
         }
-        let notice = match reply::Notice::try_new(fields, pid, budget) {
+        let notice = match fields.try_notice(pid, budget) {
             Ok(notice) => notice,
             Err(error) => {
                 self.try_drop()?;

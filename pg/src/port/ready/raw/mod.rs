@@ -4,20 +4,27 @@ mod index;
 pub(crate) use entry::Entry;
 pub(crate) use index::Index;
 
-use crate::port::{
-    ready::{
-        Error, Part, Policy, layout,
-        targets::{Candidate, Sequence},
+use crate::{
+    api,
+    port::{
+        ready::{
+            Error, Part, PickPolicy, Policy, layout,
+            targets::{Candidate, Sequence},
+        },
+        sessions::{
+            Shared,
+            peers::{Kind, Ready, Slot},
+        },
     },
-    sessions::peers::Ready,
 };
 use cartel_core::reply::{layout::Layout, order::Depth};
+use dope::{core::driver::route::KeyTag, manifold::client::conn};
 use o3::depot::{
     self,
     index::bitmap::{self, Access},
     queue::links,
 };
-use std::{alloc, cell::Cell, marker, num::NonZero, ptr::NonNull, slice};
+use std::{alloc, cell::Cell, iter, marker, num::NonZero, ptr::NonNull, slice};
 
 /// Storage and transitions belonging to one installed policy.
 #[doc(hidden)]
@@ -34,13 +41,16 @@ pub trait Order: Sized {
     ) -> Result<(alloc::Layout, Self::Layout), Error>;
 
     /// # Safety
-    /// The allocation was admitted with this exact plan and slot count.
-    unsafe fn install(ptr: NonNull<u8>, slots: usize, layout: Self::Layout) -> Self;
+    /// The allocation was admitted with this plan. Initialize its slots before use.
+    unsafe fn install(ptr: NonNull<u8>, layout: Self::Layout) -> Self;
+    /// # Safety
+    /// This admitted index is exclusively vacant in the installed allocation.
+    unsafe fn initialize(&self, index: links::Index);
 
     fn pick(&self) -> Option<(links::Index, Self::Rank)>;
     /// # Safety
-    /// The caller retains this exact index in the policy's installed slot range.
-    unsafe fn rank(&self, index: links::Index) -> Option<Self::Rank>;
+    /// The index is a member of this policy's ready order.
+    unsafe fn member(&self, index: links::Index) -> (links::Index, Self::Rank);
     /// # Safety
     /// None proves detached membership; Some retains the exact current rank.
     unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, depth: usize);
@@ -84,21 +94,15 @@ impl Order for Round {
         layout::append::<links::Hook>(values, slots, Part::Nodes)
     }
 
-    unsafe fn install(ptr: NonNull<u8>, slots: usize, offset: usize) -> Self {
-        use o3::depot::raw::Word as _;
-        // SAFETY: the selected plan bound and aligned exactly this many hooks.
-        let hooks: NonNull<links::Hook> = unsafe { ptr.add(offset).cast() };
-        for i in 0..slots {
-            unsafe {
-                hooks
-                    .add(i)
-                    .write(links::Hook::new(links::Index::from_offset(i)))
-            };
-        }
+    unsafe fn install(ptr: NonNull<u8>, offset: usize) -> Self {
         Self {
-            hooks,
+            hooks: unsafe { ptr.add(offset).cast() },
             head: links::raw::Cycle::new(),
         }
+    }
+
+    unsafe fn initialize(&self, index: links::Index) {
+        unsafe { self.hooks.add(index.get()).write(links::Hook::new(index)) };
     }
 
     fn pick(&self) -> Option<(links::Index, Self::Rank)> {
@@ -108,16 +112,16 @@ impl Order for Round {
         Some((first, ()))
     }
 
-    unsafe fn rank(&self, index: links::Index) -> Option<Self::Rank> {
-        use o3::depot::raw::Hooks as _;
-        index
-            .is_linked(unsafe { self.hook_raw(index) })
-            .then_some(())
+    unsafe fn member(&self, index: links::Index) -> (links::Index, ()) {
+        (index, ())
     }
 
     unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, _: usize) {
         if rank.is_none() {
-            unsafe { self.head.push(self, index) };
+            unsafe {
+                let hook = depot::raw::Hooks::hook_raw(self, index);
+                self.head.push(self, links::raw::Detached::new(hook, index));
+            }
         }
     }
 
@@ -154,27 +158,30 @@ type Shape = bitmap::Shape<NonZero<u32>>;
 
 struct Node {
     hook: links::Hook,
-    rank: Cell<Option<NonZero<u32>>>,
+    rank: Cell<NonZero<u32>>,
 }
 
 #[derive(Clone, Copy)]
-pub struct Offsets {
+pub struct Offsets<const RINGS: usize = 0> {
     nodes: usize,
     heads: usize,
     words: usize,
     shape: Shape,
+    rings: [usize; RINGS],
 }
 
-pub struct Buckets {
+pub struct Buckets<const RINGS: usize = 0> {
     nodes: NonNull<Node>,
     heads: NonNull<links::raw::List>,
     words: NonNull<bitmap::Word>,
     shape: Shape,
     minimum: Cell<Option<NonZero<u32>>>,
+    rings: [Round; RINGS],
+    mode: [Cell<PickPolicy>; RINGS],
 }
 
 // SAFETY: this policy initializes exactly shape.words() stationary bitmap words.
-unsafe impl depot::raw::Words for Buckets {
+unsafe impl<const RINGS: usize> depot::raw::Words for Buckets<RINGS> {
     type Plane = ();
     type Size = NonZero<u32>;
 
@@ -188,13 +195,22 @@ unsafe impl depot::raw::Words for Buckets {
 }
 
 // SAFETY: each allocation index maps to its own fixed hook; mutation is confined to this plane.
-unsafe impl depot::raw::Hooks for &Buckets {
+unsafe impl<const RINGS: usize> depot::raw::Hooks for Buckets<RINGS> {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        &unsafe { self.nodes.add(index.get()).as_ref() }.hook
+        &unsafe { self.node(index) }.hook
     }
 }
 
-impl Buckets {
+impl<const RINGS: usize> Buckets<RINGS> {
+    fn round(&self) -> Option<&Round> {
+        let ring = self.rings.first()?;
+        (self.mode[0].get() == PickPolicy::RoundRobin).then_some(ring)
+    }
+
+    unsafe fn node(&self, index: links::Index) -> &Node {
+        unsafe { self.nodes.add(index.get()).as_ref() }
+    }
+
     fn head(&self, rank: NonZero<u32>) -> &links::raw::List {
         // SAFETY: every stored rank comes from a row clamped to this bitmap.
         unsafe { self.heads.add(rank.get() as usize - 1).as_ref() }
@@ -205,46 +221,36 @@ impl Buckets {
         (unsafe { self.head(rank).front_key() }, rank)
     }
 
-    fn next(
-        &self,
-        index: links::Index,
-        rank: NonZero<u32>,
-    ) -> Option<(links::Index, NonZero<u32>)> {
-        // SAFETY: the caller's current candidate belongs to this rank and plane.
-        let node = unsafe { self.nodes.add(index.get()).as_ref() };
-        if let Some(next) = node.hook.next_index() {
-            return Some((next, rank));
-        }
-        self.find((), rank.get() as usize)
-            .map(|row| self.first(row.position()))
+    fn next_rank(&self, rank: NonZero<u32>) -> Option<NonZero<u32>> {
+        self.find((), rank.get() as usize).map(|row| row.position())
     }
 
-    unsafe fn attach(&self, index: links::Index, row: bitmap::raw::Row<&Self>) {
-        let rank = row.position();
+    unsafe fn detach(&self, node: &Node, rank: NonZero<u32>) {
         let list = self.head(rank);
+        unsafe { depot::raw::Hooks::unlink_raw(self, list, &node.hook) };
         if list.is_empty() {
-            row.update::<true>(());
-            if self.minimum.get().is_none_or(|old| rank < old) {
-                self.minimum.set(Some(rank));
+            // SAFETY: this node's old membership supplies the exact bitmap row.
+            let row =
+                bitmap::raw::Row::from_source(unsafe { depot::raw::Proof::new((self, rank)) });
+            row.update::<false>(());
+            if self.minimum.get() == Some(rank) {
+                self.minimum.set(self.next_rank(rank));
             }
         }
-        let node = unsafe { self.nodes.add(index.get()).as_ref() };
-        unsafe { depot::raw::Hooks::link_raw(&self, list, index, &node.hook) };
-        node.rank.set(Some(rank));
     }
 }
 
-impl Order for Buckets {
+impl<const RINGS: usize> Order for Buckets<RINGS> {
     const RANKED: bool = true;
-    type Layout = Offsets;
+    type Layout = Offsets<RINGS>;
     type Rank = NonZero<u32>;
-    type End = ();
+    type End = [Option<links::Index>; RINGS];
 
     fn layout(
         values: alloc::Layout,
         slots: usize,
         replies: Layout,
-    ) -> Result<(alloc::Layout, Offsets), Error> {
+    ) -> Result<(alloc::Layout, Self::Layout), Error> {
         let buckets = if slots == 1 {
             NonZero::<u32>::MIN
         } else {
@@ -254,7 +260,12 @@ impl Order for Buckets {
         let (layout, nodes) = layout::append::<Node>(values, slots, Part::Nodes)?;
         let (layout, heads) =
             layout::append::<links::raw::List>(layout, shape.bits(), Part::Heads)?;
-        let (layout, words) = layout::append::<bitmap::Word>(layout, shape.words(), Part::Words)?;
+        let (mut layout, words) =
+            layout::append::<bitmap::Word>(layout, shape.words(), Part::Words)?;
+        let mut rings = [0; RINGS];
+        for offset in &mut rings {
+            (layout, *offset) = Round::layout(layout, slots, replies)?;
+        }
         Ok((
             layout,
             Offsets {
@@ -262,88 +273,121 @@ impl Order for Buckets {
                 heads,
                 words,
                 shape,
+                rings,
             },
         ))
     }
 
-    unsafe fn install(ptr: NonNull<u8>, slots: usize, offsets: Offsets) -> Self {
+    unsafe fn install(ptr: NonNull<u8>, offsets: Self::Layout) -> Self {
         // SAFETY: the original admitted plan supplies all offsets, alignments, and lengths.
-        let this = Self {
-            nodes: unsafe { ptr.add(offsets.nodes).cast() },
-            heads: unsafe { ptr.add(offsets.heads).cast() },
-            words: unsafe { ptr.add(offsets.words).cast() },
-            shape: offsets.shape,
-            minimum: Cell::new(None),
-        };
-        for i in 0..slots {
-            unsafe {
-                this.nodes.add(i).write(Node {
-                    hook: links::Hook::new(<links::Index as depot::raw::Word>::from_offset(i)),
-                    rank: Cell::new(None),
-                })
+        unsafe {
+            let this = Self {
+                nodes: ptr.add(offsets.nodes).cast(),
+                heads: ptr.add(offsets.heads).cast(),
+                words: ptr.add(offsets.words).cast(),
+                shape: offsets.shape,
+                minimum: Cell::new(None),
+                rings: offsets.rings.map(|offset| Round::install(ptr, offset)),
+                mode: [const { Cell::new(PickPolicy::RoundRobin) }; RINGS],
             };
+            for i in 0..this.shape.bits() {
+                this.heads.add(i).write(links::raw::List::new());
+            }
+            for (i, word) in this.shape.fill(bitmap::Fill::Empty).enumerate() {
+                this.words.add(i).write(word);
+            }
+            this
         }
-        for i in 0..this.shape.bits() {
-            unsafe { this.heads.add(i).write(links::raw::List::new()) };
+    }
+
+    unsafe fn initialize(&self, index: links::Index) {
+        unsafe {
+            self.nodes.add(index.get()).write(Node {
+                hook: links::Hook::new(index),
+                rank: Cell::new(NonZero::<u32>::MIN),
+            });
+            for ring in &self.rings {
+                ring.initialize(index);
+            }
         }
-        for (i, word) in this.shape.fill(bitmap::Fill::Empty).enumerate() {
-            unsafe { this.words.add(i).write(word) };
-        }
-        this
     }
 
     fn pick(&self) -> Option<(links::Index, Self::Rank)> {
+        if let Some(ring) = self.round() {
+            return Some(unsafe { self.member(ring.pick()?.0) });
+        }
         Some(self.first(self.minimum.get()?))
     }
 
-    unsafe fn rank(&self, index: links::Index) -> Option<Self::Rank> {
-        unsafe { self.nodes.add(index.get()).as_ref() }.rank.get()
+    unsafe fn member(&self, index: links::Index) -> (links::Index, Self::Rank) {
+        (index, unsafe { self.node(index) }.rank.get())
     }
 
-    unsafe fn insert(&self, index: links::Index, rank: Option<Self::Rank>, depth: usize) {
+    unsafe fn insert(&self, index: links::Index, prior: Option<Self::Rank>, depth: usize) {
         let row = bitmap::raw::Row::clamp(self, depth);
-        if let Some(rank) = rank {
-            if row.position() == rank && self.head(rank).front() == Some(index.get()) {
+        let rank = row.position();
+        let list = self.head(rank);
+        let node = unsafe { self.node(index) };
+        if prior == Some(rank) {
+            if node.hook.prev_index().is_none() {
                 return;
             }
-            unsafe { self.remove(index, rank) };
+            unsafe { depot::raw::Hooks::unlink_raw(self, list, &node.hook) };
+        } else {
+            if list.is_empty() {
+                row.update::<true>(());
+                if self.minimum.get().is_none_or(|old| rank < old) {
+                    self.minimum.set(Some(rank));
+                }
+            }
+            if let Some(old) = prior {
+                unsafe { self.detach(node, old) };
+            } else if let Some(ring) = self.rings.first() {
+                unsafe { ring.insert(index, None, depth) };
+            }
+            node.rank.set(rank);
         }
-        unsafe { self.attach(index, row) };
+        unsafe { depot::raw::Hooks::link_raw(self, list, index, &node.hook) };
     }
 
     unsafe fn remove(&self, index: links::Index, rank: Self::Rank) {
-        // SAFETY: rank was issued with the carried membership in this exact queue.
-        let row = bitmap::raw::Row::from_source(unsafe { depot::raw::Proof::new((self, rank)) });
-        let list = self.head(rank);
-        let node = unsafe { self.nodes.add(index.get()).as_ref() };
-        unsafe { depot::raw::Hooks::unlink_raw(&self, list, &node.hook) };
-        node.rank.set(None);
-        if list.is_empty() {
-            row.update::<false>(());
-            if self.minimum.get() == Some(rank) {
-                self.minimum.set(
-                    self.find((), rank.get() as usize)
-                        .map(|next| next.position()),
-                );
-            }
+        if let Some(ring) = self.rings.first() {
+            unsafe { ring.remove(index, ()) };
         }
+        unsafe { self.detach(self.node(index), rank) };
     }
 
     unsafe fn remaining(
         &self,
         index: links::Index,
         rank: Self::Rank,
-    ) -> (Option<(links::Index, Self::Rank)>, ()) {
-        (self.next(index, rank), ())
+    ) -> (Option<(links::Index, Self::Rank)>, Self::End) {
+        if let Some(ring) = self.round() {
+            let (next, end) = unsafe { ring.remaining(index, ()) };
+            return (
+                next.map(|(next, ())| unsafe { self.member(next) }),
+                [Some(end); RINGS],
+            );
+        }
+        let end = [None; RINGS];
+        (unsafe { self.following(index, rank, &end) }, end)
     }
 
     unsafe fn following(
         &self,
         index: links::Index,
         rank: Self::Rank,
-        _: &(),
+        end: &Self::End,
     ) -> Option<(links::Index, Self::Rank)> {
-        self.next(index, rank)
+        if let Some(Some(first)) = end.first() {
+            let (next, ()) = unsafe { self.rings[0].following(index, (), first) }?;
+            return Some(unsafe { self.member(next) });
+        }
+        let hook = unsafe { depot::raw::Hooks::hook_raw(self, index) };
+        if let Some(next) = hook.next_index() {
+            return Some((next, rank));
+        }
+        Some(self.first(self.next_rank(rank)?))
     }
 }
 
@@ -351,48 +395,49 @@ const _: () = assert!(size_of::<Node>() == 3 * size_of::<u32>());
 
 pub struct Listed<'a, 'd, const ID: u8, P: Policy> {
     table: &'a Index<'d, ID, P>,
-    index: links::Index,
-    rank: <P::Order as Order>::Rank,
-}
-
-struct Remaining<'a, 'd, const ID: u8, P: Policy> {
-    table: &'a Index<'d, ID, P>,
-    next: Option<(links::Index, <P::Order as Order>::Rank)>,
-    end: <P::Order as Order>::End,
-}
-
-impl<'a, 'd, const ID: u8, P: Policy> Iterator for Remaining<'a, 'd, ID, P> {
-    type Item = Listed<'a, 'd, ID, P>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (index, rank) = self.next?;
-        // SAFETY: both the cursor and its current member retain the issuing table.
-        self.next = unsafe { self.table.order.following(index, rank, &self.end) };
-        Some(Listed {
-            table: self.table,
-            index,
-            rank,
-        })
-    }
+    member: (links::Index, <P::Order as Order>::Rank),
 }
 
 impl<'a, 'd, const ID: u8, P: Policy> Listed<'a, 'd, ID, P> {
     pub(in crate::port) fn first(table: &'a Index<'d, ID, P>) -> Option<Self> {
-        let (index, rank) = table.order.pick()?;
-        Some(Self { table, index, rank })
+        let member = table.order.pick()?;
+        Some(Self { table, member })
     }
 
-    pub(in crate::port) fn current(entry: Entry<'a, 'd, ID, P>) -> Option<Self> {
+    pub(in crate::port) fn pinned(
+        core: &'a Shared<'d, ID, P>,
+        id: conn::Id<'d, KeyTag<ID>>,
+    ) -> Result<Option<Self>, api::Target<'d, ID>> {
+        let error = api::Target::new(id);
+        let entry = Entry::lookup(core, id.index().into()).ok_or(error)?;
+        let Some((Kind::Shared, recv)) = entry.slot().access(id) else {
+            return Err(error);
+        };
+        // SAFETY: a shared, nonreceiving slot is listed until its next synchronous transition.
+        Ok((!recv).then(|| unsafe { Self::current(entry) }))
+    }
+
+    /// # Safety
+    /// This entry retains membership from its shared, nonreceiving phase.
+    unsafe fn current(entry: Entry<'a, 'd, ID, P>) -> Self {
         let table = &entry.core.index;
-        let index = entry.index;
-        // SAFETY: the admitted physical index and its rank belong to this table.
-        let rank = unsafe { table.order.rank(index) }?;
-        Some(Self { table, index, rank })
+        let member = unsafe { table.order.member(entry.index) };
+        Self { table, member }
     }
 
     pub(in crate::port) fn detach(self) {
         // SAFETY: the admission turn consumes its actual member in the original table.
-        unsafe { self.table.order.remove(self.index, self.rank) };
+        let (index, rank) = self.member;
+        unsafe { self.table.order.remove(index, rank) };
+    }
+
+    fn reweight(&self, slot: &Slot<'d, ID>, depth: Depth) {
+        if P::Order::RANKED {
+            let load = depth.get() + slot.barriers();
+            // SAFETY: the member retains its table, index and current rank.
+            let (index, rank) = self.member;
+            unsafe { self.table.order.insert(index, Some(rank), load) };
+        }
     }
 }
 
@@ -401,7 +446,7 @@ impl<'p, 'd: 'p, const ID: u8, P: Policy> Candidate<'p, 'd, ID, P> for Listed<'p
 
     fn ready(&self) -> Ready<'p, 'd, ID, Sequence> {
         // SAFETY: only this table's admitted rank or its own cursor constructs a candidate.
-        let slot = unsafe { self.table.values().get_unchecked(self.index.get()) };
+        let slot = unsafe { self.table.values().get_unchecked(self.member.0.get()) };
         Ready {
             slot,
             proof: marker::PhantomData,
@@ -410,20 +455,17 @@ impl<'p, 'd: 'p, const ID: u8, P: Policy> Candidate<'p, 'd, ID, P> for Listed<'p
 
     fn remaining(self) -> impl Iterator<Item = Self> {
         // SAFETY: the consumed member retains the issuing table and exact rank.
-        let (next, end) = unsafe { self.table.order.remaining(self.index, self.rank) };
-        Remaining {
-            table: self.table,
-            next,
-            end,
-        }
+        let (index, rank) = self.member;
+        let (next, end) = unsafe { self.table.order.remaining(index, rank) };
+        let table = self.table;
+        iter::successors(next, move |&(index, rank)| unsafe {
+            table.order.following(index, rank, &end)
+        })
+        .map(move |member| Self { table, member })
     }
 
     fn publish(self, ready: Ready<'p, 'd, ID, Sequence>, depth: Depth) {
-        if P::Order::RANKED {
-            let load = depth.get() + ready.slot.barriers();
-            // SAFETY: this selected member retains its table, index and rank.
-            unsafe { self.table.order.insert(self.index, Some(self.rank), load) };
-        }
+        self.reweight(ready.slot, depth);
         ready.wake();
     }
 }

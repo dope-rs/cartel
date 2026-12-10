@@ -1,43 +1,55 @@
 //! Fixtures shared by the independently compiled integration tests.
 
-use cartel_pg::port::requests::cancel::Payload;
-use cartel_pg::protocol::logic;
-use dope::core::driver::route::KeyTag;
-use dope::core::executor::session;
-use dope::manifold::app::env::{Bundle, Spec};
-use dope::manifold::client::conn::engine::Machine;
-use dope::manifold::client::side;
-use dope::manifold::client::side::registry;
-use dope::manifold::service;
-use dope::manifold::service::discover;
-use dope::manifold::service::sync;
-use dope::manifold::{network::wire::Identity, timing::Throughput};
-use dope::net::{self, tcp::Tcp};
+use cartel_pg::{port::requests::cancel::Payload, protocol::logic};
+use dope::{
+    core::{driver::route::KeyTag, executor::session},
+    manifold::{
+        app::env::Bundle,
+        client::{
+            conn::engine::Machine,
+            side::{self, registry},
+        },
+        network::wire::Identity,
+        service::{self, bindings::failures, discover, sync},
+        timing::Throughput,
+    },
+    net::tcp::Tcp,
+};
 use dope_test::reclaim::Reports;
+use std::net::SocketAddr;
 
-type Connector<'port, 'd, I, const ID: u8, E> = Machine<
+type Connector<
+    'w,
+    'port,
     'd,
+    I,
+    E,
+    S = side::Enabled<&'port registry::Table<'d, Payload>>,
+    F = failures::Root,
+> = Machine<
+    'w,
     'd,
-    KeyTag<ID>,
-    logic::Session<'port, 'd, I, ID>,
+    KeyTag<0>,
+    logic::Session<'port, 'd, I, 0>,
     service::Pool<
         'd,
-        KeyTag<ID>,
-        <E as Spec>::Transport,
+        KeyTag<0>,
+        Tcp,
         sync::Replace,
-        <<E as Spec>::Transport as net::Transport>::Addr,
+        SocketAddr,
         16,
         discover::Silent<{ u32::MAX as usize }>,
     >,
     E,
-    side::Enabled<&'port registry::Table<'d, Payload, KeyTag<ID>>>,
+    S,
+    F,
 >;
 
 type Runtime<'app, 'life, 'port, 'd, I, Timing = Throughput> = session::App<
     'app,
     'life,
     'd,
-    Connector<'port, 'd, I, 0, Bundle<Tcp, Identity, Throughput, Timing>>,
+    Connector<'d, 'port, 'd, I, Bundle<Tcp, Identity, Throughput, Timing>>,
     Reports<1>,
 >;
 

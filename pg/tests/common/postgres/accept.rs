@@ -8,8 +8,8 @@ use crate::common::wire::{
     queries::{DIAGNOSTIC, DUPLICATE},
 };
 use cartel_pg::protocol::{Number, Reason};
-use dope_test::harness::peer;
-use std::time::{Duration, Instant};
+use dope_test::harness::{GUARD, peer};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Rejection<'a> {
@@ -92,14 +92,50 @@ pub const REPLIES: [(Frame<'static>, Option<Rejection<'static>>); 14] = [
 ];
 
 pub trait Listener<'a> {
+    fn try_start(
+        &self,
+        timeout: Option<Duration>,
+        key: Option<(i32, i32)>,
+    ) -> Result<peer::Stream<'a>, Error>;
+    fn session(&self) -> Result<peer::Stream<'a>, Error>;
     fn group_settle(&self) -> Result<(), SettleError>;
     fn finalizer(&self) -> Result<(), Error>;
-    fn copy_recover(&self) -> Result<(), Error>;
     fn recovery(&self, idle: bool, held: bool) -> Result<(), Error>;
-    fn least_loaded(&self, initial: usize) -> Result<([peer::Stream<'a>; 2], usize), Error>;
+    fn least_loaded(&self, initial: usize, selected: usize) -> Result<(), Error>;
 }
 
 impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
+    fn try_start(
+        &self,
+        timeout: Option<Duration>,
+        key: Option<(i32, i32)>,
+    ) -> Result<peer::Stream<'a>, Error> {
+        let stream = self.accept_in(timeout)?;
+        stream.prepare()?;
+        startup::read(&stream)?;
+        if let Some((pid, secret)) = key {
+            stream.write_all(startup::AUTH_OK)?;
+            let bytes = [pid.to_be_bytes(), secret.to_be_bytes()];
+            stream.write_all(&Frame::new(b'K', bytes.as_flattened()).encode())?;
+            stream.write_all(startup::IDLE)?;
+        } else {
+            stream.write_all(startup::AUTHENTICATED)?;
+        }
+        let mut sync = [0; 5];
+        stream.read_exact(&mut sync)?;
+        if sync != [b'S', 0, 0, 0, 4] {
+            return Err(Error::UnexpectedRequest);
+        }
+        stream.write_all(startup::IDLE)?;
+        Ok(stream)
+    }
+
+    fn session(&self) -> Result<peer::Stream<'a>, Error> {
+        let stream = self.try_start(None, None)?;
+        stream.read_wait(Some(GUARD))?;
+        Ok(stream)
+    }
+
     fn group_settle(&self) -> Result<(), SettleError> {
         let stream = self
             .accept_in(Some(Duration::from_secs(1)))
@@ -109,11 +145,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
             .map_err(Error::Io)
             .map_err(SettleError::Startup)?;
         Database::start(&stream).map_err(SettleError::Startup)?;
-        read_empty(&stream, b'S').map_err(SettleError::Begin)?;
-        stream
-            .write_all(BEGUN)
-            .map_err(Error::Io)
-            .map_err(SettleError::Begin)?;
+        stream.sync(BEGUN).map_err(SettleError::Begin)?;
 
         read_empty(&stream, b'S').map_err(SettleError::Group)?;
         stream
@@ -133,19 +165,13 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
             .map_err(Error::Io)
             .map_err(SettleError::Restart)?;
         Database::start(&stream).map_err(SettleError::Restart)?;
-        read_empty(&stream, b'S').map_err(SettleError::Command)?;
-        stream
-            .write_all(&SELECT_ONE_IDLE)
-            .map_err(Error::Io)
-            .map_err(SettleError::Command)?;
+        stream.recover().map_err(SettleError::Command)?;
         stream.read_closed().map_err(SettleError::Stop)
     }
 
     fn finalizer(&self) -> Result<(), Error> {
-        let mut stream = self.accept_in(Some(Duration::from_secs(1)))?;
-        stream.try_start(None)?;
-        read_empty(&stream, b'S')?;
-        stream.write_all(BEGUN)?;
+        let stream = self.try_start(Some(Duration::from_secs(1)), None)?;
+        stream.sync(BEGUN)?;
         read_empty(&stream, b'S')?;
         stream.write_all(&Frame::batch([
             Frame::new(b'E', b"SERROR\0VERROR\0C23505\0Mfinish rejected\0\0"),
@@ -153,35 +179,13 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         ]))?;
         stream.read_closed()?;
 
-        let mut stream = self.accept_in(Some(Duration::from_secs(1)))?;
-        stream.try_start(None)?;
-        read_empty(&stream, b'S')?;
-        stream.write_all(&SELECT_ONE_IDLE)?;
-        stream.read_closed()
-    }
-
-    fn copy_recover(&self) -> Result<(), Error> {
-        let mut stream = self.accept_in(Some(Duration::from_secs(1)))?;
-        stream.try_start(None)?;
-        for _ in 0..3 {
-            read_empty(&stream, b'd')?;
-            let rejected = Frame::batch([
-                Frame::new(b'E', b"SERROR\0C42P01\0Mmissing copy relation\0\0"),
-                Frame::new(b'A', b"\0\0\0\x01copy\0rejected\0"),
-            ]);
-            stream.write_all(&rejected)?;
-            stream.read_closed()?;
-            stream = self.accept_in(Some(Duration::from_secs(1)))?;
-            stream.try_start(None)?;
-            read_empty(&stream, b'S')?;
-            stream.write_all(&SELECT_ONE_IDLE)?;
-        }
+        let stream = self.try_start(Some(Duration::from_secs(1)), None)?;
+        stream.recover()?;
         stream.read_closed()
     }
 
     fn recovery(&self, idle: bool, held: bool) -> Result<(), Error> {
-        let mut first = self.accept_in(Some(Duration::from_secs(1)))?;
-        first.try_start(None)?;
+        let first = self.try_start(Some(Duration::from_secs(1)), None)?;
         if idle {
             first.write_all(startup::IDLE)?;
             first.read_closed()?;
@@ -196,8 +200,7 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         } else {
             Some(first)
         };
-        let mut next = self.accept_in(Some(Duration::from_secs(1)))?;
-        next.try_start(None)?;
+        let next = self.try_start(Some(Duration::from_secs(1)), None)?;
         if idle || held {
             next.write_all(&Frame::new(b'A', b"\0\0\0\x02replacement\0ready\0").encode())?;
         } else if let Some(first) = &first {
@@ -208,51 +211,26 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         next.recover()
     }
 
-    fn least_loaded(&self, initial: usize) -> Result<([peer::Stream<'a>; 2], usize), Error> {
-        let mut first = self.accept_in(Some(Duration::from_secs(1)))?;
-        first.try_start(None)?;
+    fn least_loaded(&self, initial: usize, selected: usize) -> Result<(), Error> {
+        let first = self.try_start(Some(Duration::from_secs(1)), None)?;
         for _ in 0..initial {
             read_empty(&first, b'S')?;
         }
 
-        let mut second = self.accept_in(Some(Duration::from_secs(1)))?;
-        second.try_start(None)?;
+        let second = self.try_start(Some(Duration::from_secs(1)), None)?;
         read_empty(&second, b'S')?;
         let done = usize::from(initial == 3);
         if done != 0 {
             first.write_all(&SELECT_ONE_IDLE)?;
         }
 
-        let mut sockets = [first, second];
-        for socket in &sockets {
-            socket.read_wait(Some(Duration::from_millis(20)))?;
-        }
-        let started = Instant::now();
-        let last = 'selection: loop {
-            for (index, socket) in sockets.iter_mut().enumerate() {
-                match socket.peek(&mut [0_u8; 1]) {
-                    Ok(0) => return Err(Error::Io(peer::Error::UnexpectedEof)),
-                    Ok(_) => {
-                        socket.read_wait(Some(Duration::from_secs(1)))?;
-                        read_empty(socket, b'S')?;
-                        break 'selection index;
-                    }
-                    Err(error)
-                        if (matches!(error, peer::Error::TimedOut)
-                            || matches!(error, peer::Error::Syscall(error) if error.is_block()))
-                            && started.elapsed() < Duration::from_secs(1) => {}
-                    Err(error) => return Err(Error::Io(error)),
-                }
+        let sockets = [first, second];
+        read_empty(&sockets[selected], b'S')?;
+        for (index, tail) in [(1 - selected, 0), (selected, 1)] {
+            for _ in 0..[initial - done, 1][index] + tail {
+                sockets[index].write_all(&SELECT_ONE_IDLE)?;
             }
-        };
-        let mut counts = [initial - done, 1];
-        counts[last] += 1;
-        for (socket, count) in sockets.iter_mut().zip(counts) {
-            for _ in 0..count {
-                socket.write_all(&SELECT_ONE_IDLE)?;
-            }
-            socket.read_wait(Some(Duration::from_secs(1)))?;
         }
-        Ok((sockets, last))
+        sockets.iter().try_for_each(startup::Stream::read_closed)
     }
 }

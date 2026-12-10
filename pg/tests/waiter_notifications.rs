@@ -1,27 +1,17 @@
 use crate::common::postgres;
-use cartel_pg::port::{self, config};
+use cartel_pg::port::config;
 use common::{
-    port::Queries,
-    postgres::{notice, startup::Stream},
+    port::{Empty, Queries, try_plan},
+    postgres::{accept::Listener as _, notice, startup::Stream},
     topology,
 };
-use dope::core::client::provider::{Bind as _, Setup as _};
-use dope::core::executor::Build as _;
 use dope::core::executor::task::{Join, time::sleep::Sleep};
-use dope::manifold;
-use dope::{
-    core::driver::route::Id,
-    core::executor::session::PROPAGATE,
-    manifold::network::wire::Identity,
-    manifold::{app::env::Bundle, timing::Throughput},
-    net::tcp::Tcp,
-};
+use dope::manifold::timing::Throughput;
 use dope_test::{
     fibers::{self, Counted},
-    harness::{GUARD, peer::AcceptScript},
-    reclaim::Reports,
+    harness::peer::AcceptScript,
 };
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, convert::Infallible, time::Duration};
 
 pub mod common;
 
@@ -29,39 +19,21 @@ pub mod common;
 fn finishes_each_wake() {
     AcceptScript::with(
         |peer| {
-            let mut socket = peer.accept()?;
-            Stream::try_start(&mut socket, None)?;
+            let socket = peer.try_start(None, None)?;
             socket.notify_batch(&notice::SEED[..1])?;
             socket.notify_batch(&notice::SEED[1..])?;
             assert_eq!(socket.read(&mut [0])?, 0);
             Ok::<_, postgres::Error>(())
         },
         |server| {
-            let capacity: config::Config = config::Config::new(config::Capacities {
-                connections: 1, inflight: 2, admission_waiters: 3,
-                requests: config::Request { frames: 2, frame_bytes: 512 },
-                responses: config::Response { items: 2, bytes: 2_048, frame_bytes: 1_024 },
-                notifications: config::Notification { items: 3, bytes: 128 },
+            let plan = try_plan::<Empty>(config::Capacities {
+                admission_waiters: 3,
+                notifications: config::Notification { items: 3, ..Queries::REPLY_CAPACITY.notifications },
+                ..Queries::REPLY_CAPACITY
             }).expect("PG configuration");
-            let prepared = topology::try_new::<_, Bundle<Tcp, Identity, Throughput>>(
-                port::Port::<Queries>::plan(Queries::try_config().expect("PG login"), capacity),
-                server.addr(), Duration::from_millis(1), Duration::from_secs(1),
-            ).expect("PG topology");
-            let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-            ().run(
-                prepared.0,
-                (),
-                (),
-                &mut reports,
-                |(), _, stage| {
-                    let (port, pending) = prepared.1.prepare(&mut (), stage.driver())
-                        .map_err(manifold::BuildError::Factory)?;
-                    let host = port
-                        .bind(pending, stage.driver())
-                        .map_err(manifold::BuildError::Create)?;
-                    Ok::<_, manifold::BuildError<port::Build>>({
-                        let timer = stage.driver().driver_ref().timer();
-                        PROPAGATE.run_for(stage, host, GUARD, |runtime| {
+            topology::session::<false, _, _, _, Infallible, _>(
+                plan, server.addr(), (1, 1_000), Throughput,
+                |runtime, timer| {
                             let client = runtime.root_client();
                             assert!(matches!(fibers::TEST.try_run(runtime, client.wait_ready()), Ok(Ok(()))));
                             let polls = [Cell::new(0), Cell::new(0), Cell::new(0)];
@@ -83,12 +55,10 @@ fn finishes_each_wake() {
                                 runtime, Join::new(Join::new(first, second), Join::new(third, notify)),
                             ).expect("subsequent notifications wake remaining waiters");
                             assert!(first.is_ok() && second.is_ok() && third.is_ok());
-                        })
-                    })
+                    Ok(())
                 },
-                |result| assert!(matches!(result, Ok(Ok(Ok(()))))),
-            );
-            reports.assert_empty();
+                |result| topology::reported("notification waiters", result),
+            ).expect("PostgreSQL session");
             assert!(matches!(server.finish(), Ok(Ok(()))));
         },
     ).expect("PG peer");

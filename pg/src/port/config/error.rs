@@ -50,17 +50,6 @@ pub enum Error {
     NotificationItems(capacity::Error),
     NotificationItemsZero,
     NotificationBytesZero,
-    CancelBytesOverflow {
-        connections: usize,
-    },
-    OwnerSlotsOverflow {
-        items: usize,
-        connections: usize,
-    },
-    OwnersOverflow {
-        slots: usize,
-        notifications: usize,
-    },
     Owners(capacity::Error),
     FixedBaseOverflow {
         request_bytes: usize,

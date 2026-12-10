@@ -1,6 +1,6 @@
 mod limits;
 use crate::common::{env, port::Reply, topology};
-use cartel_pg::{api::results::owned, port::config, reply};
+use cartel_pg::{port::config, reply};
 use dope::core::{driver::Seed, executor::drive};
 pub use limits::Limits;
 use std::num::NonZero;
@@ -24,6 +24,8 @@ impl From<env::Error> for Error {
 #[derive(Debug)]
 pub enum Operation {
     Drive(drive::Error),
+    Driver(cartel_pg::Error),
+    Server { code: [u8; 5], diagnostic: String },
     Reply(String),
     Decode(cartel_pg::Error),
 }
@@ -36,21 +38,26 @@ impl From<drive::Error> for Operation {
 
 impl From<reply::Error<'_>> for Operation {
     fn from(error: reply::Error<'_>) -> Self {
-        Self::Reply(format!("{:?}", Reply::from(&error)))
-    }
-}
-
-impl From<owned::Error<'_>> for Operation {
-    fn from(error: owned::Error<'_>) -> Self {
         match error {
-            owned::Error::Query(error) => Self::from(error),
-            owned::Error::Decode(error) => Self::Decode(error),
+            reply::Error::Driver(error) => Self::Driver(error),
+            reply::Error::Decode(error) => Self::Decode(error),
+            reply::Error::Server(server) => {
+                let fields = server.primary();
+                let Ok(code) = fields.code.as_str().as_bytes().try_into() else {
+                    unreachable!("sqlstate");
+                };
+                Self::Server {
+                    code,
+                    diagnostic: format!("{fields:?}"),
+                }
+            }
+            _ => Self::Reply(format!("{:?}", Reply::from(&error))),
         }
     }
 }
 
-pub(crate) fn try_suffix() -> Result<String, env::Error> {
+pub(crate) fn try_name(prefix: &str) -> Result<String, env::Error> {
     let seed = Seed::acquire().map_err(env::Error::Entropy)?;
     let [first, second] = *seed.as_ref();
-    Ok(format!("{first:016x}{second:016x}"))
+    Ok(format!("{prefix}{first:016x}{second:016x}"))
 }

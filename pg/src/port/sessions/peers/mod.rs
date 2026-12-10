@@ -25,7 +25,6 @@ use sealed::slot::{binding, publish};
 pub(crate) enum Sync {
     Synced,
     Automatic(num::NonZero<u32>),
-    Explicit(num::NonZero<u32>),
 }
 
 #[derive(Clone, Copy)]
@@ -51,14 +50,12 @@ impl Sync {
         self,
         edge: requests::Boundary,
     ) -> Result<Option<Self>, crate::Error> {
-        use requests::Boundary::{Begin, Close, Commit, External, Group, Open, Required};
+        use requests::Boundary::{Begin, Close, Commit, Group, Open, Required};
 
         match (self, edge) {
             (Self::Synced, Close | Required | Begin | Commit | Group) => Ok(None),
             (Self::Automatic(_), Close | Required | Begin | Commit) => Ok(Some(Self::Synced)),
-            (Self::Automatic(depth) | Self::Explicit(depth), Group) => {
-                Err(crate::Error::GroupOpen { depth })
-            }
+            (Self::Automatic(depth), Group) => Err(crate::Error::GroupOpen { depth }),
             (Self::Synced, Open) => Ok(Some(Self::Automatic(num::NonZero::<u32>::MIN))),
             (Self::Automatic(depth), Open) => {
                 let depth = depth
@@ -66,13 +63,6 @@ impl Sync {
                     .ok_or(crate::Error::RequestDepthOverflow { depth })?;
                 Ok(Some(Self::Automatic(depth)))
             }
-            (Self::Synced, External) => Ok(Some(Self::Explicit(num::NonZero::<u32>::MIN))),
-            (Self::Explicit(depth), Close | Required | Begin | Commit) => {
-                Err(crate::Error::RequestCloseDuringCopy { depth })
-            }
-            (Self::Explicit(depth), Open) => Err(crate::Error::RequestOpenDuringCopy { depth }),
-            (Self::Automatic(depth), External) => Err(crate::Error::CopyDuringPipeline { depth }),
-            (Self::Explicit(depth), External) => Err(crate::Error::CopyAlreadyOpen { depth }),
         }
     }
 }
@@ -126,34 +116,8 @@ impl<'a, 'd, const ID: u8, S> Ready<'a, 'd, ID, S> {
     }
 }
 
-impl<'a, 'd, const ID: u8> Ready<'a, 'd, ID> {
-    pub(crate) fn try_finish(self) -> Result<Permit<'a, 'd, ID>, crate::Error> {
-        match self.slot.sync.get() {
-            Sync::Explicit(_) => {}
-            Sync::Synced => return Err(crate::Error::CopyFinishWithoutStart),
-            Sync::Automatic(depth) => {
-                return Err(crate::Error::CopyFinishDuringPipeline { depth });
-            }
-        }
-        Ok(self.permit(Some(Sync::Synced)))
-    }
-    pub(in crate::port) fn try_new<P: ready::Policy>(
-        core: &'a Shared<'d, ID, P>,
-        token: conn::Id<'d, KeyTag<ID>>,
-    ) -> Result<Self, crate::Error> {
-        let slot = core.slot(token.lane()).ok_or(crate::Error::Closed)?;
-        match slot.access(token) {
-            Some((Kind::Draining, _)) | None => Err(crate::Error::Closed),
-            Some(_) => Ok(Ready {
-                slot,
-                proof: PhantomData,
-            }),
-        }
-    }
-}
-
 const _: () = {
-    assert!(size_of::<Option<Sync>>() == size_of::<Sync>());
+    assert!(size_of::<Option<Sync>>() == size_of::<u64>());
     assert!(size_of::<Slot<'static, 0>>() <= 16 * size_of::<usize>());
     assert!(size_of::<Permit<'static, 'static, 0>>() <= 7 * size_of::<usize>());
     assert!(size_of::<Ready<'static, 'static, 0>>() == size_of::<&()>());
@@ -178,25 +142,11 @@ pub(crate) enum Kind {
     Draining,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum State {
-    Shared,
-    Reserved(Generation),
-    Held(Generation),
-    Finalizing(Generation),
-    Draining,
-}
-
 const _: () = {
     assert!(size_of::<Sequence>() == size_of::<u64>());
     assert!(size_of::<Generation>() == size_of::<u64>());
     assert!(size_of::<Option<Transaction<'static, 0>>>() == size_of::<Transaction<'static, 0>>());
 };
-
-pub(crate) enum Settlement {
-    Reusable,
-    Lost,
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]

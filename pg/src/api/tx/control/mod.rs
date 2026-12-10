@@ -1,6 +1,6 @@
 use crate::{
     api::tx::control::error::{Error, Failure},
-    port::{self, requests::cancel},
+    port::requests::cancel,
 };
 use dope::{
     core::{
@@ -9,7 +9,7 @@ use dope::{
     },
     manifold::client::conn,
 };
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 pub mod error;
 
@@ -18,7 +18,7 @@ pub mod error;
 /// The token cannot escape the guard that supplied its connection epoch:
 ///
 pub struct CancelToken<'tx, 'd: 'tx, const ID: u8 = 0> {
-    pub(super) lifecycle: &'tx port::Cancel<'d, ID>,
+    pub(super) lifecycle: &'tx cancel::Control<'d, ID>,
     pub(super) backend: cancel::Bound<'tx, 'd, ID>,
     pub(super) pid: i32,
     pub(super) wake: ready::Target<'d>,
@@ -47,7 +47,7 @@ impl<'tx, 'd, const ID: u8> CancelToken<'tx, 'd, ID> {
 
 #[must_use = "a cancellation request does nothing unless it is driven"]
 pub struct Cancel<'tx, 'd: 'tx, const ID: u8 = 0> {
-    lifecycle: &'tx port::Cancel<'d, ID>,
+    lifecycle: &'tx cancel::Control<'d, ID>,
     backend: cancel::Bound<'tx, 'd, ID>,
     wake: ready::Target<'d>,
     pending: bool,
@@ -63,42 +63,31 @@ impl<'tx, 'd, const ID: u8> Fiber<'d> for Cancel<'tx, 'd, ID> {
         let this = this.get_mut();
         let waiter = cx.completion();
         if !this.pending {
-            let payload = match this.backend.try_current(&this.lifecycle.buffer) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    return Poll::Ready(Err(Error {
-                        failure: Failure::Backend(error),
-                    }));
-                }
-            };
-            if let Err(error) =
-                this.lifecycle
-                    .cancel
-                    .try_reserve(this.backend.target(), payload, waiter)
-            {
-                return Poll::Ready(Err(Error {
-                    failure: Failure::Reserve {
+            let payload = this
+                .backend
+                .try_current(&this.lifecycle.buffer)
+                .map_err(|error| Error(Failure::Backend(error)))?;
+            this.lifecycle
+                .cancel
+                .try_reserve(this.backend.target(), payload, waiter)
+                .map_err(|cause| {
+                    Error(Failure::Reserve {
                         backend: this.backend,
-                        cause: error,
-                    },
-                }));
-            }
+                        cause,
+                    })
+                })?;
             this.pending = true;
             this.wake.wake();
             return Poll::Pending;
         }
-        match this.lifecycle.cancel.poll(this.backend.target(), waiter) {
-            Poll::Ready(result) => {
-                this.pending = false;
-                Poll::Ready(result.map_err(|cause| Error {
-                    failure: Failure::Delivery {
-                        backend: this.backend,
-                        cause,
-                    },
-                }))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        let result = ready!(this.lifecycle.cancel.poll(this.backend.target(), waiter));
+        this.pending = false;
+        Poll::Ready(result.map_err(|cause| {
+            Error(Failure::Delivery {
+                backend: this.backend,
+                cause,
+            })
+        }))
     }
 }
 

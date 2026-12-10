@@ -8,11 +8,14 @@ use crate::port::{
     requests::cancel::Key,
     sessions::{
         Shared,
-        peers::{Bound, Kind, Lifecycle, Permit, Ready, State, Sync},
+        peers::{Bound, Kind, Lifecycle, Permit, Ready, Sync},
     },
 };
 use dope::{
-    core::driver::{route::KeyTag, schedule::ready::Target},
+    core::{
+        driver::{route::KeyTag, schedule::ready::Target},
+        executor::task::wait,
+    },
     manifold::client::{close, conn},
 };
 use o3::{
@@ -34,6 +37,7 @@ pub(in crate::port) union Value {
 }
 
 pub(crate) struct Slot<'d, const ID: u8> {
+    pub(in crate::port) waiter: wait::Slot<'d>,
     pub(in crate::port) bound: cell::Cell<MaybeUninit<Bound<'d, ID>>>,
     pub(in crate::port) phase: cell::Cell<Option<Lifecycle>>,
     pub(in crate::port) value: cell::UnsafeCell<Value>,
@@ -53,6 +57,7 @@ impl<'d, const ID: u8> Slot<'d, ID> {
 
     pub(crate) fn new() -> Self {
         Self {
+            waiter: wait::Slot::new(),
             bound: cell::Cell::new(MaybeUninit::uninit()),
             phase: cell::Cell::new(None),
             value: cell::UnsafeCell::new(Value { empty: () }),
@@ -117,14 +122,25 @@ impl<'d, const ID: u8> Slot<'d, ID> {
         (bound.token == token).then_some((access, recv))
     }
 
-    pub(in crate::port) fn access_value(&self, kind: Kind) -> State {
-        match kind {
-            Kind::Shared => State::Shared,
-            Kind::Reserved => State::Reserved(generation(self)),
-            Kind::Held => State::Held(generation(self)),
-            Kind::Finalizing => State::Finalizing(generation(self)),
-            Kind::Draining => State::Draining,
-        }
+    pub(in crate::port) fn owner<const FINAL: bool>(
+        &self,
+        target: &Transaction<'d, ID>,
+    ) -> Option<(Bound<'d, ID>, Kind, bool)> {
+        let (
+            bound,
+            Lifecycle::Ready {
+                access,
+                receiving: recv,
+            },
+        ) = self.current(target.conn)?
+        else {
+            return None;
+        };
+        (matches!(
+            (FINAL, access),
+            (true, Kind::Finalizing) | (false, Kind::Reserved | Kind::Held)
+        ) && generation(self) == target.generation)
+            .then_some((bound, access, recv))
     }
 
     pub(in crate::port) fn held(&self, tx: Transaction<'d, ID>) -> Option<bool> {

@@ -5,22 +5,18 @@ pub struct LtreeQuery;
 pub struct Group;
 
 cartel_pg::pg_database! {
-    #[catalog((Group, ()))]
+    #[catalog(Group,)]
     pub struct Set;
 }
 
 impl schema::TypedQuery for LtreeQuery {
-    type Wire<'d> = &'d [u8];
     type Params<'p> = ();
     type Row = cartel_pg::Ltree;
     type Result = result::Rows;
     const STATEMENT_NAME: &str = "test";
     const SQL: &str = "SELECT 1";
-    const PARAM_OIDS: &[u32] = &[];
     const BIND: schema::Bind<'static, Self> =
         schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
-    const N_RESULT_COLS: u16 = 1;
-    const PARAM_FORMAT_CODES: &[u16] = &[1];
     const RESULT_FORMAT_CODES: &[u16] = &[0];
 }
 
@@ -42,8 +38,10 @@ cartel_pg::pg_database! {
 
     #[table("$1")]
     pub struct Paths {
+        #[pk]
         #[column("$10")]
-        pub path: cartel_pg::Ltree,
+        pub r#path: cartel_pg::Ltree,
+        #[pk]
         pub id: i64,
     }
 
@@ -51,7 +49,7 @@ cartel_pg::pg_database! {
         pub fn labels(path: &cartel_pg::Ltree, a: i64, b: i64, c: i64, d: i64,
             e: i64, f: i64, g: i64, h: i64, i: i64) -> Vec<String> {
             Paths::filter(|row| row.path.is_descendant_of(path)
-                && row.id == a + b + c + d + e + f + g + h + i)
+                && row.r#id == a + b + c + d + e + f + g + h + i)
                 .select(|_row| "$1::text $10").all()
         }
     }

@@ -1,6 +1,7 @@
 use cartel_pg::{Error::ServerFinal, protocol::Reason::SignatureMismatch, reply::Error::Driver};
 use cartel_pg::{api, port, port::config};
-use common::{port::Queries, topology, wire::auth};
+use common::port::{Empty, Queries};
+use common::{topology, wire::auth};
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer;
 use std::iter;
@@ -45,34 +46,29 @@ fn authenticates_peers() -> Result<(), topology::Failure> {
         peer::AcceptScript::with(
             |listener| scram.serve(listener, count),
             |server| {
-                let limits = config::Config::new(config::Capacities {
-                    connections: count,
-                    inflight: count,
-                    admission_waiters: count,
-                    requests: config::Request {
-                        frames: count,
-                        frame_bytes: 512,
-                    },
-                    responses: config::Response {
-                        items: count,
-                        bytes: count * 512,
-                        frame_bytes: 512,
-                    },
-                    notifications: config::Notification {
-                        items: 1,
-                        bytes: 128,
-                    },
-                });
-                let limits: config::Config = limits.expect("valid pg configuration");
+                let mut capacity = Queries::CAPACITY;
+                capacity.connections = count;
+                capacity.inflight = count;
+                capacity.admission_waiters = count;
+                capacity.requests.frames = count;
+                capacity.responses = config::Response {
+                    items: count,
+                    bytes: count * 512,
+                    frame_bytes: 512,
+                };
+                let limits: config::Config =
+                    config::Config::new(capacity).expect("valid pg configuration");
                 let login =
                     cartel_pg::Config::new("user".into(), password.to_owned(), "database".into())
                         .expect("valid PostgreSQL credentials");
                 {
-                    let plan = port::Port::<Queries>::plan(login, limits);
+                    let plan = port::Port::<Empty>::plan(login, limits);
                     topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client: api::Client<'_, '_, '_, _> = runtime.root_client();
 
-                        let result = runtime.drive(client.wait_ready()).expect("SCRAM driver");
+                        let result = runtime
+                            .drive((), client.wait_ready())
+                            .expect("SCRAM driver");
                         assert!(matches!(
                             (valid, result),
                             (true, Ok(())) | (false, Err(Driver(ServerFinal(SignatureMismatch))))
@@ -80,11 +76,7 @@ fn authenticates_peers() -> Result<(), topology::Failure> {
                         assert!(valid || client.live_count() == 0);
                     })?;
                 }
-                server
-                    .finish()
-                    .expect("SCRAM peer server")
-                    .expect("SCRAM peer protocol");
-                Ok(())
+                server.finish()?.map_err(topology::Failure::from)
             },
         )
         .expect("SCRAM peer worker")?;

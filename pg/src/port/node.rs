@@ -1,9 +1,9 @@
 use crate::{
     port::{
-        Build, CONNECTOR_CONNECTION_LIMIT, Cancel, Endpoints, Instance, Port, Prepared,
-        config::setup::Plan,
+        Build, CONNECTOR_CONNECTION_LIMIT, Endpoints, Instance, Port, Prepared,
+        config::setup::{Installation, Plan},
         replies::{self, groups},
-        requests::{self, cancel::Storage},
+        requests,
         sessions::Shared,
     },
     protocol,
@@ -20,13 +20,18 @@ use dope::{
     },
     manifold::{
         app::{creation, env},
-        client::{session::ingress, side::registry},
         network::{client::topology::plan, wire::Identity},
         timing::Throughput,
     },
     net::{self, tcp::Tcp},
 };
 use o3::buffer::pool;
+use std::marker::PhantomData;
+
+type Opened<'d, I, const ID: u8, E> = (
+    Port<'d, I, ID>,
+    Prepared<ID, E, <I as Instance>::Installation>,
+);
 
 pub struct Node<
     I: Instance,
@@ -35,7 +40,7 @@ pub struct Node<
 > {
     pub(super) settings: Plan<I, ID>,
     pub(super) set: Endpoints<<E::Transport as net::Transport>::Addr>,
-    pub(super) plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, plan::Side>,
+    pub(super) plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, I::Installation>,
 }
 
 impl<I: Instance, const ID: u8, E: env::Spec> settings::Resource for Node<I, ID, E> {
@@ -46,7 +51,7 @@ impl<I: Instance, const ID: u8, E: env::Spec> settings::Resource for Node<I, ID,
 
 impl<I, const ID: u8, E> provider::Setup for Node<I, ID, E>
 where
-    I: Instance,
+    I: Instance<Installation = plan::Side>,
     E: env::Spec<Wire = Identity>,
     <E::Transport as net::Transport>::Addr: Eq,
 {
@@ -71,17 +76,29 @@ where
         self,
         _: &'storage mut (),
         driver: &mut driver::Local<'d>,
-    ) -> Result<(Self::Port<'storage, 'd>, Self::Pending<'d>), Self::Error>
+    ) -> Result<Opened<'d, I, ID, E>, Self::Error>
     where
         Self: 'd,
     {
+        self.open(driver)
+    }
+}
+
+impl<I: Instance, const ID: u8, E: env::Spec> Node<I, ID, E> {
+    pub fn open<'d>(self, driver: &mut driver::Local<'d>) -> Result<Opened<'d, I, ID, E>, Build> {
         let Self {
             settings: Plan { database, config },
             set,
             plan,
         } = self;
-        let layouts = config.layouts();
-        let cap = config.side().primary();
+        let actual = config.capacities().requests.frame_bytes;
+        if actual < I::MIN_REQUEST_BYTES {
+            return Err(Build::RequestFrame {
+                minimum: I::MIN_REQUEST_BYTES,
+                actual,
+            });
+        }
+        let layouts = &config.layouts;
         let shared = Shared::try_new(
             database,
             &config,
@@ -91,15 +108,11 @@ where
         .map_err(Build::Runtime)?;
         let frames = pool::Pool::try_from(layouts.requests.frames).map_err(Build::Requests)?;
         let controls = pool::Pool::try_from(layouts.requests.controls).map_err(Build::Requests)?;
-        let cancel = registry::Table::try_new(cap).map_err(Build::Cancel)?;
-        let buffer = Storage::try_new(cap).map_err(Build::CancelBuffer)?;
+        let control = I::Installation::reserve(layouts.ready.capacity)?;
         let queue = queue::Arena::try_new(layouts.requests.queue, driver.region_token())
             .map_err(Build::Queue)?;
         let deadline = deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
         let proof = driver.region_token().proof();
-        let memory = config.memory_bound().ingress;
-        let ingress =
-            ingress::Plan::local(ingress::Bytes::from_limit(memory.retained), memory.owners);
         let protocol = protocol::Codec::new(&config);
         let storage =
             reply::raw::Storage::try_new(layouts.response_arena, proof).map_err(Build::Replies)?;
@@ -118,7 +131,7 @@ where
             .map_err(Build::QueueDomain)?;
         let port = Port {
             shared,
-            lifecycle: Cancel { cancel, buffer },
+            lifecycle: control,
             deadline,
             inflight_limit: layouts.inflight,
             retention_headroom: layouts.retention_headroom,
@@ -126,6 +139,7 @@ where
                 queue,
                 frames,
                 controls,
+                instance: PhantomData,
             },
             responses: replies,
             diagnostics: reports,
@@ -134,7 +148,7 @@ where
             port,
             Prepared {
                 protocol,
-                ingress,
+                ingress: config.memory_bound().ingress.plan(),
                 plan,
                 set,
             },

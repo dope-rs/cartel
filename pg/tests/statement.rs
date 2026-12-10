@@ -6,10 +6,10 @@ use cartel_pg::{
 };
 use common::postgres::startup::Stream as _;
 use common::{
-    port::{Queries, try_plan},
-    postgres::{self, Frame, startup},
+    port::{Empty, Queries, try_plan},
+    postgres::{group, startup},
     topology,
-    wire::{checked::Database, prepare::*},
+    wire::prepare::*,
 };
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
@@ -17,9 +17,13 @@ use std::time::Duration;
 
 pub mod common;
 
+const PROBE: &[u8] = &group::scalar(42);
+
 #[test]
 fn parameter_casts() {
+    use cartel_pg::sql::Table as _;
     use schema::{QuerySet as _, TypedQuery as _};
+    assert_eq!((Paths::TABLE, Paths::PRIMARY_KEY), ("$1", r#""$10",id"#));
     let wire = Casts::PREPARE.wire();
     let size = u32::from_be_bytes(wire[1..5].try_into().expect("parse length")) as usize;
     assert_eq!(wire[0], b'P');
@@ -64,10 +68,10 @@ fn probe_keeps_preparation() -> Result<(), topology::Failure> {
             socket.prepare()?;
             startup::read(socket)?;
             socket.write_all(startup::AUTHENTICATED)?;
-            postgres::read_empty(socket, b'S')?;
-            socket.write_all(&Frame::new(b'1', &[]).encode())?;
-            socket.write_all(&Frame::new(b't', &[0, 0]).encode())?;
-            socket.write_all(&Frame::new(b'T', &Database::description(&[42])).encode())?;
+            let [parsed, empty, ..] = group::CATALOG;
+            socket.sync(parsed)?;
+            socket.write_all(empty)?;
+            socket.write_all(PROBE)?;
             socket.write_all(startup::IDLE)?;
             socket.read_closed()
         },
@@ -76,16 +80,13 @@ fn probe_keeps_preparation() -> Result<(), topology::Failure> {
             topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = app.root_client();
                 assert!(matches!(
-                    app.drive(client.wait_ready()).expect("driver"),
+                    app.drive((), client.wait_ready()).expect("driver"),
                     Err(reply::Error::Driver(cartel_pg::Error::Protocol(
                         Reason::ReadyBeforeDescription
                     )))
                 ));
             })?;
-            server
-                .finish()
-                .expect("peer execution")
-                .expect("peer protocol");
+            server.finish()??;
             Ok(())
         },
     )
@@ -94,9 +95,8 @@ fn probe_keeps_preparation() -> Result<(), topology::Failure> {
 
 #[test]
 fn ltree_absent() {
-    let payload = Database::description(&[42]);
     assert!(matches!(
-        desc::Types::query::<LtreeQuery>(&payload, desc::Registry::default()),
+        desc::Types::query::<LtreeQuery>(&PROBE[5..], desc::Registry::default()),
         Err(cartel_pg::Error::Protocol(Reason::LtreeMissing))
     ));
 }
@@ -114,10 +114,7 @@ fn duplicate_name_rejects() {
 
 #[test]
 fn startup_timeout() {
-    use cartel_pg::{
-        Identifier,
-        port::{Port, config::Config},
-    };
+    use cartel_pg::port::{Port, config::Config};
 
     let login = || Queries::try_config().expect("credentials");
     let delay = Timeout::new(Duration::from_millis(321)).expect("statement timeout");
@@ -141,17 +138,15 @@ fn startup_timeout() {
                     .and_then(|tail| tail.strip_suffix(schema.as_slice()));
                 assert_eq!(actual, Some(setting));
                 socket.write_all(startup::AUTHENTICATED)?;
-                postgres::read_empty(socket, b'S')?;
-                socket.write_all(startup::IDLE)?;
+                socket.sync(startup::IDLE)?;
                 socket.read_closed()
             },
             |server| {
-                let name = Identifier::try_from(&mut String::from("a\"b")).expect("schema");
+                let login = login.try_schema(String::from("a\"b")).expect("schema");
                 let limits = <Config>::new(Queries::CAPACITY).expect("port capacity");
-                let plan = Port::<Queries>::plan(login.search_path(name), limits);
+                let plan = Port::<Empty>::plan(login, limits);
                 topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
-                    let client = rt.root_client();
-                    assert!(matches!(rt.drive(client.wait_ready()), Ok(Ok(()))));
+                    Queries::try_ready(rt).expect("PostgreSQL ready");
                 })
                 .expect("driver");
                 server.finish().expect("peer").expect("startup packet");
@@ -179,25 +174,20 @@ fn validates_timeout() {
 }
 
 #[test]
-fn identifier_nul() {
-    let mut source = String::from("safe\0truncated");
-    let original = (source.as_ptr(), source.capacity());
-    assert!(matches!(
-        cartel_pg::Identifier::try_from(&mut source),
-        Err(cartel_pg::ParseError::Nul { position: 4 })
-    ));
-    assert_eq!(source, "safe\0truncated");
-    assert_eq!((source.as_ptr(), source.capacity()), original);
-}
+fn rejects_identifiers() {
+    use cartel_pg::{Identifier, ParseError};
 
-#[test]
-fn identifier_empty() {
-    let mut source = String::with_capacity(64);
-    let original = (source.as_ptr(), source.capacity());
-    assert!(matches!(
-        cartel_pg::Identifier::try_from(&mut source),
-        Err(cartel_pg::ParseError::Empty)
-    ));
-    assert!(source.is_empty());
-    assert_eq!((source.as_ptr(), source.capacity()), original);
+    for (text, error) in [
+        ("safe\0truncated", ParseError::Nul { position: 4 }),
+        ("", ParseError::Empty),
+    ] {
+        let mut source = String::with_capacity(64);
+        source.push_str(text);
+        let original = (source.as_ptr(), source.capacity());
+        let login = Queries::try_config().expect("credentials");
+        assert_eq!(login.try_schema(&source).err(), Some(error));
+        assert_eq!(Identifier::try_from(&mut source).err(), Some(error));
+        assert_eq!(source, text);
+        assert_eq!((source.as_ptr(), source.capacity()), original);
+    }
 }

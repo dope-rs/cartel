@@ -1,130 +1,88 @@
 use cartel_pg::{
-    port,
-    port::{config, ready::LeastLoad},
+    api::Client,
+    port::{
+        self, config,
+        ready::{LeastLoad, PickPolicy, Policy},
+    },
 };
-use common::{
-    port::*,
-    postgres::{Error, accept::Listener as _, startup::Stream as _},
-    topology,
-};
-use dope::core::executor::task::{PollFn, Task};
+use common::port::{Empty, Queries};
+use common::{postgres::accept::Listener as _, topology};
+use dope::core::executor::task::Task;
 use dope::manifold::timing::Throughput;
-use dope_test::fibers;
-use dope_test::harness::peer::AcceptScript;
+use dope_test::{fibers, harness::peer::AcceptScript};
 use std::{
     pin::pin,
-    task::Poll,
     time::{Duration, Instant},
 };
 
 pub mod common;
 
-/// Two initial requests expose stale singleton membership; three expose clamped ranks
-/// after one completes. Both cases leave loads 4 and 2 on the respective lanes.
 #[test]
 fn least_inflight_selects() -> Result<(), topology::Failure> {
     for initial in [2, 3] {
-        AcceptScript::with(
-            move |listener| -> Result<(), Error> {
-                let (mut sockets, selected) = listener.least_loaded(initial)?;
-                assert_eq!(selected, 1);
-                for socket in &mut sockets {
-                    socket.read_closed()?;
-                }
-                Ok(())
-            },
-            |server| {
-                let capacity = config::Capacities {
-                    connections: 2,
-                    inflight: 4,
-                    admission_waiters: 2,
-                    requests: config::Request {
-                        frames: 4,
-                        frame_bytes: 512,
-                    },
-                    responses: config::Response {
-                        items: 4,
-                        bytes: 512,
-                        frame_bytes: 128,
-                    },
-                    notifications: config::Notification {
-                        items: 1,
-                        bytes: 128,
-                    },
-                };
-                let config = config::Config::<LeastLoad>::new(capacity);
-                let config = config.expect("valid pg configuration");
-                {
-                    let plan = port::Port::<Queries>::plan(
-                        Queries::try_config().expect("database config"),
-                        config,
-                    );
-                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                        let client = runtime.root_client();
-
-                        let deadline = Instant::now() + Duration::from_secs(1);
-                        runtime
-                            .drive(PollFn::new(|context| {
-                                if client.live_count() != 0 {
-                                    return Poll::Ready(());
-                                }
-                                assert!(Instant::now() < deadline, "first connection ready");
-                                context.wake();
-                                Poll::Pending
-                            }))
-                            .expect("first connection runtime");
-
-                        {
-                            let mut first = pin!(Task::new(client.command("SELECT 1")));
-                            assert!(
-                                matches!(
-                                    runtime.drive(fibers::TEST.poll_once(first.as_mut())),
-                                    Ok(None)
-                                ),
-                                "first singleton request remains in flight"
-                            );
-                            for _ in 1..initial {
-                                assert!(
-                                    matches!(
-                                        runtime.drive(
-                                            fibers::TEST.poll_once(client.command("SELECT 1"))
-                                        ),
-                                        Ok(None)
-                                    ),
-                                    "singleton request remains in flight"
-                                );
-                            }
-
-                            assert!(
-                                matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
-                                "both PostgreSQL connections ready"
-                            );
-                            assert!(
-                                matches!(
-                                    runtime
-                                        .drive(fibers::TEST.poll_once(client.command("SELECT 1")),),
-                                    Ok(None)
-                                ),
-                                "idle connection request remains in flight"
-                            );
-                            if initial == 3 {
-                                assert!(
-                                    matches!(runtime.drive(first.as_mut()), Ok(Ok(()))),
-                                    "first connection settles one of three requests"
-                                );
-                            }
-                        }
-                        assert!(
-                            matches!(runtime.drive(client.command("SELECT 1")), Ok(Ok(()))),
-                            "least-inflight command"
-                        );
-                    })?;
-                }
-                server.finish().expect("server").expect("selection peer");
-                Ok(())
-            },
-        )
-        .expect("selection listener")?;
+        select::<LeastLoad>(initial, 1, |_, _| {})?;
     }
     Ok(())
+}
+
+#[test]
+fn switches_with_pending() -> Result<(), topology::Failure> {
+    select::<PickPolicy>(3, 0, |client, next| {
+        let policy = client.policy();
+        assert_ne!(policy.get(), next);
+        policy.set(next);
+        assert_eq!(policy.get(), next);
+    })
+}
+
+fn select<P: Policy + 'static>(
+    initial: usize,
+    selected: usize,
+    switch: impl Fn(&Client<'_, '_, '_, (Empty, P)>, PickPolicy),
+) -> Result<(), topology::Failure> {
+    AcceptScript::with(
+        move |listener| listener.least_loaded(initial, selected),
+        |server| {
+            let mut capacity = Queries::CAPACITY;
+            capacity.connections = 2;
+            capacity.inflight = 4;
+            capacity.requests.frames = 4;
+            capacity.responses.items = 4;
+            capacity.responses.bytes = 512;
+            let plan = port::Port::<(Empty,P)>::plan(
+                Queries::try_config().expect("database config"),
+                config::Config::new(capacity).expect("valid pg configuration"),
+            );
+            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
+                let client = runtime.root_client();
+                let mut pending = pin!(None);
+                runtime.drive((), dope_fiber::fiber!('_ => async move {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while client.live_count() == 0 {
+                        assert!(Instant::now() < deadline, "first connection ready");
+                        fibers::Yield::new().await;
+                    }
+                    {
+                        pending.set(Some(Task::new(client.command("SELECT 1"))));
+                        let mut first = pending.as_mut().as_pin_mut().expect("first request");
+                        assert!(fibers::TEST.poll_once(first.as_mut()).await.is_none());
+                        for _ in 1..initial {
+                            assert!(fibers::TEST.poll_once(client.command("SELECT 1")).await.is_none());
+                        }
+                        client.wait_ready().await.expect("both connections ready");
+                        switch(&client, PickPolicy::LeastInflight);
+                        assert!(fibers::TEST.poll_once(client.command("SELECT 1")).await.is_none());
+                        if initial == 3 {
+                            first.as_mut().await.expect("first request settled");
+                        }
+                    }
+                    pending.set(None);
+                    switch(&client, PickPolicy::RoundRobin);
+                    client.command("SELECT 1").await.expect("selected connection");
+                })).expect("selection driver");
+            })?;
+            server.finish()?.map_err(topology::Failure::from)
+        },
+    )
+    .expect("selection listener")
 }

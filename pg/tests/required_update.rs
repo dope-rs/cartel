@@ -1,3 +1,4 @@
+use cartel_pg::api::ExtractUnit;
 use cartel_pg::{protocol::Reason, reply, schema::TypedQuery as _};
 use dope::core::executor::task::{Join, Task};
 use dope::manifold::timing::Throughput;
@@ -19,31 +20,26 @@ fn required_update() -> Result<(), topology::Failure> {
         ItemRename::SQL,
         "UPDATE \"items\" AS q0_0 SET \"name\" = $2 WHERE q0_0.\"id\" = $1"
     );
-    for case in [Case::Settle, Case::Malformed, Case::Empty] {
+    for case in [Case::Settle, Case::Malformed, Case::Empty, Case::Copy] {
         TcpScript::with(move |listener| case.serve(listener), |server| {
             let plan = try_plan::<Database>(Queries::CAPACITY).expect("capacity");
             topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
-                let client = runtime.root_client();
-                runtime.drive(client.wait_ready()).expect("ready driver")
-                    .as_ref().map_err(reply::Error::kind).expect("PostgreSQL ready");
+                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
                 if matches!(case, Case::Settle) {
                     for late in [false, true] {
                         let input = String::from("next");
-                        let query = client.acquire();
-                        let query = runtime.drive(query).expect("admission driver")
-                            .map_err(|error| format!("{:?}", error.kind())).expect("request frame");
+                        let query = runtime.drive((), client.acquire()).expect("admission driver").expect("request frame");
                         let first = Item::rename(query, 1, &input);
                         drop(input);
                         let mut first = pin!(Task::new(first));
-                        assert!(runtime.drive(fibers::TEST.poll_once(first.as_mut())).expect("poll driver").is_none());
-                        let marker = runtime.drive(client.next()).expect("marker driver");
-                        let channel = marker.as_ref().map_err(reply::Error::kind).expect("notification").channel();
-                        assert_eq!(channel, "required");
+                        assert!(runtime.drive((), fibers::TEST.poll_once(first.as_mut())).expect("poll driver").is_none());
+                        let marker = runtime.drive((), client.next()).expect("marker driver").expect("notification");
+                        assert_eq!(marker.channel(), "required");
                         drop(marker);
-                        assert!(runtime.drive(fibers::TEST.poll_once(first.as_mut())).expect("pending driver").is_none());
-                        let (first, second) = runtime.drive(Join::new(first.as_mut(), Item::rename(client, 2, "after"))).expect("pipeline driver");
+                        assert!(runtime.drive((), fibers::TEST.poll_once(first.as_mut())).expect("pending driver").is_none());
+                        let (first, second) = runtime.drive((), Join::new(first.as_mut(), Item::rename(client, 2, "after"))).expect("pipeline driver");
                         if late {
-                            assert!(matches!(first, Err(reply::Error::Server(error)) if error.fields().code().as_str() == "23505"));
+                            assert!(matches!(first, Err(reply::Error::Server(error)) if error.primary().code.as_str() == "23505"));
                         } else {
                             assert!(matches!(first, Err(reply::Error::Driver(cartel_pg::Error::NotFound))));
                         }
@@ -51,23 +47,22 @@ fn required_update() -> Result<(), topology::Failure> {
                     }
                     {
                         let mut detached = pin!(Task::new(Item::rename(client, 1, "cancel")));
-                        assert!(runtime.drive(fibers::TEST.poll_once(detached.as_mut())).expect("detach driver").is_none());
-                        runtime.drive(client.next()).expect("marker driver")
-                            .as_ref().map_err(reply::Error::kind).expect("notification");
+                        assert!(runtime.drive((), fibers::TEST.poll_once(detached.as_mut())).expect("detach driver").is_none());
+                        runtime.drive((), client.next()).expect("marker driver").expect("notification");
                     }
-                    assert!(runtime.drive(Item::rename(client, 2, "after cancel")).expect("reused driver").is_ok());
-                    assert!(runtime.drive(client.run_command::<ItemRename, _, _, false>((1, "optional"))).expect("ordinary driver").is_ok());
+                    assert!(runtime.drive((), ItemRename::run::<_, _, _, _, _, ExtractUnit<true>, (), _>(client, (2, "after cancel"))).expect("reused driver").is_ok());
+                    assert!(runtime.drive((), ItemRename::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (1, "optional"))).expect("ordinary driver").is_ok());
                 } else {
-                    let result = runtime.drive(Item::rename(client, 1, "bad")).expect("failure driver");
+                    let result = runtime.drive((), Item::rename(client, 1, "bad")).expect("failure driver");
                     assert!(match (case, result) {
                         (Case::Malformed, Err(reply::Error::Driver(cartel_pg::Error::Protocol(Reason::ControlPayload { tag: b'C', actual })))) => actual.get() == 10,
                         (Case::Empty, Err(reply::Error::Driver(cartel_pg::Error::UnexpectedReadyMessage(b'I')))) => true,
+                        (Case::Copy, Err(reply::Error::Driver(cartel_pg::Error::UnexpectedReadyMessage(b'G')))) => true,
                         _ => false,
                     });
                 }
             })?;
-            server.finish().expect("peer lifecycle").expect("peer protocol");
-            Ok(())
+            server.finish()?.map_err(topology::Failure::from)
 }).expect("peer")?;
     }
     Ok(())

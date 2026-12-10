@@ -26,7 +26,7 @@ pub(super) fn try_iterations(
 
 pub(crate) struct Kdf {
     prf: [Zeroizing<[u32; 8]>; 2],
-    previous: secret32::Secret32,
+    block: Zeroizing<[u8; 64]>,
     output: secret32::Secret32,
     remaining: u32,
 }
@@ -34,14 +34,12 @@ pub(crate) struct Kdf {
 impl Kdf {
     pub(crate) fn advance(&mut self) -> Option<&[u8; 32]> {
         let rounds = self.remaining.min(ITERATIONS_PER_POLL);
-        let mut block = Zeroizing::new([0u8; 64]);
         let mut state = Zeroizing::new([0u32; 8]);
-        block[..32].copy_from_slice(self.previous.as_array());
-        scram::pad(&mut state, &mut block, 96);
+        let block = &mut self.block;
         for _ in 0..rounds {
             for seed in &self.prf {
                 *state = **seed;
-                compress256(&mut state, slice::from_ref(&*block));
+                compress256(&mut state, slice::from_ref(&**block));
                 scram::write_state(&state, &mut block.as_chunks_mut::<32>().0[0]);
             }
             for (output, word) in iter::zip(
@@ -51,7 +49,6 @@ impl Kdf {
                 *output = (u32::from_be_bytes(*output) ^ *word).to_be_bytes();
             }
         }
-        self.previous.as_array_mut().copy_from_slice(&block[..32]);
         self.remaining -= rounds;
         (self.remaining == 0).then(|| self.output.as_array())
     }
@@ -77,7 +74,7 @@ impl Entry {
                 },
                 work: Work::Computing(Kdf {
                     prf: [Zeroizing::new(scram::IV), Zeroizing::new(scram::IV)],
-                    previous: secret32::Secret32::new([0; 32]),
+                    block: Zeroizing::new([0; 64]),
                     output: secret32::Secret32::new([0; 32]),
                     remaining: key.iterations.get() - 1,
                 }),
@@ -86,9 +83,12 @@ impl Entry {
         if let Work::Computing(kdf) = &mut entry.work {
             let [inner, outer] = &mut kdf.prf;
             scram::hmac(password, inner, outer);
-            for output in [&mut entry.key.first, &mut kdf.previous, &mut kdf.output] {
+            for output in [&mut entry.key.first, &mut kdf.output] {
                 output.as_array_mut().copy_from_slice(key.first.as_array());
             }
+            kdf.block[..32].copy_from_slice(key.first.as_array());
+            kdf.block[32] = 0x80;
+            kdf.block[56..].copy_from_slice(&768u64.to_be_bytes());
         }
     }
 }

@@ -66,12 +66,14 @@ where
     ) {
         self.port
             .shared
-            .reconnect(id, crate::Error::Connection(reason));
+            .reconnect::<true>(id, crate::Error::Connection(reason));
     }
 
     type Observation = Self;
     type Codec = frame::Codec;
     type Pending = Pending<'d>;
+
+    const DRIVER_ADMISSION: bool = true;
 
     fn codec(&self) -> &Self::Codec {
         &self.codec
@@ -87,9 +89,6 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let id = output.id();
-        if !conn.next(work, false)? {
-            return Ok(false);
-        }
         let port = self.port;
         let codec = &self.codec;
         'parse: {
@@ -126,7 +125,6 @@ where
             };
             let (selected, result) = match (typ, &state.phase) {
                 (Be::DATA_ROW, Phase::Ready(entry))
-                | (Be::COPY_DATA, Phase::CopyOutActive(entry))
                     if matches!(state.progress, state::Progress::Running) =>
                 'row: {
                     let entry = *entry;
@@ -151,7 +149,6 @@ where
                                     target,
                                     selected,
                                     codec,
-                                    typ == Be::DATA_ROW,
                                     budget,
                                     port.retention_headroom,
                                 );
@@ -175,22 +172,17 @@ where
                     (selected, result)
                 }
                 (typ, phase) => {
+                    let payload = frame::Payload(selected.view());
                     let result = match (typ, phase) {
-                        (
-                            Be::READY_FOR_QUERY,
-                            Phase::Ready(entry)
-                            | Phase::CopyInActive(entry)
-                            | Phase::CopyOutActive(entry),
-                        ) => {
+                        (Be::READY_FOR_QUERY, Phase::Ready(entry)) => {
                             let entry = *entry;
-                            let status = state.ready_status(
+                            let status = match state.ready_status(
                                 port,
                                 id,
                                 driver.region_token(),
-                                crate::protocol::Wire::from(&frame::Payload(selected.view())),
+                                crate::protocol::Wire::from(&payload),
                                 entry,
-                            );
-                            let status = match status {
+                            ) {
                                 Ok(status) => status,
                                 Err(error) => {
                                     state.fail(&port.shared, id, driver.region_token(), error);
@@ -201,8 +193,9 @@ where
                             selected.commit();
                             conn.direct();
                             let (_, _, state, pending) = conn.parts();
+                            let ready = Some(entry);
                             match drain::try_settle::<true, _, ID>(
-                                port, id, state, driver, status, work,
+                                port, id, ready, state, driver, status, work,
                             ) {
                                 Ok(true) => {}
                                 Ok(false) => Pending::ready(pending, status),
@@ -212,35 +205,24 @@ where
                             }
                             return Ok(true);
                         }
-                        (Be::ERROR_RESPONSE, _) => state.server_error(
-                            port,
-                            id,
-                            driver,
-                            frame::Payload(selected.view()),
-                            pending,
-                            budget,
-                        ),
-                        (
-                            Be::NOTIFICATION_RESPONSE,
-                            Phase::Ready(_) | Phase::CopyInActive(_) | Phase::CopyOutActive(_),
-                        ) => sealed::notification(
-                            crate::protocol::Wire::from(&frame::Payload(selected.view())),
+                        (Be::ERROR_RESPONSE, _) => {
+                            state.server_error(port, id, driver, payload, pending, budget)
+                        }
+                        (Be::NOTIFICATION_RESPONSE, Phase::Ready(_)) => sealed::notification(
+                            crate::protocol::Wire::from(&payload),
                             budget,
                             &port.shared.notifications,
                             driver.region_token(),
                         ),
-                        _ => {
-                            startup::control(
-                                state,
-                                port,
-                                id,
-                                output.queue(),
-                                driver,
-                                typ,
-                                crate::protocol::Wire::from(&frame::Payload(selected.view())),
-                            );
-                            Ok(())
-                        }
+                        _ => startup::control(
+                            state,
+                            port,
+                            id,
+                            output.queue(),
+                            driver.region_token(),
+                            typ,
+                            crate::protocol::Wire::from(&payload),
+                        ),
                     };
                     (selected, result)
                 }
@@ -259,13 +241,10 @@ where
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
         output: Destination<'_, 'd, Self::Send, KeyTag<ID>>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         _: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if conn.admit(work).is_pending() {
-            return Ok(false);
-        }
         let (source, _, state, _) = conn.parts();
         let bytes = source.as_ref();
         if !bytes.is_empty() {

@@ -1,7 +1,7 @@
 pub mod cancel;
 mod sealed;
 
-pub(crate) use sealed::storage::Storage;
+pub use sealed::storage::{Buffer, Storage};
 
 use crate::error;
 use cartel_core::frame;
@@ -26,7 +26,6 @@ pub enum Boundary {
     Commit,
     Group,
     Open,
-    External,
 }
 
 const _: () = {

@@ -36,18 +36,18 @@ pub const PASSWORDS: [(&str, Option<&str>, usize); 9] = [
 pub struct Message<'a>(pub u32, pub &'a str);
 
 impl Message<'_> {
-    const OFFER: Self = Self(10, "SCRAM-SHA-256\0\0");
+    const OFFER: &[u8] = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
 
     fn write(self, socket: &peer::Stream<'_>) -> Result<(), peer::Error> {
-        let mut body = Vec::from(self.0.to_be_bytes());
-        body.extend_from_slice(self.1.as_bytes());
-        socket.write_all(&Frame::new(b'R', &body).encode())
+        let header = Frame::header(b'R', 4 + self.1.len());
+        let code = self.0.to_be_bytes();
+        socket.write_all(&[header.as_slice(), &code, self.1.as_bytes()].concat())
     }
 
     pub fn reject(self, socket: &peer::Stream<'_>) -> Result<(), Error> {
         socket.prepare()?;
         startup::read(socket)?;
-        Self::OFFER.write(socket)?;
+        socket.write_all(Self::OFFER)?;
         let frame = socket.tagged(b'p')?;
         let (_, nonce) = first(&frame)?;
         Message(self.0, &self.1.replace("{nonce}", nonce)).write(socket)?;
@@ -84,12 +84,7 @@ pub struct Scram<'a> {
 
 impl Scram<'_> {
     pub fn serve(self, listener: &mut peer::TcpAcceptor<'_>, count: usize) -> Result<(), Error> {
-        let Self {
-            password,
-            salt,
-            rounds,
-            valid,
-        } = self;
+        let rounds = self.rounds;
         let timeout = Duration::from_secs(10);
         let mut peers = Vec::with_capacity(count);
         for _ in 0..count {
@@ -98,29 +93,26 @@ impl Scram<'_> {
             socket.read_wait(Some(timeout))?;
             socket.write_wait(Some(timeout))?;
             assert!(startup::read(&socket)?.starts_with(&196608_u32.to_be_bytes()));
-            Message::OFFER.write(&socket)?;
+            socket.write_all(Message::OFFER)?;
             peers.push(socket);
         }
         let mut messages = Vec::with_capacity(count);
         for (index, socket) in peers.iter().enumerate() {
             let frame = socket.tagged(b'p')?;
             let (bare, nonce) = first(&frame)?;
-            let salt = if index < CONNECTIONS / 2 {
-                salt
-            } else {
-                &salt[..salt.len() - (index - CONNECTIONS / 2 + 1)]
-            };
+            let shorter = (index + 1).saturating_sub(CONNECTIONS / 2);
+            let salt = &self.salt[..self.salt.len() - shorter];
             let server = format!("r={nonce}server,s={},i={rounds}", STANDARD.encode(salt));
             messages.push((bare.to_owned(), server, salt));
         }
         for (socket, (_, first, _)) in peers.iter().zip(&messages) {
-            socket.write_all(&Frame::new(b'N', b"SNOTICE\0C00000\0Mauth\0\0").encode())?;
+            socket.write_all(b"N\0\0\0\x1aSNOTICE\0C00000\0Mauth\0\0")?;
             Message(11, first).write(socket)?;
         }
         let mut sockets = peers.iter();
-        for group in messages.chunk_by(|left, right| left.2 == right.2) {
+        for group in messages.chunk_by(|left, right| left.2.len() == right.2.len()) {
             let mut salted = [0; 32];
-            pbkdf2::pbkdf2_hmac::<Sha256>(password, group[0].2, rounds, &mut salted);
+            pbkdf2::pbkdf2_hmac::<Sha256>(self.password, group[0].2, rounds, &mut salted);
             let client = sign(&salted, b"Client Key")?;
             let stored = Sha256::digest(client.as_slice());
             let server = sign(&salted, b"Server Key")?;
@@ -134,15 +126,15 @@ impl Scram<'_> {
                 let expected: [u8; 32] = array::from_fn(|i| client[i] ^ mask[i]);
                 assert_eq!(STANDARD.decode(proof).map_err(Error::Base64)?, expected);
                 let mut verifier = sign(&server, message.as_bytes())?;
-                if !valid {
+                if !self.valid {
                     verifier[0] ^= 1;
                 }
                 let reply = format!("v={}", STANDARD.encode(verifier.as_slice()));
                 Message(12, &reply).write(socket)?;
-                if !valid {
+                if !self.valid {
                     continue;
                 }
-                Message(0, "").write(socket)?;
+                socket.write_all(startup::AUTH_OK)?;
                 socket.write_all(startup::IDLE)?;
                 if !socket.tagged(b'S')?.is_empty() {
                     return Err(Error::NonemptyFrame);
@@ -157,7 +149,7 @@ impl Scram<'_> {
     }
 }
 
-pub const REJECTED: [(u32, &str, &str); 9] = [
+pub const REJECTED: [(u32, &str, &str); 12] = [
     (
         11,
         "r",
@@ -177,6 +169,17 @@ pub const REJECTED: [(u32, &str, &str); 9] = [
         11,
         "r=a,s=Zg==,i=4096,",
         "ServerFirst(TrailingComma { offset: Offset(17) })",
+    ),
+    (11, "m=x", "ServerFirst(Extension { offset: Offset(0) })"),
+    (
+        11,
+        "m=x,",
+        "ServerFirst(TrailingComma { offset: Offset(3) })",
+    ),
+    (
+        11,
+        "r=a,s=Zg==,i=4096,X=a,x=b,X=c",
+        "ServerFirst(DuplicateAttribute { name: 88, offset: Offset(26) })",
     ),
     (
         11,

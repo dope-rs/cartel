@@ -5,8 +5,6 @@ use crate::protocol::value::{decode, encode};
 use crate::protocol::{Length, Reason, Wire};
 use crate::schema::{Field, desc};
 
-mod sealed;
-
 pub(crate) trait Kind:
     crate::expr::Item + for<'row> Field<View<'row>: Element<'row, Owned = Self>>
 {
@@ -58,8 +56,13 @@ where
         }
     }
 
-    pub fn try_collect(self) -> Result<Vec<T::Owned>, crate::Error> {
-        Ok(sealed::collect(self)?.into_vec())
+    pub fn try_collect(mut self) -> Result<Vec<T::Owned>, crate::Error> {
+        use o3::alloc::array::raw::Block;
+
+        let storage = Block::try_new(self.len, ()).map_err(crate::Error::Allocation)?;
+        let values = storage.try_init(|_slot| T::Owned::__read(&mut self.bytes))?;
+        finish(self.bytes)?;
+        Ok(values.into_vec())
     }
 
     pub const fn len(self) -> usize {

@@ -1,30 +1,28 @@
 use crate::common::port::{Reply, try_plan};
-use crate::common::postgres::{self, Error, Frame, group, retire, startup, startup::Stream as _};
-use crate::common::topology;
-use cartel_pg::{
-    api::results::Row,
-    port,
-    schema::{QuerySet, groups},
+use crate::common::postgres::{
+    self, Error, Frame, accept::Listener as _, group, retire, startup, startup::Stream as _,
 };
+use crate::common::topology;
+use cartel_pg::protocol::value::decode::RowReader;
 use cartel_pg::{
-    port::config,
-    protocol::Reason,
-    protocol::value::encode::{Arguments, Parameters},
-    schema,
-    schema::result,
+    api::{results::Row, traits::Stream as _},
+    port::{Instance, config, ready::RoundRobin},
+    protocol::{Reason, value::encode::Parameters},
+    reply,
+    schema::{self, QuerySet, result},
 };
 use dope::{
     core::{BranchError, executor::drive},
-    manifold::timing::Throughput,
+    manifold::{network::client::topology::plan::Side, timing::Throughput},
 };
 use dope_test::alloc::Tracker;
 use dope_test::harness::{GUARD, peer};
-use o3::buffer::pool;
-use std::{cell::Cell, fmt::Debug, iter};
+use o3::depot::array::init::Guard;
+use std::{cell::Cell, fmt::Debug, mem::MaybeUninit, ops::ControlFlow};
 
 pub struct Database;
 
-impl schema::QuerySet for Database {
+impl QuerySet for Database {
     type Groups = (TextQuery, (MixedRow, (Empty, (ArrayQuery, ()))));
     const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
         { schema::Prepare::<Self>::size() },
@@ -50,10 +48,9 @@ cartel_pg::pg_database! {
         pub high: i64,
     }
 
-
     impl MixedRow {
-        #[query(all)]
-        pub fn all_rows() -> Vec<MixedRow> {
+        #[query(rows)]
+        pub fn all_rows() -> cartel_pg::Rows<MixedRow> {
             (
                 r#"SELECT "low","middle","active","tags","high" FROM "mixed" AS q0_0"#,
                 (),
@@ -61,40 +58,19 @@ cartel_pg::pg_database! {
         }
     }
 
+    #[catalog(RangeQuery,)]
+    pub struct RangeQuery;
 
-}
-
-impl schema::TypedQuery for TextQuery {
-    type Wire<'d> = &'d [u8];
-    type Params<'p> = ();
-    type Row = TextRow;
-    type Result = result::Rows;
-    const STATEMENT_NAME: &str = "text";
-    const SQL: &str = "SELECT 1";
-    const PARAM_OIDS: &[u32] = &[];
-    const BIND: schema::Bind<'static, Self> =
-        schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
-    const N_RESULT_COLS: u16 = 2;
-}
-
-impl<const SCALAR: bool> schema::TypedQuery for ArrayQuery<SCALAR> {
-    type Wire<'d> = &'d [u8];
-    type Params<'p> = ();
-    type Row = Vec<String>;
-    type Result = result::Rows<SCALAR>;
-    const STATEMENT_NAME: &str = if SCALAR { "scalararray" } else { "namearray" };
-    const SQL: &str = "SELECT 1";
-    const PARAM_OIDS: &[u32] = &[];
-    const BIND: schema::Bind<'static, Self> = if SCALAR {
-        schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<true>>::size() }>()
-    } else {
-        schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<false>>::size() }>()
-    };
-    const N_RESULT_COLS: u16 = 1;
+    impl RangeQuery {
+        #[query(rows)]
+        pub fn bounds(label: &str, value: cartel_pg::Range<i64>) -> cartel_pg::Rows<cartel_pg::Range<i64>> {
+            ("SELECT wide FROM cartel_pg_types WHERE v_string = $1 AND wide = $2", (label, value))
+        }
+    }
 }
 
 impl schema::QueryGroup for TextQuery {
-    type Items = (TextQuery, ());
+    type Items = (TextQuery, (RecoverQuery, ()));
 }
 
 impl schema::QueryGroup for Empty {
@@ -105,13 +81,67 @@ impl schema::QueryGroup for ArrayQuery {
     type Items = (ArrayQuery, (ArrayQuery<true>, ()));
 }
 
+impl schema::TypedQuery for TextQuery {
+    type Params<'p> = ();
+    type Row = TextRow;
+    type Result = result::Rows;
+    const STATEMENT_NAME: &str = "text";
+    const SQL: &str = "SELECT 1";
+    const BIND: schema::Bind<'static, Self> =
+        schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
+}
+
+pub struct RecoverQuery;
+pub struct Recover;
+
+impl schema::TypedQuery for RecoverQuery {
+    type Params<'p> = ();
+    type Row = (Recover, String);
+    type Result = result::Rows;
+    const STATEMENT_NAME: &str = "recover";
+    const SQL: &str = "SELECT 1";
+    const BIND: schema::Bind<'static, Self> =
+        schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
+}
+
+impl schema::Row for Recover {
+    type Description = i64;
+    type Decoder = ();
+    type View<'row> = bool;
+
+    fn decode<'row>(reader: &mut RowReader<'row>) -> Result<bool, cartel_pg::Error> {
+        match <i64 as schema::Row>::decode(reader) {
+            Err(cartel_pg::Error::Protocol(Reason::ColumnWidth { column: 0, .. })) => Ok(true),
+            result => result.map(|_| false),
+        }
+    }
+
+    fn decode_owned(reader: &mut RowReader<'_>) -> Result<Self, cartel_pg::Error> {
+        Self::decode(reader)?;
+        Ok(Self)
+    }
+}
+
+impl<const SCALAR: bool> schema::TypedQuery for ArrayQuery<SCALAR> {
+    type Params<'p> = ();
+    type Row = Vec<String>;
+    type Result = result::Rows<SCALAR>;
+    const STATEMENT_NAME: &str = if SCALAR { "scalararray" } else { "namearray" };
+    const SQL: &str = "SELECT 1";
+    const BIND: schema::Bind<'static, Self> = if SCALAR {
+        schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<true>>::size() }>()
+    } else {
+        schema::Bind::fixed::<{ schema::Bind::<ArrayQuery<false>>::size() }>()
+    };
+}
+
 impl ArrayQuery {
     pub const NULL: &[u8] = b"\0\x01\xff\xff\xff\xff";
 
     pub fn wire(values: &[&[u8]], trailing: &[u8]) -> Vec<u8> {
         let length =
             20 + values.iter().map(|value| 4 + value.len()).sum::<usize>() + trailing.len();
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(6 + length);
         bytes.extend_from_slice(&1u16.to_be_bytes());
         bytes.extend_from_slice(&(length as i32).to_be_bytes());
         bytes.extend_from_slice(&1i32.to_be_bytes());
@@ -128,206 +158,48 @@ impl ArrayQuery {
     }
 }
 
-impl Database {
-    pub fn begin(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        Self::start(socket)?;
-        postgres::read_empty(socket, b'S')
-    }
-
-    pub fn complete(socket: &peer::Stream<'_>, id: i64, name: &[u8]) -> Result<(), peer::Error> {
-        socket.write_all(&Frame::new(b'2', &[]).encode())?;
-        socket.write_all(&Frame::new(b'D', &Self::text(id, name)).encode())?;
-        socket.write_all(&Frame::new(b'C', b"SELECT 1\0").encode())
-    }
-
-    pub fn text(lease: i64, name: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&2i16.to_be_bytes());
-        bytes.extend_from_slice(&8i32.to_be_bytes());
-        bytes.extend_from_slice(&lease.to_be_bytes());
-        bytes.extend_from_slice(&(name.len() as i32).to_be_bytes());
-        bytes.extend_from_slice(name);
-        bytes
-    }
-
-    pub fn mixed(low: i64, middle: i32, active: u8, tags: &[u8], high: i64) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&5i16.to_be_bytes());
-        for value in [
-            low.to_be_bytes().as_slice(),
-            middle.to_be_bytes().as_slice(),
-            &[active],
-            tags,
-            high.to_be_bytes().as_slice(),
-        ] {
-            bytes.extend_from_slice(&(value.len() as i32).to_be_bytes());
-            bytes.extend_from_slice(value);
-        }
-        bytes
-    }
-
-    pub fn description(oids: &[u32]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(oids.len() as u16).to_be_bytes());
-        for oid in oids {
-            bytes.push(0);
-            bytes.extend_from_slice(&0u32.to_be_bytes());
-            bytes.extend_from_slice(&0u16.to_be_bytes());
-            bytes.extend_from_slice(&oid.to_be_bytes());
-            bytes.extend_from_slice(&(-1i16).to_be_bytes());
-            bytes.extend_from_slice(&(-1i32).to_be_bytes());
-            bytes.extend_from_slice(&0u16.to_be_bytes());
-        }
-        bytes
-    }
-    pub fn serve_timers(socket: &peer::Stream<'_>, row: &[u8]) -> Result<(), Error> {
-        Self::serve(socket, [1, 9, 9].map(|count| iter::repeat_n(row, count)))?;
-        Self::accept(socket)?;
-        socket.write_all(&Frame::new(b'A', b"\0\0\0\x01next\0ready\0").encode())?;
-        Self::rows(socket, [row])?;
-        socket.write_all(startup::IDLE)?;
-        postgres::read_empty(socket, b'S')?;
-        socket.write_all(&Frame::new(b'2', &[]).encode())?;
-        for _ in 0..9 {
-            socket.write_all(&Frame::new(b'D', row).encode())?;
-        }
-        socket.write_all(&Frame::new(b'C', b"SELECT 9\0").encode())?;
-        socket.write_all(&Frame::new(b'E', group::COMMAND_ERROR).encode())?;
-        socket.write_all(startup::IDLE)?;
-        Ok(())
-    }
-
-    pub(crate) fn start(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        startup::read(socket)?;
-        socket.write_all(&Frame::new(b'R', &0u32.to_be_bytes()).encode())?;
-        socket.write_all(startup::IDLE)?;
-        loop {
-            let (tag, body) = socket.frame()?;
-            match tag {
-                b'P' => socket.write_all(&Frame::new(b'1', &[]).encode())?,
-                b'D' => {
-                    if body.get(1..) == Some(b"bind\0") {
-                        socket.write_all(
-                            &Frame::new(b't', b"\0\x03\0\0\0\x17\0\0\0\x19\0\0\x03\xf1").encode(),
-                        )?;
-                        socket.write_all(&Frame::new(b'n', &[]).encode())?;
-                        continue;
-                    }
-                    let oids: &[u32] = if body.get(1..) == Some(b"text\0") {
-                        &[20, 25]
-                    } else if body.get(1..) == Some(b"namearray\0")
-                        || body.get(1..) == Some(b"scalararray\0")
-                    {
-                        &[1009]
-                    } else {
-                        &[20, 23, 16, 3802, 20]
-                    };
-                    socket.write_all(&Frame::new(b't', &0u16.to_be_bytes()).encode())?;
-                    socket.write_all(&Frame::new(b'T', &Self::description(oids)).encode())?;
-                }
-                b'S' => break,
-                _ => return Err(Error::UnexpectedRequest),
-            }
-        }
-        socket.write_all(startup::IDLE)?;
-        Ok(())
-    }
-
-    pub fn serve<'a, R: IntoIterator<Item = &'a [u8]>>(
-        socket: &peer::Stream<'_>,
-        queries: impl IntoIterator<Item = R>,
-    ) -> Result<(), Error> {
-        Self::start(socket)?;
-        for rows in queries {
-            Self::accept(socket)?;
-            Self::rows(socket, rows)?;
-            socket.write_all(startup::IDLE)?;
-        }
-        Ok(())
-    }
-
-    fn accept(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        loop {
-            let (tag, _) = socket.frame()?;
-            match tag {
-                b'B' | b'E' => {}
-                b'S' => break,
-                _ => return Err(Error::UnexpectedRequest),
-            }
-        }
-        socket.write_all(&Frame::new(b'2', &[]).encode())?;
-        Ok(())
-    }
-
-    fn rows<'a>(
-        socket: &peer::Stream<'_>,
-        rows: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<(), Error> {
-        let mut count = 0;
-        for bytes in rows {
-            socket.write_all(&Frame::new(b'D', bytes).encode())?;
-            count += 1;
-        }
-        socket.write_all(&Frame::new(b'C', format!("SELECT {count}\0").as_bytes()).encode())?;
-        Ok(())
-    }
-
-    pub const CAPACITY: config::Capacities = config::Capacities {
-        connections: 1,
-        inflight: 1,
-        admission_waiters: 1,
-        requests: config::Request {
-            frames: 1,
-            frame_bytes: 512,
-        },
-        responses: config::Response {
-            items: 8,
-            bytes: 4096,
-            frame_bytes: 4096,
-        },
-        notifications: config::Notification {
-            items: 1,
-            bytes: 64,
-        },
-    };
-}
-
 pub const OVERSIZED: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-pub struct Bind;
-
-impl schema::QuerySet for Bind {
-    type Groups = (Bind, ());
-    const PREPARE: schema::Prepare<'_, Self> = schema::Prepare::fixed::<
-        { schema::Prepare::<Self>::size() },
-        { schema::Prepare::<Self>::QUERIES },
-    >();
+cartel_pg::pg_database! {
+    #[catalog(Bind,)]
+    pub struct Bindings;
 }
 
+pub struct Bounded;
+
+impl Instance for Bounded {
+    type Queries = Bindings;
+    type Policy = RoundRobin;
+    type Installation = Side;
+    const MIN_REQUEST_BYTES: usize = 513;
+}
+
+pub struct Bind;
 pub struct CountedBind;
 
 impl schema::TypedQuery for CountedBind {
-    type Wire<'d> = &'d [u8];
     type Params<'p> = (&'p Cell<usize>, &'p Cell<usize>);
     type Row = MixedRow;
     type Result = result::Rows;
     const STATEMENT_NAME: &str = "count_projection";
     const SQL: &str = "SELECT 1";
-    const PARAM_OIDS: &[u32] = &[];
     const BIND: schema::Bind<'static, Self> =
         schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
-    const N_RESULT_COLS: u16 = 5;
 }
 
 impl<'p> Parameters<CountedBind> for (&'p Cell<usize>, &'p Cell<usize>) {
-    fn bind((calls, ordinal): &Self) -> impl Arguments {
+    type Values<'a>
+        = ()
+    where
+        Self: 'a;
+
+    fn bind((calls, ordinal): &Self) {
         calls.set(calls.get() + 1);
         ordinal.set(calls.get());
     }
 }
 
 impl schema::TypedQuery for Bind {
-    type Wire<'d> = pool::Span;
     type Params<'p> = (i32, &'p str, &'p [&'p str]);
     type Row = ();
     type Result = result::Command;
@@ -336,11 +208,15 @@ impl schema::TypedQuery for Bind {
     const PARAM_OIDS: &[u32] = &[23, 25, 1009];
     const BIND: schema::Bind<'static, Self> =
         schema::Bind::fixed::<{ schema::Bind::<Self>::size() }>();
-    const N_RESULT_COLS: u16 = 0;
 }
 
 impl<'p> Parameters<Bind> for (i32, &'p str, &'p [&'p str]) {
-    fn bind(params: &Self) -> impl Arguments {
+    type Values<'a>
+        = (&'a i32, (&'a str, (&'a [&'p str], ())))
+    where
+        Self: 'a;
+
+    fn bind(params: &Self) -> Self::Values<'_> {
         (&params.0, (params.1, (params.2, ())))
     }
 }
@@ -401,31 +277,173 @@ pub enum RowError {
 }
 
 impl Database {
-    pub fn rejection<Q, GroupPath, ItemPath>(bytes: &[u8]) -> Result<Reason, RowError>
-    where
-        Q: schema::TypedQuery<Result = result::Rows>,
-        <Self as QuerySet>::Groups: groups::List<(Q, GroupPath, ItemPath)>,
-        for<'p> Q::Params<'p>: Default,
-    {
-        let (result, _) = Self::row::<Q, GroupPath, ItemPath, _>(bytes, |row| row.validate())?;
+    pub fn begin(socket: &peer::Stream<'_>) -> Result<(), Error> {
+        Self::start(socket)?;
+        postgres::read_empty(socket, b'S')
+    }
+
+    pub fn complete(socket: &peer::Stream<'_>, id: i64, name: &[u8]) -> Result<(), peer::Error> {
+        socket.write_all(&Frame::batch([
+            Frame::new(b'2', &[]),
+            Frame::new(b'D', &Self::text(id, name)),
+            Frame::new(b'C', b"SELECT 1\0"),
+        ]))
+    }
+
+    pub fn text(lease: i64, name: &[u8]) -> Vec<u8> {
+        Self::fields([&lease.to_be_bytes(), name])
+    }
+
+    pub fn mixed(low: i64, middle: i32, active: u8, tags: &[u8], high: i64) -> Vec<u8> {
+        Self::fields([
+            &low.to_be_bytes(),
+            &middle.to_be_bytes(),
+            &[active],
+            tags,
+            &high.to_be_bytes(),
+        ])
+    }
+
+    fn fields<const N: usize>(fields: [&[u8]; N]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(N as i16).to_be_bytes());
+        for value in fields {
+            bytes.extend_from_slice(&(value.len() as i32).to_be_bytes());
+            bytes.extend_from_slice(value);
+        }
+        bytes
+    }
+
+    pub fn serve_timers(socket: &peer::Stream<'_>, row: &[u8]) -> Result<(), Error> {
+        Self::start(socket)?;
+        let row = Frame::new(b'D', row).encode();
+        let rows = |count, complete: &[u8]| {
+            for _ in 0..count {
+                socket.write_all(&row)?;
+            }
+            socket.write_all(complete)
+        };
+        let one = Frame::new(b'C', b"SELECT 1\0").encode();
+        let nine = Frame::new(b'C', b"SELECT 9\0").encode();
+        for (count, complete) in [(1, &one), (9, &nine), (9, &nine)] {
+            Self::accept(socket)?;
+            rows(count, complete)?;
+            socket.write_all(startup::IDLE)?;
+        }
+        Self::accept(socket)?;
+        socket.write_all(&Frame::new(b'A', b"\0\0\0\x01next\0ready\0").encode())?;
+        rows(1, &one)?;
+        socket.write_all(startup::IDLE)?;
+        for _ in 0..2 {
+            postgres::read_empty(socket, b'S')?;
+            socket.write_all(&Frame::header(b'2', 0))?;
+            rows(9, &nine)?;
+            socket.write_all(&Frame::new(b'E', group::COMMAND_ERROR).encode())?;
+            socket.write_all(startup::IDLE)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(socket: &peer::Stream<'_>) -> Result<(), Error> {
+        startup::read(socket)?;
+        socket.write_all(startup::AUTHENTICATED)?;
+        let [parsed, empty, text, _, _, mixed, _, _, array, ..] = group::CATALOG;
+        loop {
+            let (tag, body) = socket.frame()?;
+            match tag {
+                b'P' => socket.write_all(parsed)?,
+                b'D' => {
+                    let (params, row): (&[u8], &[u8]) = match body.get(1..) {
+                        Some(b"bind\0") => (
+                            b"t\0\0\0\x12\0\x03\0\0\0\x17\0\0\0\x19\0\0\x03\xf1",
+                            b"n\0\0\0\x04",
+                        ),
+                        Some(b"text\0" | b"recover\0") => (empty, text),
+                        Some(b"namearray\0" | b"scalararray\0") => (empty, array),
+                        Some(b"RangeQuery.bounds\0") => (
+                            b"t\0\0\0\x0e\0\x02\0\0\0\x19\0\0\x0f\x56",
+                            const { &group::scalar(3926) },
+                        ),
+                        _ => (empty, mixed),
+                    };
+                    socket.write_all(params)?;
+                    socket.write_all(row)?;
+                }
+                b'S' => break,
+                _ => return Err(Error::UnexpectedRequest),
+            }
+        }
+        socket.write_all(startup::IDLE)?;
+        Ok(())
+    }
+
+    pub fn serve(
+        socket: &peer::Stream<'_>,
+        queries: impl IntoIterator<Item = impl IntoIterator<Item = impl AsRef<[u8]>>>,
+    ) -> Result<(), Error> {
+        Self::start(socket)?;
+        for rows in queries {
+            Self::accept(socket)?;
+            let mut count = 0;
+            for bytes in rows {
+                socket.write_all(&Frame::new(b'D', bytes.as_ref()).encode())?;
+                count += 1;
+            }
+            socket.write_all(&Frame::new(b'C', format!("SELECT {count}\0").as_bytes()).encode())?;
+            socket.write_all(startup::IDLE)?;
+        }
+        Ok(())
+    }
+
+    fn accept(socket: &peer::Stream<'_>) -> Result<(), Error> {
+        loop {
+            let (tag, _) = socket.frame()?;
+            match tag {
+                b'B' | b'E' => {}
+                b'S' => break,
+                _ => return Err(Error::UnexpectedRequest),
+            }
+        }
+        socket.write_all(&Frame::header(b'2', 0)).map_err(Error::Io)
+    }
+
+    pub const CAPACITY: config::Capacities = config::Capacities {
+        connections: 1,
+        inflight: 1,
+        admission_waiters: 1,
+        requests: config::Request {
+            frames: 1,
+            frame_bytes: 512,
+        },
+        responses: config::Response {
+            items: 8,
+            bytes: 4096,
+            frame_bytes: 4096,
+        },
+        notifications: config::Notification {
+            items: 1,
+            bytes: 64,
+        },
+    };
+
+    pub fn rejection(result: Result<(), cartel_pg::Error>) -> Result<Reason, RowError> {
         match result {
             Err(cartel_pg::Error::Protocol(reason)) => Ok(reason),
             other => Err(RowError::Unexpected(other)),
         }
     }
 
-    pub fn row<Q, GroupPath, ItemPath, T: Debug>(
-        bytes: &[u8],
-        check: impl for<'port, 'd> FnOnce(Row<'port, 'd, Q::Row>) -> T,
-    ) -> Result<(T, [usize; 4]), RowError>
+    pub fn rows<Q, G, I, T: Debug, const N: usize>(
+        bytes: [&[u8]; N],
+        mut check: impl for<'p, 'd> FnMut(usize, Row<'p, 'd, Q::Row>) -> T,
+    ) -> Result<([T; N], [usize; 4]), RowError>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
-        <<Database as port::Instance>::Queries as QuerySet>::Groups:
-            groups::List<(Q, GroupPath, ItemPath)>,
+        Self: schema::Contains<(Q, G, I)>,
         for<'p> Q::Params<'p>: Default,
     {
         peer::TcpScript::with(
-            |socket| Database::serve(socket, [[bytes]]),
+            |socket| Self::serve(socket, [bytes]),
             |server| {
                 let plan = try_plan::<Self>(Self::CAPACITY).map_err(RowError::Plan)?;
                 let row = topology::session::<true, _, _, _, _, _>(
@@ -433,31 +451,39 @@ impl Database {
                     server.addr(),
                     (1, 1_000),
                     Throughput,
-                    |app| {
+                    |app, _| {
                         let client = app.root_client();
-                        let ready = app.drive(client.wait_ready())?;
-                        let (result, counts) = Tracker::measure(|| {
-                            let row = match ready {
-                                Ok(()) => app.drive(
-                                    client.run_first::<Q, GroupPath, ItemPath, Row<'_, '_, _>>(
-                                        Default::default(),
-                                    ),
-                                )?,
-                                Err(error) => Err(error),
-                            };
-                            Ok::<_, drive::Error>(
-                                row.map(check)
-                                    .map_err(|error| format!("{:?}", Reply::from(&error))),
-                            )
+                        let ready = app.drive((), client.wait_ready())?;
+                        let (result, counts) = Tracker::measure(|| match ready {
+                            Err(error) => Ok(Err(error)),
+                            Ok(()) => app.drive((), dope_fiber::fiber!('_ => async move {
+                                let mut stream = (N != 1).then(|| Q::stream::<G, I, _, _, _, (), 0, _>(client, Default::default()));
+                                let mut storage = MaybeUninit::uninit();
+                                let mut output = Guard::<_, N>::new(&mut storage);
+                                let values = loop {
+                                    let slot = match output.next() {
+                                        ControlFlow::Break(full) => break full.into_array(),
+                                        ControlFlow::Continue(slot) => slot,
+                                    };
+                                    let row = match &mut stream {
+                                        Some(rows) => rows.next().await?.ok_or(cartel_pg::Error::NotFound)?,
+                                        None => client.run_first::<Q, G, I, Row<'_, '_, _>>(Default::default()).await?,
+                                    };
+                                    let index = slot.as_slice().len();
+                                    output = slot.insert(check(index, row));
+                                };
+                                if let Some(mut rows) = stream {
+                                    ::core::assert!(rows.next().await?.is_none(), "extra row");
+                                }
+                                Ok::<_, reply::Error<'_>>(values)
+                            })),
                         });
-                        Ok::<_, drive::Error>(result?.map(|value| (value, counts)))
+                        Ok::<_, drive::Error>(result?.map(|value| (value, counts)).map_err(|error| format!("{:?}", Reply::from(&error))))
                     },
                     |outcome| {
                         outcome.map_err(|error| {
-                            RowError::Session(format!(
-                                "{:?}, output {:?}",
-                                error.cause, error.output
-                            ))
+                            let message = format!("{:?}, output {:?}", error.cause, error.output);
+                            RowError::Session(message)
                         })
                     },
                 )?
@@ -471,19 +497,17 @@ impl Database {
         )
         .map_err(RowError::Spawn)?
     }
-}
 
-impl Database {
     pub const DETACHED_RESPONSES: [&[u8]; 2] = [
-    &postgres::SELECT_ONE_IDLE,
-    b"D\0\0\0\x0b\0\x01\0\0\0\x011E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0Z\0\0\0\x05I",
-];
+        &postgres::SELECT_ONE_IDLE,
+        b"D\0\0\0\x0b\0\x01\0\0\0\x011E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0Z\0\0\0\x05I",
+    ];
 
     /// BEGIN must follow the stream's Sync without waiting for its response.
     pub fn streamed(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
         let socket = listener.accept()?;
         socket.prepare()?;
-        Database::start(&socket)?;
+        Self::start(&socket)?;
         socket.read_wait(Some(GUARD))?;
         for expected in *b"BESPBES" {
             let (tag, body) = socket.frame()?;
@@ -506,27 +530,21 @@ impl Database {
     }
 
     pub fn throttled(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
-        let mut socket = listener.accept()?;
-        socket.try_start(None)?;
-        socket.read_wait(Some(GUARD))?;
+        let socket = listener.session()?;
         for response in [
             &postgres::SELECT_ONE_IDLE,
             retire::BEGUN,
             retire::COMMITTED,
             &postgres::SELECT_ONE_IDLE,
         ] {
-            postgres::read_empty(&socket, b'S')?;
-            socket.write_all(response)?;
+            socket.sync(response)?;
         }
         socket.read_closed()
     }
 
     pub fn unfinished(listener: &mut peer::TcpAcceptor<'_>, rejected: bool) -> Result<(), Error> {
-        let mut socket = listener.accept()?;
-        socket.try_start(None)?;
-        socket.read_wait(Some(GUARD))?;
-        postgres::read_empty(&socket, b'S')?;
-        socket.write_all(retire::BEGUN)?;
+        let socket = listener.session()?;
+        socket.sync(retire::BEGUN)?;
         postgres::read_empty(&socket, b'S')?;
         let response = if rejected {
             Frame::new(b'E', group::COMMAND_ERROR)
@@ -538,11 +556,8 @@ impl Database {
             Frame::new(b'Z', if rejected { b"E" } else { b"T" }),
         ]))?;
         socket.read_closed()?;
-        let mut socket = listener.accept()?;
-        socket.try_start(None)?;
-        socket.read_wait(Some(GUARD))?;
-        postgres::read_empty(&socket, b'S')?;
-        socket.write_all(&postgres::SELECT_ONE_IDLE)?;
+        let socket = listener.session()?;
+        socket.recover()?;
         socket.read_closed()
     }
 
@@ -551,9 +566,7 @@ impl Database {
         invalid: bool,
         external: bool,
     ) -> Result<(), Error> {
-        let mut socket = listener.accept()?;
-        socket.try_start(None)?;
-        socket.read_wait(Some(GUARD))?;
+        let socket = listener.session()?;
         postgres::read_empty(&socket, b'S')?;
         postgres::read_empty(&socket, b'S')?;
         socket.write_all(&Frame::batch([
@@ -563,16 +576,12 @@ impl Database {
             Frame::new(b'Z', if invalid { b"I" } else { b"T" }),
         ]))?;
         if !invalid && !external {
-            postgres::read_empty(&socket, b'S')?;
-            socket.write_all(retire::ROLLED_BACK)?;
+            socket.sync(retire::ROLLED_BACK)?;
         }
         socket.read_closed()?;
-        let mut socket = listener.accept()?;
-        socket.try_start(None)?;
-        socket.read_wait(Some(GUARD))?;
+        let socket = listener.session()?;
         for _ in 0..2 {
-            postgres::read_empty(&socket, b'S')?;
-            socket.write_all(&postgres::SELECT_ONE_IDLE)?;
+            socket.recover()?;
         }
         socket.read_closed()
     }

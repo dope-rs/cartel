@@ -6,22 +6,46 @@ use dope::{
     manifold::client::{attempt, conn, conn::open},
 };
 use o3::{
-    buffer::{resident, storage, storage::alloc},
+    buffer::{resident, storage},
     depot::capacity,
-    mem::{
-        credit::{self, fair},
-        rc,
-    },
+    mem::{credit::fair, rc},
 };
+use std::{fmt, num::NonZero};
 
 pub use code::Code;
-pub use context::Context;
 
 mod code;
-mod context;
 pub mod owned;
 pub(crate) mod raw;
 pub mod server;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Context<'a> {
+    pub detail: Option<&'a str>,
+    pub hint: Option<&'a str>,
+    pub position: Option<NonZero<u32>>,
+    pub inner_position: Option<NonZero<u32>>,
+    pub inner_query: Option<&'a str>,
+    pub location: Option<&'a str>,
+    pub origin: Origin<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Origin<'a> {
+    pub schema: Option<&'a str>,
+    pub table: Option<&'a str>,
+    pub column: Option<&'a str>,
+    pub data_type: Option<&'a str>,
+    pub constraint: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub line: Option<NonZero<u32>>,
+    pub routine: Option<&'a str>,
+}
+
+const _: () = {
+    let fields = 11 * size_of::<Option<&str>>() + 3 * size_of::<Option<NonZero<u32>>>();
+    assert!(size_of::<Context<'_>>() == fields.next_multiple_of(align_of::<Context<'_>>()));
+};
 
 pub(crate) struct Plan<'input, S: ?Sized> {
     payload: Payload<'input, S>,
@@ -49,17 +73,7 @@ pub struct Notice<'d> {
     pid: u32,
 }
 
-impl<'d> Notice<'d> {
-    pub(crate) fn try_new(
-        fields: raw::Fields<'_>,
-        pid: u32,
-        budget: &resident::Budget<'d>,
-    ) -> Result<Self, alloc::Error<credit::Error>> {
-        let cut = fields.channel_len();
-        let text = fields.try_compact(budget)?;
-        Ok(Self { text, cut, pid })
-    }
-
+impl Notice<'_> {
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -116,6 +130,7 @@ const _: () = {
 
 pub enum Error<'d, const ID: u8 = 0> {
     Driver(crate::Error),
+    Decode(crate::Error),
     Wait(wait::Error<'d>),
     Admission {
         conn: conn::Id<'d, KeyTag<ID>>,
@@ -124,13 +139,14 @@ pub enum Error<'d, const ID: u8 = 0> {
     },
     Open(Open<'d, ID>),
     Pinned(api::Target<'d, ID>),
-    Server(server::Diagnostic<'d>),
+    Server(server::Diagnostic<resident::State<'d>>),
 }
 
 /// Exact reply failures borrowed without moving retained wake or response owners.
 #[derive(Debug)]
 pub enum Kind<'a, 'd, const ID: u8 = 0> {
     Driver(&'a crate::Error),
+    Decode(&'a crate::Error),
     Wait(wait::Cause),
     Admission {
         conn: &'a conn::Id<'d, KeyTag<ID>>,
@@ -139,13 +155,20 @@ pub enum Kind<'a, 'd, const ID: u8 = 0> {
     },
     Open(&'a Open<'d, ID>),
     Pinned(&'a api::Target<'d, ID>),
-    Server(server::Fields<'a, ()>),
+    Server(server::Fields<'a, 0>),
+}
+
+impl<const ID: u8> fmt::Debug for Error<'_, ID> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind().fmt(f)
+    }
 }
 
 impl<'d, const ID: u8> Error<'d, ID> {
     pub fn kind(&self) -> Kind<'_, 'd, ID> {
         match self {
             Self::Driver(error) => Kind::Driver(error),
+            Self::Decode(error) => Kind::Decode(error),
             Self::Wait(error) => Kind::Wait(error.cause()),
             Self::Admission { conn, cause, error } => Kind::Admission {
                 conn,
@@ -154,52 +177,38 @@ impl<'d, const ID: u8> Error<'d, ID> {
             },
             Self::Open(error) => Kind::Open(error),
             Self::Pinned(target) => Kind::Pinned(target),
-            Self::Server(error) => error.kind(),
+            Self::Server(error) => Kind::Server(error.primary()),
         }
     }
 
     pub fn as_driver(&self) -> Option<&crate::Error> {
         match self {
             Self::Driver(error) => Some(error),
-            Self::Wait(_)
-            | Self::Admission { .. }
-            | Self::Open(_)
-            | Self::Pinned(_)
-            | Self::Server(_) => None,
+            _ => None,
         }
     }
 
     pub fn target(&self) -> Option<api::Target<'d, ID>> {
         match self {
             Self::Pinned(target) => Some(*target),
-            Self::Driver(_)
-            | Self::Wait(_)
-            | Self::Admission { .. }
-            | Self::Open(_)
-            | Self::Server(_) => None,
+            _ => None,
         }
     }
 
-    pub fn as_server<'a>(&'a self) -> Option<&'a server::Diagnostic<'d>> {
+    pub fn as_server(&self) -> Option<&server::Diagnostic<resident::State<'d>>> {
         match self {
             Self::Server(error) => Some(error),
-            Self::Driver(_)
-            | Self::Wait(_)
-            | Self::Admission { .. }
-            | Self::Open(_)
-            | Self::Pinned(_) => None,
+            _ => None,
         }
     }
 
     pub fn try_own(self) -> Result<owned::Error, (Self, owned::Cause)> {
         match self {
             Self::Driver(error) => Ok(owned::Error::Driver(error)),
-            Self::Wait(error) => Err((Self::Wait(error), owned::Cause::Bound)),
-            Self::Admission { conn, cause, error } => {
-                Err((Self::Admission { conn, cause, error }, owned::Cause::Bound))
+            Self::Decode(error) => Ok(owned::Error::Decode(error)),
+            Self::Wait(_) | Self::Admission { .. } | Self::Open(_) | Self::Pinned(_) => {
+                Err((self, owned::Cause::Bound))
             }
-            Self::Open(cause) => Err((Self::Open(cause), owned::Cause::Bound)),
-            Self::Pinned(target) => Err((Self::Pinned(target), owned::Cause::Bound)),
             Self::Server(error) => match error.try_own() {
                 Ok(error) => Ok(owned::Error::Server(error)),
                 Err((error, cause)) => Err((Self::Server(error), owned::Cause::Allocation(cause))),

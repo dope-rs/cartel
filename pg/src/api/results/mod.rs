@@ -5,21 +5,15 @@ use crate::{
     reply::Error,
 };
 use dope::core::executor::task::{Fiber, context, wait};
-use std::{marker::PhantomData, task::Poll};
+use std::{collections::TryReserveError, marker::PhantomData, task::Poll};
+mod cursor;
+pub(crate) use cursor::Cursor;
 pub mod group;
 pub mod owned;
 mod sealed;
 use crate::{port::replies, protocol::value::decode, schema};
-use cartel_core::reply::{self, usage};
-
-type Storage<'port, 'd> = reply::Batch<
-    'port,
-    'd,
-    crate::ReplyRow<'d>,
-    usage::Counted,
-    replies::ReplyFailure<'d>,
-    replies::Tag<'d>,
->;
+use decode::plans::{Decoder, WireDecoder as _};
+pub use sealed::rows::Collection;
 
 /// One row retaining its original immutable payload and reply credits.
 pub struct Row<'port, 'd, T, const SCALAR: bool = false> {
@@ -27,10 +21,11 @@ pub struct Row<'port, 'd, T, const SCALAR: bool = false> {
     marker: PhantomData<fn() -> T>,
 }
 
-/// Completed rows retaining their original batch and retirement owner.
-pub struct Collection<'port, 'd, T> {
-    batch: Storage<'port, 'd>,
-    marker: PhantomData<fn() -> T>,
+#[derive(Debug)]
+pub enum CollectError {
+    Decode(crate::Error),
+    Limit { actual: usize, maximum: usize },
+    Allocation(TryReserveError),
 }
 
 impl<'port, 'd, T, const SCALAR: bool> From<replies::Payload<'port, 'd>>
@@ -52,7 +47,7 @@ impl<'p, 'd, T> From<crate::Node<'p, 'd>> for Row<'p, 'd, T> {
 
 impl<T: schema::Row> Row<'_, '_, T> {
     pub fn decode(&self) -> Result<T::View<'_>, crate::Error> {
-        decode::RowReader::for_row::<T>(self.payload.wire())?.view::<T>()
+        <T::Decoder as Decoder<T>>::Raw::read(self.payload.wire())
     }
 
     pub fn into_owned(self) -> Result<T, crate::Error> {
@@ -63,7 +58,7 @@ impl<T: schema::Row> Row<'_, '_, T> {
 impl<T: schema::Row> Row<'_, '_, T, true> {
     pub fn decode(&self) -> Result<Option<T::View<'_>>, crate::Error> {
         decode::RowReader::nullable(self.payload.wire())?
-            .map(decode::RowReader::view::<T>)
+            .map(T::Decoder::view)
             .transpose()
     }
 
@@ -99,43 +94,6 @@ impl<T: schema::Row, const SCALAR: bool> Row<'_, '_, T, SCALAR> {
         } else {
             decode::RowReader::for_row::<T>(wire)?.validate::<T>()
         }
-    }
-}
-
-impl<'port, 'd, T: schema::Row> Collection<'port, 'd, T> {
-    pub(crate) const fn new(batch: Storage<'port, 'd>) -> Self {
-        Self {
-            batch,
-            marker: PhantomData,
-        }
-    }
-
-    pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = Result<T::View<'rows>, crate::Error>> {
-        sealed::Rows::new(&self.batch)
-            .map(|wire| decode::RowReader::for_row::<T>(wire)?.view::<T>())
-    }
-
-    pub fn usage(&self) -> usage::Usage {
-        self.batch.usage()
-    }
-
-    pub fn len(&self) -> usize {
-        self.usage().values()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn into_owned(self) -> Result<Vec<T>, crate::Error> {
-        sealed::owned(self.batch)
-    }
-
-    pub fn validate(self) -> Result<(), crate::Error> {
-        for row in sealed::Rows::new(&self.batch) {
-            decode::RowReader::for_row::<T>(row)?.validate::<T>()?;
-        }
-        Ok(())
     }
 }
 

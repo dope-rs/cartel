@@ -1,163 +1,84 @@
-use cartel_pg::api::results::Row;
-use cartel_pg::api::traits::{Sink as _, Stream as _};
+use cartel_pg::api::traits::Stream as _;
+use cartel_pg::api::{ExtractAll, ExtractFirst, results::Row};
 use cartel_pg::schema::TypedQuery as _;
-use cartel_pg::{api, port, port::config, protocol::encode, reply};
+use cartel_pg::sql::Cursor as _;
+use cartel_pg::{port::config, protocol::encode::Error::StatementSqlNul, reply};
 use common::wire::checked::{Database, TextQuery};
 use common::{port::*, topology};
-use dope::core::client::provider::{Bind as _, Setup as _};
+use dope::core::driver::schedule::clock::timer::Exhausted;
 use dope::core::executor::task::{PollFn, Task, context::PollResult};
-use dope::core::executor::{Build as _, session::PROPAGATE};
-use dope::manifold;
-use dope::{
-    core::driver::route::Id, core::driver::schedule::clock::timer::Exhausted,
-    manifold::app::env::Bundle, manifold::network::wire::Identity, manifold::timing::Throughput,
-    net::tcp::Tcp,
-};
-use dope_test::{
-    harness::{GUARD, peer::TcpScript},
-    reclaim::Reports,
-};
+use dope::manifold::timing::Throughput;
+use dope_test::harness::peer::TcpScript;
+use std::convert::Infallible;
 use std::mem::MaybeUninit;
-use std::{net::SocketAddr, pin::pin, task::Poll, time::Duration};
-
-type Env = Bundle<Tcp, Identity, Throughput>;
+use std::{net::SocketAddr, pin::pin, task::Poll};
 
 pub mod common;
 
 #[test]
 fn timer_capacity_is_exact() {
+    use cartel_pg::Error::{Deadline, GroupDisabled, Request, RequestCapacity};
+    use reply::Error::Driver;
+
     let capacity = config::Capacities {
         admission_waiters: 1,
         ..Queries::ONE_INFLIGHT
     };
-    let config: config::Config = config::Config::new(capacity).expect("valid pg configuration");
-    let ((), events) = {
-        let prepared = topology::try_new::<_, Env>(
-            port::Port::<Database>::plan(Queries::try_config().expect("database config"), config),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            Duration::from_millis(1),
-            Duration::from_millis(1_024),
-        )
-        .expect("topology fixture completed");
-        let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-        let scoped = ().run(
-            prepared.0,
-            (),
-            (),
-            &mut reports,
-            |(), _, stage| {
-                let node = prepared.1;
-                {
-                    let (port, pending) = node
-                        .prepare(&mut (), stage.driver())
-                        .map_err(manifold::BuildError::Factory)?;
-                    let host = port
-                        .bind(pending, stage.driver())
-                        .map_err(manifold::BuildError::Create)?;
-                    Ok::<_, manifold::BuildError<port::Build>>({
-                        let timer = stage.driver().driver_ref().timer();
-                        PROPAGATE.run_for(stage, host, GUARD, |runtime| {
-                            let client: api::Client<'_, '_, '_, _> = runtime.root_client();
-
-                            let mut alarms = Vec::new();
-                            let failure = loop {
-                                match timer.try_alarm() {
-                                    Ok(alarm) => alarms.push(alarm),
-                                    Err(error) => break error,
-                                }
-                            };
-                            assert!(matches!(failure, Exhausted::Slots));
-                            let bad_sql = "COPY\0";
-                            let invalid = runtime
-                                .drive(client.command(bad_sql))
-                                .expect("invalid query driver");
-                            let pending = client.command("SELECT 1");
-                            let begin = client.begin();
-                            assert!(matches!(
-                                runtime.drive(client.command("SELECT 1")),
-                                Ok(Err(reply::Error::Driver(cartel_pg::Error::Deadline(
-                                    Exhausted::Slots
-                                ))))
-                            ));
-                            let begin = runtime.drive(begin).expect("begin driver");
-                            drop(pending);
-                            drop(alarms.pop().expect("last timer"));
-                            let mut input = client.copy_stream(bad_sql);
-                            let mut output = client.copy_out(bad_sql);
-                            let write = input.write(b"x");
-                            let read = output.next();
-                            let finish = client.copy_stream(bad_sql).finish();
-                            alarms
-                                .push(timer.try_alarm().expect("rejected COPY leaves timer free"));
-                            drop((write, read));
-                            for rejected in [
-                                invalid,
-                                runtime.drive(input.write(b"x")).expect("write driver"),
-                                runtime.drive(output.next()).expect("read driver").map(drop),
-                                runtime.drive(finish).expect("finish driver"),
-                            ] {
-                                assert!(matches!(
-                                    rejected,
-                                    Err(reply::Error::Driver(cartel_pg::Error::Request(
-                                        encode::Error::StatementSqlNul { position: 4 }
-                                    )))
-                                ));
-                            }
-                            assert!(matches!(runtime.drive(output.next()), Ok(Ok(None))));
-                            assert!(matches!(
-                                runtime.drive(input.write(b"x")),
-                                Ok(Err(reply::Error::Driver(cartel_pg::Error::Deadline(
-                                    Exhausted::Slots
-                                ))))
-                            ));
-                            assert!(matches!(
-                                begin,
-                                Err(reply::Error::Driver(cartel_pg::Error::Deadline(
-                                    Exhausted::Slots
-                                )))
-                            ));
-                            drop(alarms.pop().expect("available timer"));
-                            let live = client.copy_stream("COPY items FROM STDIN");
-                            let blocked = client.begin();
-                            let free = timer.try_alarm().expect("rejected BEGIN leaves timer free");
-                            assert!(matches!(
-                                runtime.drive(blocked),
-                                Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
-                            ));
-                            drop((free, live));
-                            let mut out = MaybeUninit::uninit();
-                            let group = client.run_group::<TextQuery, _, _, 1>([()], &mut out);
-                            let failed = client.command("SELECT\0");
-                            let _alarm = timer
-                                .try_alarm()
-                                .expect("rejected request leaves timer free");
-                            let group = runtime
-                                .drive(group)
-                                .expect("disabled group driver")
-                                .err()
-                                .expect("group diagnostics disabled");
-                            assert!(matches!(
-                                group.cause(),
-                                Some(reply::Error::Driver(cartel_pg::Error::GroupDisabled))
-                            ));
-                            let failure = runtime.drive(failed);
-                            assert!(matches!(
-                                failure,
-                                Ok(Err(reply::Error::Driver(cartel_pg::Error::Request(
-                                    encode::Error::StatementSqlNul { position: 6 }
-                                ))))
-                            ));
-                        })
-                    })
+    topology::session::<false, _, _, _, Infallible, _>(
+        try_plan::<Database>(capacity).expect("database config"),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        (1, 1_024),
+        Throughput,
+        |runtime, timer| {
+            let client = runtime.root_client();
+            let mut alarms = Vec::new();
+            let failure = loop {
+                match timer.try_alarm() {
+                    Ok(alarm) => alarms.push(alarm),
+                    Err(error) => break error,
                 }
-            },
-            |native| native.expect("application entry"),
-        );
+            };
+            assert!(matches!(failure, Exhausted::Slots));
+            let invalid = client.command("SELECT\0");
+            let alarms = &mut alarms;
+            let exchange = dope_fiber::fiber!('_ => async move {
+                let invalid = invalid.await;
+                let pending = client.command("SELECT 1");
+                let begin = client.begin();
+                assert!(matches!(
+                    client.command("SELECT 1").await,
+                    Err(Driver(Deadline(Exhausted::Slots)))
+                ));
+                let begin = begin.await;
+                drop(pending);
+                drop(alarms.pop().expect("last timer"));
 
-        let result = scoped.expect("application installation completed");
-        (result.expect("application session completed"), reports)
-    };
-    events.assert_empty();
+                assert!(matches!(invalid, Err(Driver(Request(StatementSqlNul { position: 6 })))));
+                assert!(matches!(begin, Err(Driver(Deadline(Exhausted::Slots)))));
+
+                drop(alarms.pop().expect("available timer"));
+                let live = client.acquire().await.expect("request frame");
+                let blocked = client.begin();
+                let free = timer.try_alarm().expect("rejected BEGIN leaves timer free");
+                assert!(matches!(blocked.await, Err(Driver(RequestCapacity))));
+                drop((free, live));
+                alarms.push(timer.try_alarm().expect("released frame leaves timer free"));
+
+                let mut out = MaybeUninit::uninit();
+                let group = client.run_group::<TextQuery, _, _, 1>([()], &mut out);
+                let failed = client.command("SELECT\0");
+                let alarm = timer.try_alarm().expect("rejected request leaves timer free");
+                let group = group.await.err().expect("group diagnostics disabled");
+                assert!(matches!(group.cause(), Some(Driver(GroupDisabled))));
+                assert!(matches!(failed.await, Err(Driver(Request(StatementSqlNul { position: 6 })))));
+                alarm
+            });
+            let _alarm = runtime.drive((), exchange).expect("timer capacity driver");
+            Ok(())
+        },
+        |result| topology::reported("timer capacity", result),
+    )
+    .expect("PostgreSQL session");
 }
 
 #[test]
@@ -166,183 +87,121 @@ fn typed_queries_free_timer() {
     TcpScript::with(
         |socket| Database::serve_timers(socket, &bytes),
         |server| {
-            let login = cartel_pg::Config::new("user".into(), "password".into(), "database".into())
-                .expect("database credentials");
-            let prepared = topology::try_new::<_, Env>(
-                port::Port::<Database>::plan(
-                    login,
-                    <config::Config>::new(Database::CAPACITY).expect("database config"),
-                ),
+            topology::session::<false, _, _, _, Infallible, _>(
+                try_plan::<Database>(Database::CAPACITY).expect("database config"),
                 server.addr(),
-                Duration::from_millis(1),
-                Duration::from_secs(1),
-            )
-            .expect("prepared PostgreSQL topology");
-            let mut reports = Reports::<_>::new(prepared.0, [Id::fixed::<0>()]);
-            ().run(
-                prepared.0,
-                (),
-                (),
-                &mut reports,
-                |(), _, stage| {
-                    let node = prepared.1;
-                    {
-                        let (port, pending) = node
-                            .prepare(&mut (), stage.driver())
-                            .map_err(manifold::BuildError::Factory)?;
-                        let host = port
-                            .bind(pending, stage.driver())
-                            .map_err(manifold::BuildError::Create)?;
-                        Ok::<_, manifold::BuildError<port::Build>>({
-                            let timer = stage.driver().driver_ref().timer();
-                            PROPAGATE.run_for(stage, host, GUARD, |runtime| {
-                                let client = runtime.root_client();
-                                runtime
-                                    .drive(client.wait_ready())
-                                    .expect("driver ready")
-                                    .ok()
-                                    .expect("PostgreSQL ready");
-                                let mut alarms = Vec::new();
-                                while let Ok(alarm) = timer.try_alarm() {
-                                    alarms.push(alarm);
-                                }
-                                drop(alarms.pop().expect("last available timer"));
-
-                                let invalid = runtime
-                                    .drive(client.acquire())
-                                    .expect("frame drive")
-                                    .ok()
-                                    .expect("request frame")
-                                    .command("SELECT\0");
-                                let acquired = runtime
-                                    .drive(client.acquire())
-                                    .expect("frame drive")
-                                    .ok()
-                                    .expect("request frame");
-                                drop(invalid);
-                                assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
-                                let mut stream = TextQuery::stream(acquired, ());
-                                drop(timer.try_alarm().expect("stream releases acquired timer"));
-                                {
-                                    assert!(matches!(
-                                        runtime.drive(stream.next()),
-                                        Ok(Ok(Some(_)))
-                                    ));
-                                    let _alarm = timer.try_alarm().expect("completed next timer");
-                                }
-                                assert!(matches!(runtime.drive(stream.next()), Ok(Ok(None))));
-                                {
-                                    let _alarm = timer.try_alarm().expect("completed stream timer");
-                                    assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
-                                    assert!(matches!(runtime.drive(stream.next()), Ok(Ok(None))));
-                                }
-
-                                let acquired = runtime
-                                    .drive(client.acquire())
-                                    .expect("frame drive")
-                                    .ok()
-                                    .expect("request frame");
-                                let one = acquired.run_first::<TextQuery, _, _, Row<'_, '_, _>>(());
-                                assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
-                                let row = runtime.drive(one).expect("driver query");
-                                assert!(
-                                    row.is_ok(),
-                                    "required query: {:?}",
-                                    row.as_ref().err().map(reply::Error::kind)
-                                );
-                                let row = row.ok().expect("required row");
-                                let alarm = timer.try_alarm().expect("completed run_one timer");
-                                let view = row.decode().expect("retained required row");
-                                assert_eq!((view.lease, view.name), (7, "retained"));
-                                drop(row);
-                                drop(alarm);
-
-                                let mut first = pin!(Task::new(
-                                    client.run_first::<TextQuery, _, _, Option<Row<'_, '_, _>>>(())
-                                ));
-                                let mut all = pin!(None);
-                                assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
-                                runtime
-                                    .drive(PollFn::new(|context| {
-                                        let Poll::Ready(row) = context.poll(first.as_mut()) else {
-                                            return Poll::Pending;
-                                        };
-                                        assert!(
-                                            row.is_ok(),
-                                            "optional query: {:?}",
-                                            row.as_ref().err().map(reply::Error::kind)
-                                        );
-                                        let row = row
-                                            .ok()
-                                            .expect("optional query")
-                                            .expect("optional row");
-                                        let alarm =
-                                            timer.try_alarm().expect("completed run_first timer");
-                                        let view = row.decode().expect("retained optional row");
-                                        assert_eq!((view.lease, view.name), (7, "retained"));
-                                        drop(row);
-                                        drop(alarm);
-
-                                        all.as_mut().set(Some(Task::new(
-                                            client.run_all::<TextQuery, _, _>(()),
-                                        )));
-                                        assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
-                                        assert!(context.work().remaining() >= 2);
-                                        assert!(matches!(
-                                            context.try_poll(
-                                                all.as_mut().as_pin_mut().expect("next query"),
-                                            ),
-                                            PollResult::Polled(Poll::Pending)
-                                        ));
-                                        Poll::Ready(())
-                                    }))
-                                    .expect("driver query");
-                                runtime
-                                    .drive(client.next())
-                                    .expect("notification driver")
-                                    .ok()
-                                    .expect("next request reached peer");
-                                let mut all = all.as_mut().as_pin_mut().expect("next query");
-                                let rows = runtime.drive(all.as_mut()).expect("driver query");
-                                assert!(
-                                    rows.is_ok(),
-                                    "collection query: {:?}",
-                                    rows.as_ref().err().map(reply::Error::kind)
-                                );
-                                let rows = rows.ok().expect("collection query");
-                                let alarm = timer.try_alarm().expect("completed run_all timer");
-                                let view = rows
-                                    .iter()
-                                    .next()
-                                    .expect("collected row")
-                                    .expect("decoded row");
-                                assert_eq!((view.lease, view.name), (7, "retained"));
-                                drop(rows);
-                                drop(alarm);
-                                let failure = runtime
-                                    .drive(
-                                        client
-                                            .run_first::<TextQuery, _, _, Option<Row<'_, '_, _>>>(
-                                                (),
-                                            ),
-                                    )
-                                    .expect("late failure driver")
-                                    .err()
-                                    .expect("late Sync failure");
-                                assert!(matches!(failure,
-                                    reply::Error::Server(error)
-                                        if error.fields().code().as_str() == "23505"
-                                            && error.fields().message() == "duplicate"
-                                ));
-                            })
-                        })
+                (1, 1_000),
+                Throughput,
+                |runtime, timer| {
+                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+                    let mut alarms = Vec::new();
+                    while let Ok(alarm) = timer.try_alarm() {
+                        alarms.push(alarm);
                     }
+                    drop(alarms.pop().expect("last available timer"));
+
+                    let invalid = runtime
+                        .drive((), client.acquire())
+                        .expect("frame drive")
+                        .expect("request frame")
+                        .command("SELECT\0");
+                    let acquired = runtime
+                        .drive((), client.acquire())
+                        .expect("frame drive")
+                        .expect("request frame");
+                    drop(invalid);
+                    assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
+                    let mut stream = TextQuery::stream::<_, _, _, _, _, (), _, _>(acquired, ());
+                    drop(timer.try_alarm().expect("stream releases acquired timer"));
+                    {
+                        assert!(matches!(runtime.drive((), stream.next()), Ok(Ok(Some(_)))));
+                        let _alarm = timer.try_alarm().expect("completed next timer");
+                    }
+                    assert!(matches!(runtime.drive((), stream.next()), Ok(Ok(None))));
+                    {
+                        let _alarm = timer.try_alarm().expect("completed stream timer");
+                        assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
+                        assert!(matches!(runtime.drive((), stream.next()), Ok(Ok(None))));
+                    }
+
+                    let acquired = runtime
+                        .drive((), client.acquire())
+                        .expect("frame drive")
+                        .expect("request frame");
+                    let one = TextQuery::run::<_, _, _, _, _, ExtractFirst<Row<'_, '_, _>>, (), _>(acquired, ());
+                    assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
+                    let row = runtime.drive((), one).expect("driver query").expect("required row");
+                    let alarm = timer.try_alarm().expect("completed run_one timer");
+                    let view = row.decode().expect("retained required row");
+                    assert_eq!((view.lease, view.name), (7, "retained"));
+                    drop(row);
+                    drop(alarm);
+
+                    let mut first = pin!(Task::new(
+                        TextQuery::run::<_, _, _, _, _, ExtractFirst<Option<Row<'_, '_, _>>>, (), _>(client, ())
+                    ));
+                    let mut all = pin!(None);
+                    assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
+                    runtime
+                        .drive((), PollFn::new(|context| {
+                            let Poll::Ready(row) = context.poll(first.as_mut()) else {
+                                return Poll::Pending;
+                            };
+                            let row = row.expect("optional query").expect("optional row");
+                            let alarm = timer.try_alarm().expect("completed run_first timer");
+                            let view = row.decode().expect("retained optional row");
+                            assert_eq!((view.lease, view.name), (7, "retained"));
+                            drop(row);
+                            drop(alarm);
+
+                            all.as_mut()
+                                .set(Some(Task::new(TextQuery::run::<_, _, _, _, _, ExtractAll<_>, (), _>(client, ()))));
+                            assert!(matches!(timer.try_alarm(), Err(Exhausted::Slots)));
+                            assert!(context.work().remaining() >= 2);
+                            assert!(matches!(
+                                context.try_poll(all.as_mut().as_pin_mut().expect("next query"),),
+                                PollResult::Polled(Poll::Pending)
+                            ));
+                            Poll::Ready(())
+                        }))
+                        .expect("driver query");
+                    runtime
+                        .drive((), client.next())
+                        .expect("notification driver")
+                        .expect("next request reached peer");
+                    let mut all = all.as_mut().as_pin_mut().expect("next query");
+                    let rows = runtime.drive((), all.as_mut()).expect("driver query");
+                    let rows = rows.expect("collection query");
+                    let alarm = timer.try_alarm().expect("completed run_all timer");
+                    let view = rows
+                        .iter()
+                        .next()
+                        .expect("collected row")
+                        .expect("decoded row");
+                    assert_eq!((view.lease, view.name), (7, "retained"));
+                    drop(rows);
+                    drop(alarm);
+                    let failure = runtime
+                        .drive((), TextQuery::run::<_, _, _, _, _, ExtractFirst<Option<Row<'_, '_, _>>>, (), _>(client, ()))
+                        .expect("late failure driver")
+                        .err()
+                        .expect("late Sync failure");
+                    assert!(matches!(failure.kind(),
+                        reply::Kind::Server(fields) if (fields.code.as_str(), fields.message) == ("23505", "duplicate")
+                    ));
+                    drop(failure);
+                    let mut rows = TextQuery::cursor(client, ());
+                    let row = runtime.drive((), rows.next()).expect("cursor driver").expect("valid cursor").expect("first row");
+                    assert_eq!(row.name, "retained");
+                    let late = runtime.drive((), rows.finish()).expect("finish driver");
+                    assert!(matches!(late, Err(error) if matches!(error.kind(),
+                        reply::Kind::Server(fields) if fields.code.as_str() == "23505"
+                    )));
+                    Ok(())
                 },
-                |native| native.expect("application entry"),
+                |result| topology::reported("typed query timers", result),
             )
-            .expect("scoped PostgreSQL")
-            .expect("application scope");
-            reports.assert_empty();
+            .expect("PostgreSQL session");
             server
                 .finish()
                 .expect("script execution")

@@ -1,142 +1,202 @@
 use crate::{
-    api::{self, task::Mode},
-    port::{self, Instance, ready::targets::Route, replies::groups},
+    api::{self, task::Phase},
+    port::{
+        self, Instance,
+        ready::targets::Route,
+        replies::{self, ReplyFailure},
+    },
     reply::Error,
 };
-use dope::{
-    core::{
-        driver::{route::KeyTag, schedule::clock::timer},
-        executor::task::{context::Context, wait},
-    },
-    manifold::{client::conn, network::conn::egress::NonEmpty},
-};
+use cartel_core::reply::{self, usage::Counted};
+use dope::core::executor::task::{context::Context, wait};
+use o3::mem::slot;
 use std::{
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     pin::Pin,
     task::{Poll, ready},
 };
 
-type Entry<'p, 'd, const ID: u8> =
-    port::raw::Receiving<'p, 'd, conn::Id<'d, KeyTag<ID>>, [groups::raw::Owner<'p, 'd>; 0], 0>;
-type RequestMode<const COPY: bool, const OPEN: bool> = PhantomData<fn() -> Mode<COPY, OPEN>>;
+type Terminal<'p, 'd, const N: usize> = reply::raw::Receiver<
+    &'p reply::raw::Arena<'d, crate::ReplyRow<'d>, Counted, ReplyFailure<'d>, replies::Tag<'d>>,
+    N,
+>;
+type Request<'p, 'd, D, B, M, G, A, const N: usize> =
+    Storage<port::raw::Transfer<'p, 'd, D, B, M, G, N>, A>;
 
-pub(in crate::api::task) struct Storage<
-    'p,
-    'd,
-    D,
-    B,
-    const ID: u8,
-    const COPY: bool,
-    const OPEN: bool,
-> {
-    phase: super::Phase,
-    value: super::Values<'p, 'd, D, B, RequestMode<COPY, OPEN>, conn::Id<'d, KeyTag<ID>>, 0>,
+/// Phase-tagged request storage. Failed owns the error. Encoded and Receiving own the matching
+/// transfer field and the companion `A`. Only this module changes the phase.
+pub(in crate::api::task) struct Storage<T, A = ()> {
+    phase: Phase,
+    value: Values<T>,
+    armed: MaybeUninit<A>,
 }
 
+union Values<T> {
+    active: ManuallyDrop<T>,
+    failed: crate::Error,
+}
+
+/// Exclusive loan of a storage observed in its Receiving phase.
 pub(in crate::api::task) struct Active<'s, S>(&'s mut S);
 
-impl<'p, 'd, D, B, const ID: u8, const COPY: bool, const OPEN: bool>
-    Active<'_, Storage<'p, 'd, D, B, ID, COPY, OPEN>>
-{
-    pub(in crate::api::task) fn entry(&self) -> &Entry<'p, 'd, ID> {
-        // SAFETY: admission lends the installed Receiving field to the observer.
-        unsafe { &self.0.value.active.receiving }
-    }
+type Lent<'s, 'd, T, const ID: u8> = Poll<Result<(Active<'s, T>, bool), Option<Error<'d, ID>>>>;
 
-    pub(in crate::api::task) fn take(self) -> Entry<'p, 'd, ID> {
-        self.0.phase = super::Phase::Empty;
-        // SAFETY: this sole loan consumes the installed entry.
-        unsafe { ManuallyDrop::take(&mut (*self.0.value.active).receiving) }
-    }
-}
-
-impl<'p, 'd, D, B, const ID: u8, const COPY: bool, const OPEN: bool>
-    Storage<'p, 'd, D, B, ID, COPY, OPEN>
-{
-    pub(in crate::api::task) fn new(target: D, result: Result<NonEmpty<B>, crate::Error>) -> Self {
-        match result {
-            Ok(frame) => Self {
-                phase: super::Phase::Encoded,
-                value: super::Values {
-                    active: ManuallyDrop::new(port::raw::Transfer {
-                        encoded: ManuallyDrop::new((target, frame, PhantomData)),
-                    }),
-                },
-            },
-            Err(error) => Self {
-                phase: super::Phase::Failed,
-                value: super::Values { failed: error },
-            },
+impl<T, A> Storage<T, A> {
+    pub(in crate::api::task) fn failed(error: crate::Error) -> Self {
+        Self {
+            phase: Phase::Failed,
+            value: Values { failed: error },
+            armed: MaybeUninit::uninit(),
         }
     }
 
-    pub(in crate::api::task) fn phase(&self) -> super::Phase {
+    pub(in crate::api::task) fn phase(&self) -> Phase {
         self.phase
     }
 
-    fn drop_encoded(&mut self) {
-        self.phase = super::Phase::Empty;
-        // SAFETY: both callers own the Encoded phase.
-        unsafe { ManuallyDrop::drop(&mut (*self.value.active).encoded) };
+    pub(in crate::api::task) fn unavailable(&mut self) -> crate::Error {
+        if matches!(self.phase, Phase::Failed) {
+            self.phase = Phase::Empty;
+            // SAFETY: Failed owns the initialized error field.
+            unsafe { self.value.failed }
+        } else {
+            crate::Error::Closed
+        }
     }
 
-    pub(in crate::api::task) fn take(&mut self) -> Option<Entry<'p, 'd, ID>> {
+    /// # Safety
+    /// The phase is Encoded or Receiving.
+    pub(super) unsafe fn armed(&self) -> &A {
+        unsafe { self.armed.assume_init_ref() }
+    }
+
+    /// # Safety
+    /// The phase is Receiving.
+    pub(super) unsafe fn active(&mut self) -> Active<'_, Self> {
+        Active(self)
+    }
+
+    pub(super) fn received(&mut self) -> Option<Active<'_, Self>> {
+        matches!(self.phase, Phase::Receiving).then(|| Active(self))
+    }
+}
+
+impl<'p, 'd, D, B, M: port::raw::Mode<'p, 'd, N>, G: Copy, A, const N: usize>
+    Request<'p, 'd, D, B, M, G, A, N>
+{
+    pub(in crate::api::task) fn encoded(target: D, frame: B, mode: M, armed: A) -> Self {
+        Self {
+            phase: Phase::Encoded,
+            value: Values {
+                active: ManuallyDrop::new(port::raw::Transfer {
+                    encoded: ManuallyDrop::new((target, frame, mode)),
+                }),
+            },
+            armed: MaybeUninit::new(armed),
+        }
+    }
+
+    /// Lends the receiving phase and whether `due` observed it expired. A due encoded request is
+    /// cancelled with no error; a pending admission retains its frame in this slot.
+    pub(in crate::api::task) fn admit<'target, I: Instance, const ID: u8>(
+        &mut self,
+        port: &'p port::Port<'d, I, ID>,
+        cx: &mut Context<'_, 'd>,
+        waiter: Pin<&wait::Waiter<'target, 'd>>,
+        due: impl FnOnce(&A, &mut Context<'_, 'd>) -> bool,
+    ) -> Lent<'_, 'd, Self, ID>
+    where
+        'p: 'target,
+        D: Route<'d, ID>,
+        B: api::Wire<'d>,
+        G: port::raw::Start<'p, 'd, ID, I::Policy, D>,
+    {
+        if !matches!(self.phase, Phase::Encoded | Phase::Receiving) {
+            return Poll::Ready(Err(Some(self.unavailable().into())));
+        }
+        // SAFETY: Encoded and Receiving own their initialized companion.
+        let late = due(unsafe { self.armed() }, cx);
+        if matches!(self.phase, Phase::Receiving) {
+            return Poll::Ready(Ok((Active(self), late)));
+        }
+        let failure = if late {
+            waiter.unregister();
+            None
+        } else {
+            // SAFETY: Encoded owns the frame, and no field loan survives registration.
+            let active = unsafe { &mut *self.value.active };
+            match ready!(unsafe { port::raw::register(port, active, cx, waiter) }) {
+                Ok(()) => {
+                    self.phase = Phase::Receiving;
+                    return Poll::Ready(Ok((Active(self), false)));
+                }
+                Err(error) => Some(error),
+            }
+        };
+        self.end();
+        Poll::Ready(Err(failure))
+    }
+
+    /// Leaves any live phase. Receiving transfers its fields, and the terminal stays in place.
+    pub(in crate::api::task) fn end(
+        &mut self,
+    ) -> Option<(G, M::Observer, slot::Occupied<'_, Terminal<'p, 'd, N>>, A)> {
         match self.phase {
-            super::Phase::Receiving => Some(Active(self).take()),
-            super::Phase::Encoded => {
-                self.drop_encoded();
+            Phase::Receiving => Some(Active(self).take()),
+            Phase::Encoded => {
+                self.phase = Phase::Empty;
+                // SAFETY: Encoded owned the frame, mode and companion. Empty relinquishes each once.
+                unsafe {
+                    ManuallyDrop::drop(&mut (*self.value.active).encoded);
+                    self.armed.assume_init_drop();
+                }
                 None
             }
             _ => None,
         }
     }
+}
 
-    pub(in crate::api::task) fn admit<'target, I: Instance>(
+impl<'s, 'p, 'd, D, B, M: port::raw::Mode<'p, 'd, N>, G: Copy, A, const N: usize>
+    Active<'s, Request<'p, 'd, D, B, M, G, A, N>>
+{
+    pub(in crate::api::task) fn parts(
         &mut self,
-        port: &'p port::Port<'d, I, ID>,
-        alarm: &mut Result<Option<timer::Alarm<'d>>, timer::Exhausted>,
-        waiter: Pin<&wait::Waiter<'target, 'd>>,
+    ) -> (&mut port::raw::Receiving<'p, 'd, G, M::Observer, N>, &A) {
+        let (value, armed) = (&mut self.0.value, &self.0.armed);
+        // SAFETY: Receiving owns the installed registration and its initialized companion.
+        unsafe { (&mut *(*value.active).receiving, armed.assume_init_ref()) }
+    }
+
+    /// Ends the phase and transfers every field it owned. The terminal stays in place.
+    pub(in crate::api::task) fn take(
+        self,
+    ) -> (G, M::Observer, slot::Occupied<'s, Terminal<'p, 'd, N>>, A) {
+        self.0.phase = Phase::Empty;
+        // SAFETY: Receiving owned these fields. Empty relinquishes each exactly once.
+        unsafe {
+            let (target, observer, terminal) = (*(*self.0.value.active).receiving).take();
+            (target, observer, terminal, self.0.armed.assume_init_read())
+        }
+    }
+}
+
+impl<'p, 'd, D, B, X: port::raw::Read<'p, 'd>, G, A>
+    Active<'_, Request<'p, 'd, D, B, PhantomData<fn() -> X>, G, A, 0>>
+{
+    pub(super) fn read<const ID: u8>(
+        self,
         cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<Active<'_, Self>, Error<'d, ID>>>
-    where
-        'p: 'target,
-        D: Route<'d, ID>,
-        B: api::Wire<'d>,
-    {
-        let error = match self.phase {
-            super::Phase::Failed => {
-                let error = unsafe { self.value.failed };
-                self.phase = super::Phase::Empty;
-                error.into()
-            }
-            super::Phase::Empty => crate::Error::Closed.into(),
-            super::Phase::Encoded => {
-                match ready!(unsafe {
-                    port::raw::register::<
-                        I,
-                        D,
-                        B,
-                        RequestMode<COPY, OPEN>,
-                        conn::Id<'d, KeyTag<ID>>,
-                        ID,
-                        0,
-                    >(port, &mut *self.value.active, cx, waiter)
-                }) {
-                    Ok(()) => {
-                        self.phase = super::Phase::Receiving;
-                        waiter.unregister();
-                        return Poll::Ready(Ok(Active(self)));
-                    }
-                    Err(error) => {
-                        self.drop_encoded();
-                        error
-                    }
-                }
-            }
-            super::Phase::Receiving => return Poll::Ready(Ok(Active(self))),
-        };
-        *alarm = Ok(None);
-        Poll::Ready(Err(error))
+    ) -> Poll<Result<X::Output, Error<'d, ID>>> {
+        // SAFETY: Receiving registered exactly X's shape and owns the terminal until Ready.
+        // Ready retired it, so the companion leaves with the phase.
+        unsafe {
+            let terminal = &mut (*(*self.0.value.active).receiving).terminal;
+            let result = ready!(X::read(terminal, cx));
+            self.0.phase = Phase::Empty;
+            self.0.armed.assume_init_drop();
+            Poll::Ready(result)
+        }
     }
 }

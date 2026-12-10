@@ -3,7 +3,7 @@ use crate::{
     port::{
         self, Build, Orders, Responses,
         replies::{
-            Batch, Edge, Kind, State, Tag, Watch,
+            self, Batch, Kind, State, Tag,
             groups::{Ledger, Plan},
         },
         requests::Boundary,
@@ -22,12 +22,14 @@ use o3::{
     depot::{
         self,
         arena::pool::{self, recycle, shared},
+        capacity,
     },
 };
 use std::{
-    mem::{self, ManuallyDrop, MaybeUninit},
+    cell::UnsafeCell,
+    mem::{self, MaybeUninit},
     num::NonZero,
-    ptr::{self, NonNull},
+    ptr::NonNull,
     slice,
 };
 
@@ -41,23 +43,21 @@ pub(super) struct Record {
 impl Record {
     fn fields<'a>(&self, bytes: &'a [u8]) -> server::Fields<'a> {
         // SAFETY: the frozen span holds all bytes of the parsed Plan committed at this range.
-        let payload = unsafe { bytes.get_unchecked(self.start as usize..self.end as usize) };
-        unsafe { reply::raw::server_fields(payload) }
+        unsafe {
+            reply::raw::server_fields(bytes.get_unchecked(self.start as usize..self.end as usize))
+        }
     }
 }
 
 pub(super) struct Retained<'r> {
-    records: pool::raw::Unique<'r, Records>,
+    records: &'r Records,
     bytes: Span<owners::Plain, Owned, Frozen>,
 }
 
 impl Retained<'_> {
     pub(super) fn iter(retained: Option<&Self>) -> impl ExactSizeIterator<Item = Diagnostic<'_>> {
         let (records, bytes) = match retained {
-            Some(retained) => (
-                retained.records.get().get_ref().as_slice(),
-                retained.bytes.as_slice(),
-            ),
+            Some(retained) => (retained.records.as_slice(), retained.bytes.as_slice()),
             None => (&[][..], &[][..]),
         };
         records.iter().map(move |record| Diagnostic {
@@ -67,19 +67,11 @@ impl Retained<'_> {
     }
 
     pub(super) fn command(&self, index: u32) -> Option<server::Fields<'_>> {
-        let position = Position::Command(index);
-        let record = self
-            .records
-            .get()
-            .get_ref()
-            .as_slice()
-            .iter()
-            .find(|record| record.position == position)?;
-        Some(record.fields(self.bytes.as_slice()))
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.records.get().len
+        let first = self.records.as_slice().first()?;
+        match first.position {
+            Position::Command(n) if n == index => Some(first.fields(self.bytes.as_slice())),
+            _ => None,
+        }
     }
 }
 
@@ -87,7 +79,6 @@ impl Retained<'_> {
 struct Records {
     slots: NonNull<[MaybeUninit<Record>]>,
     len: usize,
-    unknown: Option<NonZero<usize>>,
 }
 
 impl Records {
@@ -98,36 +89,19 @@ impl Records {
 }
 
 struct Active {
-    records: NonNull<pool::raw::Entry<Records>>,
+    records: NonNull<Records>,
     bytes: Span,
 }
 
-impl Active {
-    fn parts(&mut self) -> (&mut Records, &mut Span) {
-        // SAFETY: this reservation exclusively owns the pool entry's first, initialized field.
-        (
-            unsafe { self.records.cast::<Records>().as_mut() },
-            &mut self.bytes,
-        )
-    }
-}
-
-impl Drop for Active {
-    fn drop(&mut self) {
-        // SAFETY: Active retains exactly one original record reservation until transfer.
-        unsafe { drop(pool::raw::Unique::from_raw(self.records)) };
-    }
-}
-
 const _: () = {
-    assert!(size_of::<Records>() == 4 * size_of::<usize>());
+    assert!(size_of::<Records>() == 3 * size_of::<usize>());
     assert!(size_of::<Record>() == 4 * size_of::<u32>());
 };
 
 pub(crate) struct Access<'d> {
     bytes: Pool,
     owners: recycle::Store<shared::Resident<State<'d>>>,
-    records: recycle::Store<Records>,
+    records: array::raw::Block<UnsafeCell<Records>, capacity::Count>,
     _backing: array::raw::Block<MaybeUninit<Record>, NonZero<usize>>,
     region: region::Identity<'d, 1>,
     limits: (NonZero<usize>, NonZero<usize>),
@@ -139,11 +113,11 @@ pub(crate) struct Collector {
 }
 
 #[repr(transparent)]
-pub(crate) struct Owner<'a, 'd>(pool::raw::Shared<'a, State<'d>>);
+pub(crate) struct Owner<'a, 'd>(pub(in crate::port::replies) pool::raw::Shared<'a, State<'d>>);
 
 #[repr(transparent)]
 pub(crate) struct Writer<'a, 'd>(
-    pool::raw::Unique<'a, shared::Resident<State<'d>>, (), shared::Initialized>,
+    pool::raw::Unique<'a, shared::Resident<State<'d>>, shared::Initialized>,
 );
 
 #[derive(Clone, Copy)]
@@ -210,16 +184,16 @@ impl<'d> Access<'d> {
             .map_err(Build::GroupRecords)?;
         let records = backing.as_mut_ptr();
         let width = layout.limits.records.get();
-        let records = recycle::Store::try_from_fn(layout.groups, |index| {
-            // SAFETY: the plan admits one disjoint width for every initialized pool entry.
-            let slots = unsafe { NonNull::new_unchecked(records.add(index as usize * width)) };
-            Records {
-                slots: NonNull::slice_from_raw_parts(slots, width),
-                len: 0,
-                unknown: None,
-            }
-        })
-        .map_err(Build::GroupRecordPool)?;
+        let records = array::raw::Block::try_new(layout.groups, ())
+            .map_err(Build::GroupRecordPool)?
+            .init(|index| {
+                // SAFETY: the plan admits one disjoint width for every initialized pool entry.
+                let slots = unsafe { NonNull::new_unchecked(records.add(index * width)) };
+                UnsafeCell::new(Records {
+                    slots: NonNull::slice_from_raw_parts(slots, width),
+                    len: 0,
+                })
+            });
         let owners = recycle::Store::try_new(layout.groups).map_err(Build::GroupOwners)?;
         let bytes = Pool::try_from(layout.bytes).map_err(Build::GroupBytes)?;
         Ok(Self {
@@ -239,10 +213,10 @@ impl<'d> Access<'d> {
             while let Some(tag) =
                 Responses::pop_tag(unsafe { depot::raw::Proof::new((&mut *replies, index)) })
             {
-                if let Some(owner) = tag.and_then(Release::take) {
+                if let Some(tag) = tag {
                     let lane =
                         Responses::lane(unsafe { depot::raw::Proof::new((&*replies, index)) });
-                    owner.settle(lane);
+                    replies::raw::release(tag.kind, lane);
                 }
             }
         }
@@ -254,22 +228,17 @@ impl<'d> Access<'d> {
             .vacancies()
             .vacancy()
             .ok_or(crate::Error::GroupOwnerCapacity)?;
-        let mut records = self
-            .records
-            .vacancies()
-            .take()
-            .ok_or(crate::Error::GroupRecordCapacity)?;
         let bytes = self
             .bytes
             .acquire()
-            .ok_or(crate::Error::GroupBytesCapacity)?;
-        let slot = records.get_mut().get_mut();
-        slot.len = 0;
-        slot.unknown = None;
+            .ok_or(crate::Error::GroupRecordCapacity)?;
+        // SAFETY: the tables have the same fixed extent. This exclusive byte slot owns its records.
+        let records = unsafe { &mut *self.records.get_unchecked(bytes.index()).get() };
+        records.len = 0;
         Ok(Writer(owner.reserve().begin(self.region.bind(Collector {
             limits: self.limits,
             active: Some(Active {
-                records: records.into_raw(),
+                records: NonNull::from(records),
                 bytes,
             }),
         }))))
@@ -289,7 +258,9 @@ impl Collector {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        let (records, bytes) = active.parts();
+        // SAFETY: the writable span excludes another user of its exact record table entry.
+        let records = unsafe { active.records.as_mut() };
+        let bytes = &mut active.bytes;
         let slot = unsafe { records.slots.as_mut() }
             .get_mut(records.len)
             .ok_or(crate::Error::GroupDiagnosticRecords {
@@ -306,31 +277,23 @@ impl Collector {
             end: bytes.len() as u32,
         });
         records.len += 1;
-        if position == Position::Unknown {
-            records.unknown = NonZero::new(records.len);
-        }
         Ok(())
     }
 
-    pub(crate) fn unresolved(&mut self) -> Option<&mut Position> {
-        let (records, _) = self.active.as_mut()?.parts();
-        let index = records.unknown.take()?.get() - 1;
-        // SAFETY: only append publishes this index, and new clears it before reuse.
-        let record = unsafe {
-            records
-                .slots
-                .as_mut()
-                .get_unchecked_mut(index)
-                .assume_init_mut()
-        };
-        Some(&mut record.position)
+    pub(crate) fn resolve(&mut self, position: Position) -> Option<replies::GroupServer> {
+        let records = self.active.as_ref()?.records;
+        // SAFETY: the record capacity is nonzero. Unknown identifies the first diagnostic,
+        // and writing its field through the slot pointer neither reads nor publishes a record.
+        let first = unsafe { records.as_ref() }.slots.cast::<Record>().as_ptr();
+        unsafe { (&raw mut (*first).position).write(position) };
+        Some(replies::GroupServer)
     }
 
     /// # Safety
     /// The observer and its outstanding diagnostic credit must belong to this exact lane.
     pub(crate) unsafe fn snapshot<'a, 'd>(
         token: &mut region::Token<region::Identity<'d, 1>>,
-        owner: &Owner<'a, 'd>,
+        owner: Owner<'a, 'd>,
         lane: Orders<'a, 'd>,
     ) -> Ledger<'a> {
         let state = token.borrow_mut(&owner.0);
@@ -340,17 +303,15 @@ impl Collector {
         let usage = state.usage();
         // SAFETY: taking active consumes this group's unchanged reservation on this original lane.
         unsafe { lane.release(usage) };
-        // SAFETY: the observing owner borrows this Access for 'a; transfer each loan once.
-        let active = ManuallyDrop::new(active);
-        let records = unsafe { pool::raw::Unique::from_raw(active.records) };
-        let bytes = unsafe { ptr::read(&active.bytes) };
-        if records.get().len == 0 {
+        // SAFETY: the observer borrows this Access for 'a; its frozen span keeps this entry immutable.
+        let records = unsafe { active.records.as_ref() };
+        if records.len == 0 {
             return Ledger::empty();
         }
         Ledger {
             inner: Some(Retained {
                 records,
-                bytes: bytes.freeze(),
+                bytes: active.bytes.freeze(),
             }),
         }
     }
@@ -384,35 +345,6 @@ impl Collector {
                 ))
             }
             _ => None,
-        }
-    }
-}
-
-pub(in crate::port::replies) enum Release<'d> {
-    Sync(Edge<'d>),
-    Each(Watch<'d>),
-}
-
-impl<'d> Release<'d> {
-    pub(in crate::port::replies) fn take(tag: Tag<'d>) -> Option<Self> {
-        match tag.kind {
-            Kind::Sync(edge) => Some(Self::Sync(edge)),
-            Kind::Each(node) | Kind::EachRequired(node) => Some(Self::Each(node)),
-            _ => None,
-        }
-    }
-
-    pub(in crate::port::replies) fn settle(self, lane: Orders<'_, 'd>) {
-        match self {
-            Self::Sync(edge) => {
-                // SAFETY: this exact Sync transfers its live counted edge to its original Access.
-                unsafe { Collector::release(Owner(pool::raw::Shared::from_raw(edge)), lane) };
-            }
-            Self::Each(node) => {
-                use crate::port::replies::raw::Notice;
-                // SAFETY: the receiver synchronously unlinks this pinned notice before cancellation.
-                unsafe { Notice::publish(node) };
-            }
         }
     }
 }

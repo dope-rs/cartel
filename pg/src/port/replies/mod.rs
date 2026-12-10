@@ -53,17 +53,6 @@ pub struct Tag<'d> {
 }
 
 impl<'d> Tag<'d> {
-    /// # Safety
-    /// The batch must keep the notice, inbox and receiving alarm pinned and live until
-    /// this tag settles, or synchronously detach the notice before releasing its receiver.
-    pub(crate) unsafe fn watch(&mut self, notice: Watch<'d>) {
-        self.kind = match self.kind {
-            Kind::Ready => Kind::Each(notice),
-            Kind::Required => Kind::EachRequired(notice),
-            _ => unreachable!("boundary"),
-        }
-    }
-
     pub(crate) fn unwatch(&mut self) {
         match self.kind {
             Kind::Each(_) => self.kind = Kind::Ready,
@@ -77,7 +66,7 @@ impl<'d> Tag<'d> {
             batch,
             kind: match boundary {
                 Boundary::Open => Kind::Command,
-                Boundary::Close | Boundary::Group | Boundary::External => Kind::Ready,
+                Boundary::Close | Boundary::Group => Kind::Ready,
                 Boundary::Required => Kind::Required,
                 Boundary::Begin => Kind::Begin,
                 Boundary::Commit => Kind::Commit,
@@ -103,17 +92,6 @@ impl<'d> Tag<'d> {
 }
 
 impl<'d> Tag<'d> {
-    pub(crate) fn settle<'s>(
-        mut removed: order::raw::Removed<'_, 's, 'd, Self>,
-        lane: Orders<'s, 'd>,
-    ) -> order::Depth {
-        use groups::raw::Release;
-        if let Some(owner) = removed.take_tag().and_then(Release::take) {
-            owner.settle(lane);
-        }
-        removed.into()
-    }
-
     pub(crate) fn complete<'s>(
         selected: reply::raw::Push<
             '_,
@@ -128,7 +106,7 @@ impl<'d> Tag<'d> {
     ) -> order::Depth {
         selected
             .complete_tag()
-            .map_or(order::Depth::ZERO, |popped| Self::settle(popped, lane))
+            .map_or(order::Depth::ZERO, |popped| raw::settle(popped, lane))
     }
 
     pub(crate) fn fail<'s, C>(
@@ -147,15 +125,7 @@ impl<'d> Tag<'d> {
     where
         ReplyFailure<'d>: for<'a> From<&'a C>,
     {
-        Some(Self::settle(selected.fail_tag(cause)?, lane))
-    }
-}
-
-impl<const ID: u8, P: ready::Policy> Lane<'_, '_, ID, P> {
-    pub(crate) fn complete(mut self) {
-        let lane = self.lane;
-        let depth = Tag::complete(reply::raw::Push::new(lane, self.region), lane);
-        self.reindex(depth);
+        Some(raw::settle(selected.fail(cause)?, lane))
     }
 }
 
@@ -163,7 +133,7 @@ const _: [(); size_of::<Tag<'_>>()] = [(); 3 * size_of::<usize>()];
 
 #[doc(hidden)]
 pub enum ReplyFailure<'d> {
-    Server(server::Diagnostic<'d>),
+    Server(server::Diagnostic<resident::State<'d>>),
     GroupServer,
     Failed(crate::Error),
 }
@@ -253,7 +223,7 @@ impl AsRef<[u8]> for Payload<'_, '_> {
 impl<'d> ReplyFailure<'d> {
     pub fn kind(&self) -> crate::reply::Kind<'_, 'd> {
         match self {
-            Self::Server(error) => error.kind(),
+            Self::Server(error) => crate::reply::Kind::Server(error.primary()),
             Self::GroupServer => {
                 crate::reply::Kind::Driver(&crate::Error::Protocol(Reason::GroupReply))
             }

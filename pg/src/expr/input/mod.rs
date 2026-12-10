@@ -1,10 +1,8 @@
 use crate::{
-    expr::{
-        TsQuery, TsVector,
-        builtin::{Interval, TimeTz},
-    },
+    Binary,
+    expr::{Dialect, Item},
     protocol::value::encode::Element,
-    schema::{Nullable, sealed::Sealed},
+    schema::sealed::Sealed,
 };
 
 mod presence;
@@ -15,20 +13,26 @@ pub trait Input: Sealed {
     type Null: Presence;
 }
 
-trait Plain: Sealed {}
-impl<T: Nullable> Plain for T {}
-impl Plain for str {}
-impl Plain for &str {}
-impl Plain for [u8] {}
-impl<T: Element> Plain for [T] {}
-impl Plain for TsVector {}
-impl Plain for TsQuery {}
-impl Plain for Interval {}
-impl Plain for TimeTz {}
+pub(crate) trait Plain {}
+impl Plain for Dialect<str> {}
+impl Plain for Dialect<[u8]> {}
+impl Plain for Dialect<String> {}
+impl Plain for Dialect<Vec<u8>> {}
+impl<T: Item> Plain for Dialect<Vec<T>> {}
+impl<T: Element> Plain for Dialect<[T]> {}
+impl<const OID: u32, B> Plain for Dialect<Binary<OID, B>> {}
 
-impl<T: Plain + ?Sized> Input for T {
+impl<T: ?Sized> Input for T
+where
+    Dialect<T>: Plain,
+{
     type Base = T;
     type Null = ();
+}
+
+impl<T: Input + ?Sized> Input for &T {
+    type Base = T::Base;
+    type Null = T::Null;
 }
 
 impl<T: Input> Input for Option<T> {

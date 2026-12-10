@@ -1,15 +1,19 @@
+use cartel_pg::api::ExtractAll;
+use cartel_pg::api::ExtractFirst;
+use cartel_pg::api::ExtractUnit;
 use cartel_pg::api::results::Row;
 use cartel_pg::port::config;
 use cartel_pg::{
     port,
     protocol::{self, Codec, Wire, encode},
     reply,
+    schema::TypedQuery as _,
 };
 use common::{
     port::{Queries, try_plan},
     postgres::Frame,
     topology,
-    wire::checked::{Bind, CountedBind, Database, OVERSIZED},
+    wire::checked::{Bind, Bindings, Bounded, CountedBind, Database, OVERSIZED},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
@@ -39,6 +43,39 @@ fn header_rejects_oversize() {
 }
 
 #[test]
+fn request_slot_minimum() {
+    use dope::{
+        core::client::provider::{Cause, Diagnostic},
+        manifold::BuildError,
+    };
+
+    let mut caps = Database::CAPACITY;
+    caps.requests.frame_bytes = 512;
+    let plan = try_plan::<Bounded>(caps).expect("valid pool layout");
+    topology::session::<false, _, _, _, (), _>(
+        plan,
+        ([127, 0, 0, 1], 0).into(),
+        (1, 1_000),
+        Throughput,
+        |_, _| Ok(()),
+        |result| {
+            assert!(matches!(
+                result,
+                Err(Diagnostic {
+                    cause: Cause::Build(topology::Error::Install(BuildError::Factory(
+                        port::Build::RequestFrame {
+                            minimum: 513,
+                            actual: 512
+                        },
+                    ))),
+                    ..
+                })
+            ));
+        },
+    );
+}
+
+#[test]
 fn begin_capacity() -> Result<(), topology::Failure> {
     for (bytes, expected) in [
         (1, (4, 0)),
@@ -52,7 +89,7 @@ fn begin_capacity() -> Result<(), topology::Failure> {
     ] {
         let mut capacity = Database::CAPACITY;
         capacity.requests.frame_bytes = bytes;
-        let plan = try_plan::<Bind>(capacity).expect("valid capacity");
+        let plan = try_plan::<Bindings>(capacity).expect("valid capacity");
         topology::try_run(
             plan,
             ([127, 0, 0, 1], 0).into(),
@@ -60,7 +97,10 @@ fn begin_capacity() -> Result<(), topology::Failure> {
             Throughput,
             |runtime| {
                 let client = runtime.root_client();
-                let failure = runtime.drive(client.begin()).expect("begin driver").err();
+                let failure = runtime
+                    .drive((), client.begin())
+                    .expect("begin driver")
+                    .err();
                 assert_capacity(failure.as_ref(), expected);
             },
         )?;
@@ -98,7 +138,7 @@ fn reports_prefix_capacity() -> Result<(), topology::Failure> {
     for (bytes, project, expected) in cases {
         let mut capacity = Database::CAPACITY;
         capacity.requests.frame_bytes = bytes;
-        let plan = try_plan::<Bind>(capacity).expect("prefix capacity");
+        let plan = try_plan::<Bindings>(capacity).expect("prefix capacity");
         topology::try_run(
             plan,
             ([127, 0, 0, 1], 0).into(),
@@ -112,16 +152,24 @@ fn reports_prefix_capacity() -> Result<(), topology::Failure> {
                     let failure = if let Some(reached) = project {
                         let target = if reached { attempt } else { 0 };
                         let frame = runtime
-                            .drive(client.acquire())
+                            .drive((), client.acquire())
                             .expect("frame driver")
-                            .ok()
                             .expect("recycled frame");
-                        let query = frame.run_all::<CountedBind, _, _>((&calls, &ordinal));
+                        let query = CountedBind::run::<_, _, _, _, _, ExtractAll<_>, (), _>(
+                            frame,
+                            (&calls, &ordinal),
+                        );
                         assert_eq!(ordinal.get(), target);
-                        runtime.drive(query).expect("collection driver").err()
+                        runtime.drive((), query).expect("collection driver").err()
                     } else {
                         runtime
-                            .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
+                            .drive(
+                                (),
+                                Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(
+                                    client,
+                                    (7, "ok", &["x"]),
+                                ),
+                            )
                             .expect("prefix driver")
                             .err()
                     };
@@ -139,61 +187,62 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
         let config = <config::Config>::new(Database::CAPACITY)
             .and_then(|config| config.with_groups(Queries::MIN_GROUPS))
             .expect("one request frame and group");
-        let plan =
-            port::Port::<Bind>::plan(Queries::try_config().expect("database credentials"), config);
+        let plan = port::Port::<Bindings>::plan(
+            Queries::try_config().expect("database credentials"),
+            config,
+        );
         topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-            let client = runtime.root_client();
-            runtime
-                .drive(client.wait_ready())
-                .expect("ready driver")
-                .as_ref()
-                .map_err(reply::Error::kind)
-                .expect("ready");
+            let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
             let calls = Cell::new(0);
             let single = Cell::new(0);
-            let held = client.run_command::<Bind, _, _, false>((7, "held", &[]));
-            let blocked = client.run_command::<Bind, _, _, false>((7, "held", &[]));
+            let held = Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, "held", &[]));
+            let blocked = Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, "held", &[]));
             assert!(matches!(
-                runtime.drive(blocked),
+                runtime.drive((), blocked),
                 Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
             ));
             let fresh = {
                 let calls = Cell::new(0);
                 let ordinal = Cell::new(0);
-                let query = client.run_all::<CountedBind, _, _>((&calls, &ordinal));
+                let query = CountedBind::run::<_, _, _, _, _, ExtractAll<_>, (), _>(
+                    client,
+                    (&calls, &ordinal),
+                );
                 assert_eq!((calls.get(), ordinal.get()), (1, 1));
                 query
             };
-            let fresh = runtime.drive(fresh).expect("static request driver");
-            fresh
-                .as_ref()
-                .map_err(reply::Error::kind)
+            runtime
+                .drive((), fresh)
+                .expect("static request driver")
                 .expect("static request with held frame");
-            drop(fresh);
             drop(held);
             let acquired = runtime
-                .drive(client.acquire())
+                .drive((), client.acquire())
                 .expect("acquire driver")
-                .map_err(|error| format!("{:?}", error.kind()))
                 .expect("released writer");
             let query =
-                acquired.run_first::<CountedBind, _, _, Option<Row<'_, '_, _>>>((&calls, &single));
+                CountedBind::run::<_, _, _, _, _, ExtractFirst<Option<Row<'_, '_, _>>>, (), _>(
+                    acquired,
+                    (&calls, &single),
+                );
             assert_eq!(single.get(), 1);
             assert!(matches!(
-                runtime.drive(client.command("\0")),
+                runtime.drive((), client.command("\0")),
                 Ok(Err(reply::Error::Driver(cartel_pg::Error::RequestCapacity)))
             ));
-            let rows = runtime.drive(query).expect("query driver");
-            let first = rows
-                .as_ref()
-                .map_err(reply::Error::kind)
+            let first = runtime
+                .drive((), query)
+                .expect("query driver")
                 .expect("fixed request");
             assert!(first.is_none());
             let order = [const { Cell::new(0) }; 13];
             let params = order.each_ref().map(|ordinal| (&calls, ordinal));
             let mut out = MaybeUninit::uninit();
             let failure = runtime
-                .drive(client.run_group::<CountedBind, _, _, 13>(params, &mut out))
+                .drive(
+                    (),
+                    client.run_group::<CountedBind, _, _, 13>(params, &mut out),
+                )
                 .expect("group driver")
                 .err()
                 .expect("thirteen requests exceed the 512-byte frame");
@@ -208,21 +257,22 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                 (&OVERSIZED[..456], &[][..], (4, 3)),
             ] {
                 let result = runtime
-                    .drive(client.run_command::<Bind, _, _, false>((7, text, array)))
+                    .drive(
+                        (),
+                        Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, text, array)),
+                    )
                     .expect("bind driver");
                 assert_capacity(result.as_ref().err(), expected);
             }
             runtime
-                .drive(client.run_command::<Bind, _, _, false>((7, "ok", &["x"])))
+                .drive(
+                    (),
+                    Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, "ok", &["x"])),
+                )
                 .expect("bind driver")
-                .as_ref()
-                .map_err(reply::Error::kind)
                 .expect("reused request frame");
         })?;
-        let wire = server
-            .finish()
-            .expect("script execution")
-            .expect("bind peer");
+        let wire = server.finish()??;
         assert_eq!(
             wire,
             [

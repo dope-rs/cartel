@@ -1,12 +1,12 @@
 use crate::{
-    Identifier,
+    Name,
     api::{
         self,
         request::{Quoted, Request},
         sql,
         task::{
             lease::{Lease, Target},
-            sealed::{begin, request},
+            sealed::{Operation, begin, request},
         },
     },
     port::{
@@ -20,14 +20,17 @@ use crate::{
 };
 use dope::{
     core::{client::Bound, driver::route::KeyTag, executor::task::Fiber},
-    manifold::{client::conn, network::conn::egress::NonEmpty},
+    manifold::{
+        client::conn,
+        network::{client::topology::plan, conn::egress::NonEmpty},
+    },
 };
 
 pub mod control;
 
 type Held<'app, 'port, 'd, I, const ID: u8> = Lease<'app, 'port, 'd, I, Transaction<'d, ID>, ID>;
-type Named<'app, 'port, 'd, I, T, const ID: u8, const LISTEN: bool> =
-    Guard<Lease<'app, 'port, 'd, I, T, ID>, Identifier, LISTEN>;
+type Named<'app, 'port, 'd, I, T, N, const ID: u8, const LISTEN: bool> =
+    Guard<Lease<'app, 'port, 'd, I, T, ID>, N, LISTEN>;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Isolation {
@@ -88,22 +91,17 @@ impl Options {
         bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     ) -> impl Fiber<'d, Output = Result<Guard<Held<'app, 'port, 'd, I, ID>>, Error<'d, ID>>> {
         dope_fiber::fiber!('d => async move {
-            let frame = Request::begin::<DEFAULT>(&port.requests.frames, self)?;
+            let frame = Request::begin::<I, DEFAULT>(&port.requests, self)?;
             let target = begin(port, bound, frame).await?;
-            let lease = Lease::new(port, bound, target);
-            if port.shared.held(lease.target()).is_none() {
+            if port.shared.held(target).is_none() {
                 let error = crate::Error::Protocol(crate::protocol::Reason::TransactionLease);
-                lease.abort(error);
+                target.abort::<true>(port, error);
                 return Err(error.into());
             }
+            let lease = Lease { client: api::Client { port, bound, target, input: () } };
             let guard = Guard { lease, name: () };
             if !DEFAULT && let Some(time) = self.timeout {
-                let port = guard.lease.port;
-                let bound = guard.lease.bound.borrow();
-                let target = guard.lease.target();
-                request::<I, _, api::ExtractUnit, false, ID>(
-                    port, bound, target, Request::timeout(time), (), port.deadline,
-                ).await?;
+                request::<false, _, _, ID>(api::Client::from(&guard), Request::timeout(time)).await?;
             }
             Ok(guard)
         })
@@ -124,11 +122,10 @@ where
     R: Target<'d, ID> + Route<'d, ID>,
 {
     fn from(guard: &'tx Guard<Lease<'app, 'port, 'd, I, R, ID>, N, LISTEN>) -> Self {
+        let client = &guard.lease.client;
         Self {
-            port: guard.lease.port,
-            bound: guard.lease.bound.borrow(),
-            target: guard.lease.target(),
-            input: (),
+            bound: client.bound.borrow(),
+            ..*client
         }
     }
 }
@@ -159,58 +156,48 @@ impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8> Guard<Held<'_, 'port, 'd
         })
     }
 
-    pub fn savepoint<'tx>(
+    pub fn savepoint<'tx, N: Name>(
         &'tx mut self,
-        name: Identifier,
-    ) -> impl Fiber<'d, Output = Result<Guard<Held<'tx, 'port, 'd, I, ID>, Identifier>, Error<'d, ID>>>
-    {
+        name: N,
+    ) -> impl Fiber<'d, Output = Result<Guard<Held<'tx, 'port, 'd, I, ID>, N>, Error<'d, ID>>> {
         let client = api::Client::from(&*self);
         dope_fiber::fiber!('d => async move {
-            let selected = opening::<_, _, false, ID>(client, &name).await?;
-            Ok(named(client, name, selected))
+            opening(client, &name, Quoted::Savepoint).await?;
+            Ok(Guard { lease: Lease { client }, name })
         })
     }
 
-    pub fn cancel_token(&self) -> Option<control::CancelToken<'_, 'd, ID>> {
-        let port = self.lease.port;
-        let target = self.lease.target().conn;
-        let (backend, pid) = Key::cancel(&port.shared, target)?;
-        let wake = port.lifecycle.cancel.ready_target()?;
+    pub fn backend_pid(&self) -> Option<i32> {
+        let client = &self.lease.client;
+        Some(Key::lookup(&client.port.shared, client.target.conn)?.1)
+    }
+
+    pub fn cancel_token(&self) -> Option<control::CancelToken<'_, 'd, ID>>
+    where
+        I: Instance<Installation = plan::Side>,
+    {
+        let client = &self.lease.client;
+        let port = client.port;
+        let (backend, pid) = Key::lookup(&port.shared, client.target.conn)?;
         Some(control::CancelToken {
             lifecycle: &port.lifecycle,
             backend,
             pid,
-            wake,
+            wake: port.lifecycle.cancel.ready_target()?,
         })
     }
 }
 
-pub(super) fn opening<
-    'app,
-    'port,
-    'd,
-    I: Instance,
-    R: Route<'d, ID>,
-    const LISTEN: bool,
-    const ID: u8,
->(
+fn opening<'app, 'port, 'd, I: Instance, R: Route<'d, ID>, N: Name, const ID: u8>(
     client: api::Client<'app, 'port, 'd, I, ID, R>,
-    name: &Identifier,
+    name: &N,
+    verb: Quoted,
 ) -> impl Fiber<'d, Output = Result<conn::Id<'d, KeyTag<ID>>, Error<'d, ID>>>
-+ use<'app, 'port, 'd, I, R, LISTEN, ID> {
-    let verb = if LISTEN {
-        Quoted::Listen
-    } else {
-        Quoted::Savepoint
-    };
-    request::<I, R, api::ExtractUnit, true, ID>(
-        client.port,
-        client.bound,
-        client.target,
-        verb.request(name),
-        (),
-        client.port.deadline,
-    )
++ use<'app, 'port, 'd, I, R, N, ID> {
+    match name.try_name() {
+        Ok(value) => request::<true, _, _, ID>(client, verb.request(value)),
+        Err(error) => Operation::failed(client.port, crate::Error::Identifier(error), ()),
+    }
 }
 
 pub(super) fn opened<
@@ -219,47 +206,34 @@ pub(super) fn opened<
     'd,
     I: Instance<Queries: 'd>,
     R: Route<'d, ID>,
+    N: Name,
     const LISTEN: bool,
     const ID: u8,
 >(
     client: api::Client<'app, 'port, 'd, I, ID, R>,
-    name: Identifier,
-    opening: impl Fiber<'d, Output = Result<conn::Id<'d, KeyTag<ID>>, Error<'d, ID>>>,
-) -> impl Fiber<'d, Output = Result<Named<'app, 'port, 'd, I, R::Pinned, ID, LISTEN>, Error<'d, ID>>>
+    name: N,
+    verb: Quoted,
+) -> impl Fiber<'d, Output = Result<Named<'app, 'port, 'd, I, R::Pinned, N, ID, LISTEN>, Error<'d, ID>>>
 {
-    dope_fiber::fiber!('d => async move { Ok(named(client, name, opening.await?)) })
+    let opening = opening(client, &name, verb);
+    dope_fiber::fiber!('d => async move {
+        let target = client.target.pin(opening.await?);
+        let client = api::Client { port: client.port, bound: client.bound, target, input: () };
+        Ok(Guard { lease: Lease { client }, name })
+    })
 }
 
-fn named<'app, 'port, 'd, I: Instance, R: Route<'d, ID>, const LISTEN: bool, const ID: u8>(
-    client: api::Client<'app, 'port, 'd, I, ID, R>,
-    name: Identifier,
-    selected: conn::Id<'d, KeyTag<ID>>,
-) -> Named<'app, 'port, 'd, I, R::Pinned, ID, LISTEN> {
-    Guard {
-        lease: Lease::new(client.port, client.bound, client.target.pin(selected)),
-        name,
-    }
-}
-
-impl<'app, 'port, 'd, I: Instance<Queries: 'd>, T, const ID: u8, const LISTEN: bool>
-    Named<'app, 'port, 'd, I, T, ID, LISTEN>
+impl<'app, 'port, 'd, I: Instance<Queries: 'd>, T, N: Name, const ID: u8, const LISTEN: bool>
+    Named<'app, 'port, 'd, I, T, N, ID, LISTEN>
 where
     T: Target<'d, ID> + Route<'d, ID>,
 {
     fn dispatch(
         &self,
         verb: Quoted,
-    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'app, 'port, 'd, I, T, ID, LISTEN>
+    ) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> + use<'app, 'port, 'd, I, T, N, ID, LISTEN>
     {
-        let lease = &self.lease;
-        request::<I, _, api::ExtractUnit, false, ID>(
-            lease.port,
-            lease.bound,
-            lease.target(),
-            verb.request(&self.name),
-            (),
-            lease.port.deadline,
-        )
+        request::<false, _, _, ID>(self.lease.client, verb.request(self.name.as_ref()))
     }
 
     fn close(self, verb: Quoted) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
@@ -273,12 +247,12 @@ where
     }
 }
 
-impl<'d, I: Instance<Queries: 'd>, T, const ID: u8> Named<'_, '_, 'd, I, T, ID, true>
+impl<'d, I: Instance<Queries: 'd>, T, N: Name, const ID: u8> Named<'_, '_, 'd, I, T, N, ID, true>
 where
     T: Target<'d, ID> + Route<'d, ID>,
 {
     pub fn channel(&self) -> &str {
-        &self.name
+        self.name.as_ref()
     }
 
     pub fn unlisten(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
@@ -286,11 +260,11 @@ where
     }
 }
 
-impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8>
-    Guard<Held<'_, 'port, 'd, I, ID>, Identifier>
+impl<'port, 'd, I: Instance<Queries: 'd>, N: Name, const ID: u8>
+    Guard<Held<'_, 'port, 'd, I, ID>, N>
 {
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_ref()
     }
 
     pub fn release(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
@@ -307,14 +281,12 @@ impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8>
         })
     }
 
-    pub fn savepoint<'parent>(
+    pub fn savepoint<'parent, S: Name>(
         &'parent mut self,
-        name: Identifier,
-    ) -> impl Fiber<'d, Output = Result<Guard<Held<'parent, 'port, 'd, I, ID>, Identifier>, Error<'d, ID>>>
+        name: S,
+    ) -> impl Fiber<'d, Output = Result<Guard<Held<'parent, 'port, 'd, I, ID>, S>, Error<'d, ID>>>
     {
-        let client = api::Client::from(&*self);
-        let opening = opening::<_, _, false, ID>(client, &name);
-        opened(client, name, opening)
+        opened(api::Client::from(&*self), name, Quoted::Savepoint)
     }
 }
 

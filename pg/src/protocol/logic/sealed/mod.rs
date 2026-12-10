@@ -10,7 +10,7 @@ use cartel_core::reply::{input, usage};
 use dope::{core::io::transfer::MAX_BYTES, manifold::client::session::response};
 use o3::{
     base::cell::region,
-    buffer::{self, hold, resident, write::consume::scope},
+    buffer::{self, bytes::bounded, hold, resident, write::consume::scope},
     depot,
 };
 use std::num::NonZero;
@@ -44,12 +44,9 @@ pub(super) fn notification<'d>(
             actual: bytes.length(),
         }));
     };
-    let channel = payloads::channel_len(body)?;
-    // SAFETY: the unchanged bounded body contains exactly two NUL-terminated
-    // UTF-8 fields, with the channel occupying its first `channel` bytes.
-    let fields = unsafe {
-        reply::raw::Fields::new(body.as_slice(), [0..channel, channel + 1..body.len() - 1])
-    };
+    let text = payloads::notification(body)?;
+    // SAFETY: both strings are disjoint parts of this u32-bounded body.
+    let fields = unsafe { reply::raw::Fields::new(text) };
     queue.try_push(fields, u32::from_be_bytes(*pid), budget, token)
 }
 
@@ -66,7 +63,10 @@ pub(super) fn read<'a, S: buffer::raw::Source>(
     source: &'a mut S,
 ) -> Result<Read<'a, S>, scope::Error> {
     let bytes = source.as_ref();
-    match frame::Codec::required(codec.max_frame_bytes, bytes) {
+    let Some(header) = bytes.first_chunk() else {
+        return Ok(Read::Wait(FRAME_HEADER_BYTES));
+    };
+    match frame::Codec::length(codec.max_frame_bytes, header, bytes.len()) {
         Err((reason, discard)) => {
             let count = NonZero::<usize>::MIN.saturating_add(discard - 1);
             Ok(Read::Discard(
@@ -76,9 +76,12 @@ pub(super) fn read<'a, S: buffer::raw::Source>(
         }
         Ok(count) if count as usize > bytes.len() => Ok(Read::Wait(count as usize)),
         Ok(count) => {
-            // SAFETY: the same source contains the complete header and payload.
-            // The codec's admitted frame limit is at most MAX_BYTES.
-            let (tag, selected) = unsafe { frame::raw::complete(source, count as usize) };
+            let tag = header[0];
+            // SAFETY: this unchanged source contains the frame; its admitted size includes the header.
+            let selected = unsafe {
+                buffer::raw::Input::from(source)
+                    .prefix(FRAME_HEADER_BYTES, NonZero::new_unchecked(count))
+            };
             Ok(Read::Frame(tag, selected))
         }
     }
@@ -88,11 +91,21 @@ pub(super) fn collect<'a, 'd, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     target: input::Collected<'_, '_, 'd, crate::ReplyRow<'d>, usage::Counted>,
     first: Selected<'a, S>,
     codec: &frame::Codec,
-    data_row: bool,
     budget: &resident::Budget<'d>,
     headroom: usize,
 ) -> (Selected<'a, S>, Result<(), crate::Error>) {
-    let (selected, rows) = frame::raw::collected(first, codec.max_frame_bytes, data_row);
+    let (source, prefix) = first.into_parts();
+    let count = prefix.count();
+    let bytes = source.as_ref();
+    let bytes = bytes.get(..MAX_BYTES).unwrap_or(bytes);
+    let offset = count.get() as usize;
+    // SAFETY: the first frame fits both this source and MAX_BYTES.
+    let tail = unsafe { Wire::from_raw(bounded::raw::Input::new(bytes.get_unchecked(offset..))) };
+    let (left, rows) = frame::Codec::rows(codec.max_frame_bytes, tail);
+    // SAFETY: the prefix grew by complete frames within MAX_BYTES.
+    let end = unsafe { NonZero::new_unchecked((bytes.len() - left) as u32) };
+    // SAFETY: the positive first count only grew by complete frames in that bounded slice.
+    let selected = unsafe { buffer::raw::Input::from(source).prefix(0, end) };
     let payload = selected.view();
     let bytes = (payload.len() - rows.get() as usize * FRAME_HEADER_BYTES) as u32;
     let result = match target.reserve(usage::Counted::new(bytes, rows)) {

@@ -1,10 +1,8 @@
 use crate::common::topology;
-use cartel_pg::api::results::Row;
 use cartel_pg::api::traits::Stream as _;
-use cartel_pg::reply::owned;
+use cartel_pg::reply::{self, owned};
 use cartel_pg::schema::TypedQuery as _;
-use cartel_pg::{reply, reply::server::Fields};
-use common::port::{Queries, try_plan};
+use common::port::{Empty, Queries, try_plan};
 use common::postgres::{Error, Frame, SettleError, accept, read_empty, startup::Stream as _};
 use common::wire::checked::Database;
 use dope::core::executor::task::PollFn;
@@ -33,19 +31,26 @@ fn startup_closes_live() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| socket.reject(),
         |server| {
-            let plan = try_plan::<Queries>(Queries::REPLY_CAPACITY).expect("port configuration");
+            let plan = try_plan::<Empty>(Queries::REPLY_CAPACITY).expect("port configuration");
             topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                 let client = runtime.root_client();
-                let first = runtime.drive(client.wait_ready()).expect("startup driver");
-                assert!(matches!(
-                    &first,
-                    Err(reply::Error::Server(error))
-                        if error.fields().code().as_str() == "23505"
-                            && error.fields().message() == "duplicate key"
-                ));
+                let first = runtime
+                    .drive((), client.wait_ready())
+                    .expect("startup driver");
+                let Err(first) = first else {
+                    assert!(first.is_err(), "startup rejected");
+                    return;
+                };
+                let fields = first.as_server().expect("startup server error").primary();
+                assert_eq!(
+                    (fields.code.as_str(), fields.message),
+                    ("23505", "duplicate key")
+                );
+                let text = format!("{first:?}");
+                assert!(text.contains("\"23505\"") && text.contains("\"duplicate key\""));
 
                 runtime
-                    .drive(PollFn::new(|context| {
+                    .drive((), PollFn::new(|context| {
                         let mut entry = [Entry::readable(server.completion().as_fd())];
                         match Backend::wait::<_, Errno>(&mut entry, 0) {
                             Ok(events) if events.count() != 0 => Poll::Ready(Ok(())),
@@ -59,17 +64,15 @@ fn startup_closes_live() -> Result<(), topology::Failure> {
                     .expect("close driver")
                     .expect("peer observes EOF before application teardown");
 
-                assert!(matches!(
-                    runtime.drive(client.wait_ready()),
-                    Ok(Err(reply::Error::Server(error)))
-                        if error.fields().code().as_str() == "23505"
-                            && error.fields().message() == "duplicate key"
-                ));
+                let next = runtime
+                    .drive((), client.wait_ready())
+                    .expect("startup driver");
+                assert!(
+                    matches!(&next, Err(error) if error.as_server().is_some_and(|server| server.primary() == fields)),
+                    "startup must retain the server error: {next:?}"
+                );
             })?;
-            server
-                .finish()
-                .expect("startup peer execution")
-                .expect("startup peer protocol");
+            server.finish()??;
             Ok(())
         },
     )
@@ -87,32 +90,28 @@ fn request_errors() -> Result<(), topology::Failure> {
                 socket.read_closed()
             },
             |server| {
-                let plan =
-                    try_plan::<Queries>(Queries::REPLY_CAPACITY).expect("test configuration");
+                let plan = try_plan::<Empty>(Queries::REPLY_CAPACITY).expect("test configuration");
                 let result =
                     topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                         let client = runtime.root_client();
                         assert!(
-                            matches!(runtime.drive(client.wait_ready()), Ok(Ok(()))),
+                            matches!(runtime.drive((), client.wait_ready()), Ok(Ok(()))),
                             "PostgreSQL connection ready for {expected:?}"
                         );
                         let rejected = runtime
-                            .drive(client.command("SELECT 1"))
+                            .drive((), client.command("SELECT 1"))
                             .expect("runtime")
                             .err();
                         Tracker::count(|| {
                             rejected
                                 .expect("query must be rejected")
                                 .try_own()
-                                .ok()
+                                .map_err(|(_, cause)| cause)
                                 .expect("escape server reply")
                         })
                     })?;
-                server
-                    .finish()
-                    .expect("reply server")
-                    .expect("reply protocol");
-                Ok(result)
+                server.finish()??;
+                Ok::<_, topology::Failure>(result)
             },
         )
         .expect("reply peer")?;
@@ -134,25 +133,29 @@ fn request_errors() -> Result<(), topology::Failure> {
                     alloc, 0,
                     "unique resident escape transfers without allocation"
                 );
-                let fields = Fields::from_owned(reply.as_server().expect("server ErrorResponse"));
-                assert_eq!(fields.severity(), "ERROR");
-                assert_eq!(fields.code().as_str(), "23505");
-                assert_eq!(fields.message(), "duplicate key");
+                let owned::Error::Server(error) = &reply else {
+                    panic!("server ErrorResponse");
+                };
+                let fields = error.fields();
+                assert_eq!(fields.severity, "ERROR");
+                assert_eq!(fields.code.as_str(), "23505");
+                assert!(!fields.code.is_transient());
+                assert_eq!(fields.message, "duplicate key");
                 let ctx = fields.context();
-                assert_eq!(ctx.detail(), Some("row already exists"));
-                assert_eq!(ctx.hint(), Some("use another key"));
-                assert_eq!(ctx.position().map(|value| value.get()), Some(42));
-                assert_eq!(ctx.inner_pos().map(|value| value.get()), Some(7));
-                assert_eq!(ctx.inner_query(), Some("SELECT 1"));
-                assert_eq!(ctx.location(), Some("constraint check"));
-                assert_eq!(ctx.schema(), Some("public"));
-                assert_eq!(ctx.table(), Some("users"));
-                assert_eq!(ctx.column(), Some("id"));
-                assert_eq!(ctx.data_type(), Some("int8"));
-                assert_eq!(ctx.constraint(), Some("users_pkey"));
-                assert_eq!(ctx.file(), Some("nbtinsert.c"));
-                assert_eq!(ctx.line().map(|value| value.get()), Some(u32::MAX));
-                assert_eq!(ctx.routine(), Some("_bt_check_unique"));
+                assert_eq!(ctx.detail, Some("row already exists"));
+                assert_eq!(ctx.hint, Some("use another key"));
+                assert_eq!(ctx.position.map(|value| value.get()), Some(42));
+                assert_eq!(ctx.inner_position.map(|value| value.get()), Some(7));
+                assert_eq!(ctx.inner_query, Some("SELECT 1"));
+                assert_eq!(ctx.location, Some("constraint check"));
+                assert_eq!(ctx.origin.schema, Some("public"));
+                assert_eq!(ctx.origin.table, Some("users"));
+                assert_eq!(ctx.origin.column, Some("id"));
+                assert_eq!(ctx.origin.data_type, Some("int8"));
+                assert_eq!(ctx.origin.constraint, Some("users_pkey"));
+                assert_eq!(ctx.origin.file, Some("nbtinsert.c"));
+                assert_eq!(ctx.origin.line.map(|value| value.get()), Some(u32::MAX));
+                assert_eq!(ctx.origin.routine, Some("_bt_check_unique"));
             }
         }
     }
@@ -167,13 +170,9 @@ fn reconnects_with_error() -> Result<(), topology::Failure> {
 #[test]
 fn keeps_pending_errors() -> Result<(), topology::Failure> {
     for (detail, buffered, severity) in [
+        (b"Mclosed\0C57P01\0SFATAL\0\0".as_slice(), false, "FATAL"),
         (
-            b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0".as_slice(),
-            false,
-            "FATAL",
-        ),
-        (
-            b"SPANIC\0VPANIC\0CXX000\0Mclosed\0\0".as_slice(),
+            b"Slocal\0Mclosed\0CXX000\0VPANIC\0Doptional\0\0".as_slice(),
             true,
             "PANIC",
         ),
@@ -189,6 +188,7 @@ fn pending_diagnostic(
     severity: &str,
     detached: bool,
 ) -> Result<(), topology::Failure> {
+    use cartel_pg::sql::Cursor as _;
     use common::wire::checked::TextQuery;
 
     AcceptScript::with(
@@ -221,8 +221,14 @@ fn pending_diagnostic(
                 next.prepare()
                     .map_err(Error::Io)
                     .map_err(SettleError::Restart)?;
-                Database::serve(&next, [[Database::text(2, b"replacement").as_slice()]])
-                    .map_err(SettleError::Command)?;
+                Database::serve(
+                    &next,
+                    [[
+                        Database::text(2, b"replacement"),
+                        Database::text(3, b"next"),
+                    ]],
+                )
+                .map_err(SettleError::Command)?;
                 next.read_closed().map_err(SettleError::Stop)?;
             }
             Ok::<_, SettleError>(())
@@ -233,16 +239,11 @@ fn pending_diagnostic(
             caps.responses.items = 1;
             let plan = try_plan::<Database>(caps).expect("one retained value");
             topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                let client = runtime.root_client();
-                runtime
-                    .drive(client.wait_ready())
-                    .expect("ready driver")
-                    .ok()
-                    .expect("ready PostgreSQL");
-                let mut rows = TextQuery::stream(client, ());
+                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+                let mut rows = TextQuery::stream::<_, _, _, _, _, (), _, _>(client, ());
                 if buffered {
                     let row = runtime
-                        .drive(rows.next())
+                        .drive((), rows.next())
                         .expect("row driver")
                         .ok()
                         .flatten()
@@ -267,30 +268,34 @@ fn pending_diagnostic(
                         fibers::TEST
                             .try_run(runtime, client.wait_ready())
                             .expect("replacement driver")
-                            .ok()
                             .expect("replacement PostgreSQL");
-                        let row = fibers::TEST
-                            .try_run(
-                                runtime,
-                                client.run_first::<TextQuery, _, _, Row<'_, '_, _>>(()),
-                            )
-                            .expect("replacement query driver")
-                            .ok()
-                            .expect("reused reply entry");
-                        let row = row.decode().expect("replacement row");
-                        assert_eq!((row.lease, row.name), (2, "replacement"));
+                        let mut rows = TextQuery::cursor(client, ());
+                        for expected in [(2, "replacement"), (3, "next")] {
+                            let row = runtime
+                                .drive((), rows.next())
+                                .expect("row driver")
+                                .expect("reused reply entry")
+                                .expect("replacement row");
+                            assert_eq!((row.lease, row.name), expected);
+                        }
+                        runtime
+                            .drive((), rows.finish())
+                            .expect("finish driver")
+                            .expect("ready");
                         return;
                     }
                 }
                 let error = runtime
-                    .drive(rows.next())
+                    .drive((), rows.next())
                     .expect("failure driver")
                     .err()
                     .expect("fatal diagnostic");
                 let kind = error.kind();
                 assert!(
                     matches!(kind, reply::Kind::Server(fields)
-                            if (fields.severity(), fields.message()) == (severity, "closed")),
+                            if (fields.severity, fields.message) == (severity, "closed")
+                                && matches!((fields.code.as_str(), fields.code.is_transient()),
+                                    ("57P01", true) | ("XX000", false))),
                     "unexpected fatal diagnostic {kind:?}"
                 );
                 assert!(client.live_count() == 0);

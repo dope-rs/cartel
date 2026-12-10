@@ -65,10 +65,7 @@ pub(super) enum Progress {
 impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
     pub(super) fn entry(&self) -> Option<ready::raw::Entry<'p, 'd, ID, I::Policy>> {
         match self.phase {
-            Phase::Ready(entry)
-            | Phase::CopyInActive(entry)
-            | Phase::CopyOutActive(entry)
-            | Phase::Retiring(entry) => Some(entry),
+            Phase::Ready(entry) | Phase::Retiring(entry) => Some(entry),
             Phase::Startup
             | Phase::Sasl { .. }
             | Phase::AwaitingReady
@@ -88,8 +85,6 @@ pub(super) enum Phase<'p, 'd, I: Instance, const ID: u8> {
         remaining: Option<Startup<I::Queries>>,
     },
     Ready(ready::raw::Entry<'p, 'd, ID, I::Policy>),
-    CopyInActive(ready::raw::Entry<'p, 'd, ID, I::Policy>),
-    CopyOutActive(ready::raw::Entry<'p, 'd, ID, I::Policy>),
     Retiring(ready::raw::Entry<'p, 'd, ID, I::Policy>),
     Failed,
 }
@@ -108,9 +103,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         let region = driver.region_token();
         match &mut self.phase {
             state::Phase::Sasl { scram } => port.drive_scram(&sink, region, scram)?,
-            state::Phase::Ready(entry)
-            | state::Phase::CopyInActive(entry)
-            | state::Phase::CopyOutActive(entry) => {
+            state::Phase::Ready(entry) => {
                 let mut lane = replies::Lane::new(port, id, *entry, region);
                 let receive = match input {
                     Input::Empty => false,
@@ -118,10 +111,8 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     Input::Yield | Input::Blocked => true,
                 };
                 lane.set_receive(receive);
-                if matches!(self.phase, state::Phase::Ready(_))
-                    && let Err(error) = lane.try_flush(port, &sink)
-                {
-                    port.shared.reconnect(id, error);
+                if let Err(error) = lane.try_flush(port, &sink) {
+                    port.shared.reconnect::<true>(id, error);
                 }
             }
             state::Phase::Startup
@@ -145,88 +136,68 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         if !matches!(self.progress, state::Progress::Running) && typ != Be::PARAMETER_STATUS {
             return Err(crate::Error::UnexpectedReadyMessage(typ));
         }
-        let copy = matches!(
-            self.phase,
-            state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
-        );
         match typ {
-            Be::ROW_DESCRIPTION | Be::PARAMETER_DESCRIPTION if !copy => {}
+            Be::ROW_DESCRIPTION | Be::PARAMETER_DESCRIPTION => {}
             Be::PARAMETER_STATUS => payloads::parameter(data)?,
-            Be::PARSE_COMPLETE | Be::BIND_COMPLETE | Be::NO_DATA | Be::PORTAL_SUSPENDED
-                if !copy =>
-            {
+            Be::PARSE_COMPLETE | Be::BIND_COMPLETE | Be::NO_DATA | Be::PORTAL_SUSPENDED => {
                 payloads::empty(typ, data)?;
-            }
-            Be::COPY_DONE if matches!(self.phase, state::Phase::CopyOutActive(_)) => {
-                payloads::empty(typ, data)?;
-                self.phase = state::Phase::Ready(entry);
-            }
-            Be::COPY_IN_RESPONSE | Be::COPY_OUT_RESPONSE if !copy => {
-                payloads::copy_format(data)?;
-                self.phase = if typ == Be::COPY_IN_RESPONSE {
-                    state::Phase::CopyInActive(entry)
-                } else {
-                    state::Phase::CopyOutActive(entry)
-                };
             }
             Be::COMMAND_COMPLETE | Be::EMPTY_QUERY_RESPONSE => {
-                let batch = self.batch;
                 let mut queue = replies::Lane::new(port, id, entry, token);
                 let lane = queue.lane;
                 let selected = queue.ordered();
-                let end = Tag::current(selected.tag(), batch).map(|tag| tag.map(Tag::kind));
-                let found = if typ == Be::COMMAND_COMPLETE {
-                    if matches!(end, Ok(Some(Kind::Required | Kind::EachRequired(_)))) {
-                        payloads::update(data)?
-                    } else {
-                        payloads::command(typ, data)?;
-                        true
-                    }
-                } else {
-                    payloads::empty(typ, data)?;
-                    true
-                };
-                let Some(end) = end? else {
-                    return Err(crate::Error::Protocol(Reason::CommandEmpty));
+                let end = Tag::current(selected.tag(), self.batch).map(|tag| tag.map(Tag::kind));
+                let validate = || match typ {
+                    Be::COMMAND_COMPLETE => payloads::command(typ, data),
+                    _ => payloads::empty(typ, data),
                 };
                 match end {
-                    Kind::Command | Kind::Group(..) => {
+                    Ok(Some(kind @ (Kind::Command | Kind::Group(..) | Kind::Last(..)))) => {
+                        let last = matches!(kind, Kind::Last(..));
+                        validate()?;
                         let depth = Tag::complete(selected, lane);
                         queue.reindex(depth);
-                    }
-                    Kind::Last(..) => {
-                        let depth = Tag::complete(selected, lane);
-                        queue.reindex(depth);
-                        self.progress = state::Progress::Complete;
-                    }
-                    Kind::Ready | Kind::Each(_) | Kind::Begin => {
-                        self.progress = state::Progress::Complete;
-                    }
-                    Kind::Required | Kind::EachRequired(_) => {
-                        if typ == Be::EMPTY_QUERY_RESPONSE {
-                            return Err(crate::Error::UnexpectedReadyMessage(typ));
+                        if last {
+                            self.progress = Progress::Complete;
                         }
-                        self.progress = if found {
-                            state::Progress::Complete
+                    }
+                    Ok(Some(Kind::Ready | Kind::Each(_) | Kind::Begin)) => {
+                        validate()?;
+                        self.progress = Progress::Complete;
+                    }
+                    Ok(Some(Kind::Required | Kind::EachRequired(_)))
+                        if typ == Be::COMMAND_COMPLETE =>
+                    {
+                        self.progress = if payloads::update(data)? {
+                            Progress::Complete
                         } else {
-                            state::Progress::Missing
+                            Progress::Missing
                         };
                     }
-                    Kind::Commit => match data.as_slice() {
-                        b"COMMIT\0" => self.progress = state::Progress::Complete,
-                        b"ROLLBACK\0" => {
-                            let depth = Tag::fail(selected, lane, &crate::Error::CommitRolledBack);
-                            queue.failed(depth);
-                            self.progress = state::Progress::Skipping;
-                        }
-                        _ => return Err(crate::Error::Protocol(Reason::CommitTag)),
-                    },
-                    Kind::Sync(_) => {
-                        return Err(crate::Error::UnexpectedReadyMessage(typ));
+                    Ok(Some(Kind::Commit)) => {
+                        let body = data.as_slice();
+                        self.progress = match typ {
+                            Be::COMMAND_COMPLETE if body == b"COMMIT\0" => Progress::Complete,
+                            Be::COMMAND_COMPLETE if body == b"ROLLBACK\0" => {
+                                let depth =
+                                    Tag::fail(selected, lane, &crate::Error::CommitRolledBack);
+                                queue.failed(depth);
+                                Progress::Skipping
+                            }
+                            _ => {
+                                validate()?;
+                                return Err(crate::Error::Protocol(Reason::CommitTag));
+                            }
+                        };
                     }
-                }
-                if copy {
-                    self.phase = state::Phase::Ready(entry);
+                    Err(_)
+                    | Ok(None | Some(Kind::Required | Kind::EachRequired(_) | Kind::Sync(_))) => {
+                        validate()?;
+                        return Err(match end? {
+                            Some(_) => crate::Error::UnexpectedReadyMessage(typ),
+                            None => crate::Error::Protocol(Reason::CommandEmpty),
+                        });
+                    }
                 }
             }
             other => return Err(crate::Error::UnexpectedReadyMessage(other)),
@@ -242,10 +213,6 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         data: Wire<'_>,
         entry: ready::raw::Entry<'p, 'd, ID, I::Policy>,
     ) -> Result<Status, crate::Error> {
-        let copy = matches!(
-            self.phase,
-            state::Phase::CopyInActive(_) | state::Phase::CopyOutActive(_)
-        );
         let status = payloads::ready_status(data)?;
         match (status, entry.slot().access(id)) {
             (Status::Transaction, Some((peers::Kind::Reserved, _))) => {
@@ -263,9 +230,6 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                 return Err(crate::Error::Protocol(Reason::TransactionLease));
             }
             (Status::Idle, _) => {}
-        }
-        if copy {
-            self.phase = state::Phase::Ready(entry);
         }
         Ok(status)
     }
@@ -285,10 +249,6 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         let mut storage = MaybeUninit::uninit();
         let mut entry = match self.phase {
             Phase::Ready(entry) => entry,
-            Phase::CopyInActive(entry) | Phase::CopyOutActive(entry) => {
-                self.phase = Phase::Ready(entry);
-                entry
-            }
             Phase::Startup
             | Phase::AwaitingReady
             | Phase::Sasl { .. }
@@ -311,7 +271,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         let regions = driver.regions_mut();
         let mut queue = replies::Lane::new(port, id, entry, &mut regions.0);
         let lane = queue.lane;
-        let selected = queue.ordered();
+        let mut selected = queue.ordered();
         let Some(tag) = Tag::current(selected.tag(), self.batch)? else {
             let _report = reply::raw::try_build(plan, budget, &mut storage)?;
             self.retire(
@@ -342,13 +302,8 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     return Ok(());
                 }
                 Position::Command(_) => {
-                    if matches!(selected.front(), Front::Detached) {
-                        let depth = Tag::complete(selected, lane);
-                        queue.reindex(depth);
-                    } else {
-                        let depth = Tag::fail(selected, lane, &replies::GroupServer);
-                        queue.failed(depth);
-                    }
+                    let depth = Tag::fail(selected, lane, &replies::GroupServer);
+                    queue.failed(depth);
                 }
                 Position::Sync | Position::Connection => {}
             }
@@ -367,7 +322,8 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     };
                 }
                 Err(Front::Detached) => {
-                    queue.complete();
+                    let depth = Tag::complete(selected, lane);
+                    queue.reindex(depth);
                 }
                 Err(Front::Empty) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
                 Err(front) => return Err(crate::Error::ReplyFront(front)),
@@ -405,11 +361,9 @@ impl<'d, I: Instance, const ID: u8> State<'_, 'd, I, ID> {
             | state::Phase::Sasl { .. }
             | state::Phase::AwaitingReady
             | state::Phase::Preparing { .. } => error.startup(),
-            state::Phase::Ready(_)
-            | state::Phase::CopyInActive(_)
-            | state::Phase::CopyOutActive(_)
-            | state::Phase::Retiring(_)
-            | state::Phase::Failed => Disposition::Reconnect,
+            state::Phase::Ready(_) | state::Phase::Retiring(_) | state::Phase::Failed => {
+                Disposition::Reconnect
+            }
         };
         self.retire(shared, conn, region, &mut error, fate);
         if fate == Disposition::Permanent {
@@ -430,8 +384,6 @@ impl<'d, I: Instance, const ID: u8> State<'_, 'd, I, ID> {
             .entry()
             .map_or(state::Phase::Failed, state::Phase::Retiring);
         self.progress = state::Progress::Running;
-        if let Some(wake) = shared.try_close(conn, cause, fate) {
-            wake.wake();
-        }
+        ready::raw::Entry::close::<true, false>(shared, conn, cause, fate);
     }
 }

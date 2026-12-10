@@ -1,10 +1,9 @@
 use crate::{
     Error,
     protocol::value::decode::RowReader,
-    schema::{Field, Nullable, Row},
+    schema::{Field, Row},
 };
 use cartel_core::Bytes;
-use o3::base::marker::ThreadBound;
 mod sealed;
 pub(crate) use sealed::value::Value;
 
@@ -27,7 +26,7 @@ impl<'r, 'p, 'd: 'p> Reader<'r, 'p, 'd> {
     ) -> Result<T::Retained<'p, 'd>, Error> {
         let mut reader = Self { reader, source };
         let fields = T::retain(&mut reader)?;
-        reader.reader.finish()?;
+        reader.reader.finish().map_err(Error::Protocol)?;
         Ok(fields)
     }
 }
@@ -67,7 +66,7 @@ impl<T: Field> Store<T> for Owned {
     }
 }
 
-impl<T: Field + Nullable> Store<Option<T>> for Optional {
+impl<T: Field<Null = ()>> Store<Option<T>> for Optional {
     type Output<'p, 'd: 'p> = Option<<T as Retain>::Retained<'p, 'd>>;
     fn keep<'r, 'p, 'd: 'p>(
         input: Input<'r, 'p, 'd, Option<T::View<'r>>>,
@@ -87,6 +86,5 @@ impl<T: Field + Nullable> Store<Option<T>> for Optional {
 pub(crate) fn keep_text<'r, 'p, 'd: 'p, T: From<Value<Bytes<'p, 'd>>>>(
     input: Input<'r, 'p, 'd, &'r str>,
 ) -> Result<T, Error> {
-    let bytes = sealed::project(input)?;
-    Ok(T::from(Value((bytes, ThreadBound::NEW))))
+    Ok(T::from(Value::project(input)?))
 }
