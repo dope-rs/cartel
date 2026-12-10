@@ -1,5 +1,7 @@
-use crate::{catalogs, database, options, runtime::local, sys};
-use sys::Sql;
+use crate::{api::work, catalogs, database, options, runtime::local, sys};
+use dope_core::executor::root;
+use std::{mem, task::Poll};
+use sys::{Failure, Sql};
 
 pub(crate) struct Opening {
     storage: database::Kind,
@@ -16,17 +18,12 @@ enum Step {
     Journal,
     JournalLimit,
     Mapped,
-    Synchronous,
-    Checkpoint,
-    VerifyMapped,
+    Synchronous(Option<i64>),
+    Checkpoint(Option<i64>),
+    VerifyMapped(Option<i64>),
     VerifyTemporaryStore,
     VerifyMainCache,
     VerifyTemporaryCache,
-}
-
-pub(super) enum Progress {
-    Pending,
-    Ready,
 }
 
 impl Opening {
@@ -38,111 +35,120 @@ impl Opening {
         }
     }
 
-    pub(super) fn advance<I: catalogs::Catalog>(
+    pub(super) fn configure<I: catalogs::Catalog>(
         &mut self,
         db: &sys::Connection,
         source: &local::State<'_, I>,
-    ) -> Result<Progress, sys::Failure> {
+        budget: root::Budget<'_, '_>,
+    ) -> Result<Poll<()>, sys::Failure> {
         let work = &source.work;
-        let config = &source.settings.config;
-        self.phase = match self.phase {
-            Step::Limits => {
-                db.lookaside(source.lookaside.0.base().as_ptr(), source.lookaside.1)?;
-                let sql = source.settings.statement_sql_bytes;
-                let max = db.limit(libsqlite3_sys::SQLITE_LIMIT_SQL_LENGTH, -1);
-                if sql > max {
-                    return Err(crate::Error::StatementSqlLimit {
-                        requested: sql,
-                        available: max,
+        let config = &source.config;
+        loop {
+            self.phase = match self.phase {
+                Step::Limits => {
+                    let (span, aside) = &source.buffers.lookaside;
+                    db.lookaside(span.base().as_ptr(), *aside)?;
+                    let sql = config.sql_bytes();
+                    let max = db.limit(libsqlite3_sys::SQLITE_LIMIT_SQL_LENGTH, -1);
+                    if sql > max {
+                        return Err(crate::Error::StatementSqlLimit {
+                            requested: sql,
+                            available: max,
+                        }
+                        .into());
                     }
-                    .into());
+                    db.limit(libsqlite3_sys::SQLITE_LIMIT_ATTACHED, 0);
+                    db.limit(libsqlite3_sys::SQLITE_LIMIT_WORKER_THREADS, 0);
+                    db.limit(libsqlite3_sys::SQLITE_LIMIT_VDBE_OP, config.program_ops());
+                    Step::TemporaryStore
                 }
-                db.limit(
-                    libsqlite3_sys::SQLITE_LIMIT_LENGTH,
-                    source.settings.value_bytes,
-                );
-                db.limit(libsqlite3_sys::SQLITE_LIMIT_ATTACHED, 0);
-                db.limit(libsqlite3_sys::SQLITE_LIMIT_WORKER_THREADS, 0);
-                db.limit(libsqlite3_sys::SQLITE_LIMIT_VDBE_OP, config.program_ops());
-                Step::TemporaryStore
-            }
-            Step::TemporaryStore => {
-                db.exec(work, Sql::TEMP_FILE)?;
-                Step::MainCache
-            }
-            Step::MainCache => {
-                db.pragma(work, c"cache_size", i64::from(-config.main_kib()))?;
-                Step::TemporaryCache
-            }
-            Step::TemporaryCache => {
-                db.pragma(work, c"temp.cache_size", i64::from(-config.temp_kib()))?;
-                Step::Journal
-            }
-            Step::Journal => {
-                match self.storage {
-                    database::Kind::File => self.options.set_journal(db, work)?,
-                    database::Kind::Memory => {}
+                Step::TemporaryStore => {
+                    db.exec(work, Sql::TEMP_FILE)?;
+                    Step::MainCache
                 }
-                Step::JournalLimit
-            }
-            Step::JournalLimit => {
-                match self.storage {
-                    database::Kind::File => self.options.retain(db, work)?,
-                    database::Kind::Memory => {}
+                Step::MainCache => {
+                    db.pragma(work, c"cache_size", i64::from(-config.main_kib()))?;
+                    Step::TemporaryCache
                 }
-                Step::Mapped
-            }
-            Step::Mapped => {
-                self.options.set_mapped(db, work, self.storage)?;
-                Step::Synchronous
-            }
-            Step::Synchronous => {
-                self.options.sync(db, work)?;
-                Step::Checkpoint
-            }
-            Step::Checkpoint => {
-                self.options.checkpoint(db)?;
-                Step::VerifyMapped
-            }
-            Step::VerifyMapped => {
-                let found = match self.storage {
-                    database::Kind::File => db.integer(work, Sql::MMAP_SIZE)?,
-                    database::Kind::Memory => 0,
-                };
-                let expected = self.options.mapped(self.storage)?;
-                if found != expected {
-                    return Err(crate::Error::Mapped {
-                        expected,
-                        actual: found,
+                Step::TemporaryCache => {
+                    db.pragma(work, c"temp.cache_size", i64::from(-config.temp_kib()))?;
+                    match self.storage {
+                        database::Kind::File => Step::Journal,
+                        database::Kind::Memory => Step::Mapped,
                     }
-                    .into());
                 }
-                Step::VerifyTemporaryStore
-            }
-            Step::VerifyTemporaryStore => {
-                let actual = db.integer(work, Sql::TEMP_STORE)?;
-                if actual != 1 {
-                    return Err(crate::Error::TemporaryStore { actual }.into());
+                Step::Journal => {
+                    self.options.set_journal(db, work)?;
+                    Step::JournalLimit
                 }
-                Step::VerifyMainCache
-            }
-            Step::VerifyMainCache => {
-                let expected = i64::from(-config.main_kib());
-                let actual = db.integer(work, Sql::MAIN_CACHE)?;
-                if actual != expected {
-                    return Err(crate::Error::MainCache { expected, actual }.into());
+                Step::JournalLimit => {
+                    self.options.retain(db, work)?;
+                    Step::Mapped
                 }
-                Step::VerifyTemporaryCache
-            }
-            Step::VerifyTemporaryCache => {
-                let expected = i64::from(-config.temp_kib());
-                let actual = db.integer(work, Sql::TEMP_CACHE)?;
-                if actual != expected {
-                    return Err(crate::Error::TemporaryCache { expected, actual }.into());
+                Step::Mapped => Step::Synchronous(self.mapped(db, work)?),
+                Step::Synchronous(actual) => {
+                    self.options.sync(db, work)?;
+                    match self.storage {
+                        database::Kind::File => Step::Checkpoint(actual),
+                        database::Kind::Memory => Step::VerifyTemporaryStore,
+                    }
                 }
-                return Ok(Progress::Ready);
+                Step::Checkpoint(actual) => {
+                    self.options.checkpoint(db)?;
+                    Step::VerifyMapped(actual)
+                }
+                Step::VerifyMapped(actual) => {
+                    let actual = actual.ok_or(crate::Error::QueryReturnedNoRows)?;
+                    let expected = self.options.mapped_bytes as i64;
+                    if actual != expected {
+                        return Err(crate::Error::Mapped { expected, actual }.into());
+                    }
+                    Step::VerifyTemporaryStore
+                }
+                Step::VerifyTemporaryStore => {
+                    let actual = db.integer(work, Sql::TEMP_STORE)?;
+                    if actual != 1 {
+                        return Err(crate::Error::TemporaryStore { actual }.into());
+                    }
+                    Step::VerifyMainCache
+                }
+                Step::VerifyMainCache => {
+                    let expected = i64::from(-config.main_kib());
+                    let actual = db.integer(work, Sql::MAIN_CACHE)?;
+                    if actual != expected {
+                        return Err(crate::Error::MainCache { expected, actual }.into());
+                    }
+                    Step::VerifyTemporaryCache
+                }
+                Step::VerifyTemporaryCache => {
+                    let expected = i64::from(-config.temp_kib());
+                    let actual = db.integer(work, Sql::TEMP_CACHE)?;
+                    if actual != expected {
+                        return Err(crate::Error::TemporaryCache { expected, actual }.into());
+                    }
+                    return Ok(Poll::Ready(()));
+                }
+            };
+            if budget.try_continue().is_none() {
+                return Ok(Poll::Pending);
             }
-        };
-        Ok(Progress::Pending)
+        }
+    }
+
+    fn mapped(&self, db: &sys::Connection, work: &work::Work) -> Result<Option<i64>, Failure> {
+        if let database::Kind::Memory = self.storage {
+            return db.exec(work, Sql::MMAP_OFF).map(|()| None);
+        }
+        let value = self.options.mapped_bytes;
+        let bytes = i64::try_from(value).map_err(|_range| crate::Error::MappedBytes { value })?;
+        let mut buffer = [mem::MaybeUninit::uninit(); _];
+        let sql = Sql::pragma(work, &mut buffer, c"mmap_size", bytes)?;
+        let mut stmt = db.transient::<false>(work, sql)?;
+        match stmt.integer() {
+            Err(Failure::Final(crate::Error::QueryReturnedNoRows)) => {
+                sys::finish(work, stmt, Ok(None))
+            }
+            value => sys::complete::<true, _>(work, stmt, value.map(Some)),
+        }
     }
 }

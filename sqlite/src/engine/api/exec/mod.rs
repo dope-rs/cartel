@@ -1,12 +1,22 @@
-mod active;
+pub(super) mod active;
 pub(in crate::engine) mod raw;
+mod sql;
 mod tx;
 
 use crate::{api, catalogs, row};
 use dope_core::executor::task::Fiber;
-use std::{marker, mem};
+use std::marker;
 
+pub(crate) use sql::Sql;
 pub(crate) use tx::Tx;
+
+#[doc(hidden)]
+pub trait QueryResult {
+    type Output;
+}
+impl<O: raw::Output> QueryResult for O {
+    type Output = Result<O::Result, crate::Error>;
+}
 
 /// Dense, catalog-branded statement selector.
 #[doc(hidden)]
@@ -19,37 +29,39 @@ impl<I: catalogs::Catalog, const SLOT: usize> Statement<I, SLOT> {
         Self(marker::PhantomData)
     }
 
-    pub fn run<'call, 'd: 'call, O: raw::Output, const N: usize>(
+    pub fn cursor<'s, 'd: 's, R: row::raw::Decode, const N: usize>(
         self,
-        source: &'call mut impl api::Source<'d, N, Catalog = I>,
-        output: O::Input,
-        params: impl api::Query<Self, O::Row>,
-    ) -> impl Fiber<'d, Output = Result<O::Result, crate::Error>>
+        source: &'s mut impl api::Source<'d, N, Catalog = I>,
+        params: impl api::Query<Self, R>,
+    ) -> impl for<'r> crate::sql::Cursor<'r, 'd, Error = crate::Error, Row = R::Borrowed<'r>>
     where
         I: 'd,
     {
-        raw::Task::<I, _, _, O, N>::new(source.native(), self, params, output)
+        raw::Task::<I, _, _, raw::Borrow<R>, N>::new(source.sql(), self, params, ())
+    }
+
+    pub fn run<'call, 'd: 'call, O: raw::Output, const N: usize>(
+        self,
+        source: &'call impl api::Source<'d, N, Catalog = I>,
+        output: O::Input,
+        params: impl api::Query<Self, O::Row>,
+    ) -> impl Fiber<'d, Output = <O as QueryResult>::Output>
+    where
+        I: 'd,
+    {
+        raw::Task::<I, _, _, O, N>::new(source.sql(), self, params, output)
     }
 }
 
-pub struct Command;
-
-pub struct Value<R, const REQUIRED: bool = true> {
-    first: Option<R>,
-    rows: usize,
+/// With `u64`, returns SQLite's change count for the last completed INSERT, UPDATE, or DELETE.
+pub struct Command<R = ()>(marker::PhantomData<R>);
+pub struct Value<R, const REQUIRED: bool = true>(Option<R>);
+pub struct First<'r, R: row::raw::Decode, const REQUIRED: bool = true> {
+    arena: Option<row::Arena<'r>>,
+    value: Option<R::Borrowed<'r>>,
 }
-
-enum One<'rows, T: Copy> {
-    Unread(row::Arena<'rows>),
-    Value(T),
-}
-
-pub struct First<'rows, R: row::raw::Decode, const REQUIRED: bool = true> {
-    first: mem::MaybeUninit<One<'rows, R::Borrowed<'rows>>>,
-    rows: usize,
-}
-
-pub struct Collect<'rows, R: row::raw::Decode> {
-    retained: row::raw::Retainer<'rows, R::Borrowed<'rows>>,
-    rows: usize,
+pub struct Collect<'r, R: row::raw::Decode>(row::raw::Retainer<'r, R::Borrowed<'r>>);
+pub struct All<R> {
+    values: Vec<R>,
+    bytes: usize,
 }

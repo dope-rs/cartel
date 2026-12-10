@@ -4,7 +4,7 @@ pub(crate) mod stmt;
 pub(crate) mod work;
 
 use crate::{catalogs, conn};
-pub use bind::{Bind, Static};
+pub use bind::{Bind, Static, ToSql};
 
 #[doc(hidden)]
 pub trait Query<C, R> {
@@ -19,13 +19,15 @@ impl<C, R, P: Bind> Query<C, R> for P {
 
 pub trait Sealed {}
 
-impl<I: catalogs::Catalog, const N: usize> Sealed for conn::Native<'_, '_, I, N> {}
+impl<I: catalogs::Catalog> Sealed for crate::Connection<'_, '_, '_, I> {}
+impl<I: catalogs::Catalog> Sealed for conn::Native<'_, '_, I> {}
 impl<I: catalogs::Catalog> Sealed for conn::Transaction<'_, '_, I> {}
+impl<I: catalogs::Catalog> Sealed for conn::Savepoint<'_, '_, I> {}
 
-/// Exclusive native execution authority.
+/// Access to an installed connection or its current transaction.
 pub trait Source<'d, const N: usize>: Sealed {
-    type Catalog: catalogs::Catalog;
+    type Catalog: catalogs::Catalog + 'd;
 
     #[doc(hidden)]
-    fn native(&mut self) -> conn::Native<'_, 'd, Self::Catalog, N>;
+    fn sql(&self) -> exec::Sql<'_, 'd, Self::Catalog, N>;
 }

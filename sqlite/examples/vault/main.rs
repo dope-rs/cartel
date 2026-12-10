@@ -1,12 +1,11 @@
 use cartel_sqlite::{
-    Budget, Busy, Cache, Limits, Lookaside, Memory, OpenOptions, Parameters, Program, Progress,
-    Results, Scan, Work, open,
+    Budget, Busy, Cache, Limits, Lookaside, Memory, Parameters, Program, Progress, Results, Scan,
+    Work, sql::Cursor as _,
 };
-use clap::{Arg, Command, arg, value_parser};
+use clap::{Arg, Command, value_parser};
 use dope_core::{
     dope_sys::{io::reactor::event, table::token::host},
-    driver::{retained::flight::Arena, settings::claim},
-    executor::{Build as _, session::PROPAGATE},
+    driver::{retained::flight::Arena, settings::Config},
 };
 use dope_fiber::{dope, fiber};
 use dope_manifold::timing::Throughput;
@@ -34,6 +33,10 @@ cartel_sqlite::sqlite_database! {
             })
         }
 
+        pub fn keys() -> cartel_sqlite::Rows<(i64, i64)> {
+            Self::select(|row| (row.id, row.lookup_key)).order_by(|row| row.id).cursor()
+        }
+
         pub fn id_for(key: i64) -> i64 {
             Self::filter(|row| row.lookup_key == key)
                 .select(|row| row.id)
@@ -45,33 +48,39 @@ cartel_sqlite::sqlite_database! {
 enum Action {
     Add { id: i64, key: i64 },
     Get { key: i64 },
+    List,
 }
 
-fn input() -> Result<(PathBuf, Action), String> {
-    let number = |argument: Arg| argument.value_parser(value_parser!(i64));
+fn input() -> (PathBuf, Action) {
+    let required = |id, name| Arg::new(id).value_name(name).required(true);
+    let number = |id, name| required(id, name).value_parser(value_parser!(i64));
     let mut args = Command::new("cartel-sqlite")
-        .arg(
-            Arg::new("DATABASE")
-                .required(true)
-                .value_parser(value_parser!(PathBuf)),
-        )
+        .arg(required("database", "DATABASE").value_parser(value_parser!(PathBuf)))
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .subcommand(Command::new("add").args([number(arg!(<ID>)), number(arg!(<KEY>))]))
-        .subcommand(Command::new("get").arg(number(arg!(<KEY>))))
+        .subcommand(Command::new("add").args([number("id", "ID"), number("key", "KEY")]))
+        .subcommand(Command::new("get").arg(number("key", "KEY")))
+        .subcommand(Command::new("list"))
         .get_matches();
-    let database = args.remove_one("DATABASE").ok_or("missing database")?;
-    let (name, mut args) = args.remove_subcommand().ok_or("missing command")?;
-    let key = args.remove_one("KEY").ok_or("missing key")?;
-    let action = match name.as_str() {
-        "add" => Action::Add {
-            id: args.remove_one("ID").ok_or("missing id")?,
-            key,
-        },
-        "get" => Action::Get { key },
-        _ => return Err(name),
+    let Some(database) = args.remove_one("database") else {
+        unreachable!("database");
     };
-    Ok((database, action))
+    let value = |args: &clap::ArgMatches, id| match args.get_one::<i64>(id) {
+        Some(&value) => value,
+        None => unreachable!("argument"),
+    };
+    let action = match args.subcommand() {
+        Some(("add", args)) => Action::Add {
+            id: value(args, "id"),
+            key: value(args, "key"),
+        },
+        Some(("get", args)) => Action::Get {
+            key: value(args, "key"),
+        },
+        Some(("list", _)) => Action::List,
+        _ => unreachable!("command"),
+    };
+    (database, action)
 }
 
 fn message(error: impl Debug) -> String {
@@ -79,45 +88,45 @@ fn message(error: impl Debug) -> String {
 }
 
 fn main() -> Result<(), String> {
-    let (database, action) = input()?;
-    let runtime = ffi::install().map_err(message)?;
-    let plan = OpenOptions::new()
-        .open(runtime, database)
+    let (database, action) = input();
+    let plan = ffi::install()
         .map_err(message)?
-        .plan::<Vault>(LIMITS, MEMORY)
+        .open::<Vault>(database, LIMITS, MEMORY)
         .map_err(message)?;
-    let layout = claim::Needs::from_tree(&plan)
-        .and_then(|needs| needs.resolve::<Throughput>())
-        .map_err(message)?;
-    let mut cleanup = open::Completion::new();
-    let result = ().run(layout, plan, &mut cleanup, &mut Report, |cleanup, storage, core| {
-        let db = core.drive(storage.pinned().install(cleanup)).map_err(message)?.map_err(message)?;
-        PROPAGATE.run(core, db, |app| {
-            let mut conn = app.root_client().map_err(message)?;
-            let (mut db, _) = conn.split();
-            app.drive(fiber!('_ => async move {
+    let (result, cleanup) = plan.run(
+        Config::for_profile::<Throughput>(),
+        &mut Report,
+        |app| {
+            let mut db = app.root_client().map_err(message)?;
+            app.drive((), fiber!('_ => async move {
                 match action {
                     Action::Add { id, key } => {
-                        let mut tx = db.transaction().await.map_err(message)?;
-                        let added = Item::add(&mut tx, id, key).await;
+                        let tx = db.transaction().await.map_err(message)?;
+                        let added = Item::add(&tx, id, key).await;
                         tx.finish(added).await.map_err(message)?;
                         Ok(None)
                     }
-                    Action::Get { key } => Item::id_for(&mut db, key).await.map(Some).map_err(message),
+                    Action::List => {
+                        let mut rows = Item::keys(&mut db);
+                        while let Some((id, key)) = rows.next().await.map_err(message)? {
+                            println!("{id} {key}");
+                        }
+                        Ok(None)
+                    }
+                    Action::Get { key } => Item::id_for(&db, key).await.map(Some).map_err(message),
                 }
-            })).map_err(message)?
-        }).map_err(message)?
-    }, |result| result.map_err(message).and_then(|output| output));
-    match (result, cleanup.take()) {
-        (Ok(value), Ok(())) => {
-            if let Some(id) = value {
-                println!("{id}");
-            }
-            Ok(())
-        }
-        (Err(error), Ok(())) => Err(error),
-        (outcome, Err(failure)) => Err(format!("operation {outcome:?}, completion {failure:?}")),
+            }))
+            .map_err(message)?
+        },
+        |cause| message(cause),
+    );
+    if let Err(failure) = cleanup {
+        return Err(format!("operation {result:?}, completion {failure:?}"));
     }
+    if let Some(id) = result.map_err(message)?? {
+        println!("{id}");
+    }
+    Ok(())
 }
 
 struct Report;
@@ -138,7 +147,7 @@ const LIMITS: Limits = Limits {
         bytes: 16,
     },
     scan: Scan {
-        rows: 1,
+        rows: 1024,
         row_bytes: 1024,
     },
     program: Program::new(NonZero::<u32>::MIN.saturating_add(9_999)),
@@ -153,7 +162,6 @@ const LIMITS: Limits = Limits {
 };
 
 const MEMORY: Memory = Memory {
-    sqlite_bytes: 4 << 20,
     cache: Cache {
         main_bytes: 1 << 20,
         temporary_bytes: 1 << 20,

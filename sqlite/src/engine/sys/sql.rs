@@ -1,12 +1,35 @@
-use crate::api::stmt;
+use crate::api::{stmt, work};
 use crate::sys;
 use o3::buffer::write::{self, Sink as _, consume};
-use std::num::NonZeroI32;
+use std::num::{NonZeroI32, NonZeroU32};
 use std::{fmt, mem::MaybeUninit, result};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Sql<'a> {
     bytes: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Control {
+    Save(NonZeroU32),
+    Rewind(NonZeroU32),
+    Release(NonZeroU32),
+}
+
+impl Control {
+    pub(super) fn sql(self, buffer: &mut [u8; 24]) -> Sql<'_> {
+        let (text, mut depth) = match self {
+            Self::Save(n) => (b"  SAVEPOINT p0000000000\0", n.get()),
+            Self::Rewind(n) => (b"ROLLBACK TO p0000000000\0", n.get()),
+            Self::Release(n) => (b"    RELEASE p0000000000\0", n.get()),
+        };
+        *buffer = *text;
+        for digit in buffer.iter_mut().rev().skip(1).take(10) {
+            *digit = b'0' + (depth % 10) as u8;
+            depth /= 10;
+        }
+        Sql { bytes: buffer }
+    }
 }
 
 impl<'sql> From<stmt::CatalogSql<'sql>> for Sql<'sql> {
@@ -60,17 +83,18 @@ impl<'sql> Commands<'sql> {
 impl<'a> Sql<'a> {
     pub(crate) const BEGIN: Self = Self::fixed(c"BEGIN");
     pub(crate) const IMMEDIATE: Self = Self::fixed(c"BEGIN IMMEDIATE");
+    pub(crate) const EXCLUSIVE: Self = Self::fixed(c"BEGIN EXCLUSIVE");
     pub(crate) const ROLLBACK: Self = Self::fixed(c"ROLLBACK");
     pub(crate) const TEMP_FILE: Self = Self::fixed(c"PRAGMA temp_store=FILE");
     pub(crate) const TEMP_STORE: Self = Self::fixed(c"PRAGMA temp_store");
-    pub(crate) const MMAP_SIZE: Self = Self::fixed(c"PRAGMA mmap_size");
+    pub(crate) const MMAP_OFF: Self = Self::fixed(c"PRAGMA mmap_size=0");
     pub(crate) const MAIN_CACHE: Self = Self::fixed(c"PRAGMA cache_size");
     pub(crate) const TEMP_CACHE: Self = Self::fixed(c"PRAGMA temp.cache_size");
     pub(crate) const DELETE: Self = Self::fixed(c"PRAGMA journal_mode=DELETE");
     pub(crate) const WAL: Self = Self::fixed(c"PRAGMA journal_mode=WAL");
 
-    const fn fixed(text: &'a std::ffi::CStr) -> Self {
-        let bytes = text.to_bytes();
+    pub(crate) const fn fixed(text: &'a std::ffi::CStr) -> Self {
+        let bytes = text.to_bytes_with_nul();
         assert!(bytes.len() <= i32::MAX as usize);
         Self { bytes }
     }
@@ -101,19 +125,27 @@ impl<'a> Sql<'a> {
         self.bytes
     }
 
-    pub(super) fn pragma(
+    pub(super) fn suffix(self, offset: usize) -> Self {
+        Self {
+            bytes: self.bytes.get(offset..).unwrap_or_default(),
+        }
+    }
+
+    pub(in crate::engine) fn pragma(
+        work: &work::Work,
         buffer: &'a mut [MaybeUninit<u8>; 96],
         name: &std::ffi::CStr,
         value: i64,
-    ) -> Result<Self, crate::Error> {
+    ) -> Result<Self, sys::Failure> {
         let capacity = buffer.len();
         let mut output = write::raw::Slice::uninit(buffer);
         let mut digits = fmt::NumBuffer::new();
         let number = value.format_into(&mut digits);
         output
-            .write_slices([b"PRAGMA ", name.to_bytes(), b"=", number.as_bytes()])
+            .write_slices([b"PRAGMA ", name.to_bytes(), b"=", number.as_bytes(), b"\0"])
             .map_err(|error: consume::Error| {
                 let (added, free) = error.into_parts();
+                work.charge::<2>();
                 crate::Error::PragmaBytes {
                     start: capacity - free,
                     added: added.get(),
@@ -125,7 +157,7 @@ impl<'a> Sql<'a> {
     }
 }
 
-const STAMP: &[u8; 36] = b"PRAGMA main.user_version=+0000000000";
+const STAMP: &[u8; 37] = b"PRAGMA main.user_version=+0000000000\0";
 
 /// Installs a previously unversioned database in the catalog transaction.
 pub struct Schema<'sql> {
@@ -148,23 +180,20 @@ impl<'sql> Schema<'sql> {
         };
         let mut stamp = *STAMP;
         let mut digits = version.get().unsigned_abs();
-        let mut end = stamp.len();
+        let length = stamp.len() - 1;
+        let mut end = length;
         while digits != 0 {
             end -= 1;
             stamp[end] = b'0' + (digits % 10) as u8;
             digits /= 10;
         }
         if version.get() < 0 {
-            stamp[Self::READ.bytes.len() + 1] = b'-';
+            stamp[Self::READ.bytes.len()] = b'-';
         }
         Ok(Self {
             version,
             ddl,
-            max_bytes: if bytes > STAMP.len() {
-                bytes
-            } else {
-                STAMP.len()
-            },
+            max_bytes: if bytes > length { bytes } else { length },
             stamp,
         })
     }

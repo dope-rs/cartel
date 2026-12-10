@@ -8,9 +8,26 @@ pub use reader::Reader;
 #[doc(hidden)]
 pub use retainer::Retainer;
 
-use crate::{row::Kind, sys};
+use crate::row::Kind;
+use crate::sys;
 use o3::base::num::bounded;
 use std::{mem, ptr, slice};
+
+/// # Safety
+/// Read only the admitted span. On success consume exactly `N_COLS`, on error at most that many.
+/// The returned value must be independent of SQLite's row. `Description` must match the projection.
+pub unsafe trait Scalar: Copy {
+    const N_COLS: usize = 1;
+    type Description;
+    fn read(row: &mut Reader<'_>) -> Result<Self, crate::Error>;
+}
+
+pub(in crate::row) fn remaining(left: usize, bytes: usize) -> Result<usize, crate::Error> {
+    left.checked_sub(bytes).ok_or(crate::Error::RowBytes {
+        required: bytes,
+        available: left,
+    })
+}
 
 unsafe extern "C" {
     fn sqlite3_column_type(
@@ -23,60 +40,44 @@ unsafe extern "C" {
 /// The statement retains its current row and the admitted column.
 /// The admitted SQLite 3.54.1 returns storage classes 1..=5 through its native i32 ABI.
 pub(crate) unsafe fn kind(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, column: i32) -> Kind {
-    let raw = unsafe { sqlite3_column_type(stmt.as_ptr(), column) };
     // SAFETY: the five native storage classes are exactly Kind's discriminants.
-    unsafe { mem::transmute::<u8, Kind>(raw.get() as u8) }
+    unsafe { mem::transmute::<u8, Kind>(sqlite3_column_type(stmt.as_ptr(), column).get() as u8) }
 }
 
 /// # Safety
-/// The live row's column is admitted text; no operation may invalidate its UTF-8 representation during `'row`.
-/// Materialization can fail only through OOM; preserve the exact native diagnostic.
-pub(crate) unsafe fn text<'row>(
+/// The live column must be admitted as TEXT when `TEXT` is set or BLOB otherwise.
+/// Its materialized bytes must remain valid throughout `'row`. SQLite reports their nonnegative length.
+pub(crate) unsafe fn bytes<'row, const TEXT: bool>(
     stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
     column: i32,
 ) -> Result<&'row [u8], crate::Error> {
-    let pointer = unsafe { libsqlite3_sys::sqlite3_column_text(stmt.as_ptr(), column) };
-    let Some(pointer) = ptr::NonNull::new(pointer.cast_mut()) else {
-        let code = unsafe { error(stmt) };
-        return Err(crate::Error::Sqlite {
-            action: sys::Action::ColumnText,
-            code,
-        });
-    };
-    let length = unsafe { length(stmt, column) };
-    Ok(unsafe { slice::from_raw_parts(pointer.as_ptr(), length) })
-}
-
-/// # Safety
-/// The live row's column is admitted blob; a non-OOM null pointer means zero bytes.
-/// No operation may invalidate its byte representation during `'row`.
-pub(super) unsafe fn blob<'row>(
-    stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
-    column: i32,
-) -> Result<&'row [u8], crate::Error> {
-    let pointer = unsafe { libsqlite3_sys::sqlite3_column_blob(stmt.as_ptr(), column) }
-        .cast_mut()
-        .cast::<u8>();
-    let Some(pointer) = ptr::NonNull::new(pointer) else {
-        let code = unsafe { error(stmt) };
-        if code.primary() == libsqlite3_sys::SQLITE_NOMEM {
-            return Err(sys::Fault::new(sys::Action::ColumnBlob, code).error());
+    let stmt = stmt.as_ptr();
+    // SAFETY: the caller admitted this live column and its class.
+    let pointer = unsafe {
+        if TEXT {
+            libsqlite3_sys::sqlite3_column_text(stmt, column)
+        } else {
+            libsqlite3_sys::sqlite3_column_blob(stmt, column).cast()
         }
-        return Ok(&[]);
     };
-    let length = unsafe { length(stmt, column) };
-    Ok(unsafe { slice::from_raw_parts(pointer.as_ptr(), length) })
-}
-
-unsafe fn error(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>) -> sys::Code {
-    let database = unsafe { libsqlite3_sys::sqlite3_db_handle(stmt.as_ptr()) };
-    sys::Code::new(unsafe { libsqlite3_sys::sqlite3_extended_errcode(database) })
-}
-
-/// # Safety
-/// The live row's admitted UTF-8 text or blob column has returned a nonnull materialized pointer and remains unchanged.
-/// libsqlite3-sys 0.38.1 returns nonnegative `Mem.n`: UTF-8 needs no conversion, `MEM_Zero` is expanded, and native length/allocation limits keep `n <= i32::MAX`.
-unsafe fn length(stmt: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>, column: i32) -> usize {
-    let actual = unsafe { libsqlite3_sys::sqlite3_column_bytes(stmt.as_ptr(), column) };
-    actual as usize
+    if pointer.is_null() {
+        // SAFETY: the live statement retains its open connection.
+        let code = sys::Code::new(unsafe {
+            libsqlite3_sys::sqlite3_extended_errcode(libsqlite3_sys::sqlite3_db_handle(stmt))
+        });
+        if !TEXT && code.primary() != libsqlite3_sys::SQLITE_NOMEM {
+            return Ok(&[]);
+        }
+        let action = if TEXT {
+            sys::Action::ColumnText
+        } else {
+            sys::Action::ColumnBlob
+        };
+        return Err(crate::Error::Sqlite { action, code });
+    }
+    // SAFETY: SQLite reports the length of the nonnull value it materialized above, which the caller keeps for `'row`.
+    Ok(unsafe {
+        let len = libsqlite3_sys::sqlite3_column_bytes(stmt, column);
+        slice::from_raw_parts(pointer, len as usize)
+    })
 }

@@ -9,6 +9,7 @@ use dope_core::{
     },
     driver::retained::flight::Arena,
 };
+use dope_test::harness::support::file;
 use std::{num::NonZero, time::Duration};
 
 pub const LIMITS: Limits = Limits {
@@ -31,26 +32,27 @@ pub const LIMITS: Limits = Limits {
     }),
 };
 
-pub const MEMORY: Option<Memory> = match Lookaside::try_new(128, 64) {
-    Some(aside) => Some(memory(aside)),
-    None => None,
-};
-
-pub(crate) const fn memory(aside: Lookaside) -> Memory {
-    Memory {
-        sqlite_bytes: 4 << 20,
-        results: Results {
-            rows: 8,
-            bytes: 4 << 10,
-        },
-        statement_bytes: 128 << 10,
-        cache: Cache {
-            main_bytes: 1 << 20,
-            temporary_bytes: 1 << 20,
-        },
-        lookaside: aside,
+const fn lookaside(slots: NonZero<u16>) -> Lookaside {
+    let value = Lookaside::try_new(128, slots.get());
+    assert!(value.is_some());
+    match value {
+        Some(value) => value,
+        None => Lookaside::DISABLED,
     }
 }
+
+pub const MEMORY: Memory = Memory {
+    results: Results {
+        rows: 8,
+        bytes: 4 << 10,
+    },
+    statement_bytes: 128 << 10,
+    cache: Cache {
+        main_bytes: 1 << 20,
+        temporary_bytes: 1 << 20,
+    },
+    lookaside: lookaside(NonZero::<u16>::MIN.saturating_add(63)),
+};
 
 pub mod catalog;
 
@@ -60,13 +62,22 @@ pub mod schema;
 
 pub mod engine;
 
-pub mod wal;
-
 pub mod plan;
 
 pub mod forget;
 
 pub struct Shutdown;
+
+impl Shutdown {
+    pub fn try_dir(
+        name: &str,
+    ) -> Result<file::Directory<impl FnOnce(Result<(), file::Error>)>, plan::Error> {
+        file::Directory::try_new(name, |result| {
+            assert!(result.is_ok(), "SQLite fixture cleanup: {result:?}");
+        })
+        .map_err(plan::Error::Directory)
+    }
+}
 
 type Reported = <Arena as host::raw::Drain>::Reported;
 

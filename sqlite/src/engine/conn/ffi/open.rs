@@ -1,25 +1,19 @@
 use crate::api::work::{Permission, Work};
-use crate::{Installation, Schema, catalogs, config, conn, retry::Slot, sys};
+use crate::{Schema, catalogs, config, conn, retry::Retry, sys};
 use dope_core::{
     driver::schedule::clock,
     executor::{boot, root},
 };
 use std::task;
 
-pub(crate) enum Open<
-    'local,
-    'd: 'local,
-    I: catalogs::Catalog,
-    const DECLARED: bool,
-    const MANUAL: bool = false,
-> {
+pub(crate) enum Open<'local, 'd: 'local, I: catalogs::Catalog, const DECLARED: bool> {
     Starting(super::Start<'local, 'd, I>),
-    Active(Installation<'local, 'd, I>, Phase<'d>),
+    Active(super::Installation<'local, 'd, I>, Phase<'d>),
 }
 
 pub(crate) enum Phase<'sql> {
-    Version,
-    Migrate(sys::Commands<'sql>),
+    Version(&'sql Schema<'sql>),
+    Migrate(&'sql Schema<'sql>, sys::Commands<'sql>),
     Commands,
     Prepare(usize),
     Commit,
@@ -40,7 +34,7 @@ pub(super) fn retry<'d>(
     error: sys::Failure,
     safe: bool,
     work: &Work,
-    slot: &mut Slot<'d>,
+    slot: &Retry<'d>,
     config: &config::Config,
     budget: root::Budget<'_, 'd>,
     now: clock::Moment<'d>,
@@ -56,8 +50,8 @@ pub(super) fn retry<'d>(
     }
 }
 
-impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool> boot::Root<'d>
-    for Open<'local, 'd, I, DECLARED, MANUAL>
+impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
+    for Open<'local, 'd, I, DECLARED>
 {
     type Output = Result<crate::Installed<'local, 'd, I>, crate::open::Error>;
 
@@ -69,14 +63,12 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
             Self::Active(install, _) => install.owner.source,
         };
         let work = &source.work;
-        let _scope = work.heap.enter();
-        let config = &source.settings.config;
-        let schema = I::SCHEMA;
-        let atomic = const { MANUAL || I::SCHEMA.is_some() };
+        let config = &source.config;
+        let atomic = const { I::SCHEMA.is_some() };
         let (mut install, mut phase) = match self {
             Self::Starting(start) => {
                 let install = match start.advance(
-                    atomic.then_some(if DECLARED || MANUAL {
+                    atomic.then_some(if DECLARED {
                         sys::Sql::IMMEDIATE
                     } else {
                         sys::Sql::BEGIN
@@ -90,21 +82,15 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
                     boot::Poll::Ready(Err(error)) => return boot::Poll::Ready(Err(error)),
                     boot::Poll::Ready(Ok(install)) => install,
                 };
-                let phase = if schema.is_some() {
-                    Phase::Version
-                } else {
-                    Phase::Commands
-                };
+                let phase = I::SCHEMA.map_or(Phase::Commands, Phase::Version);
                 if budget.try_continue().is_none() {
                     return boot::Poll::Pending(Self::Active(install, phase));
                 }
                 (install, phase)
             }
             Self::Active(install, mut phase) => {
-                // SAFETY: the sole installation has not published any client.
-                let slot = unsafe { &mut (*source.execution.get()).retry };
                 if !matches!(phase, Phase::Failing) {
-                    match slot.poll(now, budget.target().into()) {
+                    match source.retry.poll(now, budget.target().into()) {
                         task::Poll::Pending => {
                             return boot::Poll::Pending(Self::Active(install, phase));
                         }
@@ -117,41 +103,35 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
                 (install, phase)
             }
         };
-        // SAFETY: the pinned storage retains the native database and its sole unpublished catalog.
-        let native = unsafe { install.db.as_ref() };
-        let local = unsafe { &mut *source.execution.get() };
+        let native = match conn::ffi::db(source) {
+            Ok(native) => native,
+            Err(error) => return boot::Poll::Ready(Err(error.into())),
+        };
+        let mut slots = install.claim.slots();
         loop {
             let outcome = match phase {
-                Phase::Version | Phase::Migrate(_) => {
-                    let Some(schema) = schema else {
-                        unreachable!("schema")
-                    };
-                    if let Phase::Migrate(ddl) = phase {
-                        match ddl.split_first() {
-                            Some((sql, rest)) => {
-                                native.execute(work, sql).map(|()| Phase::Migrate(rest))
-                            }
-                            None => {
-                                let _grant = work.grant(Permission::Schema);
-                                native
-                                    .execute(work, schema.stamp())
-                                    .map(|()| Phase::Commands)
-                            }
-                        }
-                    } else {
+                Phase::Migrate(schema, ddl) => match ddl.split_first() {
+                    Some((sql, rest)) => native
+                        .execute(work, sql)
+                        .map(|()| Phase::Migrate(schema, rest)),
+                    None => {
                         let _grant = work.grant(Permission::Schema);
-                        match native.integer(work, Schema::READ) {
-                            Ok(0) if DECLARED => Ok(Phase::Migrate(schema.ddl)),
-                            Ok(value) if value == i64::from(schema.version.get()) => {
-                                Ok(Phase::Commands)
-                            }
-                            Ok(actual) => {
-                                return boot::Poll::Ready(Err(
-                                    crate::open::Error::UnsupportedVersion { actual },
-                                ));
-                            }
-                            Err(error) => Err(error),
+                        native.exec(work, schema.stamp()).map(|()| Phase::Commands)
+                    }
+                },
+                Phase::Version(schema) => {
+                    let _grant = work.grant(Permission::Schema);
+                    match native.integer(work, Schema::READ) {
+                        Ok(0) if DECLARED => Ok(Phase::Migrate(schema, schema.ddl)),
+                        Ok(value) if value == i64::from(schema.version.get()) => {
+                            Ok(Phase::Commands)
                         }
+                        Ok(actual) => {
+                            return boot::Poll::Ready(Err(
+                                crate::open::Error::UnsupportedVersion { actual },
+                            ));
+                        }
+                        Err(error) => Err(error),
                     }
                 }
                 Phase::Commands => {
@@ -172,17 +152,18 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
                         }
                     })
                 }
-                Phase::Prepare(mut used) => {
-                    match local.statements.prepare(native, work, config, &mut used) {
-                        Ok(true) if atomic => Ok(Phase::Commit),
-                        Ok(true) => break,
-                        Ok(false) => Ok(Phase::Prepare(used)),
-                        Err(error) => Err(error),
+                Phase::Prepare(mut used) => match slots.prepare(native, work, config, &mut used) {
+                    Ok(true) => {
+                        if !atomic {
+                            break;
+                        }
+                        Ok(Phase::Commit)
                     }
-                }
-                Phase::Commit => match work.charge().output(()).and_then(|()| {
-                    local
-                        .statements
+                    Ok(false) => Ok(Phase::Prepare(used)),
+                    Err(error) => Err(error),
+                },
+                Phase::Commit => match work.charge::<1>().output(()).and_then(|()| {
+                    slots
                         .control::<1>(work)
                         .map_err(|fault| sys::Failure::Native(fault.charged(work)))
                 }) {
@@ -190,15 +171,11 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
                     Err(error) => Err(error),
                 },
                 Phase::Failing => {
-                    if !local
-                        .statements
-                        .last()
-                        .is_some_and(|last| last.retire(work) != 0)
-                    {
-                        let Some(crate::open::Failure::Interrupted { cause, .. }) =
-                            install.owner.report.failure.take()
-                        else {
-                            unreachable!("failure")
+                    if !slots.last().is_some_and(|last| last.retire(work) != 0) {
+                        use crate::open::Failure::{Cleanup, Interrupted};
+                        let cause = match install.owner.report.failure.take() {
+                            Some(Interrupted { cause, .. } | Cleanup(cause, _)) => cause,
+                            None => crate::Error::ConnectionPoisoned,
                         };
                         return boot::Poll::Ready(Err(cause.into()));
                     }
@@ -212,8 +189,8 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
                 Ok(next) => phase = next,
                 Err(error) => {
                     let safe = !atomic
-                        || matches!(phase, Phase::Version | Phase::Prepare(_) | Phase::Commit);
-                    match retry(error, safe, work, &mut local.retry, config, budget, now) {
+                        || matches!(phase, Phase::Version(_) | Phase::Prepare(_) | Phase::Commit);
+                    match retry(error, safe, work, &source.retry, config, budget, now) {
                         Ok(()) => return boot::Poll::Pending(Self::Active(install, phase)),
                         Err(error) => {
                             phase = Phase::failing(install.owner.report, error);
@@ -226,7 +203,7 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool, const MANUAL: bool>
                 return boot::Poll::Pending(Self::Active(install, phase));
             }
         }
-        work.finish(&mut local.retry);
+        install.claim.finish();
         boot::Poll::Ready(Ok(conn::ffi::ready(install.owner)))
     }
 }

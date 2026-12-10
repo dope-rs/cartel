@@ -1,30 +1,29 @@
-use crate::database::{self, Operation};
+use crate::{
+    database::{self, Operation},
+    runtime,
+};
 use o3::base::num::bounded;
 use std::{mem, num, time};
 
 #[derive(PartialEq, Eq)]
 pub struct Config {
-    query: Query,
-    sqlite: Sqlite,
-    pub(crate) work: Work,
-    program_ops: num::NonZero<i32>,
-}
-
-#[derive(PartialEq, Eq)]
-struct Query {
     params: num::NonZero<i32>,
     param_bytes: num::NonZero<usize>,
     scan_rows: num::NonZero<usize>,
     row_bytes: num::NonZero<i32>,
     result_rows: num::NonZero<usize>,
     result_bytes: usize,
+    native: Native,
+    pub(crate) work: Work,
 }
 
 #[derive(PartialEq, Eq)]
-struct Sqlite {
+struct Native {
     stmt_bytes: Capacity,
     main_kib: num::NonZero<i32>,
     temp_kib: num::NonZero<i32>,
+    program_ops: num::NonZero<i32>,
+    sql_bytes: i32,
 }
 
 enum Pager {
@@ -68,12 +67,6 @@ pub(crate) enum Delay {
     Sleep(time::Duration),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Alarm {
-    Omit,
-    Reserve,
-}
-
 impl Delay {
     const fn new(interval: time::Duration) -> Self {
         if interval.is_zero() {
@@ -91,11 +84,11 @@ impl Contention {
 }
 
 impl Work {
-    pub(crate) const fn alarm(&self) -> Alarm {
-        match (self.open.contention.delay, self.call.contention.delay) {
-            (Delay::Yield, Delay::Yield) => Alarm::Omit,
-            _ => Alarm::Reserve,
-        }
+    pub(crate) const fn is_timed(&self) -> bool {
+        !matches!(
+            (self.open.contention.delay, self.call.contention.delay),
+            (Delay::Yield, Delay::Yield)
+        )
     }
 }
 
@@ -103,29 +96,21 @@ impl Config {
     pub(crate) fn from_parts(
         limits: crate::limits::Limits,
         memory: crate::Memory,
+        sql: usize,
     ) -> Result<Self, database::Error> {
         let items = limits.parameters.items;
         if items > i32::MAX as usize {
             return Err(database::Error::ParameterItems { actual: items });
         }
-        let params = match num::NonZero::<i32>::new(items as i32) {
-            Some(params) => params,
-            None => return Err(database::Error::ParameterItemsZero),
-        };
-        let Some(pbytes) = num::NonZero::new(limits.parameters.bytes) else {
-            return Err(database::Error::ParameterBytesZero);
-        };
-        let Some(scan) = num::NonZero::new(limits.scan.rows) else {
-            return Err(database::Error::ScanRowsZero);
-        };
+        let params = num::NonZero::new(items as i32).ok_or(database::Error::ParameterItemsZero)?;
+        let pbytes = num::NonZero::new(limits.parameters.bytes)
+            .ok_or(database::Error::ParameterBytesZero)?;
+        let scan = num::NonZero::new(limits.scan.rows).ok_or(database::Error::ScanRowsZero)?;
         let rowbytes = limits.scan.row_bytes;
         if rowbytes > i32::MAX as usize {
             return Err(database::Error::RowBytes { actual: rowbytes });
         }
-        let row = match num::NonZero::<i32>::new(rowbytes as i32) {
-            Some(row) => row,
-            None => return Err(database::Error::RowBytesZero),
-        };
+        let row = num::NonZero::new(rowbytes as i32).ok_or(database::Error::RowBytesZero)?;
         let results = memory.results.rows;
         let results = match num::NonZero::new(results) {
             Some(results) if results.get() <= scan.get() => results,
@@ -150,71 +135,77 @@ impl Config {
             })?;
         let main_kib = Self::pager_kib(memory.cache.main_bytes, Pager::Main)?;
         let temp_kib = Self::pager_kib(memory.cache.temporary_bytes, Pager::Temporary)?;
+        if sql > i32::MAX as usize {
+            return Err(runtime::Error::StatementSqlBytes { actual: sql }.into());
+        }
         Ok(Self {
-            query: Query {
-                params,
-                param_bytes: pbytes,
-                scan_rows: scan,
-                row_bytes: row,
-                result_rows: results,
-                result_bytes: bytes,
-            },
-            sqlite: Sqlite {
+            params,
+            param_bytes: pbytes,
+            scan_rows: scan,
+            row_bytes: row,
+            result_rows: results,
+            result_bytes: bytes,
+            native: Native {
                 stmt_bytes: stmts,
                 main_kib,
                 temp_kib,
+                program_ops: limits.program.sqlite_ops(),
+                sql_bytes: sql as i32,
             },
             work: Work {
                 open: budget(limits.work.open, Operation::Open)?,
                 call: budget(limits.work.call, Operation::Call)?,
                 cleanup: limits.work.cleanup,
             },
-            program_ops: limits.program.sqlite_ops(),
         })
     }
 
     pub const fn params(&self) -> usize {
-        self.query.params.get() as usize
+        self.params.get() as usize
     }
 
     pub(crate) const fn param_limit(&self) -> i32 {
-        self.query.params.get()
+        self.params.get()
     }
 
     pub const fn param_bytes(&self) -> usize {
-        self.query.param_bytes.get()
+        self.param_bytes.get()
     }
 
     pub const fn scan_rows(&self) -> usize {
-        self.query.scan_rows.get()
+        self.scan_rows.get()
     }
 
     pub const fn row_bytes(&self) -> num::NonZero<i32> {
-        self.query.row_bytes
+        self.row_bytes
     }
 
     pub const fn result_rows(&self) -> usize {
-        self.query.result_rows.get()
+        self.result_rows.get()
     }
 
     pub const fn result_bytes(&self) -> usize {
-        self.query.result_bytes
+        self.result_bytes
     }
 
     pub(crate) const fn stmt_bytes(&self) -> usize {
-        self.sqlite.stmt_bytes.get()
+        self.native.stmt_bytes.get()
     }
 
     pub(crate) const fn main_kib(&self) -> i32 {
-        self.sqlite.main_kib.get()
+        self.native.main_kib.get()
     }
 
     pub(crate) const fn temp_kib(&self) -> i32 {
-        self.sqlite.temp_kib.get()
+        self.native.temp_kib.get()
     }
 
     pub(crate) const fn program_ops(&self) -> i32 {
-        self.program_ops.get()
+        self.native.program_ops.get()
+    }
+
+    pub(crate) const fn sql_bytes(&self) -> i32 {
+        self.native.sql_bytes
     }
 
     fn pager_kib(bytes: usize, pager: Pager) -> Result<num::NonZero<i32>, database::Error> {

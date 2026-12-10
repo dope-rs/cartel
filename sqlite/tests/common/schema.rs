@@ -1,6 +1,6 @@
 use crate::common;
 use cartel_sqlite::{
-    Budget, Cache, Limits, Lookaside, Memory, Parameters, Program, Progress, Results, Scan, Work,
+    Budget, Cache, Limits, Memory, Parameters, Program, Progress, Results, Scan, Work,
 };
 use std::num::NonZero;
 
@@ -20,19 +20,15 @@ pub const LIMITS: Limits = Limits {
     }),
 };
 
-pub const MEMORY: Option<Memory> = match Lookaside::try_new(128, 256) {
-    Some(aside) => Some(Memory {
-        sqlite_bytes: 32 << 20,
-        results: Results {
-            rows: 1_024,
-            bytes: 16 << 20,
-        },
-        statement_bytes: 2 << 20,
-        cache: Cache {
-            main_bytes: 8 << 20,
-            temporary_bytes: 8 << 20,
-        },
-        lookaside: aside,
-    }),
-    None => None,
+pub const MEMORY: Memory = Memory {
+    results: Results {
+        rows: 1_024,
+        bytes: 16 << 20,
+    },
+    statement_bytes: 2 << 20,
+    cache: Cache {
+        main_bytes: 8 << 20,
+        temporary_bytes: 8 << 20,
+    },
+    lookaside: common::lookaside(NonZero::<u16>::MIN.saturating_add(255)),
 };

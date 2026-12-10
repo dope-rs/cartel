@@ -53,17 +53,6 @@ pub enum Synchronous {
     Extra,
 }
 
-impl Synchronous {
-    const fn value(self) -> i32 {
-        match self {
-            Self::Off => 0,
-            Self::Normal => 1,
-            Self::Full => 2,
-            Self::Extra => 3,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Read,
@@ -76,7 +65,7 @@ pub struct OpenOptions {
     access: Access,
     journal: Journal,
     synchronous: Synchronous,
-    mapped_bytes: u64,
+    pub(crate) mapped_bytes: u64,
     path_bytes: usize,
 }
 
@@ -190,17 +179,14 @@ impl OpenOptions {
         Ok(())
     }
 
-    pub(crate) fn set_mapped(
-        &self,
-        db: &sys::Connection,
-        work: &work::Work,
-        kind: database::Kind,
-    ) -> Result<(), sys::Failure> {
-        db.pragma(work, c"mmap_size", self.mapped(kind)?)
-    }
-
     pub(crate) fn sync(&self, db: &sys::Connection, work: &work::Work) -> Result<(), sys::Failure> {
-        db.pragma(work, c"synchronous", i64::from(self.synchronous.value()))
+        let sql = match self.synchronous {
+            Synchronous::Off => c"PRAGMA synchronous=0",
+            Synchronous::Normal => c"PRAGMA synchronous=1",
+            Synchronous::Full => c"PRAGMA synchronous=2",
+            Synchronous::Extra => c"PRAGMA synchronous=3",
+        };
+        db.exec(work, sys::Sql::fixed(sql))
     }
 
     pub(crate) fn checkpoint(&self, db: &sys::Connection) -> Result<(), crate::Error> {
@@ -213,19 +199,6 @@ impl OpenOptions {
             db.checkpoint(pages)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn mapped(&self, kind: database::Kind) -> Result<i64, crate::Error> {
-        match kind {
-            database::Kind::Memory => Ok(0),
-            database::Kind::File => {
-                let value = self.mapped_bytes;
-                if value > i64::MAX as u64 {
-                    return Err(crate::Error::MappedBytes { value });
-                }
-                Ok(value as i64)
-            }
-        }
     }
 }
 

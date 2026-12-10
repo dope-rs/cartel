@@ -1,20 +1,21 @@
 use crate::{
     api::stmt::{self, control},
-    catalogs, config, database,
-    runtime::{self, heap, local},
+    catalogs, config, database, open,
+    runtime::{self, local},
 };
-use dope_core::driver::settings::{claim, errors};
+use dope_core::dope_sys::{io::reactor::event, table::token::host};
 use dope_core::driver::{
-    settings::{self, demands::slots::Slots},
+    life::creation,
+    retained::flight::Arena,
+    settings::{self, claim, errors},
     storage,
 };
-use heap::layout;
+use dope_core::executor::{Build, session};
 use std::marker;
 
 /// Exact SQLite storage factory for one driver domain and query catalog.
 pub struct Layout<'sql, I: catalogs::Catalog> {
-    settings: local::Settings,
-    sqlite: layout::Layout,
+    config: config::Config,
     database: database::Input<'sql>,
     backing_bytes: usize,
     lookaside: crate::memory::Lookaside,
@@ -22,23 +23,56 @@ pub struct Layout<'sql, I: catalogs::Catalog> {
 }
 
 impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
-    pub(super) const fn dimensions(&self) -> (layout::Layout, usize, usize, usize) {
-        (
-            self.sqlite,
-            self.settings.config.result_bytes(),
-            self.backing_bytes,
-            self.lookaside.bytes(),
-        )
+    const fn schedule(&self) -> settings::Schedule {
+        if self.config.work.is_timed() {
+            settings::Schedule::fixed::<0, 1>()
+        } else {
+            settings::Schedule::ZERO
+        }
     }
 
-    pub(super) fn into_parts(
+    pub const fn config(&self, base: settings::Config) -> settings::Config {
+        base.set_schedule(base.schedule().resolve(self.schedule()))
+    }
+
+    /// Runs the installed database on a dedicated driver and returns its cleanup receipt.
+    pub fn run<R, E, Report: event::Report<Event = <Arena as host::raw::Drain>::Reported>>(
         self,
-    ) -> (
-        local::Settings,
-        database::Input<'sql>,
-        crate::memory::Lookaside,
-    ) {
-        (self.settings, self.database, self.lookaside)
+        config: settings::Config,
+        report: &mut Report,
+        run: impl for<'app, 'env, 'local, 'd> FnOnce(
+            &mut session::App<'app, 'env, 'd, crate::Installed<'local, 'd, I>, Report>,
+        ) -> R,
+        scope: impl for<'a> FnOnce(creation::Cause<'a, &'a runtime::Error>) -> E,
+    ) -> (Result<R, open::RunError<R, E>>, Result<(), open::Failure>) {
+        use open::RunError;
+
+        let mut cleanup = open::Completion::new();
+        let result = ().run(
+            self.config(config),
+            self,
+            (run, &mut cleanup),
+            report,
+            |(run, cleanup), storage, core| {
+                let db = core
+                    .drive(storage.pinned().install(cleanup))
+                    .map_err(RunError::Boot)?
+                    .map_err(RunError::Install)?;
+                session::PROPAGATE
+                    .run(core, db, (), run)
+                    .map_err(RunError::Session)
+            },
+            |result| result.unwrap_or_else(|cause| Err(RunError::Scope(scope(cause)))),
+        );
+        (result, cleanup.take())
+    }
+
+    pub(super) const fn dimensions(&self) -> (&config::Config, usize, crate::Lookaside) {
+        (&self.config, self.backing_bytes, self.lookaside)
+    }
+
+    pub(super) fn into_parts(self) -> (config::Config, database::Input<'sql>) {
+        (self.config, self.database)
     }
 
     pub(crate) fn try_new(
@@ -47,14 +81,15 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
         limits: crate::Limits,
         memory: crate::Memory,
     ) -> Result<Self, database::Error> {
-        use runtime::Error::{
-            CapacityOverflow, SqliteBytes, SqliteCapacity, SqliteMemory, StatementSqlBytes,
-        };
+        use runtime::Error::CapacityOverflow;
         use runtime::raw::Span;
 
         let shape = catalogs::Shape::try_of::<I>().map_err(database::Error::Catalog)?;
-        let config = config::Config::from_parts(limits, memory)?;
-        let sqlite = layout::Layout::new(memory.sqlite_bytes).ok_or(SqliteBytes)?;
+        let sql = shape
+            .max_sql_bytes
+            .max(control::MAX_SQL_BYTES)
+            .max(open_sql);
+        let config = config::Config::from_parts(limits, memory, sql)?;
         let items = shape
             .statements
             .checked_add(config::CONTROL_STATEMENT_ITEMS)
@@ -65,44 +100,13 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
             .checked_next_multiple_of(Span::ALIGNMENT)
             .ok_or(CapacityOverflow)?;
         let aside = memory.lookaside.bytes().next_multiple_of(Span::ALIGNMENT);
-        let backing = sqlite
-            .backing()
-            .ok_or(CapacityOverflow)?
-            .checked_add(rows)
-            .ok_or(CapacityOverflow)?
+        let backing = rows
             .checked_add(slots)
             .ok_or(CapacityOverflow)?
             .checked_add(aside)
             .ok_or(CapacityOverflow)?;
-        let retained = memory
-            .cache
-            .main_bytes
-            .checked_add(memory.cache.temporary_bytes)
-            .ok_or(CapacityOverflow)?
-            .checked_add(memory.statement_bytes)
-            .ok_or(CapacityOverflow)?;
-        let values = sqlite.capacity();
-        if retained > values {
-            return Err(SqliteCapacity.into());
-        }
-        if values > i32::MAX as usize {
-            return Err(SqliteMemory { actual: values }.into());
-        }
-        let actual = shape
-            .max_sql_bytes
-            .max(control::MAX_SQL_BYTES)
-            .max(open_sql);
-        if actual > i32::MAX as usize {
-            return Err(StatementSqlBytes { actual }.into());
-        }
-        let sql = actual as i32;
         Ok(Self {
-            settings: local::Settings {
-                config,
-                value_bytes: values as i32,
-                statement_sql_bytes: sql,
-            },
-            sqlite,
+            config,
             database,
             backing_bytes: backing,
             lookaside: memory.lookaside,
@@ -113,14 +117,7 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
 
 impl<I: catalogs::Catalog> settings::Resource for Layout<'_, I> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        let timers = match self.settings.config.work.alarm() {
-            config::Alarm::Omit => Slots::ZERO,
-            config::Alarm::Reserve => Slots::fixed::<1>(),
-        };
-        needs.include(
-            claim::Claim::new(settings::Routes::EMPTY)
-                .schedule(settings::Schedule::new(Slots::ZERO, timers)),
-        )
+        needs.include(claim::Claim::new(settings::Routes::EMPTY).schedule(self.schedule()))
     }
 }
 
@@ -137,12 +134,12 @@ impl<I: catalogs::Catalog> storage::Create for Layout<'_, I> {
 
     fn try_build<'p, 'd>(
         self,
-        mut context: storage::Context<'_, 'd>,
+        context: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         Self: 'd,
         'd: 'p,
     {
-        local::State::new(&mut context, self)
+        local::State::new(context, self)
     }
 }

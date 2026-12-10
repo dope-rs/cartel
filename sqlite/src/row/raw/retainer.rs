@@ -3,7 +3,7 @@ use std::{marker, mem, ptr, result, slice, str};
 
 pub struct Retainer<'arena, T: Copy> {
     base: ptr::NonNull<u8>,
-    front: usize,
+    len: usize,
     back: usize,
     items: usize,
     owner: marker::PhantomData<(&'arena mut runtime::raw::Span, T)>,
@@ -24,7 +24,7 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
         }
         Ok(Self {
             base: storage.storage.base(),
-            front: 0,
+            len: 0,
             back: storage.storage.len(),
             items,
             owner: marker::PhantomData,
@@ -37,16 +37,13 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
         Ok(unsafe { str::from_utf8_unchecked(bytes) })
     }
 
-    /// Construction and checked writes preserve front <= back for nonzero rows.
-    /// Zero-sized rows use offset zero.
+    fn row_bytes(&self) -> usize {
+        self.len * mem::size_of::<T>()
+    }
+
     pub(crate) fn bytes(&mut self, value: &[u8]) -> result::Result<&'arena [u8], crate::Error> {
         let required = value.len();
-        let offset = if mem::size_of::<T>() == 0 {
-            0
-        } else {
-            self.front
-        };
-        let left = self.back - offset;
+        let left = self.back - self.row_bytes();
         if required > left {
             return Err(crate::Error::CollectValueBytes {
                 required,
@@ -61,19 +58,17 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
     }
 
     /// A checked scan credit admits each push, so the next row count fits usize.
-    /// Byte reservations preserve front <= back; row writes fit before advancing it.
-    /// Zero-sized rows use offset zero.
+    /// Each write keeps the typed prefix within the remaining backing.
     pub(crate) fn push(&mut self, value: T) -> result::Result<(), crate::Error> {
         let size = mem::size_of::<T>();
-        let used = self.front.checked_div(size).unwrap_or(self.front);
-        let required = used + 1;
+        let required = self.len + 1;
         if required > self.items {
             return Err(crate::Error::CollectRows {
                 required,
                 available: self.items,
             });
         }
-        let offset = if size == 0 { 0 } else { self.front };
+        let offset = self.row_bytes();
         let left = self.back - offset;
         if size > left {
             return Err(crate::Error::CollectRowBytes {
@@ -82,18 +77,12 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
             });
         }
         unsafe { self.base.as_ptr().add(offset).cast::<T>().write(value) };
-        self.front = if size == 0 {
-            required
-        } else {
-            self.front + size
-        };
+        self.len = required;
         Ok(())
     }
 
     pub(crate) fn finish(self) -> &'arena [T] {
-        let size = mem::size_of::<T>();
-        let len = self.front.checked_div(size).unwrap_or(self.front);
-        unsafe { slice::from_raw_parts(self.base.cast::<T>().as_ptr(), len) }
+        unsafe { slice::from_raw_parts(self.base.cast::<T>().as_ptr(), self.len) }
     }
 }
 

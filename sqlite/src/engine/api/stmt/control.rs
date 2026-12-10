@@ -1,5 +1,5 @@
 use crate::api::exec;
-use crate::{catalogs, config};
+use crate::{catalogs, config, sys::Sql};
 
 pub(crate) struct Control<const SLOT: usize>;
 
@@ -7,16 +7,16 @@ pub(crate) trait Program<I: catalogs::Catalog> {
     const SLOT: usize;
     const PARAMETERS: usize;
     const COLUMNS: usize;
-    const CONTROL: bool;
-    const COMMIT: bool;
+    const CONTROL: bool = false;
+    const COMMIT: bool = false;
+    const READ_FIRST: bool = false;
 }
 
 impl<I: catalogs::Catalog, const SLOT: usize> Program<I> for exec::Statement<I, SLOT> {
     const SLOT: usize = config::CONTROL_STATEMENT_ITEMS + SLOT;
     const PARAMETERS: usize = I::STATEMENTS[SLOT].parameters;
     const COLUMNS: usize = I::STATEMENTS[SLOT].columns;
-    const CONTROL: bool = false;
-    const COMMIT: bool = false;
+    const READ_FIRST: bool = I::STATEMENTS[SLOT].read_first;
 }
 
 impl<I: catalogs::Catalog, const SLOT: usize> Program<I> for Control<SLOT> {
@@ -27,6 +27,7 @@ impl<I: catalogs::Catalog, const SLOT: usize> Program<I> for Control<SLOT> {
     const COMMIT: bool = SLOT == 1;
 }
 
-pub(super) const SQL: [&str; config::CONTROL_STATEMENT_ITEMS] =
-    ["BEGIN DEFERRED", "COMMIT", "ROLLBACK"];
-pub(crate) const MAX_SQL_BYTES: usize = SQL[0].len();
+const DEFERRED: &std::ffi::CStr = c"BEGIN DEFERRED";
+pub(super) const SQL: [Sql<'_>; config::CONTROL_STATEMENT_ITEMS] =
+    [Sql::fixed(DEFERRED), Sql::fixed(c"COMMIT"), Sql::ROLLBACK];
+pub(crate) const MAX_SQL_BYTES: usize = DEFERRED.count_bytes();

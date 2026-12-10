@@ -1,7 +1,17 @@
+use dope_core::executor::{drive, session};
+
 mod error;
 pub mod journal;
 
 pub use error::Error;
+
+#[derive(Debug)]
+pub enum RunError<R, E> {
+    Scope(E),
+    Boot(drive::Error),
+    Install(Error),
+    Session(session::Error<R>),
+}
 
 /// Owns undelivered installation failures and native cleanup errors.
 #[derive(Debug, Default)]

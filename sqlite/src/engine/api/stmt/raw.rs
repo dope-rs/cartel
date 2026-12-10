@@ -1,6 +1,6 @@
 use crate::api::{
     exec,
-    stmt::{self, control},
+    stmt::{self, Prepared, control},
     work,
 };
 use crate::{catalogs, config, sys};
@@ -10,6 +10,9 @@ pub(crate) struct Storage<I: catalogs::Catalog> {
     count: ptr::NonNull<usize>,
     marker: marker::PhantomData<I>,
 }
+
+/// The sole live authority over a catalog's count and statement slots.
+pub(crate) struct Slots<'s, I: catalogs::Catalog>(&'s Storage<I>);
 
 pub(crate) struct Last<'a> {
     count: ptr::NonNull<usize>,
@@ -28,6 +31,29 @@ impl<I: catalogs::Catalog> Storage<I> {
         }
     }
 
+    /// # Safety
+    /// No other loan of this catalog may be used while the returned one lives. The caller is the unpublished installation,
+    /// the holder of the work scope from its admission through its settlement, or the retirement that follows every client.
+    pub(crate) unsafe fn loan(&self) -> Slots<'_, I> {
+        Slots(self)
+    }
+
+    pub(crate) fn exclusive(&mut self) -> Slots<'_, I> {
+        Slots(self)
+    }
+
+    /// The header is only ever read and written by value, so a live loan cannot alias this read.
+    fn len(&self) -> usize {
+        // SAFETY: this partition's header is initialized until its owner releases the allocation.
+        unsafe { self.count.read() }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<'s, I: catalogs::Catalog> Slots<'s, I> {
     pub(crate) fn prepare(
         &mut self,
         db: &sys::Connection,
@@ -35,20 +61,28 @@ impl<I: catalogs::Catalog> Storage<I> {
         config: &config::Config,
         used: &mut usize,
     ) -> Result<bool, sys::Failure> {
-        let index = self.len();
+        let count = self.0.count;
+        let index = self.0.len();
         let stmt = if let Some(sql) = control::SQL.get(index) {
             let _grant = work.grant(work::Permission::Control);
-            stmt::persistent(db, work, stmt::CatalogSql(sql), 0, 0)?
+            Prepared::new(db, work, *sql, [], [])?
         } else {
-            // SAFETY: this sole opening owner retains the next vacant catalog slot.
-            let meta = unsafe { I::STATEMENTS.get_unchecked(index - control::SQL.len()) };
-            stmt::persistent(
+            let slot = index - control::SQL.len();
+            let Some(meta) = I::STATEMENTS.get(slot) else {
+                return Ok(true);
+            };
+            let stmt = Prepared::new(
                 db,
                 work,
-                stmt::CatalogSql(meta.sql),
-                meta.parameters,
-                meta.columns,
-            )?
+                stmt::CatalogSql(meta.sql).into(),
+                [meta.parameters],
+                [meta.columns],
+            )?;
+            if meta.read_first && !stmt.statement.is_readonly() {
+                stmt.statement.retire(work);
+                return Err(crate::Error::WritableStatement { statement: slot }.into());
+            }
+            stmt
         };
         let required = *used + stmt.statement.bytes();
         let limit = config.stmt_bytes();
@@ -60,19 +94,23 @@ impl<I: catalogs::Catalog> Storage<I> {
             }
             .into());
         }
-        // SAFETY: this prefix still owns index and its original admitted capacity.
+        // SAFETY: index is below the admitted capacity and this loan owns that vacant slot.
         unsafe {
-            entries(&self.count).add(index).write(stmt);
-            self.count.write(index + 1);
+            entries(&count).add(index).write(stmt);
+            count.write(index + 1);
         }
         *used = required;
         Ok(index + 1 == control::SQL.len() + I::STATEMENTS.len())
     }
 
-    pub(crate) fn select<C: control::Program<I>>(&mut self) -> &mut stmt::Prepared<'_> {
+    pub(crate) fn select<C: control::Program<I>>(&mut self) -> &mut stmt::Prepared<'s> {
+        Slots(self.0).into_slot::<C>()
+    }
+
+    pub(crate) fn into_slot<C: control::Program<I>>(self) -> &'s mut stmt::Prepared<'s> {
         // SAFETY: only the completed catalog is published. C is either its admitted
         // Statement value or one of the three private control selections.
-        unsafe { &mut *entries(&self.count).add(C::SLOT) }
+        unsafe { &mut *entries(&self.0.count).add(C::SLOT) }
     }
 
     pub(in crate::engine) fn control<const SLOT: usize>(
@@ -84,36 +122,29 @@ impl<I: catalogs::Catalog> Storage<I> {
         stmt.reset::<I, control::Control<SLOT>, 0>(exec::Tx::NONE, work)
     }
 
-    fn len(&self) -> usize {
-        // SAFETY: this partition's header is initialized until its owner releases the allocation.
-        unsafe { self.count.read() }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     pub(crate) fn last(&mut self) -> Option<Last<'_>> {
-        let index = self.len().checked_sub(1)?;
+        let index = self.0.len().checked_sub(1)?;
         Some(Last {
-            count: self.count,
+            count: self.0.count,
             index,
             loan: marker::PhantomData,
         })
     }
 
     pub(crate) fn retire_all<const FORWARD: bool>(&mut self, work: &work::Work) {
-        let n = self.len();
+        let count = self.0.count;
+        let n = self.0.len();
         if n == 0 {
             return;
         }
-        let entries = entries(&self.count);
-        for i in 0..n {
-            let index = if FORWARD { i } else { n - 1 - i };
-            // SAFETY: this exclusive owner retains all n initialized statements until retirement.
-            unsafe { retire(entries.add(index), work) };
+        let entries = entries(&count);
+        // SAFETY: this loan retains all n initialized statements and retires each exactly once.
+        unsafe {
+            for i in 0..n {
+                retire(entries.add(if FORWARD { i } else { n - 1 - i }), work);
+            }
+            count.write(0);
         }
-        unsafe { self.count.write(0) };
     }
 }
 

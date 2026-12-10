@@ -9,7 +9,7 @@ use crate::{
 };
 use dope_core::executor::task::Fiber;
 use dope_fiber::{dope, fiber};
-use std::{cell, marker, mem};
+use std::{cell, mem, num::NonZeroU32};
 use stmt::control::Control;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -30,10 +30,8 @@ impl Borrow {
 }
 
 /// Statement and retry authority, independent of retained row backing.
-pub struct Native<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty, const N: usize = 0> {
+pub struct Native<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty> {
     pub(crate) source: &'call local::State<'d, I>,
-    pub(crate) transaction: exec::Tx<'call, N>,
-    ownership: marker::PhantomData<&'call mut local::Execution<'d, I>>,
 }
 
 /// A transaction capability whose native calls cannot outlive it.
@@ -42,47 +40,96 @@ pub struct Transaction<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty>
     failed: cell::Cell<Option<sys::Fault>>,
 }
 
-impl<'d, I: catalogs::Catalog, const N: usize> Source<'d, N> for Native<'_, 'd, I, N> {
-    type Catalog = I;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionBehavior {
+    Deferred,
+    Immediate,
+    Exclusive,
+}
 
-    fn native(&mut self) -> Native<'_, 'd, I, N> {
-        self.with_tx(self.transaction)
+pub struct Savepoint<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty> {
+    sql: exec::Sql<'call, 'd, I, 1>,
+    depth: NonZeroU32,
+}
+
+impl TransactionBehavior {
+    pub fn begin<'s, 'd: 's, S: Source<'d, 0>>(
+        self,
+        source: &'s mut S,
+    ) -> impl Fiber<'d, Output = Result<Transaction<'s, 'd, S::Catalog>, crate::Error>> {
+        let native = Native {
+            source: source.sql().source,
+        };
+        fiber!('d => async move {
+            let sql = match self {
+                Self::Deferred => return native.deferred().await,
+                Self::Immediate => sys::Sql::IMMEDIATE,
+                Self::Exclusive => sys::Sql::EXCLUSIVE,
+            };
+            native.sql().begin(sql).await?;
+            Ok(native.started())
+        })
     }
 }
 
-impl<'d, I: catalogs::Catalog, const CURRENT: usize> Native<'_, 'd, I, CURRENT> {
-    fn with_tx<'query, const N: usize>(
-        &'query mut self,
-        tx: exec::Tx<'query, N>,
-    ) -> Native<'query, 'd, I, N> {
-        Native {
+impl<'d, I: catalogs::Catalog> Source<'d, 0> for Native<'_, 'd, I> {
+    type Catalog = I;
+
+    fn sql(&self) -> exec::Sql<'_, 'd, I, 0> {
+        exec::Sql {
             source: self.source,
-            transaction: tx,
-            ownership: marker::PhantomData,
+            tx: exec::Tx::NONE,
         }
     }
 }
 
-impl<'d, I: catalogs::Catalog> Native<'_, 'd, I> {
+impl<'s, 'd, I: catalogs::Catalog> Native<'s, 'd, I> {
     pub fn transaction(
         &mut self,
     ) -> impl Fiber<'d, Output = Result<Transaction<'_, 'd, I>, crate::Error>> {
-        let mut native = self.native();
+        Native {
+            source: self.source,
+        }
+        .deferred()
+    }
+
+    fn deferred(mut self) -> impl Fiber<'d, Output = Result<Transaction<'s, 'd, I>, crate::Error>> {
         fiber!('d => async move {
-            native.control::<0, 0>(exec::Tx::NONE).await?;
-            Ok(Transaction { native, failed: cell::Cell::new(None) })
+            self.control::<0, 0>(exec::Tx::NONE).await?;
+            Ok(self.started())
         })
+    }
+
+    fn started(self) -> Transaction<'s, 'd, I> {
+        Transaction {
+            native: self,
+            failed: cell::Cell::new(None),
+        }
     }
 
     fn control<'query, const SLOT: usize, const N: usize>(
         &'query mut self,
         tx: exec::Tx<'query, N>,
-    ) -> exec::raw::Task<'query, 'd, I, (), Control<SLOT>, exec::Command, N> {
-        exec::raw::Task::new(self.with_tx(tx), Control::<SLOT>, (), ())
+    ) -> impl Fiber<'d, Output = Result<(), crate::Error>> {
+        exec::raw::Task::<I, _, _, exec::Command, N>::new(
+            exec::Sql {
+                source: self.source,
+                tx,
+            },
+            Control::<SLOT>,
+            (),
+            (),
+        )
     }
 }
 
 impl<'d, I: catalogs::Catalog> Transaction<'_, 'd, I> {
+    pub fn savepoint(
+        &mut self,
+    ) -> impl Fiber<'d, Output = Result<Savepoint<'_, 'd, I>, crate::Error>> {
+        Savepoint::open(self.sql(), NonZeroU32::MIN)
+    }
+
     pub fn finish<T, E>(
         self,
         outcome: Result<T, E>,
@@ -101,10 +148,7 @@ impl<'d, I: catalogs::Catalog> Transaction<'_, 'd, I> {
             let tx = exec::Tx::new(&self.failed);
             tx.check()?;
             let result = self.native.control::<1, 1>(tx).await;
-            if result.is_ok() || matches!(ffi::transaction(&mut self.native), sys::Tx::Idle) {
-                mem::forget(self);
-            }
-            result
+            self.ended(result)
         })
     }
 
@@ -116,26 +160,83 @@ impl<'d, I: catalogs::Catalog> Transaction<'_, 'd, I> {
                 return Err(fault.error());
             }
             let result = self.native.control::<2, 0>(exec::Tx::NONE).await;
-            if result.is_ok() || matches!(ffi::transaction(&mut self.native), sys::Tx::Idle) {
-                mem::forget(self);
-            }
-            result
+            self.ended(result)
         })
+    }
+
+    fn ended(self, result: Result<(), crate::Error>) -> Result<(), crate::Error> {
+        if result.is_ok() || ffi::db(self.native.source).is_ok_and(|db| !db.is_active()) {
+            mem::forget(self);
+        }
+        result
     }
 }
 
 impl<'d, I: catalogs::Catalog> Source<'d, 1> for Transaction<'_, 'd, I> {
     type Catalog = I;
 
-    fn native(&mut self) -> Native<'_, 'd, I, 1> {
-        self.native.with_tx(exec::Tx::new(&self.failed))
+    fn sql(&self) -> exec::Sql<'_, 'd, I, 1> {
+        exec::Sql {
+            source: self.native.source,
+            tx: exec::Tx::new(&self.failed),
+        }
     }
 }
 
 impl<I: catalogs::Catalog> Drop for Transaction<'_, '_, I> {
     fn drop(&mut self) {
-        if !self.failed.get().is_some_and(sys::Fault::is_aborted) {
+        if !exec::Tx::new(&self.failed).is_aborted() {
             self.native.source.work.rollback();
+        }
+    }
+}
+
+impl<'s, 'd, I: catalogs::Catalog> Savepoint<'s, 'd, I> {
+    fn open(
+        sql: exec::Sql<'s, 'd, I, 1>,
+        depth: NonZeroU32,
+    ) -> impl Fiber<'d, Output = Result<Self, crate::Error>> {
+        fiber!('d => async move {
+            sql.command(sys::Control::Save(depth))?;
+            Ok(Self { sql, depth })
+        })
+    }
+
+    pub fn savepoint(
+        &mut self,
+    ) -> impl Fiber<'d, Output = Result<Savepoint<'_, 'd, I>, crate::Error>> {
+        Savepoint::open(self.sql(), self.depth.saturating_add(1))
+    }
+
+    /// Undoes this scope's writes and retains the savepoint for reuse.
+    pub fn rollback_to(&mut self) -> impl Fiber<'d, Output = Result<(), crate::Error>> {
+        fiber!('d => async move { self.sql.command(sys::Control::Rewind(self.depth)) })
+    }
+
+    pub fn release(self) -> impl Fiber<'d, Output = Result<(), crate::Error>> {
+        fiber!('d => async move {
+            self.sql.command(sys::Control::Release(self.depth))?;
+            mem::forget(self);
+            Ok(())
+        })
+    }
+}
+
+impl<'d, I: catalogs::Catalog> Source<'d, 1> for Savepoint<'_, 'd, I> {
+    type Catalog = I;
+
+    fn sql(&self) -> exec::Sql<'_, 'd, I, 1> {
+        exec::Sql {
+            source: self.sql.source,
+            tx: self.sql.tx,
+        }
+    }
+}
+
+impl<I: catalogs::Catalog> Drop for Savepoint<'_, '_, I> {
+    fn drop(&mut self) {
+        if !self.sql.tx.is_aborted() {
+            self.sql.source.work.abandon(self.depth);
         }
     }
 }
@@ -145,6 +246,5 @@ const _: () = {
     assert!(mem::size_of::<ffi::Connection<'_, '_, '_, catalogs::Empty>>() == word);
     assert!(mem::size_of::<Option<ffi::Connection<'_, '_, '_, catalogs::Empty>>>() == word);
     assert!(mem::size_of::<Native<'_, '_, catalogs::Empty>>() == word);
-    assert!(mem::size_of::<Native<'_, '_, catalogs::Empty, 1>>() == 2 * word);
     assert!(mem::size_of::<ffi::Installed<'_, '_, catalogs::Empty>>() == 2 * word);
 };

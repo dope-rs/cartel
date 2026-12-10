@@ -11,6 +11,7 @@ pub enum Error {
         code: sys::Code,
     },
     QueryReturnedNoRows,
+    CursorClosed,
     ParameterItems {
         required: usize,
         available: usize,
@@ -45,9 +46,11 @@ pub enum Error {
         expected: row::Class,
         actual: row::Kind,
     },
-    ColumnI32 {
+    ColumnInteger {
         column: i32,
         value: i64,
+        signed: bool,
+        bits: u8,
     },
     ColumnUtf8 {
         column: i32,
@@ -87,6 +90,9 @@ pub enum Error {
         offset: usize,
     },
     CatalogStatementSql {
+        statement: usize,
+    },
+    WritableStatement {
         statement: usize,
     },
     WorkLimit {
@@ -178,6 +184,19 @@ pub enum Error {
     },
     /// SQLite returned an unrecognized journal mode name.
     JournalMode,
+}
+
+impl Error {
+    pub(crate) fn arity(actual: usize, expected: usize, limit: usize) -> Self {
+        if actual > limit {
+            Self::ParameterItems {
+                required: actual,
+                available: limit,
+            }
+        } else {
+            Self::ParameterCount { expected, actual }
+        }
+    }
 }
 
 impl From<timer::Exhausted> for Error {

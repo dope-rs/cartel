@@ -2,7 +2,6 @@
 #[repr(u8)]
 pub enum Action {
     Open,
-    Extended,
     ForeignKeys,
     Defensive,
     TrustedSchema,

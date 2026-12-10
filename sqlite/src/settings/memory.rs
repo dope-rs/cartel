@@ -1,6 +1,5 @@
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Memory {
-    pub sqlite_bytes: usize,
     pub results: Results,
     pub statement_bytes: usize,
     pub cache: Cache,

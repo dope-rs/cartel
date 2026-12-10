@@ -1,13 +1,9 @@
-use crate::{
-    api::{self, stmt},
-    catalogs, config, sys,
-};
-use api::{exec, work};
+use crate::{Error, api, catalogs, config::Config, sys};
+use api::{exec, stmt, work};
 use std::{mem, ptr, result};
 use stmt::control::Program;
 
 pub(crate) mod control;
-pub(in crate::engine) mod owned;
 pub(crate) mod raw;
 
 pub(in crate::engine) struct CatalogSql<'sql>(&'sql str);
@@ -18,28 +14,7 @@ impl<'sql> CatalogSql<'sql> {
     }
 }
 
-fn persistent<'connection>(
-    db: &'connection sys::Connection,
-    work: &work::Work,
-    sql: CatalogSql<'_>,
-    params: usize,
-    columns: usize,
-) -> result::Result<Prepared<'connection>, sys::Failure> {
-    let prepared = Prepared::new::<{ libsqlite3_sys::SQLITE_PREPARE_PERSISTENT }>(
-        db,
-        work,
-        sql.into(),
-        params,
-        columns,
-    );
-    let work = work.charge();
-    let prepared = prepared.map_err(|error| error.charged(work))?;
-    if let Err(error) = work.output(()) {
-        prepared.statement.retire(work);
-        return Err(error);
-    }
-    Ok(prepared)
-}
+const PERSIST: u32 = libsqlite3_sys::SQLITE_PREPARE_PERSISTENT;
 
 pub(crate) fn bytes(items: usize) -> Option<usize> {
     let slots = items.checked_mul(mem::size_of::<Prepared<'_>>())?;
@@ -61,52 +36,38 @@ pub struct Prepared<'connection> {
 }
 
 impl<'connection> Prepared<'connection> {
-    pub(crate) fn bind<P: api::Bind>(
+    pub(crate) fn bind<I: catalogs::Catalog, C: Program<I>, P: api::Bind>(
         &mut self,
         params: P,
-        config: &config::Config,
-        declared: usize,
+        config: &Config,
     ) -> result::Result<(), crate::Error> {
-        let expected = if declared == usize::MAX {
+        let expected = if C::PARAMETERS == usize::MAX {
             self.parameters as usize
         } else {
-            declared
+            C::PARAMETERS
         };
         if P::COUNT != expected {
-            let limit = config.params();
-            if P::COUNT > limit {
-                return Err(crate::Error::ParameterItems {
-                    required: P::COUNT,
-                    available: limit,
-                });
-            }
-            return Err(crate::Error::ParameterCount {
-                expected,
-                actual: P::COUNT,
-            });
+            return Err(Error::arity(P::COUNT, expected, config.params()));
         }
-        let result = {
-            let mut binder = self.statement.binder(config.param_bytes());
-            params.bind(&mut binder, 1)
-        };
-        if let Err(error) = result {
-            self.statement.clear();
-            return Err(error);
+        let result = params.bind(&mut self.statement.binder(config.param_bytes()), 1);
+        if result.is_err() {
+            self.clear_for::<I, C>();
         }
-        Ok(())
+        result
     }
 
     pub(in crate::engine::api) fn check_cols<const CURRENT: bool>(
         &self,
-        expected: usize,
+        expected: Option<usize>,
         declared: usize,
     ) -> result::Result<(), crate::Error> {
-        let actual = if CURRENT {
-            self.statement.columns() as usize
-        } else if declared == usize::MAX {
-            self.columns as usize
-        } else {
-            declared
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let actual = match (CURRENT, declared) {
+            (true, _) => self.statement.columns() as usize,
+            (false, usize::MAX) => self.columns(),
+            (false, known) => known,
         };
         if actual != expected {
             return Err(crate::Error::ColumnCount { expected, actual });
@@ -114,23 +75,32 @@ impl<'connection> Prepared<'connection> {
         Ok(())
     }
 
+    pub(in crate::engine::api) fn columns(&self) -> usize {
+        self.columns as usize
+    }
+
+    pub(in crate::engine::api) fn changes(&self) -> u64 {
+        self.statement.changes()
+    }
+
     pub(crate) const fn as_non_null(&self) -> ptr::NonNull<libsqlite3_sys::sqlite3_stmt> {
-        self.statement.as_non_null()
+        self.statement.raw
     }
 
-    pub(in crate::engine) fn transaction(&self) -> sys::Tx {
-        self.statement.transaction()
-    }
-
-    fn new<const FLAGS: u32>(
+    fn new<const P: usize, const N: usize>(
         db: &'connection sys::Connection,
         work: &work::Work,
         sql: sys::Sql<'_>,
-        params: usize,
-        columns: usize,
+        params: [usize; P],
+        columns: [usize; N],
     ) -> result::Result<Self, sys::Failure> {
-        let stmt = sys::Statement::prepare(db, work, sql, FLAGS)?;
-        match stmt.shape(params, columns) {
+        let compiled = sys::Statement::prepare(db, work, sql, PERSIST);
+        let work = work.charge::<1>();
+        let stmt = compiled.map_err(|error| sys::Failure::from(error).charged(work))?;
+        match stmt
+            .shape(params, columns)
+            .and_then(|shape| work.output(shape))
+        {
             Ok((params, columns)) => Ok(Self {
                 statement: stmt,
                 parameters: params,
@@ -138,7 +108,7 @@ impl<'connection> Prepared<'connection> {
             }),
             Err(error) => {
                 stmt.retire(work);
-                Err(error.into())
+                Err(error)
             }
         }
     }
@@ -148,19 +118,7 @@ impl<'connection> Prepared<'connection> {
         txn: exec::Tx<'_, N>,
         work: &work::Work,
     ) -> Result<sys::Step, sys::Fault> {
-        let _grant = (C::CONTROL && C::SLOT == 0).then(|| work.grant(work::Permission::Control));
-        let result = if C::CONTROL && C::SLOT != 0 {
-            work.ending.step(&mut self.statement)
-        } else {
-            self.statement.step()
-        };
-        match result {
-            Ok(step) => Ok(step),
-            Err(code) => {
-                self.statement.reset();
-                Err(txn.failure::<I, C>(self, work, sys::Action::Step, code))
-            }
-        }
+        step::<I, C, N>(&mut self.statement, txn, work)
     }
 
     pub(in crate::engine) fn reset<I: catalogs::Catalog, C: Program<I>, const N: usize>(
@@ -173,13 +131,28 @@ impl<'connection> Prepared<'connection> {
         if code == libsqlite3_sys::SQLITE_OK {
             Ok(())
         } else {
-            Err(txn.failure::<I, C>(self, work, sys::Action::Reset, sys::Code::new(code)))
+            let fault = sys::Fault::new(sys::Action::Reset, sys::Code::new(code));
+            Err(txn.failure::<I, C, false>(&mut self.statement, work, fault))
         }
     }
 
     pub(in crate::engine::api) fn clear_for<I: catalogs::Catalog, C: Program<I>>(&mut self) {
-        if C::PARAMETERS != 0 {
+        if C::PARAMETERS != 0 && (C::PARAMETERS != usize::MAX || self.parameters != 0) {
             self.statement.clear();
         }
     }
+}
+
+fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
+    stmt: &mut sys::Statement<'_>,
+    tx: exec::Tx<'_, N>,
+    work: &work::Work,
+) -> Result<sys::Step, sys::Fault> {
+    let _grant = (C::CONTROL && C::SLOT == 0).then(|| work.grant(work::Permission::Control));
+    let code = if C::CONTROL && C::SLOT != 0 {
+        work.ending.step(stmt)
+    } else {
+        stmt.step()
+    };
+    sys::Step::try_from(code).map_err(|fault| tx.failure::<I, C, true>(stmt, work, fault))
 }

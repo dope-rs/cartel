@@ -1,10 +1,12 @@
 use crate::{api::work, open::journal, sys};
 use o3::{alloc::VecExt as _, base::marker::ThreadBound};
-use std::{mem, path, ptr};
-use sys::{Action, Failure, Fault, Sql, Step};
+use std::{marker::PhantomData, mem, path, ptr};
+use sys::sql::PrepareError;
+use sys::{Failure, Fault, Sql, Step};
 
 mod stmts;
-pub(crate) use stmts::{Binder, Ending, Statement};
+pub use stmts::Binder;
+pub(crate) use stmts::{Ending, Statement};
 
 pub(crate) struct Connection {
     raw: ptr::NonNull<libsqlite3_sys::sqlite3>,
@@ -13,12 +15,41 @@ pub(crate) struct Connection {
 
 pub(crate) struct Filename(pub(in crate::engine) std::ffi::CString);
 
+#[repr(i32)]
 enum Policy {
-    ForeignKeys,
-    Defensive,
-    TrustedSchema,
+    ForeignKeys = libsqlite3_sys::SQLITE_DBCONFIG_ENABLE_FKEY,
+    Defensive = libsqlite3_sys::SQLITE_DBCONFIG_DEFENSIVE,
+    TrustedSchema = libsqlite3_sys::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
 }
 impl Connection {
+    pub(in crate::engine) fn prepare<'db, 'sql>(
+        &'db self,
+        sql: sys::Sql<'sql>,
+        flags: u32,
+    ) -> Result<(Option<Statement<'db>>, sys::Sql<'sql>), PrepareError> {
+        let bytes = sql.bytes();
+        let mut stmt = ptr::null_mut();
+        let mut tail = ptr::null();
+        // SAFETY: Sql admits this length for the live input and both outputs are writable.
+        let code = unsafe {
+            libsqlite3_sys::sqlite3_prepare_v3(
+                self.as_ptr(),
+                bytes.as_ptr().cast(),
+                bytes.len() as i32,
+                flags,
+                &mut stmt,
+                &mut tail,
+            )
+        };
+        result(sys::Action::Prepare, code).map_err(PrepareError::Native)?;
+        let stmt = ptr::NonNull::new(stmt).map(|raw| Statement {
+            raw,
+            database: PhantomData,
+        });
+        let offset = tail.addr().wrapping_sub(bytes.as_ptr().addr());
+        Ok((stmt, sql.suffix(offset)))
+    }
+
     const SAFETY_FLAGS: i32 = libsqlite3_sys::SQLITE_OPEN_NOMUTEX
         | libsqlite3_sys::SQLITE_OPEN_PRIVATECACHE
         | libsqlite3_sys::SQLITE_OPEN_NOFOLLOW
@@ -41,7 +72,7 @@ impl Connection {
             raw,
             _thread: ThreadBound::NEW,
         };
-        db.result(sys::Action::Open, code).map_err(Fault::error)?;
+        result(sys::Action::Open, code).map_err(Fault::error)?;
         db.configure(Policy::ForeignKeys)?;
         db.configure(Policy::Defensive)?;
         db.configure(Policy::TrustedSchema)?;
@@ -65,18 +96,6 @@ impl Connection {
         Ok(())
     }
 
-    pub(crate) fn result(&self, action: sys::Action, code: i32) -> Result<(), Fault> {
-        if code == libsqlite3_sys::SQLITE_OK {
-            Ok(())
-        } else {
-            Err(self.failure(action, code))
-        }
-    }
-
-    pub(crate) fn failure(&self, action: sys::Action, code: i32) -> sys::Fault {
-        failure(self.raw.as_ptr(), action, code)
-    }
-
     pub(crate) fn lookaside(
         &self,
         memory: *mut u8,
@@ -93,38 +112,25 @@ impl Connection {
                 slots,
             )
         };
-        self.result(sys::Action::Lookaside, code)
-            .map_err(Failure::Native)
+        result(sys::Action::Lookaside, code).map_err(Failure::Native)
     }
 
     fn configure(&self, policy: Policy) -> Result<(), crate::Error> {
-        let (option, enabled, action) = match policy {
-            Policy::ForeignKeys => (
-                libsqlite3_sys::SQLITE_DBCONFIG_ENABLE_FKEY,
-                1,
-                sys::Action::ForeignKeys,
-            ),
-            Policy::Defensive => (
-                libsqlite3_sys::SQLITE_DBCONFIG_DEFENSIVE,
-                1,
-                sys::Action::Defensive,
-            ),
-            Policy::TrustedSchema => (
-                libsqlite3_sys::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
-                0,
-                sys::Action::TrustedSchema,
-            ),
+        let (enabled, action) = match policy {
+            Policy::ForeignKeys => (1, sys::Action::ForeignKeys),
+            Policy::Defensive => (1, sys::Action::Defensive),
+            Policy::TrustedSchema => (0, sys::Action::TrustedSchema),
         };
         // SAFETY: these flag opcodes accept an int value and a null int pointer for readback.
         let code = unsafe {
             libsqlite3_sys::sqlite3_db_config(
                 self.raw.as_ptr(),
-                option,
+                policy as i32,
                 enabled,
                 ptr::null_mut::<std::ffi::c_int>(),
             )
         };
-        self.result(action, code).map_err(Fault::error)
+        result(action, code).map_err(Fault::error)
     }
 }
 
@@ -151,21 +157,24 @@ impl Filename {
 }
 
 impl Connection {
-    fn transient<'db>(
+    pub(in crate::engine) fn transient<'db, const PREPAID: bool>(
         &'db self,
         work: &work::Work,
         sql: Sql<'_>,
     ) -> Result<Statement<'db>, Failure> {
-        Statement::prepare(self, work, sql, 0)
-            .map_err(|error| sys::failed(work, error.into(), None))
+        let stmt = Statement::prepare(self, work, sql, 0)
+            .map_err(|error| Failure::from(error).charged(work.charge::<2>()))?;
+        if PREPAID && let Err(error) = work.charge::<2>().output(()) {
+            stmt.retire(work);
+            return Err(error);
+        }
+        Ok(stmt)
     }
 
     pub(crate) fn execute(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
-        let stmt = self.transient(work, sql)?;
-        if let Err(error) = stmt.shape(0, 0) {
-            return Err(sys::reject(work, stmt, error.into()));
-        }
-        sys::complete::<false>(work, stmt)
+        let stmt = self.transient::<false>(work, sql)?;
+        let shape = stmt.shape([0], [0]).map(drop);
+        sys::complete::<false, _>(work, stmt, shape)
     }
 
     pub(crate) fn pragma(
@@ -175,32 +184,41 @@ impl Connection {
         value: i64,
     ) -> Result<(), Failure> {
         let mut buffer = [mem::MaybeUninit::uninit(); _];
-        let sql = Sql::pragma(&mut buffer, name, value)
-            .map_err(|error| sys::failed(work, error.into(), None))?;
-        self.exec(work, sql)
+        self.exec(work, Sql::pragma(work, &mut buffer, name, value)?)
     }
 
     pub(crate) fn exec(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
-        let mut stmt = self.transient(work, sql)?;
-        loop {
-            match stmt.step() {
+        let mut stmt = self.transient::<false>(work, sql)?;
+        let result = loop {
+            match Step::try_from(stmt.step()) {
                 Ok(Step::Row) => {}
-                Ok(Step::Done) => return sys::finish(work, stmt),
-                Err(code) => {
-                    return Err(sys::reject(
-                        work,
-                        stmt,
-                        Fault::new(Action::Step, code).into(),
-                    ));
-                }
+                Ok(Step::Done) => break Ok(()),
+                Err(fault) => break Err(fault.into()),
             }
-        }
+        };
+        sys::finish(work, stmt, result)
+    }
+
+    pub(in crate::engine) fn control(
+        &self,
+        work: &work::Work,
+        op: sys::Control,
+    ) -> Result<(), Failure> {
+        let _grant = work.grant(work::Permission::Control);
+        let mut buffer = [0; _];
+        let mut stmt = self.transient::<true>(work, op.sql(&mut buffer))?;
+        let result = Step::try_from(stmt.step()).map(drop).map_err(Into::into);
+        Failure::settle(work, result, stmt.finalize())
+    }
+
+    pub(in crate::engine) fn is_active(&self) -> bool {
+        is_active(self.as_ptr())
     }
 
     pub(crate) fn integer(&self, work: &work::Work, sql: Sql<'_>) -> Result<i64, Failure> {
-        let mut stmt = self.transient(work, sql)?;
+        let mut stmt = self.transient::<false>(work, sql)?;
         let value = stmt.integer();
-        sys::end(work, stmt, value)
+        sys::complete::<true, _>(work, stmt, value)
     }
 
     pub(crate) fn journal(
@@ -208,27 +226,29 @@ impl Connection {
         work: &work::Work,
         sql: Sql<'_>,
     ) -> Result<journal::Mode, Failure> {
-        let mut stmt = self.transient(work, sql)?;
+        let mut stmt = self.transient::<false>(work, sql)?;
         let value = stmt.journal();
-        sys::end(work, stmt, value)
+        sys::complete::<true, _>(work, stmt, value)
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         // SAFETY: self owns the live connection, with every statement retired
-        // inside its allocator scope and no escaping backup or blob handle.
+        // and no escaping backup or blob handle.
         // Native close can only reject an invalid handle or unretired objects.
         unsafe { libsqlite3_sys::sqlite3_close(self.raw.as_ptr()) };
     }
 }
 
-fn failure(db: *mut libsqlite3_sys::sqlite3, action: sys::Action, code: i32) -> sys::Fault {
-    let extended = unsafe { libsqlite3_sys::sqlite3_extended_errcode(db) };
-    let code = if extended == libsqlite3_sys::SQLITE_OK {
-        code
+fn is_active(db: *mut libsqlite3_sys::sqlite3) -> bool {
+    unsafe { libsqlite3_sys::sqlite3_get_autocommit(db) == 0 }
+}
+
+fn result(action: sys::Action, code: i32) -> Result<(), Fault> {
+    if code == libsqlite3_sys::SQLITE_OK {
+        Ok(())
     } else {
-        extended
-    };
-    sys::Fault::new(action, sys::Code::new(code))
+        Err(Fault::new(action, sys::Code::new(code)))
+    }
 }

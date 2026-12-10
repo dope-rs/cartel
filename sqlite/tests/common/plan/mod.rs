@@ -1,56 +1,56 @@
-use crate::common::catalog::{STABLE_COMMANDS, Stable};
-use crate::common::database::{COMMANDS, Db};
-use crate::common::{Shutdown, schema};
+use crate::common::catalog::{ITEMS_TABLE, STABLE_COMMANDS, Stable};
+use crate::common::database::COMMANDS;
+use crate::common::{MEMORY, Shutdown, engine::contend, schema};
 use cartel_sqlite::{
     Catalog, Connection, Installed, Limits, Memory, OpenOptions, Statement, Value,
 };
 use cartel_sqlite::{database, open, runtime};
 use dope_core::{
     dope_sys::io::reactor::event,
-    driver::{
-        life::creation,
-        settings::{self, claim, demands::slots, errors},
-    },
-    executor::{
-        Build as _, boot, drive,
-        session::{self, PROPAGATE},
-    },
+    driver::settings::{self, demands::slots},
+    executor::{boot, session},
 };
 use dope_manifold::timing::Throughput;
-use dope_test::fibers;
-use std::{path, ptr};
+use dope_test::{fibers, harness::support::file};
+use std::{fmt, path, ptr};
 
 pub mod late;
 
 #[derive(Debug)]
 pub enum Error {
-    Lookaside,
+    Directory(file::Error),
     Runtime(runtime::Error),
     Plan(database::Error),
-    Claim(errors::Claim),
     Client(cartel_sqlite::Error),
     Call(cartel_sqlite::Error),
     Run(fibers::Run),
 }
 
 #[derive(Debug)]
-pub enum Failure<R = ()> {
-    Boot(drive::Error),
-    Install(open::Error),
-    Session(Box<session::Error<R>>),
+pub enum Scope {
     Completion(open::Failure),
     Driver(String),
 }
 
-type Run<R> = Result<R, Failure<R>>;
-type Observed<'a, R> =
-    Result<(Run<R>, Result<(), open::Failure>), creation::Cause<'a, &'a runtime::Error>>;
+impl From<runtime::Error> for Error {
+    fn from(error: runtime::Error) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<cartel_sqlite::Error> for Error {
+    fn from(error: cartel_sqlite::Error) -> Self {
+        Self::Client(error)
+    }
+}
+
+type Run<R> = Result<R, open::RunError<R, Scope>>;
 type App<'app, 'env, 'local, 'd, I, Report> =
     session::App<'app, 'env, 'd, Installed<'local, 'd, I>, Report>;
 
 pub struct Plan<'sql, I: Catalog> {
     storage: runtime::Layout<'sql, I>,
-    layout: settings::Config,
+    base: settings::Config,
 }
 
 pub struct Polls<'a, R> {
@@ -83,10 +83,27 @@ impl<'d, R: boot::Root<'d>> boot::Root<'d> for Polls<'_, R> {
     }
 }
 
-impl Plan<'_, Db> {
+impl<I: Catalog> Plan<'_, I> {
     pub fn try_schema(runtime: runtime::Runtime) -> Result<Self, Error> {
-        let memory = schema::MEMORY.ok_or(Error::Lookaside)?;
-        Self::try_memory(runtime, COMMANDS, schema::LIMITS, memory)
+        Self::try_memory(runtime, COMMANDS, schema::LIMITS, schema::MEMORY)
+    }
+}
+
+impl Plan<'_, contend::Db> {
+    pub fn try_pair(
+        runtime: runtime::Runtime,
+        dir: &path::Path,
+        limits: Limits,
+        slots: slots::Slots,
+    ) -> Result<[Self; 2], Error> {
+        let path = dir.join("database.db");
+        let plan = |commands| {
+            let target = OpenOptions::new()
+                .open(runtime, &path)?
+                .commands(commands)?;
+            Self::try_with(target, limits, MEMORY, slots)
+        };
+        Ok([plan(&[ITEMS_TABLE])?, plan(&[])?])
     }
 }
 
@@ -96,12 +113,9 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         path: &path::Path,
         commands: &'sql [&'sql str],
         limits: Limits,
-        memory: impl Into<Option<Memory>>,
+        memory: Memory,
     ) -> Result<Self, Error> {
-        let db = OpenOptions::new()
-            .open(runtime, path)
-            .and_then(|db| db.commands(commands))
-            .map_err(Error::Client)?;
+        let db = OpenOptions::new().open(runtime, path)?.commands(commands)?;
         Self::try_new(db, limits, memory)
     }
 
@@ -109,23 +123,21 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         runtime: runtime::Runtime,
         commands: &'sql [&'sql str],
         limits: Limits,
-        memory: impl Into<Option<Memory>>,
+        memory: Memory,
     ) -> Result<Self, Error> {
-        let db = OpenOptions::new()
-            .open_memory(runtime)
-            .and_then(|db| db.commands(commands))
-            .map_err(Error::Client)?;
+        let db = runtime.memory().commands(commands)?;
         Self::try_new(db, limits, memory)
     }
 
     pub fn into_parts(self) -> (runtime::Layout<'sql, I>, settings::Config) {
-        (self.storage, self.layout)
+        let layout = self.layout();
+        (self.storage, layout)
     }
 
     pub fn try_new(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: impl Into<Option<Memory>>,
+        memory: Memory,
     ) -> Result<Self, Error> {
         let layout = settings::Config::for_profile::<Throughput>();
         Self::prepare(db, limits, memory, layout)
@@ -134,23 +146,20 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     pub fn try_with(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: impl Into<Option<Memory>>,
+        memory: Memory,
         cap: slots::Slots,
     ) -> Result<Self, Error> {
-        use settings::Schedule;
-
         let base = settings::Config::for_profile::<Throughput>();
-        let clock = settings::Schedule::fixed::<0, 0>()
-            .resolve(Schedule::new(base.schedule().ready(), cap));
-        let layout = base.set_schedule(clock);
+        let layout = base.set_schedule(settings::Schedule::new(base.schedule().ready(), cap));
         Self::prepare(db, limits, memory, layout)
     }
 
     pub const fn layout(&self) -> settings::Config {
-        self.layout
+        self.storage.config(self.base)
     }
 
-    pub fn try_run<F, R>(self, op: F) -> Run<Result<R, Error>>
+    #[track_caller]
+    pub fn try_run<F, R: fmt::Debug>(self, reason: &str, op: F) -> Result<R, Error>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(
             &mut App<'app, 'owner, 'local, 'd, I, Shutdown>,
@@ -160,13 +169,18 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             fibers::Run,
         >,
     {
-        self.try_app(
+        let result = self.try_app(
             move |app| {
-                let conn = app.root_client().map_err(Error::Client)?;
+                let conn = app.root_client()?;
                 op(app, conn).map_err(Error::Run)?.map_err(Error::Call)
             },
             &mut Shutdown,
-        )
+        );
+        assert!(result.is_ok(), "{reason}: {result:?}");
+        let Ok(result) = result else {
+            unreachable!("scope")
+        };
+        result
     }
 
     pub fn try_app<F, R, Report: event::Report<Event = super::Reported>>(
@@ -177,67 +191,47 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
     {
-        self.observe(op, report, |outcome| {
-            let (output, cleanup) =
-                outcome.map_err(|cause| Failure::Driver(format!("{cause:?}")))?;
-            cleanup.map_err(Failure::Completion)?;
-            output
-        })
+        let (output, cleanup) = self.observe(op, report);
+        cleanup.map_err(|failure| open::RunError::Scope(Scope::Completion(failure)))?;
+        output
     }
 
-    pub fn observe<F, R, Report: event::Report<Event = super::Reported>, T>(
+    pub fn observe<F, R, Report: event::Report<Event = super::Reported>>(
         self,
         op: F,
         report: &mut Report,
-        finish: impl for<'a> FnOnce(Observed<'a, R>) -> T,
-    ) -> T
+    ) -> (Run<R>, Result<(), open::Failure>)
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
     {
-        ().run(
-            self.layout,
-            self.storage,
-            op,
-            report,
-            |op, storage, core| {
-                let mut cleanup = open::Completion::new();
-                let output = match core.drive(storage.pinned().install(&mut cleanup)) {
-                    Ok(Ok(live)) => PROPAGATE
-                        .run(core, live, op)
-                        .map_err(|error| Failure::Session(Box::new(error))),
-                    Ok(Err(error)) => Err(Failure::Install(error)),
-                    Err(error) => Err(Failure::Boot(error)),
-                };
-                (output, cleanup.take())
-            },
-            finish,
-        )
+        self.storage.run(self.base, report, op, |cause| {
+            Scope::Driver(format!("{cause:?}"))
+        })
     }
 
     pub fn try_install(self) -> Run<()> {
         self.try_app(|_| (), &mut Shutdown)
     }
 
-    pub fn try_count<const SLOT: usize>(self, stmt: Statement<I, SLOT>) -> Run<Result<i64, Error>> {
-        self.try_run(move |driver, mut conn| {
-            let (mut native, _) = conn.split();
-            fibers::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&mut native, (), ()))
+    #[track_caller]
+    pub fn try_count<const SLOT: usize>(
+        self,
+        reason: &str,
+        stmt: Statement<I, SLOT>,
+    ) -> Result<i64, Error> {
+        self.try_run(reason, move |driver, conn| {
+            fibers::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&conn, (), ()))
         })
     }
 
     fn prepare(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: impl Into<Option<Memory>>,
-        layout: settings::Config,
+        memory: Memory,
+        base: settings::Config,
     ) -> Result<Self, Error> {
-        let storage = db
-            .plan::<I>(limits, memory.into().ok_or(Error::Lookaside)?)
-            .map_err(Error::Plan)?;
-        let layout = claim::Needs::from_tree(&storage)
-            .and_then(|needs| needs.apply_to(layout))
-            .map_err(Error::Claim)?;
-        Ok(Self { storage, layout })
+        let storage = db.plan::<I>(limits, memory).map_err(Error::Plan)?;
+        Ok(Self { storage, base })
     }
 }
 

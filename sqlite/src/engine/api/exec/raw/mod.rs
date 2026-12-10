@@ -1,14 +1,27 @@
 mod rows;
 
-use crate::{api, catalogs, conn, sys};
-use api::{exec::active, stmt::control::Program};
-use dope_core::executor::task::{
-    Fiber,
-    context::{Continue, PollCall},
+use crate::{Error, api, catalogs, row, sql, sys};
+use api::{
+    exec::{Sql, active},
+    stmt::control::Program,
+    work,
 };
-use std::{marker, mem::MaybeUninit, ptr, task};
+use dope_core::executor::task::context::Continue::Permit;
+use dope_core::executor::task::{
+    Fiber, PollFn,
+    context::{self, Context},
+};
+use o3::base::Either::{Left, Right};
+use std::{
+    convert::Infallible,
+    marker, mem,
+    ops::ControlFlow::{self, Break, Continue},
+    ptr,
+    task::{Poll, ready},
+};
 
-pub(super) use rows::Output;
+pub(super) use rows::Borrow;
+pub(in crate::engine::api) use rows::{Output, Scan};
 
 #[must_use = "a SQLite request does nothing unless it is driven"]
 pub(crate) struct Task<
@@ -20,208 +33,234 @@ pub(crate) struct Task<
     O: Output,
     const N: usize,
 > {
-    native: conn::Native<'call, 'd, I, N>,
-    phase: Phase<P, O>,
+    sql: Sql<'call, 'd, I, N>,
+    phase: Phase<'call, 'd, I, P, O>,
     program: marker::PhantomData<C>,
 }
 
-enum Phase<P, O: Output> {
+enum Phase<'s, 'd, I: catalogs::Catalog, P, O: Output> {
     Input(P, O::Input),
-    Active(O),
+    Active((O, O::Scan), Resume, work::Claim<'s, 'd, I>),
     Done,
+    Finished,
 }
 
-impl<'call, 'd, I, P, C, O, const N: usize> Task<'call, 'd, I, P, C, O, N>
-where
-    I: catalogs::Catalog,
-    C: Program<I>,
-    O: Output,
-{
-    pub(crate) fn new(
-        native: conn::Native<'call, 'd, I, N>,
-        _: C,
-        params: P,
-        input: O::Input,
-    ) -> Self {
-        Self {
-            native,
-            phase: Phase::Input(params, input),
-            program: marker::PhantomData,
-        }
-    }
+enum Resume {
+    Retry,
+    Rows,
 }
 
-enum End {
-    Done,
-    Rejected(crate::Error),
-    Failed(crate::Error),
-}
+type View<'r, O> = <<O as Output>::Scan as Scan<<O as Output>::Row>>::View<'r>;
 
-impl<'d, I, P, C, O, const N: usize> Fiber<'d> for Task<'_, 'd, I, P, C, O, N>
+impl<'s, 'd, I, P, C, O, const N: usize> Task<'s, 'd, I, P, C, O, N>
 where
     I: catalogs::Catalog,
     P: api::Query<C, O::Row>,
     C: Program<I>,
     O: Output,
 {
-    type Output = Result<O::Result, crate::Error>;
+    pub(crate) fn new(sql: Sql<'s, 'd, I, N>, _: C, params: P, input: O::Input) -> Self {
+        Self {
+            sql,
+            phase: Phase::Input(params, input),
+            program: marker::PhantomData,
+        }
+    }
 
-    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let Self { native, phase, .. } = this.get_mut();
-        let source = native.source;
+    /// A lending poll is issued only by next's exclusive, one-shot borrow of this phase.
+    fn drive<'r, L, const LEND: bool>(
+        sql: &'r Sql<'s, 'd, I, N>,
+        phase: &mut Phase<'s, 'd, I, P, O>,
+        cx: &mut Context<'_, 'd>,
+        lend: impl Fn(View<'r, O>) -> Result<L, View<'r, O>>,
+    ) -> Poll<Result<ControlFlow<O::Result, L>, Error>> {
+        let source = sql.source;
         let work = &source.work;
-        let config = &source.settings.config;
-        let tx = native.transaction;
-        let (retry, slots) = conn::ffi::execution(native);
-        let scope;
-        let mut fresh = MaybeUninit::uninit();
-        let state;
-        let stmt;
-        let end = 'ended: {
-            'suspend: {
-                let mut step;
-                'first: {
-                    match phase {
-                        Phase::Input(input, output) => {
-                            scope = work.heap.enter();
-                            let cleanup = work.cleanup(slots, config.work.cleanup);
-                            // SAFETY: Input owns these unpinned values; terminal phase precedes their Drop.
-                            let (params, output) = unsafe {
-                                let params = ptr::read(input);
-                                let output = ptr::read(output);
-                                ptr::write(phase, Phase::Done);
-                                (params, output)
-                            };
-                            cleanup?;
-                            if !C::CONTROL {
-                                tx.check()?;
-                            }
-                            if let Err(error) = work.admit(config.work.call.progress) {
-                                retry.finish();
-                                return task::Poll::Ready(Err(error));
-                            }
-                            stmt = slots.select::<C>();
-                            let bound = stmt.bind(params.bindings(), config, C::PARAMETERS);
-                            drop(params);
-                            if let Err(error) = bound {
-                                work.finish(retry);
-                                return task::Poll::Ready(Err(error));
-                            }
-                            let started = 'start: {
-                                if let Some(expected) = O::COLUMNS
-                                    && let Err(error) =
-                                        stmt.check_cols::<false>(expected, C::COLUMNS)
-                                {
-                                    break 'start Err(error);
-                                }
-                                O::start(output, config)
-                            };
-                            state = match started {
-                                Ok(output) => fresh.write(output),
-                                Err(error) => {
-                                    active::reject::<I, C, N>(stmt, tx, work);
-                                    work.finish(retry);
-                                    return task::Poll::Ready(Err(error));
-                                }
-                            };
-                        }
-                        Phase::Active(current) => {
-                            state = current;
-                            if !retry.is_pending() {
-                                scope = work.heap.enter();
-                                stmt = slots.select::<C>();
-                                step = match work.native(stmt.step::<I, C, N>(tx, work)) {
-                                    Ok(step) => step,
-                                    Err(error) => break 'ended End::Failed(error),
-                                };
-                                break 'first;
-                            }
-                            let (now, wake) = active::sample(context);
-                            let woke = task::ready!(retry.poll(now, wake));
-                            scope = work.heap.enter();
-                            stmt = slots.select::<C>();
-                            if let Err(error) = woke {
-                                break 'ended End::Failed(error);
-                            }
-                        }
-                        Phase::Done => return task::Poll::Pending,
-                    }
-                    step = match stmt.step::<I, C, N>(tx, work) {
-                        Err(fault) if fault.is_busy() && work.has_budget() => {
-                            let (now, wake) = active::sample(context);
-                            match retry.defer(&config.work.call.contention, now, fault, wake) {
-                                Ok(()) => break 'suspend,
-                                Err(error) => break 'ended End::Failed(error),
-                            }
-                        }
-                        result => match work.native(result) {
-                            Ok(step) => step,
-                            Err(error) => break 'ended End::Failed(error),
-                        },
-                    };
-                    if let Some(expected) = O::COLUMNS
-                        && let Err(error) = stmt.check_cols::<true>(expected, C::COLUMNS)
-                    {
-                        break 'ended End::Rejected(error);
-                    }
-                }
-                while matches!(step, sys::Step::Row) {
-                    // SAFETY: state is initialized. An error terminalizes it without another row/finish.
-                    if let Err(error) = unsafe { O::row(stmt, state, config) } {
-                        break 'ended End::Rejected(error);
-                    }
-                    let Continue::Permit(_permit) = context.try_continue() else {
-                        break 'suspend;
-                    };
-                    step = match work.native(stmt.step::<I, C, N>(tx, work)) {
-                        Ok(step) => step,
-                        Err(error) => break 'ended End::Failed(error),
-                    };
-                }
-                break 'ended End::Done;
+        let config = &source.config;
+        let (mut claim, input) = match mem::replace(phase, Phase::Done) {
+            Phase::Input(params, input) => (sql.admit::<C>()?, Left((params, input))),
+            Phase::Active(state, resume, claim) => (claim, Right((state, resume))),
+            Phase::Finished => {
+                *phase = Phase::Finished;
+                return O::EOF.map(|value| Ok(Break(value)));
             }
-            if matches!(phase, Phase::Done) {
-                // SAFETY: the first poll reached suspension with the output initialized locally.
-                *phase = Phase::Active(unsafe { fresh.assume_init() });
-            }
-            return task::Poll::Pending;
+            Phase::Done if O::EOF.is_ready() => return Poll::Ready(Err(Error::CursorClosed)),
+            Phase::Done => return Poll::Pending,
         };
-        // SAFETY: the output is initialized locally or in Active. Its value is taken
-        // once and no longer belongs to the phase after terminalization.
-        let state = unsafe {
-            let state = ptr::read(state);
-            ptr::write(phase, Phase::Done);
-            state
-        };
-        let result = match end {
-            End::Done => {
-                // SAFETY: every row succeeded; the final result store is initialized.
-                unsafe { O::finish(state) }
+        let retry = &source.retry;
+        let pending = matches!(input, Right((_, Resume::Retry)));
+        let stmt = claim.select::<C>();
+        let (mut state, mut resume, checked) = match input {
+            Right((state, resume)) => {
+                let checked = if pending {
+                    let (now, wake) = active::sample(cx);
+                    let Poll::Ready(result) = retry.poll(now, wake) else {
+                        *phase = Phase::Active(state, resume, claim);
+                        return Poll::Pending;
+                    };
+                    result
+                } else {
+                    Ok(())
+                };
+                (state, resume, checked)
             }
-            End::Rejected(error) => Err(error),
-            End::Failed(error) => {
-                if !matches!(error, crate::Error::WorkExhausted) {
+            Left((params, output)) => {
+                let bound = stmt.bind::<I, C, _>(params.bindings(), config);
+                drop(params);
+                let started = bound.and_then(|()| {
+                    stmt.check_cols::<false>(O::Scan::COLUMNS, C::COLUMNS)
+                        .and_then(|()| O::start(output, config))
+                        .inspect_err(|_error| stmt.clear_for::<I, C>())
+                });
+                let state = match started {
+                    Ok(state) => state,
+                    Err(error) => {
+                        claim.finish();
+                        return Poll::Ready(Err(error));
+                    }
+                };
+                (state, Resume::Retry, Ok(()))
+            }
+        };
+        let first = matches!(resume, Resume::Retry);
+        let mut rewound = pending;
+        let end = (|| {
+            checked?;
+            let stop = O::EOF.is_ready() && !LEND && C::READ_FIRST;
+            if stop && !first {
+                return Ok(Continue(sys::Step::Done));
+            }
+            let mut native = stmt.step::<I, C, N>(sql.tx, work);
+            if first
+                && let Err(fault) = native
+                && fault.is_busy()
+                && work.has_budget()
+            {
+                rewound = true;
+                let (now, wake) = active::sample(cx);
+                retry.defer(&config.work.call.contention, now, fault, wake)?;
+                return Ok(Break(Poll::Pending));
+            }
+            let step = |native: Result<sys::Step, sys::Fault>, rewound: &mut bool| {
+                *rewound = native.is_err();
+                work.native(native)
+            };
+            let mut current = step(native, &mut rewound)?;
+            if first {
+                stmt.check_cols::<true>(O::Scan::COLUMNS, C::COLUMNS)?;
+                resume = Resume::Rows;
+                if stop {
+                    return Ok(Continue(sys::Step::Done));
+                }
+            }
+            while matches!(current, sys::Step::Row) && !(C::READ_FIRST && O::FIRST) {
+                // SAFETY: first-step admission holds for this VM. Only the one-shot
+                // exclusive next loan returns a view, without stepping or resetting it.
+                let value = unsafe { state.1.read::<false>(&mut *ptr::from_mut(stmt), config) };
+                let value = match value.map(&lend) {
+                    Ok(Ok(row)) => return Ok(Break(Poll::Ready(Continue(row)))),
+                    Ok(Err(view)) => Ok(view),
+                    Err(error) => Err(error),
+                };
+                value.and_then(|v| state.0.push(v, config))?;
+                let Permit(_) = cx.try_continue() else {
+                    return Ok(Break(Poll::Pending));
+                };
+                native = stmt.step::<I, C, N>(sql.tx, work);
+                current = step(native, &mut rewound)?;
+            }
+            Ok(Continue(current))
+        })();
+        let end = match end {
+            Ok(Break(poll)) => {
+                *phase = Phase::Active(state, resume, claim);
+                return poll.map(Ok);
+            }
+            Ok(Continue(step)) => Ok(step),
+            Err(error) => Err(error),
+        };
+        let (mut output, mut scan) = state;
+        let result = 'settle: {
+            let result = match end {
+                Ok(sys::Step::Done) => output.finish(stmt),
+                Ok(sys::Step::Row) => {
+                    // SAFETY: this admitted first row has a nonzero scan budget.
+                    unsafe { scan.read::<true>(stmt, config) }
+                        .and_then(|v| output.push(v, config))
+                        .and_then(|()| output.finish(stmt))
+                }
+                Err(error) if rewound => {
                     stmt.clear_for::<I, C>();
-                    work.finish(retry);
-                    return task::Poll::Ready(Err(error));
+                    break 'settle Err(error);
                 }
-                Err(error)
+                Err(error) => Err(error),
+            };
+            if let Err(fault) = stmt.reset::<I, C, N>(sql.tx, work) {
+                let cleanup = fault.charged(work).error();
+                if result.is_ok() {
+                    break 'settle Err(cleanup);
+                }
+                work.health.defer(cleanup);
             }
+            result
         };
-        let result = match result {
-            Ok(value) => match stmt.reset::<I, C, N>(tx, work) {
-                Ok(()) => Ok(value),
-                Err(fault) => Err(fault.charged(work).error()),
-            },
-            Err(error) => {
-                active::reject::<I, C, N>(stmt, tx, work);
-                Err(error)
-            }
-        };
-        work.finish(retry);
-        drop(scope);
-        task::Poll::Ready(result)
+        claim.finish();
+        if O::EOF.is_ready() && result.is_ok() {
+            *phase = Phase::Finished;
+        }
+        Poll::Ready(result.map(Break))
+    }
+}
+
+impl<I: catalogs::Catalog, P, C: Program<I>, O: Output, const N: usize> Unpin
+    for Task<'_, '_, I, P, C, O, N>
+{
+}
+
+impl<'d, I: catalogs::Catalog, P: api::Query<C, O::Row>, C: Program<I>, O: Output, const N: usize>
+    Fiber<'d> for Task<'_, 'd, I, P, C, O, N>
+{
+    type Output = Result<O::Result, Error>;
+
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
+        let this = this.get_mut();
+        let event = Self::drive::<Infallible, false>(&this.sql, &mut this.phase, cx, Err);
+        event.map_ok(|event| match event {
+            Break(value) => value,
+            Continue(row) => match row {},
+        })
+    }
+}
+
+impl<
+    'r,
+    'd,
+    I: catalogs::Catalog,
+    P: api::Query<C, R>,
+    C: Program<I>,
+    R: row::raw::Decode,
+    const N: usize,
+> sql::Cursor<'r, 'd> for Task<'_, 'd, I, P, C, Borrow<R>, N>
+{
+    type Row = R::Borrowed<'r>;
+    type Error = Error;
+
+    fn next(&'r mut self) -> impl Fiber<'d, Output = Result<Option<Self::Row>, Error>> {
+        let sql = &self.sql;
+        let mut loan = Some(&mut self.phase);
+        PollFn::new(move |cx| {
+            let Some(phase) = loan.as_deref_mut() else {
+                return Poll::Pending;
+            };
+            let result = ready!(Self::drive::<_, true>(sql, phase, cx, Ok));
+            loan = None;
+            Poll::Ready(result.map(ControlFlow::continue_value))
+        })
+    }
+
+    fn finish(self) -> impl Fiber<'d, Output = Result<(), Error>> {
+        self
     }
 }
 
@@ -232,30 +271,19 @@ where
     O: Output,
 {
     fn drop(&mut self) {
-        let Phase::Active(_) = self.phase else {
+        let Phase::Active(_state, resume, mut claim) = mem::replace(&mut self.phase, Phase::Done)
+        else {
             return;
         };
-        let source = self.native.source;
-        let work = &source.work;
-        let tx = self.native.transaction;
-        let (retry, slots) = conn::ffi::execution(&mut self.native);
-        if retry.is_pending() {
+        let work = &self.sql.source.work;
+        let tx = self.sql.tx;
+        if matches!(resume, Resume::Retry) {
             if C::PARAMETERS != 0 {
-                let _scope = work.heap.enter();
-                slots.select::<C>().clear_for::<I, C>();
+                claim.select::<C>().clear_for::<I, C>();
             }
-        } else {
-            let _scope = work.heap.enter();
-            active::reject::<I, C, N>(slots.select::<C>(), tx, work);
+        } else if let Err(fault) = claim.select::<C>().reset::<I, C, N>(tx, work) {
+            work.health.defer(fault.charged(work).error());
         }
-        work.finish(retry);
+        claim.finish();
     }
-}
-
-impl<I, P, C, O, const N: usize> Unpin for Task<'_, '_, I, P, C, O, N>
-where
-    I: catalogs::Catalog,
-    C: Program<I>,
-    O: Output,
-{
 }

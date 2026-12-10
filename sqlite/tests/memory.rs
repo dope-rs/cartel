@@ -3,6 +3,14 @@ use common::{
     catalog::{self, Commands},
     plan,
 };
+use dope_core::{
+    driver::{
+        life::{creation::Cause::Domain, domain::Cause::Storage},
+        schedule::clock::timer::Exhausted,
+        settings::{Schedule, demands::slots::Slots},
+    },
+    executor::Build as _,
+};
 use std::{ffi, mem, path};
 
 pub mod common;
@@ -68,9 +76,9 @@ fn native_profile() -> Result<(), plan::Error> {
         libsqlite3_sys::SQLITE_OK
     );
     // SAFETY: this binary initializes alone; prior cache overrides are replaced
-    // without execution. Profile rejections return before hooks are installed.
-    // Only Cartel uses installed SQLite; Core handles and allocations remain
-    // exclusively owned by their originating worker.
+    // without execution. Profile rejections return before SQLite is initialized.
+    // Only Cartel uses installed SQLite; native handles remain exclusively owned
+    // by their originating worker.
     let result = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() });
     let expected = if cache != 0 {
         Some(runtime::Error::GlobalCache)
@@ -93,50 +101,41 @@ fn native_profile() -> Result<(), plan::Error> {
         );
         return Ok(());
     }
-    let runtime = result.map_err(plan::Error::Runtime)?;
+    let runtime = result?;
     assert_eq!(pages[0], u64::MAX);
-    let mut memory = catalog::MEMORY.ok_or(plan::Error::Lookaside)?;
-    for (bytes, expected) in [
-        ((64 << 10) - 64, runtime::Error::SqliteBytes),
-        ((64 << 10) + 1, runtime::Error::SqliteBytes),
-        (usize::MAX & !63, runtime::Error::CapacityOverflow),
-    ] {
-        memory.sqlite_bytes = bytes;
-        assert!(matches!(
-            OpenOptions::new()
-                .open_memory(runtime)
-                .map_err(plan::Error::Client)?
-                .plan::<Commands>(catalog::LIMITS, memory),
-            Err(database::Error::Runtime(actual)) if actual == expected
-        ));
-    }
-    memory.sqlite_bytes = 2_214_592_448;
-    assert!(
-        OpenOptions::new()
-            .open_memory(runtime)
-            .map_err(plan::Error::Client)?
-            .plan::<Commands>(catalog::LIMITS, memory)
-            .is_ok()
+    let (plan, config) =
+        plan::Plan::<Commands>::try_memory(runtime, &[], catalog::LIMITS, catalog::MEMORY)?
+            .into_parts();
+    ().run(
+        config.set_schedule(Schedule::new(config.schedule().ready(), Slots::ZERO)),
+        plan,
+        (),
+        &mut common::Shutdown,
+        |(), _, _| (),
+        |result| {
+            assert!(matches!(
+                result,
+                Err(Domain(Storage(runtime::Error::TimerCapacity(
+                    Exhausted::Slots
+                ))))
+            ))
+        },
     );
-    memory.sqlite_bytes += 64;
+    let mut memory = catalog::MEMORY;
+    memory.results.bytes = usize::MAX & !63;
     assert!(matches!(
-        OpenOptions::new()
-            .open_memory(runtime)
-            .map_err(plan::Error::Client)?
-            .plan::<Commands>(catalog::LIMITS, memory),
-        Err(database::Error::Runtime(runtime::Error::SqliteMemory { actual }))
-            if actual == i32::MAX as usize + 1
+        runtime.memory().plan::<Commands>(catalog::LIMITS, memory),
+        Err(database::Error::Runtime(runtime::Error::CapacityOverflow))
     ));
     let path = path::Path::new("file::memory:?vfs=unix&cache=shared");
     assert!(!path.exists());
     let target = OpenOptions::new()
         .access(cartel_sqlite::Access::Read)
-        .open(runtime, path)
-        .map_err(plan::Error::Client)?;
+        .open(runtime, path)?;
     let result =
         plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install();
     assert!(matches!(result,
-        Err(plan::Failure::Install(
+        Err(open::RunError::Install(
             open::Error::Step(Error::Sqlite {
                 action: Action::Open, code
             })

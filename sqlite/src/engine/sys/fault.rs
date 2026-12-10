@@ -51,6 +51,25 @@ impl Failure {
             Self::Final(error) => error,
         }
     }
+
+    pub(in crate::engine) fn settle<T>(
+        work: &Work,
+        result: Result<T, Self>,
+        end: Option<sys::Finalized>,
+    ) -> Result<T, Self> {
+        match (result, end) {
+            (Err(error), end) => {
+                if let Some(end) = end
+                    && !matches!(&error, Self::Native(f) if f.action == sys::Action::Step && f.code == end.0.code)
+                {
+                    work.health.finalized(end);
+                }
+                Err(error.charged(work))
+            }
+            (Ok(_), Some(sys::Finalized(fault))) => Err(fault.charged(work).into()),
+            (Ok(value), None) => Ok(value),
+        }
+    }
 }
 
 impl Fault {
@@ -82,19 +101,24 @@ impl Fault {
         matches!(self.kind, Kind::Busy)
     }
 
+    pub(in crate::engine) fn rewind(self, stmt: &mut sys::Statement<'_>) -> Result<(), Self> {
+        let code = stmt.reset();
+        if code == libsqlite3_sys::SQLITE_OK || code == self.code.get() {
+            Ok(())
+        } else {
+            Err(Self::new(sys::Action::Reset, sys::Code::new(code)))
+        }
+    }
+
+    pub(crate) const fn is_submitted(self) -> bool {
+        matches!(self.action, sys::Action::Step | sys::Action::Finalize)
+    }
+
     pub(crate) fn charged(mut self, work: &Work) -> Self {
         if matches!(self.kind, Kind::Interrupt) && !work.has_budget() {
             self.kind = Kind::Limited;
         }
         self
-    }
-
-    /// Finalization reports the last step error again after destroying its statement.
-    pub(super) fn is_repeated(&self, error: &Failure) -> bool {
-        match error {
-            Failure::Native(fault) => fault.action == sys::Action::Step && fault.code == self.code,
-            _ => false,
-        }
     }
 
     pub(crate) const fn error(self) -> crate::Error {

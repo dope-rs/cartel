@@ -2,15 +2,14 @@ mod open;
 mod start;
 
 pub(crate) use open::Open;
-pub use start::Installation;
-pub(crate) use start::Start;
+pub(crate) use start::{Installation, Start};
 
-use crate::api::work::{Permission, Work};
+use crate::api::work::{self, Debt, Permission, Work};
 use crate::{
-    api::{exec, stmt},
+    api::{Source, exec},
     catalogs,
-    conn::{Borrow, Native},
-    retry, row,
+    conn::{Borrow, Native, Transaction},
+    row,
     runtime::local,
     sys,
 };
@@ -20,19 +19,22 @@ use dope_core::driver::{
     retained::flight::Arena,
     schedule, settings,
 };
-use dope_core::{client, executor, topology::lending};
-use std::{convert::Infallible, marker, mem::ManuallyDrop, ops::ControlFlow, pin, ptr};
-use stmt::control::Control;
+use dope_core::{
+    client,
+    executor::{self, task::Fiber},
+    topology::lending,
+};
+use std::{convert::Infallible, marker, mem::ManuallyDrop, num, ops::ControlFlow, pin, ptr};
 
 /// Exclusive access to this installed database.
 #[repr(transparent)]
 pub struct Connection<'app, 'local: 'app, 'd: 'local, I: catalogs::Catalog = catalogs::Empty> {
-    app: client::Bound<'app, 'd, Installed<'local, 'd, I>, &'local local::State<'d, I>>,
+    app: client::Bound<'app, 'd, Installed<'local, 'd, I>, Native<'app, 'd, I>>,
 }
 
 impl<I: catalogs::Catalog> Drop for Connection<'_, '_, '_, I> {
     fn drop(&mut self) {
-        let borrow = &self.app.borrow;
+        let borrow = &self.app.source.borrow;
         borrow.set(match borrow.get() {
             Borrow::Vacant | Borrow::Borrowed => Borrow::Vacant,
             Borrow::Closed | Borrow::Closing => Borrow::Closed,
@@ -72,7 +74,7 @@ impl<'local, 'd, I: catalogs::Catalog> client::Provider<'d> for Installed<'local
         }
         borrow.set(Borrow::Borrowed);
         Ok(Connection {
-            app: bound.bind(source),
+            app: bound.bind(Native { source }),
         })
     }
 }
@@ -82,38 +84,67 @@ impl<'d, I: catalogs::Catalog> executor::raw::Layout<'d> for Installed<'_, 'd, I
     type ParkPlan = ();
 }
 
-pub(in crate::engine) fn execution<'grant, 'd, I: catalogs::Catalog, const N: usize>(
-    native: &'grant mut Native<'_, 'd, I, N>,
-) -> (
-    &'grant mut retry::Slot<'d>,
-    &'grant mut stmt::raw::Storage<I>,
-) {
-    // SAFETY: this grant excludes other execution and the row loan is independent.
-    let local = unsafe { &mut *native.source.execution.get() };
-    (&mut local.retry, &mut local.statements)
+pub(in crate::engine) fn db<'s, I: catalogs::Catalog>(
+    source: &'s local::State<'_, I>,
+) -> Result<&'s sys::Connection, crate::Error> {
+    // SAFETY: the installed source owns its native database until all client loans end.
+    unsafe { &*source.connection.as_ptr() }
+        .as_ref()
+        .ok_or(crate::Error::LocalConnectionClosed)
 }
 
-pub(in crate::engine) fn transaction<I: catalogs::Catalog>(
-    native: &mut Native<'_, '_, I>,
-) -> sys::Tx {
-    let (_, slots) = execution(native);
-    slots.select::<Control<1>>().transaction()
+pub(in crate::engine) fn cleanup<I: catalogs::Catalog>(
+    source: &local::State<'_, I>,
+    point: Option<num::NonZeroU32>,
+) -> Result<(), crate::Error> {
+    let work = &source.work;
+    let quota = source.config.work.cleanup;
+    let result = work::Claim::admit(source, quota).and_then(|mut claim| {
+        let result = match point {
+            None => work.native(claim.slots().control::<2>(work)),
+            Some(depth) => db(source).and_then(|db| {
+                db.control(work, sys::Control::Rewind(depth))
+                    .and_then(|()| db.control(work, sys::Control::Release(depth)))
+                    .map_err(sys::Failure::finish)
+            }),
+        };
+        claim.end();
+        result
+    });
+    if result.is_ok() {
+        work.debt.set(Debt::None);
+    } else {
+        work.debt.set(Debt::Failed);
+        work.health.fail();
+    }
+    result
 }
 
 impl<'d, I: catalogs::Catalog> Connection<'_, '_, 'd, I> {
+    pub fn transaction(
+        &mut self,
+    ) -> impl Fiber<'d, Output = Result<Transaction<'_, 'd, I>, crate::Error>> {
+        self.app.transaction()
+    }
+
     pub fn split(&mut self) -> (Native<'_, 'd, I>, row::Arena<'_>) {
-        let source = *self.app;
         // SAFETY: this connection grant exclusively owns the rows field. Native below
         // lends only the statements and retry slot; neither capability can reissue the other's loan.
-        let storage = unsafe { &mut *source.rows.get() };
+        let storage = unsafe { &mut *self.app.source.buffers.rows.get() };
         (
             Native {
-                source,
-                transaction: exec::Tx::NONE,
-                ownership: marker::PhantomData,
+                source: self.app.source,
             },
             row::Arena::new(storage),
         )
+    }
+}
+
+impl<'d, I: catalogs::Catalog> Source<'d, 0> for Connection<'_, '_, 'd, I> {
+    type Catalog = I;
+
+    fn sql(&self) -> exec::Sql<'_, 'd, I, 0> {
+        self.app.sql()
     }
 }
 
@@ -121,31 +152,29 @@ impl<I: catalogs::Catalog, const OPEN: bool> Drop for Installed<'_, '_, I, OPEN>
     fn drop(&mut self) {
         let work = &self.source.work;
         // SAFETY: all client loans have ended and this owner alone retires the connection.
-        let local = unsafe { &mut *self.source.execution.get() };
-        let _scope = work.heap.enter();
-        local.statements.retire_all::<false>(work);
+        let mut claim = unsafe { work::Claim::seize(self.source) };
+        claim.slots().retire_all::<false>(work);
         let db = self.source.connection.take();
         if OPEN {
-            work.end();
+            claim.end();
             if let Some(db) = &db
-                // SAFETY: this sole opening owner retains the live native database.
-                && unsafe { libsqlite3_sys::sqlite3_get_autocommit(db.as_ptr()) } == 0
+                && db.is_active()
             {
-                let cleanup = work
-                    .begin(self.source.settings.config.work.cleanup)
-                    .and_then(|()| {
-                        let _grant = work.grant(Permission::Control);
-                        db.exec(work, sys::Sql::ROLLBACK)
-                            .map_err(sys::Failure::finish)
-                    });
+                let quota = self.source.config.work.cleanup;
+                let cleanup = work::Claim::admit(self.source, quota).and_then(|claim| {
+                    let grant = work.grant(Permission::Control);
+                    let result = db.exec(work, sys::Sql::ROLLBACK);
+                    drop(grant);
+                    claim.end();
+                    result.map_err(sys::Failure::finish)
+                });
                 if let Err(error) = cleanup {
                     work.health.fail();
                     work.health.cleanup(error);
                 }
-                work.end();
             }
         }
-        local.retry.finish();
+        self.source.retry.finish();
         drop(db);
         work.health.complete(self.report);
     }
@@ -165,8 +194,8 @@ pub(in crate::engine) fn ready<'local, 'd, I: catalogs::Catalog>(
     }
 }
 
-// SAFETY: SQL/VFS finish synchronously. Only the resident retry alarm is asynchronous.
-// State owns native resources and allocator backing until release and finish.
+// SAFETY: SQL/VFS finish synchronously. Only the retry alarm is asynchronous.
+// State owns native resources and their lookaside backing until release and finish.
 unsafe impl<'d, I: catalogs::Catalog> lending::raw::Resume<'d> for Installed<'_, 'd, I> {}
 
 unsafe impl<'d, I: catalogs::Catalog> executor::raw::App<'d> for Installed<'_, 'd, I> {
@@ -202,12 +231,12 @@ unsafe impl<'d, I: catalogs::Catalog> executor::raw::App<'d> for Installed<'_, '
         if finish.is_forced() {
             let source = app.source;
             source.borrow.set(Borrow::Retiring);
-            source.work.end();
-            let _scope = source.work.heap.enter();
-            // SAFETY: Core ended all dependent clients before this terminal access.
-            unsafe { &mut *source.execution.get() }
-                .statements
-                .retire_all::<false>(&source.work);
+            // SAFETY: Core ended all dependent clients before this terminal access, which first ends any scope they left.
+            let mut claim = unsafe {
+                work::Claim::seize(source).end();
+                work::Claim::seize(source)
+            };
+            claim.slots().retire_all::<false>(&source.work);
         }
     }
 
@@ -220,8 +249,7 @@ unsafe impl<'d, I: catalogs::Catalog> executor::raw::App<'d> for Installed<'_, '
         match source.borrow.get() {
             Borrow::Released if STOP => ControlFlow::Break(()),
             Borrow::Retiring if STOP => {
-                // SAFETY: retirement excludes active clients and statement writes in this call.
-                if unsafe { &(*source.execution.get()).statements }.is_empty() {
+                if source.statements.is_empty() {
                     ControlFlow::Continue(())
                 } else {
                     ControlFlow::Break(())
@@ -246,49 +274,36 @@ unsafe impl<'d, I: catalogs::Catalog> executor::raw::App<'d> for Installed<'_, '
             return;
         }
         let work = &source.work;
-        // SAFETY: no client loan exists and park excludes reentry.
-        let slots = unsafe { &mut (*source.execution.get()).statements };
         loop {
             let state = borrow.get();
             if state == Borrow::Retiring {
+                // SAFETY: no client loan exists and this turn exclusively retires the catalog.
+                let mut claim = unsafe { work::Claim::seize(source) };
+                let mut slots = claim.slots();
                 let Some(last) = slots.last() else { break };
                 if turn.next_step(driver.context()).is_none() {
                     break;
                 }
-                let _scope = work.heap.enter();
                 if last.retire(work) == 0 {
                     break;
                 }
                 continue;
             }
-            if !work.has_rollback() {
+            let Debt::Owed(point) = work.debt.get() else {
                 if state == Borrow::Released {
                     borrow.set(Borrow::Retiring);
                     continue;
                 }
                 break;
-            }
+            };
             if turn.next_step(driver.context()).is_none() {
                 break;
             }
-            let _scope = work.heap.enter();
-            if let Err(error) = work.cleanup(slots, source.settings.config.work.cleanup) {
+            if let Err(error) = cleanup(source, point) {
                 work.health.cleanup(error);
             }
         }
     }
-}
-
-pub(crate) fn close<I: catalogs::Catalog>(
-    db: sys::Connection,
-    work: &Work,
-    slots: &mut stmt::raw::Storage<I>,
-) {
-    let _scope = work.heap.enter();
-    progress(work, &db);
-    authorizer(work, &db);
-    slots.retire_all::<true>(work);
-    drop(db);
 }
 
 fn progress(work: &Work, db: &sys::Connection) {

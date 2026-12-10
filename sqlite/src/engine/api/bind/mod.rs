@@ -1,5 +1,6 @@
 use crate::sys::Binder;
 mod atoms;
+pub use atoms::ToSql;
 
 /// A parameter backed by immutable storage for the process lifetime.
 #[repr(transparent)]
@@ -19,11 +20,25 @@ impl Bind for () {
     }
 }
 
-impl<H: atoms::Value, T: Bind> Bind for (H, T) {
+impl<V: ToSql, const N: usize> Bind for [V; N] {
+    const COUNT: usize = N;
+
+    fn bind(&self, binder: &mut Binder<'_>, index: i32) -> Result<(), crate::Error> {
+        for (offset, value) in self.iter().enumerate() {
+            value.bind(binder, index + offset as i32)?;
+        }
+        Ok(())
+    }
+}
+
+impl<H, T: Bind> Bind for (H, T)
+where
+    for<'a> &'a H: ToSql,
+{
     const COUNT: usize = T::COUNT + 1;
 
     fn bind(&self, binder: &mut Binder<'_>, index: i32) -> Result<(), crate::Error> {
-        self.0.bind(binder, index)?;
+        ToSql::bind(&&self.0, binder, index)?;
         if T::COUNT == 0 {
             Ok(())
         } else {

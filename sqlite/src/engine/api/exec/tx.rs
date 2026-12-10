@@ -1,8 +1,5 @@
 use crate::{
-    api::{
-        stmt::{self, control::Program},
-        work::Work,
-    },
+    api::{stmt::control::Program, work::Work},
     catalogs, sys,
 };
 use std::{cell, mem, result};
@@ -21,9 +18,19 @@ impl<'transaction> Tx<'transaction, 1> {
     pub(crate) const fn new(failed: &'transaction cell::Cell<Option<sys::Fault>>) -> Self {
         Self([failed])
     }
+
+    pub(crate) fn is_aborted(self) -> bool {
+        self.0[0].get().is_some_and(sys::Fault::is_aborted)
+    }
 }
 
 impl<const N: usize> Tx<'_, N> {
+    pub(crate) fn abort(self, fault: sys::Fault) {
+        if let Some(state) = self.0.first() {
+            state.set(Some(fault.abort()));
+        }
+    }
+
     pub(crate) fn check(self) -> result::Result<(), crate::Error> {
         let Some(failed) = self.0.first().copied() else {
             return Ok(());
@@ -35,47 +42,43 @@ impl<const N: usize> Tx<'_, N> {
     }
 
     /// Retains native failures and the rollback owed by an invalid control scope.
-    pub(crate) fn failure<I: catalogs::Catalog, C: Program<I>>(
+    #[cold]
+    pub(crate) fn failure<I: catalogs::Catalog, C: Program<I>, const STEP: bool>(
         self,
-        stmt: &stmt::Prepared<'_>,
+        stmt: &mut sys::Statement<'_>,
         work: &Work,
-        action: sys::Action,
-        code: sys::Code,
+        fault: sys::Fault,
     ) -> sys::Fault {
-        let fault = sys::Fault::new(action, code);
+        if STEP {
+            stmt.reset();
+        }
         let busy = fault.is_busy();
-        let control = C::CONTROL;
-        let commit = C::COMMIT;
-        if self.0.is_empty() && ((!busy && !control) || (busy && commit)) {
+        let state = self.0.first().copied();
+        if state.is_none() && ((!busy && !C::CONTROL) || (busy && C::COMMIT)) {
             return fault;
         }
-        let step = action == sys::Action::Step;
-        match (stmt.transaction(), busy) {
-            (sys::Tx::Active, true) if commit => {
-                if step && let Some(first) = self.0.first().copied().and_then(cell::Cell::get) {
+        let (failure, report) = match stmt.is_active() {
+            true if busy && C::COMMIT => {
+                if STEP && let Some(first) = state.and_then(cell::Cell::get) {
                     return first;
                 }
                 return fault;
             }
-            (sys::Tx::Active, true) => {
-                let failure = fault.transaction();
-                if let Some(state) = self.0.first().copied() {
-                    state.set(Some(failure));
+            true if busy => (fault.transaction(), true),
+            true if !C::CONTROL => return fault,
+            active => {
+                if active {
+                    work.rollback();
                 }
-                return failure;
+                (fault.abort(), STEP && busy && state.is_some())
             }
-            (sys::Tx::Active, false) if control => work.rollback(),
-            (sys::Tx::Active, _) => return fault,
-            (sys::Tx::Idle, _) => {}
+        };
+        if let Some(state) = state
+            && state.get().is_none()
+        {
+            state.set(Some(failure));
         }
-        if let Some(state) = self.0.first().copied() {
-            let aborted = fault.abort();
-            state.set(Some(aborted));
-            if busy && step {
-                return aborted;
-            }
-        }
-        fault
+        if report { failure } else { fault }
     }
 }
 

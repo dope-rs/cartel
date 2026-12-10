@@ -25,7 +25,7 @@ impl Health {
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), crate::Error> {
+    pub(in crate::engine::api) fn check(&self) -> Result<(), crate::Error> {
         match self.mode.get() {
             Mode::Healthy => Ok(()),
             Mode::Recoverable => {

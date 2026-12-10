@@ -1,5 +1,6 @@
 use crate::common;
-use cartel_sqlite::{Limits, Lookaside, Memory, Parameters, Results, Scan};
+use cartel_sqlite::{Entry, Limits, Memory, Parameters, Results, Scan};
+use std::num::NonZero;
 
 pub const RELATIONS_COMMANDS: &[&str] = &[
     "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
@@ -22,21 +23,9 @@ pub const BROKEN_COMMANDS: &[&str] = &[
 cartel_sqlite::sqlite_database! {
     #[catalog]
     pub struct Relations;
-    const INSERT_PARENT: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "INSERT INTO parents (id) VALUES (?1)",
-        parameters: 1,
-        columns: 0,
-    };
-    const INSERT_CHILD: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "INSERT INTO children (id, parent) VALUES (?1, ?2)",
-        parameters: 2,
-        columns: 0,
-    };
-    const COUNT_CHILDREN: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "SELECT count(*) FROM children",
-        parameters: 0,
-        columns: 1,
-    };
+    const INSERT_PARENT: Entry = Entry::new("INSERT INTO parents (id) VALUES (?1)", 1, 0);
+    const INSERT_CHILD: Entry = Entry::new("INSERT INTO children (id, parent) VALUES (?1, ?2)", 2, 0);
+    const COUNT_CHILDREN: Entry = Entry::new("SELECT count(*) FROM children", 0, 1);
 }
 
 pub const LIMITS: Limits = Limits {
@@ -51,14 +40,12 @@ pub const LIMITS: Limits = Limits {
     ..common::LIMITS
 };
 
-pub const MEMORY: Option<Memory> = match Lookaside::try_new(128, 32) {
-    Some(aside) => Some(Memory {
-        results: Results {
-            rows: 2,
-            bytes: 128,
-        },
-        statement_bytes: 64 << 10,
-        ..common::memory(aside)
-    }),
-    None => None,
+pub const MEMORY: Memory = Memory {
+    results: Results {
+        rows: 2,
+        bytes: 128,
+    },
+    statement_bytes: 64 << 10,
+    lookaside: common::lookaside(NonZero::<u16>::MIN.saturating_add(31)),
+    ..common::MEMORY
 };

@@ -1,6 +1,6 @@
 use crate::common;
 use cartel_sqlite::{
-    Budget, Busy, Limits, Memory, Parameters, Program, Progress, Results, Scan, Work, row,
+    Budget, Busy, Entry, Limits, Memory, Parameters, Program, Progress, Results, Scan, Work, row,
 };
 use std::{num::NonZero, time::Duration};
 
@@ -10,38 +10,18 @@ pub const COMMANDS: &[&str] =
 cartel_sqlite::sqlite_database! {
     #[catalog]
     pub struct Db;
-    const INSERT_ENTRY: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "INSERT INTO entries (id, name) VALUES (?1, ?2)",
-        parameters: 2,
-        columns: 0,
-    };
-    const RECURSIVE_SUM: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "WITH RECURSIVE count(x) AS (\
+    const INSERT_ENTRY: Entry = Entry::new("INSERT INTO entries (id, name) VALUES (?1, ?2)", 2, 0);
+    const RECURSIVE_SUM: Entry = Entry::new(
+        "WITH RECURSIVE count(x) AS (\
         VALUES(0) UNION ALL SELECT x + 1 FROM count WHERE x < 1000000\
         ) SELECT sum(x) FROM count",
-        parameters: 0,
-        columns: 1,
-    };
-    const EXACT_ROW: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "SELECT 7, 'abc'",
-        parameters: 0,
-        columns: 2,
-    };
-    const WIDE_INTEGER: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "SELECT 2147483648",
-        parameters: 0,
-        columns: 1,
-    };
-    const ALL_COLUMNS: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "SELECT * FROM entries",
-        parameters: 0,
-        columns: 2,
-    };
-    const ADD_COLUMN: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "ALTER TABLE entries ADD COLUMN extra INTEGER",
-        parameters: 0,
-        columns: 0,
-    };
+        0,
+        1,
+    );
+    const EXACT_ROW: Entry = Entry::new("SELECT 7, 'abc'", 0, 2);
+    const ALL_COLUMNS: Entry = Entry::new("SELECT * FROM entries", 0, 2);
+    const SHORTEN_NAMES: Entry = Entry::new("UPDATE entries SET name=substr(name,1,1)", 0, 0);
+    const ADD_COLUMN: Entry = Entry::new("ALTER TABLE entries ADD COLUMN extra INTEGER", 0, 0);
 }
 
 pub const LIMITS: Limits = Limits {
@@ -68,25 +48,18 @@ pub const LIMITS: Limits = Limits {
     },
 };
 
-pub const MEMORY: Option<Memory> = match common::MEMORY {
-    Some(base) => Some(Memory {
-        results: Results {
-            rows: 2,
-            bytes: 4 << 10,
-        },
-        ..base
-    }),
-    None => None,
+pub const MEMORY: Memory = Memory {
+    results: Results {
+        rows: 2,
+        bytes: 4 << 10,
+    },
+    ..common::MEMORY
 };
 
 cartel_sqlite::sqlite_database! {
     #[catalog]
     pub struct Native;
-    const VALUE: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "SELECT ?1",
-        parameters: usize::MAX,
-        columns: 1,
-    };
+    const VALUE: Entry = Entry::new("SELECT ?1", usize::MAX, 1);
 }
 
 #[derive(Clone, Copy)]
@@ -94,19 +67,21 @@ cartel_sqlite::sqlite_database! {
 pub struct Aligned(pub i64);
 
 // SAFETY: this row consumes exactly one integer and retains no input borrow.
-unsafe impl row::raw::Decode for Aligned {
-    type Description = Self;
-    const N_COLS: usize = 1;
-    type Borrowed<'row> = Self;
-
-    fn borrow<'row>(row: &mut row::raw::Reader<'row>) -> Result<Self, cartel_sqlite::Error> {
+unsafe impl row::raw::Scalar for Aligned {
+    type Description = i64;
+    fn read(row: &mut row::raw::Reader<'_>) -> Result<Self, cartel_sqlite::Error> {
         <i64 as row::raw::Decode>::borrow(row).map(Self)
     }
+}
 
-    fn retain<'source, 'arena, T: Copy + 'arena>(
-        value: Self,
-        _: &mut row::raw::Retainer<'arena, T>,
-    ) -> Result<Self, cartel_sqlite::Error> {
-        Ok(value)
+#[derive(Clone, Copy)]
+pub struct CountedEntry;
+
+// SAFETY: the tuple decoder consumes the full entry and this marker retains no data.
+unsafe impl row::raw::Scalar for CountedEntry {
+    type Description = (i64, String);
+    const N_COLS: usize = <Self::Description as row::raw::Decode>::N_COLS;
+    fn read(row: &mut row::raw::Reader<'_>) -> Result<Self, cartel_sqlite::Error> {
+        <Self::Description as row::raw::Decode>::borrow(row).map(|_| Self)
     }
 }

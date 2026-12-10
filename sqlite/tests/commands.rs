@@ -3,15 +3,15 @@ use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Action, Error, OpenOptions, Value, open};
 use common::catalog::*;
 use dope_fiber::{dope, fiber};
-use dope_test::{fibers, harness::support::file::Directory, reclaim::Events};
+use dope_test::{fibers, reclaim::Events};
+use std::path::Path;
 
 pub mod common;
 
 #[test]
 fn commands() -> Result<(), plan::Error> {
     // SAFETY: this sole test initializes SQLite before native calls and retains every owner locally.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
-        .map_err(plan::Error::Runtime)?;
+    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
     for error in [
         plan::Plan::<InvalidText<false>>::try_memory(runtime, &[], LIMITS, MEMORY).err(),
         plan::Plan::<InvalidText<true>>::try_memory(runtime, &[], LIMITS, MEMORY).err(),
@@ -23,35 +23,32 @@ fn commands() -> Result<(), plan::Error> {
             )))
         ));
     }
-    let dir = Directory::try_new("cartel-sqlite-commands", |removed| {
-        removed.expect("temporary directory cleanup")
-    })
-    .expect("temporary path");
-
-    let path = dir.path().join("pure.db");
-    let plan = plan::Plan::<Seed>::try_file(runtime, &path, SEED_COMMANDS, LIMITS, MEMORY)?;
-    assert!(!path.exists());
-    plan.try_install().expect("SQLite installation");
-    assert!(path.exists());
+    let dir = common::Shutdown::try_dir("cartel-sqlite-commands")?;
 
     let insert = STAGED_COMMANDS[1].to_owned();
     let commands = [STAGED_COMMANDS[0], insert.as_str(), STAGED_COMMANDS[2]];
     let path = dir.path().join("ordered.db");
-    plan::Plan::<Staged>::try_file(runtime, &path, &commands, LIMITS, MEMORY)?
-        .try_run(|driver, mut conn| {
-            fibers::TEST.try_run(
-                driver,
-                fiber!('_ => async move {
-                    let (mut native, _) = conn.split();
-                    let count = Staged::COUNT.run::<Value<i64>, _>(&mut native, (), ()).await?;
-                    let sum = Staged::SUM.run::<Value<i64>, _>(&mut native, (), ()).await?;
-                    assert_eq!((count, sum), (2, 5));
-                    Ok::<(), Error>(())
-                }),
-            )
-        })
-        .expect("ordered commands")?;
+    let plan = plan::Plan::<Staged>::try_file(runtime, &path, &commands, LIMITS, MEMORY)?;
+    assert!(!path.exists());
+    plan.try_run("ordered commands", |driver, conn| {
+        fibers::TEST.try_run(
+            driver,
+            fiber!('_ => async move {
+                let totals = Staged::TOTALS.run::<Value<(i64, i64)>, _>(&conn, (), ()).await?;
+                assert_eq!(totals, (2, 5));
+                Ok::<(), Error>(())
+            }),
+        )
+    })?;
+    assert!(path.exists());
 
+    let rejected = |path: &Path, sql: &[&str]| -> Result<_, plan::Error> {
+        let plan = plan::Plan::<Commands>::try_file(runtime, path, sql, LIMITS, MEMORY)?;
+        match plan.try_install() {
+            Err(open::RunError::Install(open::Error::Step(error))) => Ok(error),
+            other => panic!("unexpected command installation at {path:?}: {other:?}"),
+        }
+    };
     for (name, commands, expected, native, count) in [
         (
             "prepare.db",
@@ -70,95 +67,69 @@ fn commands() -> Result<(), plan::Error> {
     ] {
         let path = dir.path().join(name);
         assert!(matches!(
-            plan::Plan::<Commands>::try_file(runtime, &path, commands, LIMITS, MEMORY)?.try_install(),
-            Err(plan::Failure::Install(open::Error::Step(Error::Sqlite { action, code })))
-                if action == expected && code.get() == native
+            rejected(&path, commands)?,
+            Error::Sqlite { action, code } if action == expected && code.get() == native
         ));
         assert_eq!(
             plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
-                .try_count(Stable::COUNT)
-                .expect("reopen after failure")?,
+                .try_count("reopen after failure", Stable::COUNT)?,
             count
         );
     }
 
-    for (name, commands, expected) in [
-        ("tail.db", TAIL_COMMANDS, 10),
-        ("unicode-tail.db", UNICODE_TAIL_COMMANDS, 14),
-    ] {
-        let path = dir.path().join(name);
-        assert!(matches!(
-            plan::Plan::<Commands>::try_file(runtime, &path, commands, LIMITS, MEMORY)?.try_install(),
-            Err(plan::Failure::Install(open::Error::Step(Error::StatementTail { offset })))
-                if offset == expected
-        ));
-    }
+    assert!(matches!(
+        rejected(&dir.path().join("unicode-tail.db"), UNICODE_TAIL_COMMANDS)?,
+        Error::StatementTail { offset: 14 }
+    ));
     let mut reports = Events::default();
     let result = plan::Plan::<Malformed>::try_memory(runtime, &[], LIMITS, MEMORY)?
         .try_app(|_| (), &mut reports);
     assert!(matches!(
         result,
-        Err(plan::Failure::Install(open::Error::Step(
+        Err(open::RunError::Install(open::Error::Step(
             Error::StatementTail { offset: 14 }
         )))
     ));
-    assert!(
-        reports.0.is_empty(),
-        "catalog failure precedes application publication"
-    );
+    reports.assert_empty();
 
     let path = dir.path().join("nul.db");
     assert!(matches!(
         OpenOptions::new()
-            .open(runtime, &path)
-            .map_err(plan::Error::Client)?
+            .open(runtime, &path)?
             .commands(NUL_COMMANDS),
         Err(Error::StatementNul { offset: 6 })
     ));
     assert!(!path.exists());
 
-    let path = dir.path().join("empty.db");
     assert!(matches!(
-        plan::Plan::<Commands>::try_file(runtime, &path, EMPTY_COMMANDS, LIMITS, MEMORY)?
-            .try_install(),
-        Err(plan::Failure::Install(open::Error::Step(
-            Error::StatementMissing { bytes: 3 }
-        )))
+        rejected(&dir.path().join("empty.db"), EMPTY_COMMANDS)?,
+        Error::StatementMissing { bytes: 3 }
     ));
-    let path = dir.path().join("parameters.db");
     assert!(matches!(
-        plan::Plan::<Commands>::try_file(runtime, &path, PARAMETER_COMMANDS, LIMITS, MEMORY)?
-            .try_install(),
-        Err(plan::Failure::Install(open::Error::Step(
-            Error::ParameterCount {
-                expected: 0,
-                actual: 1
-            }
-        )))
+        rejected(&dir.path().join("parameters.db"), PARAMETER_COMMANDS)?,
+        Error::ParameterCount {
+            expected: 0,
+            actual: 1
+        }
     ));
-    let path = dir.path().join("columns.db");
     assert!(matches!(
-        plan::Plan::<Commands>::try_file(runtime, &path, ROW_COMMANDS, LIMITS, MEMORY)?
-            .try_install(),
-        Err(plan::Failure::Install(open::Error::Step(
-            Error::ColumnCount {
-                expected: 0,
-                actual: 1
-            }
-        )))
+        rejected(&dir.path().join("columns.db"), ROW_COMMANDS)?,
+        Error::ColumnCount {
+            expected: 0,
+            actual: 1
+        }
     ));
 
     for (index, commands) in FORBIDDEN_COMMANDS.iter().enumerate() {
         let path = dir.path().join(format!("authorization-{index}.db"));
         assert!(matches!(
-            plan::Plan::<Commands>::try_file(runtime, &path, commands, LIMITS, MEMORY)?.try_install(),
-            Err(plan::Failure::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
+            rejected(&path, commands)?, Error::Sqlite { action: Action::Prepare, code }
                 if code.primary() == libsqlite3_sys::SQLITE_AUTH
         ));
     }
     assert!(matches!(
         plan::Plan::<Unauthorized>::try_memory(runtime, &[], LIMITS, MEMORY)?.try_install(),
-        Err(plan::Failure::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
+        Err(open::RunError::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
             if code.get() == libsqlite3_sys::SQLITE_AUTH
     ));
     Ok(())

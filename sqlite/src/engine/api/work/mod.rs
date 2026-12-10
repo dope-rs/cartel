@@ -1,8 +1,10 @@
-use crate::{api::stmt, catalogs, limits, retry, runtime::heap, sys};
-use std::{cell, mem, ops::ControlFlow};
+use crate::{limits, sys};
+use std::{cell, mem, num::NonZeroU32, ops::ControlFlow};
 
 mod health;
+mod sealed;
 pub(in crate::engine) use health::Health;
+pub(in crate::engine) use sealed::Claim;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) enum Permission {
@@ -11,34 +13,33 @@ pub(in crate::engine) enum Permission {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
+pub(in crate::engine::api) enum Scope {
     Idle,
     Active,
     Granted(Permission),
 }
 
 pub(crate) struct Work {
-    pub(crate) heap: heap::raw::Retained,
-    primary: cell::Cell<u64>,
+    pub(in crate::engine::api) primary: cell::Cell<u64>,
     scope: cell::Cell<Scope>,
     pub(in crate::engine) ending: sys::Ending,
     pub(in crate::engine) health: Health,
-    debt: cell::Cell<Debt>,
+    pub(in crate::engine) debt: cell::Cell<Debt>,
 }
 
 #[derive(Clone, Copy)]
-enum Debt {
+pub(in crate::engine) enum Debt {
     None,
-    Rollback,
+    /// An abandoned savepoint depth, or else the whole transaction.
+    Owed(Option<NonZeroU32>),
     Failed,
 }
 
 pub(in crate::engine) struct Grant<'meter>(&'meter cell::Cell<Scope>);
 
 impl Work {
-    pub(crate) const fn new(heap: heap::raw::Retained) -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            heap,
             primary: cell::Cell::new(0),
             scope: cell::Cell::new(Scope::Idle),
             ending: sys::Ending::new(),
@@ -47,41 +48,21 @@ impl Work {
         }
     }
 
-    pub(in crate::engine) fn finish(&self, retry: &mut retry::Slot<'_>) {
-        self.end();
-        retry.finish();
-    }
-
     pub(crate) fn rollback(&self) {
         if !matches!(self.debt.get(), Debt::Failed) {
-            self.debt.set(Debt::Rollback);
+            self.debt.set(Debt::Owed(None));
         }
     }
 
     pub(in crate::engine) fn has_rollback(&self) -> bool {
-        matches!(self.debt.get(), Debt::Rollback)
+        matches!(self.debt.get(), Debt::Owed(_))
     }
 
-    pub(crate) fn cleanup<I: catalogs::Catalog>(
-        &self,
-        slots: &mut stmt::raw::Storage<I>,
-        progress: limits::Progress,
-    ) -> Result<(), crate::Error> {
-        if !self.has_rollback() {
-            return Ok(());
+    /// Dropping an outer scope also undoes its abandoned children.
+    pub(in crate::engine) fn abandon(&self, depth: NonZeroU32) {
+        if matches!(self.debt.get(), Debt::None | Debt::Owed(Some(_))) {
+            self.debt.set(Debt::Owed(Some(depth)));
         }
-        let result = self
-            .begin(progress)
-            .and_then(|()| self.native(slots.control::<2>(self)));
-        self.end();
-        match &result {
-            Ok(()) => self.debt.set(Debt::None),
-            Err(_) => {
-                self.debt.set(Debt::Failed);
-                self.health.fail();
-            }
-        }
-        result
     }
 
     pub(crate) fn native<T>(&self, result: Result<T, sys::Fault>) -> Result<T, crate::Error> {
@@ -100,23 +81,14 @@ impl Work {
         }
     }
 
-    pub(crate) fn charge(&self) -> &Self {
-        let _ = self.tick();
+    pub(crate) fn charge<const UNITS: u64>(&self) -> &Self {
+        self.primary.set(self.primary.get().saturating_sub(UNITS));
         self
     }
 
-    pub(crate) fn admit(&self, primary: limits::Progress) -> Result<(), crate::Error> {
-        self.health.check()?;
-        self.begin(primary)
-    }
-
-    pub(in crate::engine) fn begin(&self, quota: limits::Progress) -> Result<(), crate::Error> {
-        if self.scope.get() != Scope::Idle {
-            return Err(crate::Error::ReentrantQuery);
-        }
+    fn start(&self, quota: limits::Progress) {
         self.primary.set(quota.get());
         self.scope.set(Scope::Active);
-        Ok(())
     }
 
     pub(in crate::engine) fn tick(&self) -> ControlFlow<()> {
@@ -135,7 +107,7 @@ impl Work {
         }
     }
 
-    pub(in crate::engine) fn end(&self) {
+    fn end(&self) {
         self.scope.set(Scope::Idle);
     }
 

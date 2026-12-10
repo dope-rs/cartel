@@ -1,200 +1,252 @@
 use crate::{
-    api::{exec, stmt},
-    config, row,
+    Error,
+    api::{exec, stmt::Prepared},
+    config::Config,
+    row,
 };
-use std::{mem, ptr};
+use o3::alloc::{self, VecExt as _};
+use std::{convert::Infallible, marker::PhantomData, task::Poll};
 
+#[doc(hidden)]
 pub trait Output: Sized {
-    const COLUMNS: Option<usize>;
+    const FIRST: bool = false;
+    const EOF: Poll<Self::Result> = Poll::Pending;
     type Row;
+    type Scan: Scan<Self::Row>;
     type Input;
     type Result;
-
-    fn start(input: Self::Input, config: &config::Config) -> Result<Self, crate::Error>;
-
-    /// # Safety
-    /// The statement is positioned on its admitted row. On error, the state may only be dropped.
-    unsafe fn row(
-        stmt: &mut stmt::Prepared<'_>,
-        state: &mut Self,
-        config: &config::Config,
-    ) -> Result<(), crate::Error>;
-
-    /// # Safety
-    /// Every preceding row succeeded and the result state remains initialized.
-    unsafe fn finish(self) -> Result<Self::Result, crate::Error>;
+    fn start(input: Self::Input, config: &Config) -> Result<(Self, Self::Scan), Error>;
+    fn push(
+        &mut self,
+        value: <Self::Scan as Scan<Self::Row>>::View<'_>,
+        config: &Config,
+    ) -> Result<(), Error>;
+    fn finish(self, stmt: &Prepared<'_>) -> Result<Self::Result, Error>;
 }
 
-impl Output for exec::Command {
+fn scan<O>(output: O, config: &Config) -> (O, usize) {
+    (output, config.scan_rows())
+}
+
+pub trait Scan<R> {
+    type View<'r>;
     const COLUMNS: Option<usize> = None;
-    type Row = ();
-    type Input = ();
-    type Result = ();
-
-    fn start(_: (), _: &config::Config) -> Result<Self, crate::Error> {
-        Ok(Self)
-    }
-
-    unsafe fn row(
-        _: &mut stmt::Prepared<'_>,
-        _: &mut Self,
-        _: &config::Config,
-    ) -> Result<(), crate::Error> {
-        Err(crate::Error::UnexpectedRows {
+    /// # Safety
+    /// The statement is on a row whose column count has been admitted. SINGLE consumes only the first row.
+    unsafe fn read<'r, const SINGLE: bool>(
+        &mut self,
+        _: &'r mut Prepared<'_>,
+        _: &Config,
+    ) -> Result<Self::View<'r>, Error> {
+        Err(Error::UnexpectedRows {
             expected: 0,
             minimum: 1,
         })
     }
+}
 
-    unsafe fn finish(self) -> Result<(), crate::Error> {
+impl<R: row::raw::Decode> Scan<R> for usize {
+    type View<'r> = R::Borrowed<'r>;
+    const COLUMNS: Option<usize> = Some(R::N_COLS);
+
+    unsafe fn read<'r, const SINGLE: bool>(
+        &mut self,
+        stmt: &'r mut Prepared<'_>,
+        config: &Config,
+    ) -> Result<Self::View<'r>, Error> {
+        if !SINGLE {
+            *self = self.checked_sub(1).ok_or(Error::ScanRows {
+                capacity: config.scan_rows(),
+            })?;
+        }
+        row::raw::Reader::read::<R>(stmt, config.row_bytes().cast_unsigned())
+    }
+}
+
+pub(in crate::engine::api::exec) struct Borrow<R>(PhantomData<fn() -> R>);
+
+impl<R: row::raw::Decode> Output for Borrow<R> {
+    const EOF: Poll<()> = Poll::Ready(());
+    type Row = R;
+    type Scan = usize;
+    type Input = ();
+    type Result = ();
+    fn start(_: (), config: &Config) -> Result<(Self, usize), Error> {
+        Ok(scan(Self(PhantomData), config))
+    }
+    fn push(&mut self, _: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
         Ok(())
+    }
+    fn finish(self, _: &Prepared<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+pub trait Changes {
+    fn read(stmt: &Prepared<'_>) -> Self;
+}
+
+impl Changes for () {
+    fn read(_: &Prepared<'_>) -> Self {
+        Self::default()
+    }
+}
+
+impl Changes for u64 {
+    fn read(stmt: &Prepared<'_>) -> Self {
+        stmt.changes()
+    }
+}
+
+impl<R> Scan<R> for () {
+    type View<'r> = Infallible;
+}
+
+impl<R: Changes> Output for exec::Command<R> {
+    type Row = R;
+    type Scan = ();
+    type Input = ();
+    type Result = R;
+    fn start(_: (), _: &Config) -> Result<(Self, Self::Scan), Error> {
+        Ok((Self(PhantomData), ()))
+    }
+    fn push(&mut self, value: Infallible, _: &Config) -> Result<(), Error> {
+        match value {}
+    }
+    fn finish(self, stmt: &Prepared<'_>) -> Result<R, Error> {
+        Ok(R::read(stmt))
     }
 }
 
 pub struct Required<const YES: bool>;
-
 pub trait Cardinality<T> {
     type Result;
-    fn finish(value: Option<T>) -> Result<Self::Result, crate::Error>;
+    fn finish(value: Option<T>) -> Result<Self::Result, Error>;
 }
-
 impl<T> Cardinality<T> for Required<true> {
     type Result = T;
-    fn finish(value: Option<T>) -> Result<T, crate::Error> {
-        value.ok_or(crate::Error::QueryReturnedNoRows)
+    fn finish(value: Option<T>) -> Result<T, Error> {
+        value.ok_or(Error::QueryReturnedNoRows)
     }
 }
-
 impl<T> Cardinality<T> for Required<false> {
     type Result = Option<T>;
-    fn finish(value: Option<T>) -> Result<Self::Result, crate::Error> {
+    fn finish(value: Option<T>) -> Result<Self::Result, Error> {
         Ok(value)
     }
 }
 
-impl<R, const REQUIRED: bool> Output for exec::Value<R, REQUIRED>
+impl<R: row::Owned, const REQUIRED: bool> Output for exec::Value<R, REQUIRED>
 where
-    R: Copy + for<'row> row::raw::Decode<Borrowed<'row> = R>,
     Required<REQUIRED>: Cardinality<R>,
 {
-    const COLUMNS: Option<usize> = Some(R::N_COLS);
+    const FIRST: bool = true;
     type Row = R;
+    type Scan = usize;
     type Input = ();
     type Result = <Required<REQUIRED> as Cardinality<R>>::Result;
-
-    fn start(_: (), config: &config::Config) -> Result<Self, crate::Error> {
-        Ok(Self {
-            first: None,
-            rows: config.scan_rows(),
-        })
+    fn start(_: (), config: &Config) -> Result<(Self, Self::Scan), Error> {
+        Ok(scan(Self(None), config))
     }
-
-    unsafe fn row(
-        stmt: &mut stmt::Prepared<'_>,
-        state: &mut Self,
-        config: &config::Config,
-    ) -> Result<(), crate::Error> {
-        let value = borrow::<R>(stmt, config, &mut state.rows)?;
-        if state.first.is_none() {
-            state.first = Some(value);
+    fn push(&mut self, value: R::Borrowed<'_>, config: &Config) -> Result<(), Error> {
+        if self.0.is_none() {
+            self.0 = Some(R::try_own(value, &mut config.result_bytes())?);
         }
         Ok(())
     }
-
-    unsafe fn finish(self) -> Result<Self::Result, crate::Error> {
-        Required::<REQUIRED>::finish(self.first)
+    fn finish(self, _: &Prepared<'_>) -> Result<Self::Result, Error> {
+        Required::<REQUIRED>::finish(self.0)
     }
 }
 
-impl<'rows, R: row::raw::Decode, const REQUIRED: bool> Output for exec::First<'rows, R, REQUIRED>
+impl<'r, R: row::raw::Decode, const REQUIRED: bool> Output for exec::First<'r, R, REQUIRED>
 where
-    Required<REQUIRED>: Cardinality<R::Borrowed<'rows>>,
+    Required<REQUIRED>: Cardinality<R::Borrowed<'r>>,
 {
-    const COLUMNS: Option<usize> = Some(R::N_COLS);
+    const FIRST: bool = true;
     type Row = R;
-    type Input = row::Arena<'rows>;
-    type Result = <Required<REQUIRED> as Cardinality<R::Borrowed<'rows>>>::Result;
-
-    fn start(arena: Self::Input, config: &config::Config) -> Result<Self, crate::Error> {
-        Ok(Self {
-            first: mem::MaybeUninit::new(exec::One::Unread(arena)),
-            rows: config.scan_rows(),
-        })
-    }
-
-    unsafe fn row(
-        stmt: &mut stmt::Prepared<'_>,
-        state: &mut Self,
-        config: &config::Config,
-    ) -> Result<(), crate::Error> {
-        let value = borrow::<R>(stmt, config, &mut state.rows)?;
-        // SAFETY: start or the preceding successful row initialized One. Errors never reenter it.
-        let first = unsafe { state.first.assume_init_mut() };
-        if let exec::One::Unread(arena) = first {
-            // SAFETY: this is the sole original arena grant; no inner value is read after its move.
-            let arena = unsafe { ptr::read(arena) };
-            let mut retained = row::raw::Retainer::<()>::new(arena, 1)?;
-            let value = R::retain(value, &mut retained)?;
-            state.first.write(exec::One::Value(value));
-        }
-        Ok(())
-    }
-
-    unsafe fn finish(self) -> Result<Self::Result, crate::Error> {
-        // SAFETY: the native owner calls finish only after successful rows or an empty result.
-        let first = match unsafe { self.first.assume_init() } {
-            exec::One::Unread(_) => None,
-            exec::One::Value(value) => Some(value),
+    type Scan = usize;
+    type Input = row::Arena<'r>;
+    type Result = <Required<REQUIRED> as Cardinality<R::Borrowed<'r>>>::Result;
+    fn start(arena: Self::Input, config: &Config) -> Result<(Self, Self::Scan), Error> {
+        let output = Self {
+            arena: Some(arena),
+            value: None,
         };
-        Required::<REQUIRED>::finish(first)
+        Ok(scan(output, config))
+    }
+    fn push(&mut self, value: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
+        if let Some(arena) = self.arena.take() {
+            self.value = Some(arena.retain::<R>(value)?);
+        }
+        Ok(())
+    }
+    fn finish(self, _: &Prepared<'_>) -> Result<Self::Result, Error> {
+        Required::<REQUIRED>::finish(self.value)
     }
 }
 
-impl<'rows, R: row::raw::Decode> Output for exec::Collect<'rows, R>
+impl<'r, R: row::raw::Decode> Output for exec::Collect<'r, R>
 where
-    R::Borrowed<'rows>: 'rows,
+    R::Borrowed<'r>: 'r,
 {
-    const COLUMNS: Option<usize> = Some(R::N_COLS);
     type Row = R;
-    type Input = row::Arena<'rows>;
-    type Result = &'rows [R::Borrowed<'rows>];
-
-    fn start(arena: Self::Input, config: &config::Config) -> Result<Self, crate::Error> {
-        Ok(Self {
-            retained: row::raw::Retainer::new(arena, config.result_rows())?,
-            rows: config.scan_rows(),
-        })
+    type Scan = usize;
+    type Input = row::Arena<'r>;
+    type Result = &'r [R::Borrowed<'r>];
+    fn start(arena: Self::Input, config: &Config) -> Result<(Self, Self::Scan), Error> {
+        let output = Self(row::raw::Retainer::new(arena, config.result_rows())?);
+        Ok(scan(output, config))
     }
-
-    unsafe fn row(
-        stmt: &mut stmt::Prepared<'_>,
-        state: &mut Self,
-        config: &config::Config,
-    ) -> Result<(), crate::Error> {
-        let value = borrow::<R>(stmt, config, &mut state.rows)?;
-        let retained = R::retain(value, &mut state.retained)?;
-        state.retained.push(retained)
+    fn push(&mut self, value: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
+        let value = R::retain(value, &mut self.0)?;
+        self.0.push(value)
     }
-
-    unsafe fn finish(self) -> Result<Self::Result, crate::Error> {
-        Ok(self.retained.finish())
+    fn finish(self, _: &Prepared<'_>) -> Result<Self::Result, Error> {
+        Ok(self.0.finish())
     }
 }
 
-fn borrow<'row, R: row::raw::Decode>(
-    stmt: &'row mut stmt::Prepared<'_>,
-    config: &config::Config,
-    rows: &mut usize,
-) -> Result<R::Borrowed<'row>, crate::Error> {
-    let Some(left) = rows.checked_sub(1) else {
-        return Err(crate::Error::ScanRows {
-            capacity: config.scan_rows(),
-        });
-    };
-    *rows = left;
-    R::borrow(&mut row::raw::Reader::new(
-        stmt,
-        config.row_bytes().cast_unsigned(),
-        mem::size_of::<R::Borrowed<'_>>(),
-    )?)
+impl<R: row::Owned> Output for exec::All<R> {
+    type Row = R;
+    type Scan = usize;
+    type Input = ();
+    type Result = Vec<R>;
+    fn start(_: (), config: &Config) -> Result<(Self, Self::Scan), Error> {
+        let output = Self {
+            values: Vec::new(),
+            bytes: config.result_bytes(),
+        };
+        Ok(scan(output, config))
+    }
+    fn push(&mut self, value: R::Borrowed<'_>, config: &Config) -> Result<(), Error> {
+        let len = self.values.len();
+        let limit = config.result_rows();
+        if len == limit {
+            return Err(Error::CollectRows {
+                required: len + 1,
+                available: limit,
+            });
+        }
+        let value = R::try_own(value, &mut self.bytes)?;
+        if len == self.values.capacity() {
+            let size = size_of::<R>();
+            let slots = self.bytes.checked_div(size).unwrap_or(usize::MAX);
+            let extra = len.max(1).min(limit - len).min(slots);
+            if extra == 0 {
+                return Err(Error::CollectRowBytes {
+                    required: size,
+                    available: self.bytes,
+                });
+            }
+            self.values.try_grow(extra).map_err(Error::Allocation)?;
+            self.bytes -= extra * size;
+        }
+        // SAFETY: the exclusive vector had a spare slot or grew by at least one.
+        unsafe { alloc::raw::Vacant::new(&mut self.values) }.insert(value);
+        Ok(())
+    }
+    fn finish(self, _: &Prepared<'_>) -> Result<Vec<R>, Error> {
+        Ok(self.values)
+    }
 }

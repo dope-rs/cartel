@@ -1,22 +1,24 @@
 use cartel_sqlite::{open, runtime};
-use common::{Shutdown, engine::heap::*, forget, plan};
+use common::{
+    Shutdown,
+    forget::{self, Db, LIMITS, MEMORY},
+    plan,
+};
 use dope_core::executor::Build as _;
 
 pub mod common;
 
 #[test]
 fn forgotten_app_retires() -> Result<(), plan::Error> {
-    let memory = MEMORY.ok_or(plan::Error::Lookaside)?;
     // SAFETY: this sole test installs SQLite before native calls on its worker.
-    let runtime = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() })
-        .map_err(plan::Error::Runtime)?;
+    let runtime = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
     for expected in [forget::Stage::Pending, forget::Stage::Installed] {
         let commands = match expected {
             forget::Stage::Pending => forget::COMMANDS,
-            forget::Stage::Installed => COMMANDS,
+            forget::Stage::Installed => forget::INSTALLED_COMMANDS,
         };
         let (layout, config) =
-            plan::Plan::<Db>::try_memory(runtime, commands, LIMITS, memory)?.into_parts();
+            plan::Plan::<Db>::try_memory(runtime, commands, LIMITS, MEMORY)?.into_parts();
         ().run(
             config,
             layout,
@@ -36,9 +38,8 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
             |native| native.expect("native runtime"),
         );
     }
-    let count = plan::Plan::<Db>::try_memory(runtime, COMMANDS, LIMITS, memory)?
-        .try_count(Db::CHECK)
-        .expect("subsequent SQLite installation")?;
+    let count = plan::Plan::<Db>::try_memory(runtime, forget::INSTALLED_COMMANDS, LIMITS, MEMORY)?
+        .try_count("subsequent SQLite installation", Db::CHECK)?;
     assert_eq!(count, 1);
     Ok(())
 }

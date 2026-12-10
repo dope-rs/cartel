@@ -46,7 +46,7 @@ unsafe impl Decode for Vec<u8> {
     fn borrow<'row>(
         row: &mut row::raw::Reader<'row>,
     ) -> result::Result<Self::Borrowed<'row>, crate::Error> {
-        row.blob()
+        row.bytes::<false>()
     }
 
     fn retain<'source, 'arena, T: Copy + 'arena>(
@@ -65,20 +65,14 @@ unsafe impl<R: Decode> Decode for Option<R> {
     fn borrow<'row>(
         row: &mut row::raw::Reader<'row>,
     ) -> result::Result<Self::Borrowed<'row>, crate::Error> {
-        match row.take_nulls(R::N_COLS) {
-            row::Presence::Null => Ok(None),
-            row::Presence::Value => R::borrow(row).map(Some),
-        }
+        row.present(R::N_COLS).map(R::borrow).transpose()
     }
 
     fn retain<'source, 'arena, T: Copy + 'arena>(
         value: Self::Borrowed<'source>,
         state: &mut row::raw::Retainer<'arena, T>,
     ) -> result::Result<Self::Borrowed<'arena>, crate::Error> {
-        match value {
-            Some(value) => R::retain(value, state).map(Some),
-            None => Ok(None),
-        }
+        value.map(|value| R::retain(value, state)).transpose()
     }
 }
 

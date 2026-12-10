@@ -3,6 +3,7 @@ use std::{mem, time};
 
 #[derive(Debug)]
 pub enum Error {
+    Target(crate::Error),
     Catalog(crate::Error),
     ParameterItemsZero,
     ParameterItems {
@@ -121,13 +122,4 @@ pub(crate) enum Location {
 pub(crate) enum Kind {
     File,
     Memory,
-}
-
-impl Location {
-    pub(crate) const fn kind(&self) -> Kind {
-        match self {
-            Self::File(_) => Kind::File,
-            Self::Memory => Kind::Memory,
-        }
-    }
 }

@@ -4,6 +4,27 @@ pub struct Entry<'sql> {
     pub sql: &'sql str,
     pub parameters: usize,
     pub columns: usize,
+    pub(crate) read_first: bool,
+}
+
+impl<'sql> Entry<'sql> {
+    pub const fn new(sql: &'sql str, params: usize, columns: usize) -> Self {
+        Self {
+            sql,
+            parameters: params,
+            columns,
+            read_first: false,
+        }
+    }
+
+    /// Stop first-row outputs at the first row, skipping subsequent rows and errors.
+    /// Installation requires a read-only native statement.
+    pub const fn read_first(self) -> Self {
+        Self {
+            read_first: true,
+            ..self
+        }
+    }
 }
 
 /// Closed SQL program set accepted by a database.

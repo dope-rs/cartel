@@ -1,27 +1,27 @@
-use crate::common;
-use cartel_sqlite::{Budget, Busy, Limits, Work};
+use crate::common::{self, catalog::ITEMS_TABLE};
+use cartel_sqlite::{Budget, Busy, Command, Connection, Entry, Error, Limits, Transaction, Work};
+use dope_fiber::{dope, fiber_fn};
 use std::{num::NonZero, time::Duration};
 
-pub const COMMANDS: &[&str] = &["CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY)"];
+pub const WAL_COMMANDS: &[&str] = &[ITEMS_TABLE, "INSERT INTO items (id) VALUES (0)"];
+pub const RETURNING_SQL: &str = "INSERT INTO items (id) VALUES (?1) RETURNING id";
 
 cartel_sqlite::sqlite_database! {
     #[catalog]
     pub struct Db;
-    const INSERT_ITEM: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "INSERT INTO items (id) VALUES (?1)",
-        parameters: 1,
-        columns: 0,
-    };
-    const INSERT_RETURNING: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "INSERT INTO items (id) VALUES (?1) RETURNING id",
-        parameters: 1,
-        columns: 1,
-    };
-    const COUNT_ITEMS: cartel_sqlite::Entry = cartel_sqlite::Entry {
-        sql: "SELECT count(*) FROM items",
-        parameters: 0,
-        columns: 1,
-    };
+    const INSERT_ITEM: Entry = Entry::new("INSERT INTO items (id) VALUES (?1)", 1, 0);
+    const INSERT_RETURNING: Entry = Entry::new(RETURNING_SQL, 1, 1);
+    const COUNT_ITEMS: Entry = Entry::new("SELECT count(*) FROM items", 0, 1);
+}
+
+#[fiber_fn('d)]
+pub(crate) async fn hold_write<'a, 'd>(
+    conn: &'a mut Connection<'_, '_, 'd, Db>,
+    id: i64,
+) -> Result<Transaction<'a, 'd, Db>, Error> {
+    let tx = conn.transaction().await?;
+    Db::INSERT_ITEM.run::<Command, _>(&tx, (), (id, ())).await?;
+    Ok(tx)
 }
 
 pub const LIMITS: Limits = Limits {
