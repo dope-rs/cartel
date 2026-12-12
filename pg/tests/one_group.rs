@@ -255,8 +255,7 @@ fn classify_error_scope() -> Result<(), topology::Failure> {
                             client.run_group::<TextQuery, _, _, 2>([(); 2], &mut out),
                         )
                         .expect("group driver")
-                        .err()
-                        .expect("server failure");
+                        .err().expect("server failure");
                     let detail = failure
                         .diagnostics()
                         .iter()
@@ -313,8 +312,7 @@ fn capacity_keeps_error() -> Result<(), topology::Failure> {
                             client.run_group::<TextQuery, _, _, 2>([(); 2], &mut out),
                         )
                         .expect("group driver")
-                        .err()
-                        .expect("diagnostic capacity failure");
+                        .err().expect("diagnostic capacity failure");
                     assert_eq!(failure.diagnostics().len(), 1);
                     let first = failure.diagnostic(0).expect("first diagnostic");
                     assert_eq!((first.code.as_str(), first.message), ("23505", "duplicate"));

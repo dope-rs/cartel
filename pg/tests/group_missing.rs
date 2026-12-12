@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 use cartel_pg::{api::results::group::Outcome, port::config::DEFAULT_OPERATION_WINDOW, reply};
 use dope::manifold::timing::Throughput;
 use dope_test::harness::peer::TcpScript;
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 
 use common::{
     port::Queries,

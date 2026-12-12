@@ -16,7 +16,7 @@ use dope::{
 };
 use o3::{
     base::Either,
-    buffer::{self, hold, resident},
+    buffer::{self, hold, hold::limits, resident},
     mem::slot,
 };
 use std::{mem::MaybeUninit, ptr};
@@ -54,9 +54,9 @@ impl<'d> Pending<'d> {
     pub(super) fn try_retain<S: hold::raw::Retain<'d> + ?Sized>(
         pending: &mut response::raw::Pending<Self>,
         payload: buffer::View<'_, S>,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, S::Payer>,
         logical: u32,
-        headroom: usize,
+        headroom: limits::Bound,
     ) -> Result<(), hold::Error> {
         let owner = pending
             .clear()
@@ -69,8 +69,14 @@ impl<'d> Pending<'d> {
                 .add(align_of::<crate::ReplyRow<'d>>())
                 .cast()
         };
-        replies::Row::try_retain::<_, false>(row, payload, budget, logical, headroom)?;
-        // SAFETY: retention initialized this exact variant in its final place.
+        replies::Row::try_retain::<_, false, _>(
+            slot::Vacant::new(row),
+            payload,
+            budget,
+            logical,
+            headroom,
+        )?
+        .detach();
         unsafe { pending.assume_block() };
         Ok(())
     }
@@ -129,7 +135,8 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
                 match fields {
                     Either::Left(row) => {
                         // SAFETY: this Ready owns the initialized row in its original slot.
-                        let row = unsafe { slot::raw::Vacant::new(&mut row.0).assume_init() };
+                        let row =
+                            unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut row.0)) };
                         let (error, row) = match selected.try_push(row) {
                             Ok(())
                             | Err(usage::InsertError::Front {
@@ -154,7 +161,9 @@ impl<'port, 'd: 'port, I: Instance, const ID: u8>
                     }
                     Either::Right(report) => {
                         // SAFETY: this Ready owns the initialized diagnostic in its original slot.
-                        let report = unsafe { slot::raw::Vacant::new(&mut report.0).assume_init() };
+                        let report = unsafe {
+                            slot::raw::Init::assume_init(slot::Vacant::new(&mut report.0))
+                        };
                         match selected.try_failure() {
                             Ok(slot) => match port::raw::try_report(slot, lane, report) {
                                 Ok(depth) => queue.reindex(depth),

@@ -124,7 +124,7 @@ impl Limits {
         ) -> Result<(), Operation>,
     ) -> Result<(), Error> {
         let settings = self.try_config()?;
-        let (body, cleanup) = topology::session::<false, _, _, _, Infallible, _>(
+        let (body, cleanup) = topology::Scope::<_, Infallible>::default().session::<false, _, _>(
             port::Port::<I>::plan(config, settings),
             address,
             (500, 512_000),
@@ -143,9 +143,8 @@ impl Limits {
                     });
                 Ok((body, cleanup))
             },
-            |result| topology::reported(context, result),
         )
-        .map_err(Error::Session)?;
+        .map_err(|error| Error::Session(topology::describe(context, error)))?;
         match body {
             Err(error) => Err(Error::Body(error, cleanup.err().map(Box::new))),
             Ok(()) => cleanup.map_err(Error::Cleanup),

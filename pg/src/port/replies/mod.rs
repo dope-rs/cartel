@@ -17,13 +17,14 @@ use dope::{
 };
 use o3::{
     base::cell::region,
-    buffer::{self, hold, resident, storage::Shared},
+    buffer::{self, hold, hold::limits, resident, storage::Owned, storage::Shared},
     depot::{
         self,
         arena::pool::{self, shared},
     },
+    mem::slot,
 };
-use std::{cmp::Ordering, mem::MaybeUninit, num::NonZero, ptr::NonNull};
+use std::{cmp::Ordering, num::NonZero, ops::ControlFlow, ptr::NonNull};
 
 mod batch;
 pub mod groups;
@@ -153,26 +154,37 @@ impl<S: AsRef<[u8]>> Row<S> {
 }
 
 impl<'d> Row<Shared<hold::Owner<'d>>> {
-    pub(crate) fn try_retain<S: hold::raw::Retain<'d> + ?Sized, const COLLECTED: bool>(
-        place: &mut MaybeUninit<Self>,
+    pub(crate) fn try_retain<'p, S: hold::raw::Retain<'d> + ?Sized, const COLLECTED: bool, B>(
+        out: slot::Vacant<'p, Self, B>,
         payload: buffer::View<'_, S>,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, S::Payer>,
         logical: u32,
-        headroom: usize,
-    ) -> Result<(), hold::Error> {
-        let place = port::raw::backing(place);
-        if let Some(length) = NonZero::new(logical as usize) {
-            if memory::RETENTION.can_share(length, &payload) {
-                return S::try_retain(payload, budget, place);
+        headroom: limits::Bound,
+    ) -> Result<slot::Occupied<'p, Self, B>, hold::Error> {
+        match NonZero::new(logical as usize) {
+            Some(length) if memory::RETENTION.can_share(length, &payload) => {
+                S::try_retain(payload, *budget, out)
             }
-            if let Ok(true) = S::try_share(payload, budget, headroom, place) {
-                return Ok(());
-            }
-        } else if !COLLECTED {
-            place.write(Shared::<hold::Owner<'_>>::EMPTY);
-            return Ok(());
+            Some(_) => match S::try_share(payload, *budget, headroom, out) {
+                Ok(ControlFlow::Continue(row)) => Ok(row),
+                Ok(ControlFlow::Break(out)) => S::try_copy(payload, *budget, out),
+                Err(rejected) => S::try_copy(payload, *budget, rejected.into_parts().0),
+            },
+            None if COLLECTED => S::try_copy(payload, *budget, out),
+            None => Ok(out.insert(Self(Shared::<hold::Owner<'_>>::EMPTY))),
         }
-        S::try_copy(payload, budget, place)
+    }
+}
+
+impl<'d> From<Shared<hold::Owner<'d>>> for Row<Shared<hold::Owner<'d>>> {
+    fn from(backing: Shared<hold::Owner<'d>>) -> Self {
+        Self(backing)
+    }
+}
+
+impl<'d> From<Owned<resident::Budget<'d>>> for Row<Shared<hold::Owner<'d>>> {
+    fn from(owned: Owned<resident::Budget<'d>>) -> Self {
+        Self(Shared::from(owned))
     }
 }
 

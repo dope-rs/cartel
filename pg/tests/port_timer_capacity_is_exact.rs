@@ -24,7 +24,7 @@ fn timer_capacity_is_exact() {
         admission_waiters: 1,
         ..Queries::ONE_INFLIGHT
     };
-    topology::session::<false, _, _, _, Infallible, _>(
+    topology::Scope::<_, Infallible>::default().session::<false, _, _>(
         try_plan::<Database>(capacity).expect("database config"),
         SocketAddr::from(([127, 0, 0, 1], 0)),
         (1, 1_024),
@@ -76,8 +76,8 @@ fn timer_capacity_is_exact() {
             let _alarm = runtime.drive((), exchange).expect("timer capacity driver");
             Ok(())
         },
-        |result| topology::reported("timer capacity", result),
     )
+    .map_err(|error| topology::describe("timer capacity", error))
     .expect("PostgreSQL session");
 }
 
@@ -87,7 +87,7 @@ fn typed_queries_free_timer() {
     TcpScript::with(
         |socket| Database::serve_timers(socket, &bytes),
         |server| {
-            topology::session::<false, _, _, _, Infallible, _>(
+            topology::Scope::<_, Infallible>::default().session::<false, _, _>(
                 try_plan::<Database>(Database::CAPACITY).expect("database config"),
                 server.addr(),
                 (1, 1_000),
@@ -184,8 +184,7 @@ fn typed_queries_free_timer() {
                     let failure = runtime
                         .drive((), TextQuery::run::<_, _, _, _, _, ExtractFirst<Option<Row<'_, '_, _>>>, (), _>(client, ()))
                         .expect("late failure driver")
-                        .err()
-                        .expect("late Sync failure");
+                        .err().expect("late Sync failure");
                     assert!(matches!(failure.kind(),
                         reply::Kind::Server(fields) if (fields.code.as_str(), fields.message) == ("23505", "duplicate")
                     ));
@@ -199,8 +198,8 @@ fn typed_queries_free_timer() {
                     )));
                     Ok(())
                 },
-                |result| topology::reported("typed query timers", result),
             )
+            .map_err(|error| topology::describe("typed query timers", error))
             .expect("PostgreSQL session");
             server
                 .finish()

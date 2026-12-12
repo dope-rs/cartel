@@ -29,6 +29,7 @@ use std::{
     cell::UnsafeCell,
     mem::{self, MaybeUninit},
     num::NonZero,
+    ops,
     ptr::NonNull,
     slice,
 };
@@ -184,16 +185,23 @@ impl<'d> Access<'d> {
             .map_err(Build::GroupRecords)?;
         let records = backing.as_mut_ptr();
         let width = layout.limits.records.get();
-        let records = array::raw::Block::try_new(layout.groups, ())
-            .map_err(Build::GroupRecordPool)?
-            .init(|index| {
-                // SAFETY: the plan admits one disjoint width for every initialized pool entry.
-                let slots = unsafe { NonNull::new_unchecked(records.add(index * width)) };
-                UnsafeCell::new(Records {
-                    slots: NonNull::slice_from_raw_parts(slots, width),
-                    len: 0,
-                })
-            });
+        let mut fill = array::raw::Fill::new(
+            array::raw::Block::try_new(layout.groups, ()).map_err(Build::GroupRecordPool)?,
+        );
+        let records = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    // SAFETY: the plan admits one disjoint width for every initialized pool entry.
+                    let slots = unsafe { NonNull::new_unchecked(records.add(index * width)) };
+                    vacant.insert(UnsafeCell::new(Records {
+                        slots: NonNull::slice_from_raw_parts(slots, width),
+                        len: 0,
+                    }))
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         let owners = recycle::Store::try_new(layout.groups).map_err(Build::GroupOwners)?;
         let bytes = Pool::try_from(layout.bytes).map_err(Build::GroupBytes)?;
         Ok(Self {

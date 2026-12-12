@@ -29,7 +29,7 @@ use dope::{
     manifold::client::conn,
 };
 use o3::{
-    buffer::{bytes::bounded, hold, resident::State, storage::Shared},
+    buffer::{bytes::bounded, resident::State},
     depot::{self, capacity},
     mem::{credit::fair, slot},
 };
@@ -55,17 +55,6 @@ pub(in crate::port) fn extent<S: AsRef<[u8]>>(
 ) -> bounded::raw::Input<&[u8], { u32::MAX as usize }> {
     // SAFETY: both Row owners retain the selected frame's original admitted extent.
     unsafe { bounded::raw::Input::new(row.as_slice()) }
-}
-
-pub(in crate::port) fn backing<'a, 'd>(
-    place: &'a mut MaybeUninit<crate::ReplyRow<'d>>,
-) -> &'a mut MaybeUninit<Shared<hold::Owner<'d>>> {
-    // SAFETY: the transparent Row and its only field have the same layout.
-    unsafe {
-        &mut *place
-            .as_mut_ptr()
-            .cast::<MaybeUninit<Shared<hold::Owner<'d>>>>()
-    }
 }
 
 pub(crate) fn try_report<'a, 'port, 'd>(
@@ -166,7 +155,7 @@ impl<'p, 'd, T: Copy, O, const N: usize> Receiving<'p, 'd, T, O, N> {
             (
                 self.target,
                 ptr::read(&self.observer),
-                slot::raw::Vacant::new(&mut *(&raw mut self.terminal).cast()).assume_init(),
+                slot::raw::Adopt::occupied((&raw mut self.terminal).cast()),
             )
         }
     }

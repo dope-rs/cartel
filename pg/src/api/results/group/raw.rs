@@ -92,9 +92,7 @@ impl<'o, 'p, 'd, T, const N: usize, const ID: u8> Collected<'o, 'p, 'd, T, N, ID
     ) -> api::Group<'o, 'p, 'd, T, N, ID> {
         if self.prefix == N && matches!(sync, Some(Ok(()))) && cause.is_none() && notes.is_empty() {
             // SAFETY: the packed array starts at the caller's address, and all N rows are initialized.
-            return Ok(unsafe {
-                slot::raw::Vacant::new(&mut *self.place.as_mut_ptr().cast()).assume_init()
-            });
+            return Ok(unsafe { slot::raw::Adopt::occupied(self.place.as_mut_ptr().cast()) });
         }
         Err(self.failure(notes, sync, cause))
     }
@@ -112,7 +110,7 @@ impl<'o, 'p, 'd, T, const N: usize, const ID: u8> Collected<'o, 'p, 'd, T, N, ID
             ptr::addr_of_mut!((*dest).diagnostics).write(notes);
             ptr::addr_of_mut!((*dest).sync).write(sync);
             ptr::addr_of_mut!((*dest).cause).write(cause);
-            slot::raw::Vacant::new(self.place).assume_init()
+            slot::raw::Init::assume_init(slot::Vacant::new(self.place))
         }
     }
 }

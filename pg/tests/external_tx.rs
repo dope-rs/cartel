@@ -47,10 +47,7 @@ fn groups_survive_finish() -> Result<(), runtime::Error> {
             (),
             Client::from(&tx).run_group::<WriteAddOne, _, _, _>(group, &mut write),
         )?;
-        let error = rt
-            .drive((), tx.finish(outcome))?
-            .err()
-            .expect("group failure");
+        let error = rt.drive((), tx.finish(outcome))?.err().expect("group failure");
         let failure = match error {
             FinishError::Operation(failure) => failure,
             FinishError::Commit(error)

@@ -43,7 +43,7 @@ pub(super) struct Layouts<P: ready::Policy> {
     pub(super) inflight: layout::Entries,
     pub(super) requests: requests::Plan,
     pub(super) response_arena: layout::Layout,
-    pub(super) retention_headroom: usize,
+    pub(super) retention_headroom: limits::Bound,
     pub(super) ready: ready::Plan<P>,
     pub(super) notifications: NonZero<u32>,
     pub(super) groups: Option<groups::Plan>,
@@ -220,9 +220,9 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
         let owners = capacity::Count::try_from(items + conns + notices.get() as usize)
             .map_err(Error::Owners)?;
         let headroom = if payload < FRAME_HEADER_BYTES {
-            0
+            limits::Bound::new(0)
         } else {
-            retained.admitted().bytes()
+            retained.admitted()
         };
         let mut ingress = retained.ingress(owners);
         ingress.retained = ingress
@@ -231,7 +231,7 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
             .map_err(Error::ResponseHeaders)?;
         ingress.retained = ingress
             .retained
-            .try_add(headroom)
+            .try_add(headroom.bytes())
             .map_err(Error::RetentionHeadroom)?;
         let resident = ingress.try_resident(conns, wire).map_err(Error::Memory)?;
         let base = request

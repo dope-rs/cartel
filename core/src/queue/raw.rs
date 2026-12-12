@@ -15,7 +15,7 @@ use o3::{
     depot::{self, queue::pool::fair},
     mem::{self, credit::fair::Cause, slot},
 };
-use std::{mem::MaybeUninit, ptr, task::Poll};
+use std::{ptr, task::Poll};
 
 pub struct Reservation<'lane, 'd, T, W>(fair::raw::Permit<'lane, 'd, NonEmpty<T>, W>);
 
@@ -48,10 +48,11 @@ impl<'d, T> Reservation<'_, 'd, T, ()> {
         token: &mut region::Token<region::Identity<'d>>,
         mut input: mem::raw::Occupied<'_, (NonEmpty<T>, R)>,
     ) -> R {
-        let pair = ptr::from_mut(input.get_mut()).cast::<MaybeUninit<(NonEmpty<T>, R)>>();
+        let pair = ptr::from_mut(input.get_mut()).cast::<(NonEmpty<T>, R)>();
         // SAFETY: the exclusive initialized pair transfers both destruction rights here.
         // The frame stays in the original input until the fair pool claims its final node.
-        let (frame, rest) = unsafe { slot::raw::Vacant::new(&mut *pair).assume_init() }.split();
+        let pair = unsafe { slot::raw::Adopt::occupied(pair) };
+        let (frame, rest) = pair.split();
         self.0.insert::<false, 0>(token, frame);
         let rest = rest.into_inner();
         // SAFETY: both fields have moved. Clearing the original option drops neither.

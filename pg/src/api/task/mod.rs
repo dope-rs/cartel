@@ -45,13 +45,13 @@ impl<'d> Wait<'_, 'd> {
     }
 }
 
-type StreamRequest<'p, 'd, D, B, const ID: u8, M> =
+type StreamWire<'p, 'd, D, B, const ID: u8, M> =
     port::raw::Transfer<'p, 'd, D, B, PhantomData<fn() -> M>, conn::Id<'d, KeyTag<ID>>, 0>;
 
 type Receive<'stream, 'alarm, 'port, 'd, D, B, const ID: u8, M> = Poll<
     Result<
         (
-            Active<'stream, Storage<StreamRequest<'port, 'd, D, B, ID, M>>>,
+            Active<'stream, Storage<StreamWire<'port, 'd, D, B, ID, M>>>,
             Wait<'alarm, 'd>,
         ),
         Error<'d, ID>,
@@ -85,7 +85,7 @@ pub(crate) struct Stream<
     B = NonEmpty<Span>,
 > {
     port: &'port port::Port<'d, I, ID>,
-    state: Storage<StreamRequest<'port, 'd, D, B, ID, Mode<CLOSE>>>,
+    state: Storage<StreamWire<'port, 'd, D, B, ID, Mode<CLOSE>>>,
     _bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     budget: Due<'d>,
     item: PhantomData<fn() -> T>,

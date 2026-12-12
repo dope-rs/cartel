@@ -14,7 +14,7 @@ use o3::{
     base::{cell::region, num::bounded},
     depot::{
         self, array, capacity,
-        queue::{indexed::shared, links, round::values},
+        queue::{indexed, links, round::values},
     },
     mem,
 };
@@ -107,7 +107,7 @@ impl<'d, const ID: u8> Scram<'d, ID> {
     pub(crate) fn try_entry(
         &self,
         owner: conn::Id<'d, route::KeyTag<ID>>,
-    ) -> Result<links::Index, shared::Bounds> {
+    ) -> Result<links::Index, indexed::Bounds> {
         let waiter = self.waiters.try_slot(owner.index().into_usize())?;
         waiter.write(Member { owner, job: None });
         Ok(waiter.index())

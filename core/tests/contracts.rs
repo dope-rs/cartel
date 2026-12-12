@@ -1,7 +1,6 @@
-use dope::core::executor::Build as _;
-use dope_test::reclaim;
+use dope_test::{harness::Executor, reclaim};
 
-use std::{mem, pin};
+use std::mem;
 
 use cartel_core::{
     frame::{Buffer, Sensitivity},
@@ -11,7 +10,7 @@ use cartel_core::{
 use dope::core::executor::task::wait;
 use dope::{core::driver::settings, manifold::network::conn::egress};
 use o3::{
-    base::cell::brand,
+    base::cell::{brand, region},
     buffer::{
         pool,
         storage::inline,
@@ -69,7 +68,8 @@ fn restores_input_credit() {
         layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
     )
     .expect("topology fixture completed");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let requests = queue::Arena::try_new(requests, &token).expect("request storage");
         let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
             .expect("reply storage")
@@ -78,7 +78,7 @@ fn restores_input_credit() {
         let arena = requests
             .try_bind(replies.capacity())
             .expect("matching lane extent");
-        let requests = arena.lane(0).expect("request lane");
+        let requests = unsafe { queue::raw::Lane::from_index(&arena, reply::raw::LaneIndex::ZERO) };
         let replies = replies
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
@@ -124,7 +124,8 @@ fn queue_domain() {
         layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
     )
     .expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
             .expect("reply storage")
             .try_arena::<(), ()>()
@@ -133,8 +134,7 @@ fn queue_domain() {
         let mismatch = queue::Arena::<(), ()>::try_new(config, &token)
             .expect("queue storage")
             .try_bind(replies.capacity())
-            .err()
-            .expect("different lane extent");
+            .err().expect("different lane extent");
         assert_eq!((mismatch.expected.get(), mismatch.actual.get()), (2, 1));
 
         let config = fair::Plan::new(3, 2).expect("queue layout");
@@ -142,13 +142,11 @@ fn queue_domain() {
             .expect("queue storage")
             .try_bind(replies.capacity())
             .expect("matching lane extent");
-        let first = requests.lane(0).expect("first request lane");
+        let first = unsafe { queue::raw::Lane::from_index(&requests, reply::raw::LaneIndex::ZERO) };
         let reply = replies
             .try_lane(reply::raw::LaneIndex::new::<1>())
             .expect("second reply lane");
-        let second = requests
-            .lane(reply.index().get())
-            .expect("second request lane");
+        let second = unsafe { queue::raw::Lane::from_index(&requests, reply.index()) };
         let slot = second.reserve().expect("request slot");
         let response = Receiver::try_new(reply, &mut token, &mut issue, [recv::Accepted::Unit], ())
             .expect("reply slot");
@@ -177,12 +175,8 @@ fn queue_domain() {
 #[test]
 fn clear_budget() {
     let mut reports = reclaim::Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
-        &mut reports,
-        |(), _, core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (_, life, control) = core.split();
             let context = life.context();
             let ready = wait::Notifier::new(context.driver_ref(), wait::Capacity::new(1));
@@ -193,7 +187,8 @@ fn clear_budget() {
                 let token = context.region_token();
                 let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
                 let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
-                let lane = arena.lane(0).expect("queue lane");
+                let lane =
+                    unsafe { queue::raw::Lane::from_index(&arena, reply::raw::LaneIndex::ZERO) };
                 if extra == 0 {
                     assert!(lane.clear(work, token, &ready) == egress::Cleared::Done);
                     assert_eq!(work.remaining(), budget);
@@ -214,8 +209,7 @@ fn clear_budget() {
                 );
                 assert!(lane.is_empty(token));
             }
-        },
-        |native| native.expect("native runtime"),
-    );
+        })
+        .expect("native runtime");
     reports.assert_empty();
 }

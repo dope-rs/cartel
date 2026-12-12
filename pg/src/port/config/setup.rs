@@ -1,6 +1,6 @@
 use crate::{
     port::{
-        Build, CONNECTOR_CONNECTION_LIMIT, Connector, Endpoints, Instance, Node, Port, config,
+        Build, Connector, Endpoints, Instance, Link, Node, Port, config,
         requests::cancel::{Control, Storage},
     },
     protocol::{Codec, logic},
@@ -8,7 +8,8 @@ use crate::{
 use dope::{
     core::driver::{
         self,
-        route::{KeyTag, table::conn},
+        route::{Identity, KeyTag, table::conn},
+        settings::Resource,
     },
     manifold::{
         app::{creation, env},
@@ -25,12 +26,13 @@ use dope::{
     net,
     runtime::random,
 };
+use o3::base::cell::region;
 use std::time;
 
 pub struct Prepared<const ID: u8, E: env::Spec, M = plan::Side> {
     pub(in crate::port) protocol: Codec,
     pub(in crate::port) ingress: ingress::Plan<ingress::Local>,
-    pub(in crate::port) plan: plan::Plan<KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT, M>,
+    pub(in crate::port) plan: Link<ID, M>,
     pub(in crate::port) set: Endpoints<<E::Transport as net::Transport>::Addr>,
 }
 
@@ -41,6 +43,8 @@ impl<const ID: u8, E: env::Spec> Prepared<ID, E, plan::Standard> {
         wire: W,
         failures: F,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, <KeyTag<ID> as Identity>::Path>,
+        domains: &'d mut <Node<I, ID, E> as Resource>::Domains,
     ) -> Result<
         Connector<'w, 'port, 'd, I, ID, E, side::Disabled, failures::External<F>>,
         creation::Error,
@@ -58,7 +62,8 @@ impl<const ID: u8, E: env::Spec> Prepared<ID, E, plan::Standard> {
             codec: self.protocol,
         };
         let hash = random::HashState::new(driver, health::Domain::for_id(ID));
-        self.plan.bind(wire, hash).prepare(
+        let (origin, leaf) = seed.split();
+        self.plan.bind(wire, hash, origin, leaf, domains).prepare(
             self.ingress,
             failures::External(failures),
             app,

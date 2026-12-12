@@ -31,7 +31,7 @@ fn finishes_each_wake() {
                 notifications: config::Notification { items: 3, ..Queries::REPLY_CAPACITY.notifications },
                 ..Queries::REPLY_CAPACITY
             }).expect("PG configuration");
-            topology::session::<false, _, _, _, Infallible, _>(
+            topology::Scope::<_, Infallible>::default().session::<false, _, _>(
                 plan, server.addr(), (1, 1_000), Throughput,
                 |runtime, timer| {
                             let client = runtime.root_client();
@@ -57,8 +57,9 @@ fn finishes_each_wake() {
                             assert!(first.is_ok() && second.is_ok() && third.is_ok());
                     Ok(())
                 },
-                |result| topology::reported("notification waiters", result),
-            ).expect("PostgreSQL session");
+            )
+            .map_err(|error| topology::describe("notification waiters", error))
+            .expect("PostgreSQL session");
             assert!(matches!(server.finish(), Ok(Ok(()))));
         },
     ).expect("PG peer");

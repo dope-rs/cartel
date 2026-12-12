@@ -183,6 +183,8 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
 mod node;
 pub use node::Node;
 
+type Link<const ID: u8, M> = plan::Plan<KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT, M>;
+
 type Connector<
     'w,
     'port,
@@ -217,6 +219,8 @@ where
     E: env::Spec<Wire = Identity> + 'd,
     <E::Transport as net::Transport>::Addr: Eq,
 {
+    type Key = KeyTag<ID>;
+    type Domains = <Node<I, ID, E> as Resource>::Domains;
     type Error = creation::Error;
     type Root<'port>
         = Connector<'d, 'port, 'd, I, ID, E>
@@ -226,7 +230,11 @@ where
 
     fn bind<'port>(
         &'port self,
-        pending: Prepared<ID, E>,
+        (pending, domains, seed): (
+            Prepared<ID, E>,
+            &'d mut Self::Domains,
+            region::Seed<'d, <Self::Key as route::Identity>::Path>,
+        ),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'port>, Self::Error>
     where
@@ -237,9 +245,10 @@ where
             codec: pending.protocol,
         };
         let hash = random::HashState::new(driver, health::Domain::for_id(ID));
+        let (origin, leaf) = seed.split();
         pending
             .plan
-            .bind(Identity, hash)
+            .bind(Identity, hash, origin, leaf, domains)
             .prepare::<_, _, _, _, sync::Replace, _, E, 16>(
                 pending.ingress,
                 failures::Root,
@@ -297,14 +306,13 @@ use crate::{
 use cartel_core::{
     deadline,
     frame::Sensitivity,
-    queue,
     reply::{self, layout, order, usage},
 };
 use config::setup::{Installation, Plan, Prepared};
 use dope::{
     core::{
         client::{self, provider},
-        driver::{self, route::KeyTag, schedule::app::Work},
+        driver::{self, route, route::KeyTag, schedule::app::Work, settings::Resource},
         executor::task::{context::Context, wait},
     },
     manifold::{
@@ -328,7 +336,7 @@ use dope::{
 use o3::{
     alloc,
     base::cell::region,
-    buffer::{pool::CreateError, write::Commit},
+    buffer::{hold::limits, pool::CreateError, write::Commit},
     depot,
 };
 use sessions::{
@@ -357,7 +365,6 @@ pub enum Build {
     Cancel(alloc::Error),
     CancelBuffer(CreateError),
     Queue(alloc::Error),
-    QueueDomain(queue::Mismatch),
     Replies(alloc::Error),
     GroupRecords(alloc::Exhausted),
     GroupRecordPool(alloc::Error),
@@ -371,7 +378,7 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(super) shared: Shared<'d, ID, I::Policy>,
     pub(super) lifecycle: <I::Installation as Installation>::Control<'d, ID>,
     pub(super) deadline: deadline::Source<'d>,
-    pub(super) retention_headroom: usize,
+    pub(super) retention_headroom: limits::Bound,
     inflight_limit: layout::Entries,
     pub(crate) requests: requests::Storage<'d, I>,
     responses: Responses<'d>,

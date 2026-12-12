@@ -1,6 +1,6 @@
 use crate::{
     port::{
-        Build, CONNECTOR_CONNECTION_LIMIT, Endpoints, Instance, Port, Prepared,
+        Build, Endpoints, Instance, Link, Port, Prepared,
         config::setup::{Installation, Plan},
         replies::{self, groups},
         requests,
@@ -40,10 +40,12 @@ pub struct Node<
 > {
     pub(super) settings: Plan<I, ID>,
     pub(super) set: Endpoints<<E::Transport as net::Transport>::Addr>,
-    pub(super) plan: plan::Plan<KeyTag<ID>, { CONNECTOR_CONNECTION_LIMIT }, I::Installation>,
+    pub(super) plan: Link<ID, I::Installation>,
 }
 
 impl<I: Instance, const ID: u8, E: env::Spec> settings::Resource for Node<I, ID, E> {
+    type Domains = <Link<ID, I::Installation> as settings::Resource>::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         self.plan.include_in(needs)
     }
@@ -55,6 +57,7 @@ where
     E: env::Spec<Wire = Identity>,
     <E::Transport as net::Transport>::Addr: Eq,
 {
+    type Key = KeyTag<ID>;
     type Error = Build;
     type NativeError = creation::Error;
     type Profile = E::Driver;
@@ -99,36 +102,24 @@ impl<I: Instance, const ID: u8, E: env::Spec> Node<I, ID, E> {
             });
         }
         let layouts = &config.layouts;
-        let shared = Shared::try_new(
-            database,
-            &config,
-            driver.driver_ref(),
-            driver.region_token().proof(),
-        )
-        .map_err(Build::Runtime)?;
+        let proof = driver.region_token().proof();
+        let shared = Shared::try_new(database, &config, driver.driver_ref(), proof)
+            .map_err(Build::Runtime)?;
         let frames = pool::Pool::try_from(layouts.requests.frames).map_err(Build::Requests)?;
         let controls = pool::Pool::try_from(layouts.requests.controls).map_err(Build::Requests)?;
         let control = I::Installation::reserve(layouts.ready.capacity)?;
         let queue = queue::Arena::try_new(layouts.requests.queue, driver.region_token())
             .map_err(Build::Queue)?;
         let deadline = deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
-        let proof = driver.region_token().proof();
         let protocol = protocol::Codec::new(&config);
         let storage =
             reply::raw::Storage::try_new(layouts.response_arena, proof).map_err(Build::Replies)?;
-        let reports = match layouts.groups {
-            Some(layout) => Some(groups::raw::Access::try_new(
-                layout,
-                driver.state_token().proof(),
-            )?),
-            None => None,
-        };
+        let reports = layouts.groups
+            .map(|layout| groups::raw::Access::try_new(layout, driver.state_token().proof()))
+            .transpose()?;
         let replies = storage
             .try_arena::<replies::ReplyFailure<'d>, replies::Tag<'d>>()
             .map_err(Build::Replies)?;
-        let queue = queue
-            .try_bind(replies.capacity())
-            .map_err(Build::QueueDomain)?;
         let port = Port {
             shared,
             lifecycle: control,

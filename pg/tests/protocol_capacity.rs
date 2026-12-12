@@ -43,6 +43,36 @@ fn header_rejects_oversize() {
 }
 
 #[test]
+fn header_admits_frame() {
+    let header = |declared: u32| {
+        let [a, b, c, d] = declared.to_be_bytes();
+        [b'D', a, b, c, d]
+    };
+    assert!(matches!(Codec::required(12, b"D\0\0\0"), Ok(5)));
+    assert!(matches!(Codec::required(12, &header(4)), Ok(5)));
+    assert!(matches!(Codec::required(12, &header(11)), Ok(12)));
+    assert!(matches!(
+        Codec::required(u32::MAX, &header(u32::MAX - 1)),
+        Ok(u32::MAX)
+    ));
+    assert!(matches!(
+        Codec::required(12, &header(3)),
+        Err((
+            protocol::Reason::FrameLength {
+                declared: 3,
+                minimum: 4
+            },
+            5
+        ))
+    ));
+    assert!(matches!(
+        Codec::required(u32::MAX, &header(u32::MAX)),
+        Err((protocol::Reason::FrameCapacity { declared: u32::MAX, capacity }, 5))
+            if capacity.get() == u32::MAX
+    ));
+}
+
+#[test]
 fn request_slot_minimum() {
     use dope::{
         core::client::provider::{Cause, Diagnostic},
@@ -52,27 +82,27 @@ fn request_slot_minimum() {
     let mut caps = Database::CAPACITY;
     caps.requests.frame_bytes = 512;
     let plan = try_plan::<Bounded>(caps).expect("valid pool layout");
-    topology::session::<false, _, _, _, (), _>(
+    let mut scope = topology::Scope::<_, ()>::default();
+    let outcome = scope.session::<false, _, _>(
         plan,
         ([127, 0, 0, 1], 0).into(),
         (1, 1_000),
         Throughput,
         |_, _| Ok(()),
-        |result| {
-            assert!(matches!(
-                result,
-                Err(Diagnostic {
-                    cause: Cause::Build(topology::Error::Install(BuildError::Factory(
-                        port::Build::RequestFrame {
-                            minimum: 513,
-                            actual: 512
-                        },
-                    ))),
-                    ..
-                })
-            ));
-        },
     );
+    let result = outcome.as_ref().map_err(|failure| failure.diagnostic());
+    assert!(matches!(
+        result,
+        Err(Diagnostic {
+            cause: Cause::Build(topology::Error::Install(BuildError::Factory(
+                port::Build::RequestFrame {
+                    minimum: 513,
+                    actual: 512
+                },
+            ))),
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -244,8 +274,7 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                     client.run_group::<CountedBind, _, _, 13>(params, &mut out),
                 )
                 .expect("group driver")
-                .err()
-                .expect("thirteen requests exceed the 512-byte frame");
+                .err().expect("thirteen requests exceed the 512-byte frame");
             assert_capacity(failure.cause(), (564, 512));
             assert_eq!(
                 order.map(Cell::into_inner),

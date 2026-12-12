@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use cartel_core::reply::{self, input::Target, order::Front};
+use dope::core::driver::route::Identity;
 use dope::{
     core::driver::{self, route::KeyTag, schedule::app::Work},
     manifold::{
@@ -83,7 +84,7 @@ where
         &mut self,
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
         output: Destination<'_, 'd, Self::Send, KeyTag<ID>>,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, <KeyTag<ID> as Identity>::Path>,
         work: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
@@ -210,7 +211,7 @@ where
                         }
                         (Be::NOTIFICATION_RESPONSE, Phase::Ready(_)) => sealed::notification(
                             crate::protocol::Wire::from(&payload),
-                            budget,
+                            &budget.any(),
                             &port.shared.notifications,
                             driver.region_token(),
                         ),
@@ -240,7 +241,7 @@ where
         &mut self,
         conn: &mut session::Connection<'w, 'd, KeyTag<ID>, Self, W>,
         output: Destination<'_, 'd, Self::Send, KeyTag<ID>>,
-        _: &resident::Budget<'d>,
+        _: &resident::Budget<'d, <KeyTag<ID> as Identity>::Path>,
         _: &mut A,
         _: &impl close::Request,
         driver: &mut driver::Local<'d>,

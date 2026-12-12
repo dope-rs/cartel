@@ -1,5 +1,5 @@
 use o3::alloc;
-use std::{marker, mem};
+use std::{marker, mem, ops};
 
 use crate::protocol::value::{decode, encode};
 use crate::protocol::{Length, Reason, Wire};
@@ -57,10 +57,19 @@ where
     }
 
     pub fn try_collect(mut self) -> Result<Vec<T::Owned>, crate::Error> {
-        use o3::alloc::array::raw::Block;
+        use o3::alloc::array::raw::{Block, Fill};
 
         let storage = Block::try_new(self.len, ()).map_err(crate::Error::Allocation)?;
-        let values = storage.try_init(|_slot| T::Owned::__read(&mut self.bytes))?;
+        let mut fill = Fill::new(storage);
+        let values = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let value = T::Owned::__read(&mut self.bytes)?;
+                    vacant.insert(value)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         finish(self.bytes)?;
         Ok(values.into_vec())
     }

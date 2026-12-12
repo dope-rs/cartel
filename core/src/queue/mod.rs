@@ -31,10 +31,6 @@ impl<'d, T, W: Weight> Arena<'d, T, W> {
         fair::Lanes::try_new(config, token).map(Self)
     }
 
-    pub fn lane(&self, index: usize) -> Option<raw::Lane<'_, 'd, T, W>> {
-        self.0.bind(index).map(raw::Lane)
-    }
-
     pub fn try_bind(self, expected: NonZero<u32>) -> Result<Self, Mismatch> {
         let actual = self.0.capacity();
         if actual != expected {

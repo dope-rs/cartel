@@ -98,13 +98,11 @@ fn request_errors() -> Result<(), topology::Failure> {
                             matches!(runtime.drive((), client.wait_ready()), Ok(Ok(()))),
                             "PostgreSQL connection ready for {expected:?}"
                         );
-                        let rejected = runtime
+                        let response = runtime
                             .drive((), client.command("SELECT 1"))
-                            .expect("runtime")
-                            .err();
+                            .expect("runtime");
                         Tracker::count(|| {
-                            rejected
-                                .expect("query must be rejected")
+                            response.err().expect("query must be rejected")
                                 .try_own()
                                 .map_err(|(_, cause)| cause)
                                 .expect("escape server reply")
@@ -288,8 +286,7 @@ fn pending_diagnostic(
                 let error = runtime
                     .drive((), rows.next())
                     .expect("failure driver")
-                    .err()
-                    .expect("fatal diagnostic");
+                    .err().expect("fatal diagnostic");
                 let kind = error.kind();
                 assert!(
                     matches!(kind, reply::Kind::Server(fields)

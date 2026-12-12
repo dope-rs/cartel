@@ -1,6 +1,6 @@
 use crate::reply::{self, server};
 use cartel_core::memory;
-use o3::buffer::{self, hold, resident, storage, storage::alloc};
+use o3::buffer::{self, hold, resident, storage::alloc};
 use o3::mem::{credit, slot};
 use std::{mem::MaybeUninit, num::NonZero, str};
 
@@ -34,7 +34,7 @@ impl<'input> Fields<'input> {
             Some(capacity) => {
                 let bytes = [channel.as_bytes(), payload.as_bytes()];
                 // SAFETY: capacity is the exact sum of these two slices.
-                unsafe { buffer::raw::Slices::new(capacity, bytes) }.try_copy(budget)?
+                unsafe { buffer::raw::Slices::new(capacity, bytes) }.try_copy(*budget)?
             }
         };
         // SAFETY: concatenating the complete admitted UTF-8 fields preserves UTF-8.
@@ -51,19 +51,18 @@ const _: () = assert!(size_of::<Fields<'_>>() == 5 * size_of::<usize>());
 
 pub(crate) fn try_build<'out, 'd, S: hold::raw::Retain<'d> + ?Sized>(
     plan: reply::Plan<'_, S>,
-    budget: &resident::Budget<'d>,
+    budget: &resident::Budget<'d, S::Payer>,
     output: &'out mut MaybeUninit<server::Diagnostic<resident::State<'d>>>,
 ) -> Result<slot::Occupied<'out, server::Diagnostic<resident::State<'d>>>, crate::Error> {
     // SAFETY: this is the sole field of the uninitialized caller-owned diagnostic.
-    let place = slot::raw::Vacant::new(unsafe {
-        &mut *(&raw mut (*output.as_mut_ptr()).payload)
-            .cast::<MaybeUninit<storage::Shared<resident::State<'d>>>>()
-    });
-    S::try_hold(plan.payload.into_inner(), budget, memory::RETENTION, place)
+    let place = unsafe { slot::raw::Adopt::vacant(&raw mut (*output.as_mut_ptr()).payload) };
+    plan.payload
+        .into_inner()
+        .try_hold(*budget, memory::RETENTION, place)
         .map_err(crate::Error::ResponseRetention)?
         .into_uninit();
     // SAFETY: Retain initialized the complete diagnostic on success only.
-    Ok(unsafe { slot::raw::Vacant::new(output).assume_init() })
+    Ok(unsafe { slot::raw::Init::assume_init(slot::Vacant::new(output)) })
 }
 
 pub(super) fn notice<'a>(notice: &'a reply::Notice<'_>) -> (&'a str, &'a str) {

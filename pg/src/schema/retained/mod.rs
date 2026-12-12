@@ -1,5 +1,6 @@
 use crate::{
     Error,
+    port::replies,
     protocol::value::decode::RowReader,
     schema::{Field, Row},
 };
@@ -20,13 +21,25 @@ pub struct Reader<'r, 'p, 'd> {
 }
 
 impl<'r, 'p, 'd: 'p> Reader<'r, 'p, 'd> {
-    pub(crate) fn decode<T: Retain>(
-        reader: RowReader<'r>,
-        source: &'r Bytes<'p, 'd>,
-    ) -> Result<T::Retained<'p, 'd>, Error> {
-        let mut reader = Self { reader, source };
-        let fields = T::retain(&mut reader)?;
-        reader.reader.finish().map_err(Error::Protocol)?;
+    pub(crate) fn for_row<T: Retain>(
+        source: &'r replies::Row<Bytes<'p, 'd>>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            reader: RowReader::for_row::<T>(source.wire())?,
+            source: source.bytes(),
+        })
+    }
+
+    pub(crate) fn nullable(source: &'r replies::Row<Bytes<'p, 'd>>) -> Result<Option<Self>, Error> {
+        Ok(RowReader::nullable(source.wire())?.map(|reader| Self {
+            reader,
+            source: source.bytes(),
+        }))
+    }
+
+    pub(crate) fn decode<T: Retain>(mut self) -> Result<T::Retained<'p, 'd>, Error> {
+        let fields = T::retain(&mut self)?;
+        self.reader.finish().map_err(Error::Protocol)?;
         Ok(fields)
     }
 }

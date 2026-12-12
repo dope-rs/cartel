@@ -19,11 +19,10 @@ use dope::{
 };
 use o3::base::num::bounded;
 use o3::buffer::write::consume::scope;
-use o3::buffer::{resident, storage::provided::account};
-use o3::depot::queue::indexed::shared;
+use o3::depot::queue::indexed;
 use o3::{
     alloc,
-    buffer::{hold, storage, write::consume},
+    buffer::{hold, resident, storage, write::consume},
     mem::{Rejected, credit::fair, rc},
 };
 use std::{mem::size_of, num};
@@ -55,7 +54,7 @@ pub enum Error {
         maximum: u32,
     },
     Scram(scram::Error),
-    ScramSlot(shared::Bounds),
+    ScramSlot(indexed::Bounds),
     Protocol(Reason),
     NotificationDropOverflow,
     DescriptionLtreeOidZero,
@@ -329,8 +328,7 @@ impl Error {
                 hold::Error::Range(_)
                 | hold::Error::Resident(
                     resident::AllocError::Capacity(_) | resident::AllocError::Layout(_),
-                )
-                | hold::Error::Account(account::Cause::Foreign),
+                ),
             )
             | Self::StorageCapacity(_) => port::Disposition::Permanent,
             Self::Scram(scram::Error::NoResources)
@@ -361,11 +359,7 @@ impl Error {
                     | resident::AllocError::Exhausted(_),
                 )
                 | hold::Error::Copy(alloc::Error::Budget(_) | alloc::Error::Allocation(_))
-                | hold::Error::Account(
-                    account::Cause::Exhausted { .. }
-                    | account::Cause::Budget(_)
-                    | account::Cause::Retain(_),
-                ),
+                | hold::Error::Account(_),
             )
             | Self::ResponseRetain(_)
             | Self::Allocation(_)

@@ -446,7 +446,7 @@ impl Database {
             |socket| Self::serve(socket, [bytes]),
             |server| {
                 let plan = try_plan::<Self>(Self::CAPACITY).map_err(RowError::Plan)?;
-                let row = topology::session::<true, _, _, _, _, _>(
+                let row = topology::Scope::default().session::<true, _, _>(
                     plan,
                     server.addr(),
                     (1, 1_000),
@@ -480,13 +480,11 @@ impl Database {
                         });
                         Ok::<_, drive::Error>(result?.map(|value| (value, counts)).map_err(|error| format!("{:?}", Reply::from(&error))))
                     },
-                    |outcome| {
-                        outcome.map_err(|error| {
-                            let message = format!("{:?}, output {:?}", error.cause, error.output);
-                            RowError::Session(message)
-                        })
-                    },
-                )?
+                )
+                .map_err(|failure| {
+                    let error = failure.diagnostic();
+                    RowError::Session(format!("{:?}, output {:?}", error.cause, error.output))
+                })?
                 .map_err(RowError::Query)?;
                 server
                     .finish()

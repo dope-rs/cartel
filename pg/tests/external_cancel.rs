@@ -9,7 +9,7 @@ use common::{env::Env, external::Db};
 use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::drive;
 use dope::core::executor::task::Join;
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope::manifold;
 use dope::{
     core::client::Pair,
@@ -19,7 +19,7 @@ use dope::{
     net::tcp::Tcp,
 };
 use dope_test::fibers;
-use dope_test::{harness::GUARD, reclaim::Reports};
+use dope_test::{harness::{Executor, GUARD}, reclaim::Reports};
 use std::{cell::Cell, num::NonZero, time::Duration};
 
 pub mod common;
@@ -95,23 +95,21 @@ fn bounded_cancel_slots() {
         .expect("paired topology");
     let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
     let opens = Cell::new(0);
-    ().run(
-        layout,
-        (),
-        (),
-        &mut reports,
-        |(), _, stage| {
+    Executor((), layout)
+        .try_run(&mut reports, |stage, (db, watch): &mut (_, _), seed| {
+            let (routes, route) = seed.split().1.split();
+            let other = routes.split().1.rank::<1>();
             let (main, pending) = main
                 .prepare(&mut (), stage.driver())
                 .map_err(manifold::BuildError::Factory)?;
             let main = main
-                .bind(pending, stage.driver())
+                .bind((pending, db, route.rank::<0>()), stage.driver())
                 .map_err(manifold::BuildError::Create)?;
             let (observer, pending) = observer
                 .open(stage.driver())
                 .map_err(manifold::BuildError::Factory)?;
             let observer = pending
-                .bind_wire(&observer, Local::new(&opens), (), stage.driver())
+                .bind_wire(&observer, Local::new(&opens), (), stage.driver(), other, watch)
                 .map_err(manifold::BuildError::Create)?;
             Ok::<_, manifold::BuildError<port::Build>>(PROPAGATE.run(
                 stage,
@@ -201,12 +199,11 @@ fn bounded_cancel_slots() {
                     Ok::<(), drive::Error>(())
                 },
             ))
-        },
-        |native| native.expect("application entry"),
-    )
-    .expect("paired install")
-    .expect("paired session")
-    .expect("application driver");
+        })
+        .expect("application entry")
+        .expect("paired install")
+        .expect("paired session")
+        .expect("application driver");
     reports.assert_empty();
     assert!(opens.get() >= 2);
 }

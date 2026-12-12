@@ -72,16 +72,15 @@ impl<T: schema::Row> Row<'_, '_, T, true> {
 impl<'p, 'd, T: retained::Retain> Row<'p, 'd, T> {
     pub fn try_retain(self) -> Result<T::Retained<'p, 'd>, crate::Error> {
         let source = self.payload.into_source()?;
-        let reader = decode::RowReader::for_row::<T>(source.wire())?;
-        retained::Reader::decode::<T>(reader, source.bytes())
+        retained::Reader::for_row::<T>(&source)?.decode::<T>()
     }
 }
 
 impl<'p, 'd, T: retained::Retain> Row<'p, 'd, T, true> {
     pub fn try_retain(self) -> Result<Option<T::Retained<'p, 'd>>, crate::Error> {
         let source = self.payload.into_source()?;
-        decode::RowReader::nullable(source.wire())?
-            .map(|reader| retained::Reader::decode::<T>(reader, source.bytes()))
+        retained::Reader::nullable(&source)?
+            .map(retained::Reader::decode::<T>)
             .transpose()
     }
 }

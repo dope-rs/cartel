@@ -241,7 +241,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         driver: &mut driver::Local<'d>,
         data: frame::Payload<'input, S>,
         pending: &mut response::raw::Pending<logic::Pending<'d>>,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, S::Payer>,
     ) -> Result<(), crate::Error> {
         use crate::api::results::group::Position;
 

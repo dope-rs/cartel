@@ -44,9 +44,7 @@ fn validates_capacities() {
     ));
     caps.connections = 0x0080_0000;
     let primary = conn::Capacity::try_from(caps.connections).expect("valid primary");
-    let sides = <side::Capacity>::try_new(primary)
-        .err()
-        .expect("side capacity");
+    let sides = <side::Capacity>::try_new(primary).err().expect("side capacity");
     rejects(
         caps,
         config::Error::Connections(config::Connection::Side(sides)),

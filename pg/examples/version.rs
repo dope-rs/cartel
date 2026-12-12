@@ -1,7 +1,8 @@
 use std::{
+    convert::Infallible,
     fmt,
     io::{self, Write as _},
-    mem,
+    mem::{self, MaybeUninit},
     net::ToSocketAddrs as _,
     process::ExitCode,
     time::Duration,
@@ -18,14 +19,21 @@ use clap::{
 };
 use dope::{
     core::{
-        client::provider,
+        BranchError,
+        client::provider::{self, Failure, Setup as _},
         dope_sys::{io::reactor::event::Report, table::token::host},
-        driver::retained::flight::Arena,
+        driver::{
+            life::{Core, domain::Place},
+            retained::flight::Arena,
+            settings::{Resource, errors::Claim},
+            storage::Loan,
+        },
+        executor::{Build as _, drive, session::Shutdown},
+        topology::lending,
     },
-    manifold::network::wire::Identity,
-    manifold::{app::env::Bundle, service, timing::Throughput},
-    net::tcp::Tcp,
+    manifold::{app::creation, service},
 };
+use o3::base::cell::region::Seed;
 
 const SETTING: &str = "server_version";
 
@@ -64,7 +72,7 @@ fn run() -> Result<(), ExitCode> {
         args.remove_one::<zeroize::Zeroizing<String>>("password"),
         args.remove_one("database"),
     ) else {
-        unreachable!("defaults")
+        return Err(fail(format_args!("missing PostgreSQL connection settings")));
     };
     let search = args.remove_one::<String>("search");
     drop(args);
@@ -106,18 +114,52 @@ fn run() -> Result<(), ExitCode> {
         service::Revision::new(1),
         service::Endpoint::new(address, address),
     );
-    let assembly = port::Port::<Schema>::plan(auth, cfg)
-        .assemble::<Bundle<Tcp, Identity, Throughput>>(
-            snapshot,
-            Duration::from_millis(500),
-            Duration::from_secs(512),
-        )
+    let node: port::Node<Schema> = port::Port::plan(auth, cfg)
+        .assemble(snapshot, Duration::from_millis(500), Duration::from_secs(512))
         .map_err(|cause| fail(format_args!("PostgreSQL topology: {cause:?}")))?;
-    let mut report = Diagnostic {
-        stderr: Ok(()),
-        search: search.is_some(),
+    let key = if search.is_some() { "setting" } else { SETTING };
+    let mut report = Diagnostic(Ok(()));
+    let mut place = Place::default();
+    let mut close = MaybeUninit::uninit();
+    let result = match node.config() {
+        Err(cause) => Err(Failure::Build(BranchError::First(cause))),
+        Ok(config) => match ().try_build(config, &mut place) {
+            Err(cause) => Err(Failure::Create(cause)),
+            Ok(driver) => Failure::resolve(
+                driver.run((), (node, search), worker, &mut report),
+                &mut close,
+            ),
+        },
     };
-    dope_fiber::fiber!((assembly, &mut report, Diagnostic::finish) => async move |db| {
+    report.0.and(match result {
+        Ok(Ok(value)) => writeln!(io::stdout().lock(), "{key}={value}")
+            .map_err(|error| fail(format_args!("write PostgreSQL setting: {error}"))),
+        Ok(Err(code)) => Err(code),
+        Err(failure) => {
+            let error = failure.diagnostic();
+            write_diagnostic(format_args!(
+                "PostgreSQL: {:?}; output={:?}", error.cause, error.output
+            ))?;
+            Err(match error.output {
+                Some(Ok(Err(previous))) => *previous,
+                _ => ExitCode::FAILURE,
+            })
+        }
+    })
+}
+
+type Install = BranchError<Claim, provider::Build<port::Build, creation::Error>>;
+type Output = (Result<Result<String, ExitCode>, drive::Error>, Option<Shutdown>);
+
+fn worker<'d>(
+    (node, search): (port::Node<Schema>, Option<String>),
+    _: Loan<'_, '_, 'd, ()>,
+    core: &mut Core<'_, 'd, (), Diagnostic>,
+    domains: &'d mut <port::Node<Schema> as Resource>::Domains,
+    seed: Seed<'d, ((), ())>,
+) -> Result<Output, lending::Error<Install, Infallible>> {
+    let (_, route) = seed.split().1.split();
+    dope_fiber::fiber!((node, core, (domains, route.rank::<0>())) => async move |db| {
         let missing = || fail(format_args!("PostgreSQL setting is missing"));
         if let Some(term) = search.as_deref() {
             Setting::search(&db, term).await.map_err(read_error)?
@@ -170,45 +212,13 @@ cartel_pg::pg_database! {
     }
 }
 
-struct Diagnostic {
-    stderr: Result<(), ExitCode>,
-    search: bool,
-}
-
-impl Diagnostic {
-    fn finish(
-        &mut self,
-        result: Result<
-            Result<String, ExitCode>,
-            provider::Diagnostic<'_, impl fmt::Debug, Result<String, ExitCode>>,
-        >,
-    ) -> Result<(), ExitCode> {
-        self.stderr.and(match result {
-            Ok(Ok(value)) => {
-                let key = if self.search { "setting" } else { SETTING };
-                writeln!(io::stdout().lock(), "{key}={value}")
-                    .map_err(|error| fail(format_args!("write PostgreSQL setting: {error}")))
-            }
-            Ok(Err(code)) => Err(code),
-            Err(error) => {
-                write_diagnostic(format_args!(
-                    "PostgreSQL: {:?}; output={:?}",
-                    error.cause, error.output
-                ))?;
-                Err(match error.output {
-                    Some(Ok(Err(previous))) => *previous,
-                    _ => ExitCode::FAILURE,
-                })
-            }
-        })
-    }
-}
+struct Diagnostic(Result<(), ExitCode>);
 
 impl Report for Diagnostic {
     type Event = <Arena as host::raw::Drain>::Reported;
 
     fn report(&mut self, event: Self::Event) {
-        self.stderr = self.stderr.and(write_diagnostic(format_args!(
+        self.0 = self.0.and(write_diagnostic(format_args!(
             "PostgreSQL completion: {event:?}"
         )));
     }

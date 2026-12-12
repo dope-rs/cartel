@@ -2,6 +2,9 @@
 resolver = "2"
 members = ["core", "gen", "pg", "redis", "sqlite"]
 
+[workspace.lints.clippy]
+err_expect = "allow"
+
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"

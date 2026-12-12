@@ -10,8 +10,9 @@ use cartel_core::reply::{input, usage};
 use dope::{core::io::transfer::MAX_BYTES, manifold::client::session::response};
 use o3::{
     base::cell::region,
-    buffer::{self, bytes::bounded, hold, resident, write::consume::scope},
+    buffer::{self, bytes::bounded, hold, hold::limits, resident, write::consume::scope},
     depot,
+    mem::slot,
 };
 use std::num::NonZero;
 
@@ -74,14 +75,12 @@ pub(super) fn read<'a, S: buffer::raw::Source>(
                 buffer::raw::Input::from(source).try_prefix(0, count)?,
             ))
         }
-        Ok(count) if count as usize > bytes.len() => Ok(Read::Wait(count as usize)),
+        Ok(count) if count.get() as usize > bytes.len() => Ok(Read::Wait(count.get() as usize)),
         Ok(count) => {
             let tag = header[0];
             // SAFETY: this unchanged source contains the frame; its admitted size includes the header.
-            let selected = unsafe {
-                buffer::raw::Input::from(source)
-                    .prefix(FRAME_HEADER_BYTES, NonZero::new_unchecked(count))
-            };
+            let selected =
+                unsafe { buffer::raw::Input::from(source).prefix(FRAME_HEADER_BYTES, count) };
             Ok(Read::Frame(tag, selected))
         }
     }
@@ -91,8 +90,8 @@ pub(super) fn collect<'a, 'd, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     target: input::Collected<'_, '_, 'd, crate::ReplyRow<'d>, usage::Counted>,
     first: Selected<'a, S>,
     codec: &frame::Codec,
-    budget: &resident::Budget<'d>,
-    headroom: usize,
+    budget: &resident::Budget<'d, S::Payer>,
+    headroom: limits::Bound,
 ) -> (Selected<'a, S>, Result<(), crate::Error>) {
     let (source, prefix) = first.into_parts();
     let count = prefix.count();
@@ -110,15 +109,16 @@ pub(super) fn collect<'a, 'd, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     let bytes = (payload.len() - rows.get() as usize * FRAME_HEADER_BYTES) as u32;
     let result = match target.reserve(usage::Counted::new(bytes, rows)) {
         Ok(mut slot) => {
-            match replies::Row::try_retain::<_, true>(
-                slot.get_mut(),
+            match replies::Row::try_retain::<_, true, _>(
+                slot::Vacant::new(slot.get_mut()),
                 payload,
                 budget,
                 bytes,
                 headroom,
-            ) {
-                Ok(()) => {
-                    // SAFETY: retention filled this slot with these exact counted frames.
+            )
+            .map(slot::Occupied::detach)
+            {
+                Ok(_) => {
                     unsafe { slot.assume_init() };
                     Ok(())
                 }
@@ -137,16 +137,22 @@ pub(super) fn single<'d, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     target: input::Single<'_, '_, 'd, crate::ReplyRow<'d>, usage::Counted>,
     selected: &Selected<'_, S>,
     pending: &mut response::raw::Pending<Pending<'d>>,
-    budget: &resident::Budget<'d>,
-    headroom: usize,
+    budget: &resident::Budget<'d, S::Payer>,
+    headroom: limits::Bound,
 ) -> Result<(), crate::Error> {
     let payload = selected.view();
     let bytes = payload.len() as u32;
     match target.reserve(usage::Counted::new(bytes, NonZero::<u32>::MIN)) {
         Ok(mut slot) => {
-            replies::Row::try_retain::<_, false>(slot.get_mut(), payload, budget, bytes, headroom)
-                .map_err(crate::Error::ResponseRetention)?;
-            // SAFETY: this slot contains the retained single body it reserved.
+            replies::Row::try_retain::<_, false, _>(
+                slot::Vacant::new(slot.get_mut()),
+                payload,
+                budget,
+                bytes,
+                headroom,
+            )
+            .map_err(crate::Error::ResponseRetention)?
+            .detach();
             unsafe { slot.assume_init() };
             Ok(())
         }

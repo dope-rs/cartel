@@ -1,6 +1,6 @@
 use crate::protocol::{Length, Offset, Reason, Wire, scram::CLIENT_NONCE_BYTES};
 use crate::scram;
-use o3::{alloc::BoxSliceExt as _, buffer::bytes::scope};
+use o3::{alloc::BoxSliceExt as _, base::cell::region, buffer::bytes::scope};
 use std::{marker::PhantomData, num, ops::Range};
 
 struct Attribute<'a> {
@@ -235,8 +235,8 @@ unsafe impl<'id> scope::raw::Select<'id> for Nonce<'id> {
 impl Retained {
     pub(super) fn parts(&self) -> (&[u8], &[u8], &[u8]) {
         let bytes = self.bytes.as_ref();
-        scope::Owner::with(bytes, |owner| {
-            let view = owner.borrow();
+        region::Seed::scope(&mut (), |seed, ()| {
+            let view = scope::Owner::new(bytes, seed).borrow();
             let [nonce, client] = [self.nonce_end, 2 + CLIENT_NONCE_BYTES as u32].map(|end| {
                 view.get(Nonce {
                     end,

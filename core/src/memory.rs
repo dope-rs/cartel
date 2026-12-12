@@ -1,4 +1,4 @@
-use dope::manifold::client::session::ingress::{self, Source as _};
+use dope::manifold::client::session::ingress;
 use o3::{
     buffer::{
         hold::{Policy, limits},

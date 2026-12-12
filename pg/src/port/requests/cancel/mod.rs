@@ -81,6 +81,6 @@ impl Storage {
 
     fn acquire(&self, key: &[u8; 8]) -> Option<Payload> {
         const HEADER: [u8; 8] = ((16u64 << 32) | Fe::CANCEL_REQUEST as u64).to_be_bytes();
-        Some(Payload(self.pool.copy([&HEADER, key])?))
+        Some(Payload(self.pool.copy(pool::Fragments::new([&HEADER, key]))?))
     }
 }

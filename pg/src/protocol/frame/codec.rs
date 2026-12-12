@@ -22,14 +22,14 @@ impl Codec {
         let Some(header) = bytes.first_chunk::<5>() else {
             return Ok(5);
         };
-        Self::length(limit, header, bytes.len())
+        Self::length(limit, header, bytes.len()).map(num::NonZero::get)
     }
 
     pub(in crate::protocol) fn length(
         limit: u32,
         header: &[u8; 5],
         buffered: usize,
-    ) -> Result<u32, (protocol::Reason, usize)> {
+    ) -> Result<num::NonZero<u32>, (protocol::Reason, usize)> {
         let declared = frame::declared(header);
         if declared < 4 {
             return Err((
@@ -49,7 +49,7 @@ impl Codec {
                 5,
             ));
         }
-        Ok(declared + 1)
+        Ok(num::NonZero::<u32>::MIN.saturating_add(declared))
     }
 
     /// Extends one admitted row; returns remaining bytes and the total row count.
@@ -60,7 +60,7 @@ impl Codec {
             let Ok(len) = Self::length(limit, header, tail.len()) else {
                 break;
             };
-            let Some(next) = tail.get(len as usize..) else {
+            let Some(next) = tail.get(len.get() as usize..) else {
                 break;
             };
             extra += 1;
@@ -72,14 +72,14 @@ impl Codec {
 
 impl codec::Codec for Codec {
     type Staging = Buffered;
-    type State<'d> = ();
+    type State<'d, P: resident::Payer> = ();
     type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
         memory::Ingress::try_staging(self.max_frame_bytes as usize)
     }
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, ()) {
         (source, ())
     }
 }
