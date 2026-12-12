@@ -105,8 +105,7 @@ fn scored_reply_contracts() {
                         let before = values.iter().nth(1).expect("second member").0.as_ptr();
                         let (values, (index, error)) = values
                             .try_text()
-                            .err()
-                            .expect("invalid member text")
+                            .err().expect("invalid member text")
                             .into_parts();
                         assert_eq!((index, error.valid_up_to()), (1, 0));
                         let mut iter = values.iter();

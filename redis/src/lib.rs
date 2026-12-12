@@ -52,12 +52,12 @@ use dope_fiber::{
 use o3::{
     alloc,
     buffer::{hold, resident, storage::Shared, write::consume, write::consume::scope},
-    depot::queue::indexed::shared,
+    depot::queue::indexed,
     mem::{Rejected, credit::fair, rc},
 };
 use port::command::Command;
 use protocol::parser::{frame::Array, limit};
-use std::{convert::Infallible, mem, vec::IntoIter};
+use std::{convert::Infallible, mem, ops, vec::IntoIter};
 use value::{
     numeric::{self, Numeric},
     reply::{Actual, Decode, Expectation, Failure, rows},
@@ -95,7 +95,7 @@ pub enum Block {
 #[derive(Debug)]
 pub enum Diagnostic<'a, 'd, const ID: u8 = 0> {
     Input(&'a scope::Error),
-    ParserWait(&'a shared::Bounds),
+    ParserWait(&'a indexed::Bounds),
     Unavailable,
     ConnectionExhausted {
         key: &'a attempt::Id<'d, KeyTag<ID>>,
@@ -336,19 +336,24 @@ impl<T: Field> FromValue for Vec<T> {
         };
         let (width, actual) = (T::WIDTH, values.len());
         let rows = rows(actual, width)?;
-        use o3::alloc::array::raw::Block;
+        use o3::alloc::array::raw::{Block, Fill};
         let block = match Block::try_new(rows, ()) {
             Ok(block) => block,
             Err(cause) => return Err(Failure::Control(Rejected::new(value, cause))),
         };
         let mut values = mem::take(values).into_iter();
-        Ok(block
-            .try_init(|_slot| {
-                let first = values
-                    .next()
-                    .ok_or(Decode::ArrayMultiple { width, actual })?;
-                T::row(first, &mut values)
-            })?
-            .into_vec())
+        let mut fill = Fill::new(block);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let first = values
+                        .next()
+                        .ok_or(Decode::ArrayMultiple { width, actual })?;
+                    let row = T::row(first, &mut values)?;
+                    vacant.insert(row)
+                }
+                ops::ControlFlow::Break(block) => return Ok(block.into_vec()),
+            };
+        }
     }
 }

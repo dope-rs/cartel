@@ -210,17 +210,17 @@ impl<'a, 'd> Codec<'a, 'd> {
 
 impl<'storage, 'g> codec::Codec for Codec<'storage, 'g> {
     type Staging = Buffered;
-    type State<'d> = parser::Parser<'storage, 'g>;
+    type State<'d, P: resident::Payer> = parser::Parser<'storage, 'g>;
     type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as Policy>::Spec {
         memory::Ingress::try_staging(self.frame.get())
     }
 
-    fn input<'d, S>(
+    fn input<'d, S, P: resident::Payer>(
         &self,
         source: S,
-        _: resident::Budget<'d>,
+        _: resident::Budget<'d, P>,
     ) -> (S, parser::Parser<'storage, 'g>) {
         (source, parser::Parser::new(self.store))
     }

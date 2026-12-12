@@ -21,6 +21,8 @@ use dope::{
 };
 use std::time;
 
+type Link<const ID: u8> = plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>;
+
 pub struct Node<
     const ID: u8 = 0,
     E: env::Spec = env::Bundle<Tcp, Identity, Throughput>,
@@ -28,7 +30,7 @@ pub struct Node<
 > {
     pub config: Config,
     pub set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
-    pub plan: plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>,
+    pub plan: Link<ID>,
     pub init: Init,
 }
 
@@ -55,6 +57,8 @@ where
 }
 
 impl<const ID: u8, E: env::Spec, Init> settings::Resource for Node<ID, E, Init> {
+    type Domains = <Link<ID> as settings::Resource>::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         self.plan.include_in(needs)
     }
@@ -67,6 +71,7 @@ where
     <E::Transport as net::Transport>::Addr: Eq,
     I: Initial + Unpin,
 {
+    type Key = route::KeyTag<ID>;
     type Error = Error;
     type NativeError = creation::Error;
     type Profile = E::Driver;

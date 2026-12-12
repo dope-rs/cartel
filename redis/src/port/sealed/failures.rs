@@ -13,7 +13,7 @@ pub(in crate::port) struct Failures<'d, const ID: u8> {
 impl<'d, const ID: u8> Failures<'d, ID> {
     pub(in crate::port) fn try_new(capacity: NonZero<u32>) -> Result<Self, alloc::Error> {
         Ok(Self {
-            lanes: array::raw::Block::try_new(capacity, ())?.repeat_with(|| None),
+            lanes: array::raw::Fill::new(array::raw::Block::try_new(capacity, ())?).blank(),
             first: None,
         })
     }

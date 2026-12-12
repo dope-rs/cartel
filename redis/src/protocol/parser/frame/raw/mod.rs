@@ -8,7 +8,7 @@ use crate::{
     protocol::parser::{
         self, Delivery, Node,
         frame::{
-            Array, Bulk, Groups, Iter, Maybe, NonemptyArray, Reply, ReplyNode, Row, Scored,
+            Array, Bulk, Groups, Iter, LiveArray, Maybe, Reply, ReplyNode, Row, Scored,
             reply::sealed::actual, rows,
         },
         sealed,
@@ -84,7 +84,7 @@ pub(super) fn share<'a, 'd>(
 pub(super) fn optional<'s, 'a, 'd>(
     groups: Groups<'s, 'a, 'd, 1, super::Maybe>,
     index: usize,
-) -> Option<(NonemptyArray<'s, 'a, 'd>, usize)> {
+) -> Option<(LiveArray<'s, 'a, 'd>, usize)> {
     let len = groups.len();
     let node = (index < len).then_some(groups.owner).and_then(Result::ok)?;
     // SAFETY: the admitted index implies a positive cursor with a first key.
@@ -153,7 +153,7 @@ pub(super) fn array<
     'd: 'a,
     const N: usize,
     const ID: u8,
-    R: Output<NonemptyArray<'s, 'a, 'd>>,
+    R: Output<LiveArray<'s, 'a, 'd>>,
 >(
     wire: Reply<'s, 'a, 'd, ID>,
 ) -> Result<R, ReplyFailure<'a, 'd, ID>> {
@@ -267,7 +267,7 @@ pub(super) fn nullable_array<'a, const N: usize>(
 
 pub(super) fn take_exact<'s, 'arena, 'd, const N: usize>(
     groups: Groups<'s, 'arena, 'd, 1>,
-) -> Result<NonemptyArray<'s, 'arena, 'd>, Rejected<Groups<'s, 'arena, 'd, 1>, storage::Length>> {
+) -> Result<LiveArray<'s, 'arena, 'd>, Rejected<Groups<'s, 'arena, 'd, 1>, storage::Length>> {
     match exact::<N, _>(&groups) {
         Ok((array, first)) => {
             let array = NonNull::from(array);
@@ -341,7 +341,7 @@ impl<'d> Input<'d> for () {
 }
 
 impl<'d, S: hold::raw::Retain<'d> + ?Sized> Input<'d>
-    for (buffer::View<'_, S>, &resident::Budget<'d>)
+    for (buffer::View<'_, S>, &resident::Budget<'d, S::Payer>)
 {
     type Error = hold::Error;
     fn retain(self, status: bool, frame: &mut Retained<'d>) -> Result<bool, hold::Error> {

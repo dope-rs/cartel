@@ -92,14 +92,14 @@ unsafe fn view<'a, 'd, S: hold::raw::Retain<'d> + ?Sized>(
 
 pub(super) fn retain<'out, 'd, S: hold::raw::Retain<'d> + ?Sized>(
     view: buffer::View<'_, S>,
-    budget: &resident::Budget<'d>,
+    budget: &resident::Budget<'d, S::Payer>,
     out: &'out mut mem::MaybeUninit<Shared<resident::State<'d>>>,
 ) -> Result<slot::Occupied<'out, Shared<resident::State<'d>>>, hold::Error> {
-    let out = slot::raw::Vacant::new(out);
+    let out = slot::Vacant::new(out);
     if view.is_empty() {
         return Ok(out.insert(Shared::new()));
     }
-    S::try_hold(view, budget, memory::RETENTION, out)
+    view.try_hold(*budget, memory::RETENTION, out)
 }
 
 type Input<'a, 'r, 's, 'd, S> = (
@@ -110,17 +110,11 @@ type Input<'a, 'r, 's, 'd, S> = (
 );
 
 /// Reads input admitted by Retained while the connection is receiving.
-pub(super) fn read<'s, 'd, const ID: u8>(
-    (source, parser, state, pending): Input<
-        '_,
-        '_,
-        's,
-        'd,
-        impl hold::raw::Retain<'d> + buffer::raw::Consume,
-    >,
+pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, const ID: u8>(
+    (source, parser, state, pending): Input<'_, '_, 's, 'd, S>,
     port: &Port<'s, 'd, ID>,
     id: conn::Id<'d, route::KeyTag<ID>>,
-    budget: &resident::Budget<'d>,
+    budget: &resident::Budget<'d, S::Payer>,
     close: &conn::Closing,
     driver: &mut driver::Local<'d>,
     expected: i64,

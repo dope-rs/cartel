@@ -26,7 +26,7 @@ use o3::{
     },
     mem::Rejected,
 };
-use std::{num::NonZero, ptr::NonNull};
+use std::{num::NonZero, ops, ptr::NonNull};
 
 impl<'s, 'a, 'd: 'a, const ID: u8> TryFrom<Reply<'s, 'a, 'd, ID>> for Response<'s, 'a, 'd, ID> {
     type Error = ReplyFailure<'a, 'd, ID>;
@@ -301,27 +301,34 @@ impl Children<'_, '_> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        array::raw::Block::try_new(len as usize, ())
-            .map_err(list::Error::Allocation)?
-            .try_init(|slot| {
-                Ok(match self.nodes.advance(&mut self.next).kind() {
-                    Kind::Nil => Value::Nil,
-                    Kind::Ok => Value::Ok,
-                    Kind::Integer(n) => Value::Integer(n),
-                    Kind::Boolean(value) => Value::Boolean(value),
-                    Kind::Double(value) => Value::Double(value),
-                    Kind::Status(span) => Value::Status(self.bytes(slot, span)?),
-                    Kind::Bulk(span) => Value::Bulk(self.bytes(slot, span)?),
-                    Kind::Error(span) => Value::Error(self.bytes(slot, span)?),
-                    Kind::BigNumber(span) => Value::BigNumber(self.bytes(slot, span)?),
-                    Kind::Verbatim(span) => Value::Verbatim(self.bytes(slot, span)?),
-                    Kind::Array(len) => Value::Array(self.array(len)?),
-                    Kind::Map(len) => Value::Map(self.array(len)?),
-                    Kind::Set(len) => Value::Set(self.array(len)?),
-                    Kind::Attribute(len) => Value::Attribute(self.array(len)?),
-                })
-            })
-            .map(array::raw::Block::into_vec)
+        let block =
+            array::raw::Block::try_new(len as usize, ()).map_err(list::Error::Allocation)?;
+        let mut fill = array::raw::Fill::new(block);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(mut vacant) => {
+                    let slot = vacant.as_mut_ptr();
+                    let value = match self.nodes.advance(&mut self.next).kind() {
+                        Kind::Nil => Value::Nil,
+                        Kind::Ok => Value::Ok,
+                        Kind::Integer(n) => Value::Integer(n),
+                        Kind::Boolean(value) => Value::Boolean(value),
+                        Kind::Double(value) => Value::Double(value),
+                        Kind::Status(span) => Value::Status(self.bytes(slot, span)?),
+                        Kind::Bulk(span) => Value::Bulk(self.bytes(slot, span)?),
+                        Kind::Error(span) => Value::Error(self.bytes(slot, span)?),
+                        Kind::BigNumber(span) => Value::BigNumber(self.bytes(slot, span)?),
+                        Kind::Verbatim(span) => Value::Verbatim(self.bytes(slot, span)?),
+                        Kind::Array(len) => Value::Array(self.array(len)?),
+                        Kind::Map(len) => Value::Map(self.array(len)?),
+                        Kind::Set(len) => Value::Set(self.array(len)?),
+                        Kind::Attribute(len) => Value::Attribute(self.array(len)?),
+                    };
+                    vacant.insert(value)
+                }
+                ops::ControlFlow::Break(block) => return Ok(block.into_vec()),
+            };
+        }
     }
 
     fn bytes(&mut self, slot: NonNull<Value>, span: Span) -> Result<Shared, list::Error> {

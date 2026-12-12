@@ -160,7 +160,7 @@ impl<'app, 's, 'd, const ID: u8, const N: usize> task::Fiber<'d>
                     current,
                     cx.region_token(),
                     wake,
-                    slot::raw::Vacant::new(&mut place),
+                    slot::Vacant::new(&mut place),
                 ))
                 .map_continue(|done| {
                     done.into_inner()

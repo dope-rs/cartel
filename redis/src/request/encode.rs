@@ -27,24 +27,18 @@ pub struct Length(num::NonZero<usize>);
 
 pub trait Target: Sink {
     type Fault;
-    fn fault(
-        cause: Self::Error,
-        widen: impl FnOnce(consume::Error) -> consume::Error,
-    ) -> Self::Fault;
+    fn fault<const N: usize>(cause: Self::Error, groups: [usize; N]) -> Self::Fault;
 }
 impl Target for write::raw::Cursor<'_> {
     type Fault = Infallible;
-    fn fault(cause: Infallible, _: impl FnOnce(consume::Error) -> consume::Error) -> Infallible {
+    fn fault<const N: usize>(cause: Infallible, _: [usize; N]) -> Infallible {
         cause
     }
 }
 impl Target for Limit {
     type Fault = request::Error;
-    fn fault(
-        cause: Self::Error,
-        widen: impl FnOnce(consume::Error) -> consume::Error,
-    ) -> request::Error {
-        request::Error::Write(widen(cause))
+    fn fault<const N: usize>(cause: Self::Error, groups: [usize; N]) -> request::Error {
+        request::Error::Write(cause.shortfall(groups))
     }
 }
 
@@ -298,7 +292,7 @@ impl<W: Target> Writer<W> {
     pub(crate) fn extend(&mut self, bytes: &[u8]) -> Result<(), W::Fault> {
         self.out
             .write_slice(bytes)
-            .map_err(|cause| W::fault(cause, |cause| cause))
+            .map_err(|cause| W::fault(cause, []))
     }
 
     pub(crate) fn header_bytes<const SPLIT: bool, const N: usize>(
@@ -311,13 +305,11 @@ impl<W: Target> Writer<W> {
         self.out
             .write_framed(&[marker], digits, end)
             .map_err(|cause| {
-                W::fault(cause, |cause| {
-                    if SPLIT {
-                        cause.shortfall([3 + digits.len(), N - 2])
-                    } else {
-                        cause
-                    }
-                })
+                if SPLIT {
+                    W::fault(cause, [3 + digits.len(), N - 2])
+                } else {
+                    W::fault(cause, [])
+                }
             })
     }
 
@@ -332,11 +324,8 @@ impl<W: Target> Writer<W> {
     }
 
     pub(super) fn field(&mut self, len: &[u8], value: &[u8]) -> Result<(), W::Fault> {
-        write_field(&mut self.out, len, value).map_err(|cause| {
-            W::fault(cause, |cause| {
-                cause.shortfall([3 + len.len(), value.len(), 2])
-            })
-        })
+        write_field(&mut self.out, len, value)
+            .map_err(|cause| W::fault(cause, [3 + len.len(), value.len(), 2]))
     }
 }
 

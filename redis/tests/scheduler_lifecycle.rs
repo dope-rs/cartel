@@ -1,9 +1,8 @@
 use crate::common::connect;
 use cartel_redis::protocol::parser::storage;
 use dope::core::client::provider::{Bind as _, Setup as _};
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope::manifold::client::close::Reason;
-use dope::manifold::network::listener::topology::Layout;
 use dope_test::harness::peer;
 use std::{net::Shutdown, time::Duration};
 
@@ -23,13 +22,10 @@ use common::{
     topology::{self, Prepared, ReplyError},
 };
 use dope::core::executor::task::{Join, Task};
-use dope::{
-    core::driver::route::Id, manifold::network::wire::Identity, manifold::timing::Throughput,
-};
+use dope::manifold::timing::Throughput;
 use dope_test::{
     fibers,
-    harness::{GUARD, peer::AcceptScript},
-    reclaim::Reports,
+    harness::{Executor, GUARD, peer::AcceptScript},
 };
 use o3::base::time::Positive;
 
@@ -207,15 +203,7 @@ fn mixed_close_drains() -> Result<(), topology::ReplyError<Error>> {
 
 #[test]
 fn waiter_slot_reclaims() {
-    use dope::core::driver::settings::claim;
-    use dope::{
-        core::{
-            driver::route::{KeyTag, table::conn::Capacity},
-            io::socket,
-        },
-        manifold::{app::receive, network::listener},
-    };
-    use dope_fiber::net::server;
+    use dope::{core::io::socket, manifold::network::listener, net::tcp::Tcp};
 
     let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
     let addr = bound.local_addr();
@@ -231,29 +219,27 @@ fn waiter_slot_reclaims() {
     .expect("valid redis configuration");
     let init = (Plan::new().password("secret")).expect("authentication storage must allocate");
     let node = topology::Prepared::try_node(config, addr, init).expect("Redis plan");
-    let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<1>(), Identity);
-    let layout = Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<1>());
-    let layout = claim::Needs::from_tree(&(&node, &layout))
-        .and_then(|needs| needs.resolve::<Throughput>())
-        .expect("topology");
-    let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-    ().run(
-        layout,
-        (),
-        (node, peer, bound),
-        &mut reports,
-        |(node, peer, bound), _, core| {
+    let connect::Peer(layout, peer, mut reports) =
+        connect::Peer::try_new::<Throughput, 1>(&node).expect("topology");
+    Executor((), layout)
+        .try_run(&mut reports, |core, (db, net): &mut (_, ()), seed| {
+            let (routes, route) = seed.split().1.split();
+            let grant = (routes.split().1.rank::<1>(), net);
             let mut parser = storage::Storage::default();
             let (port, node) = node
                 .prepare(&mut parser, core.driver())
                 .expect("Redis port");
-            let host = port.bind(node, core.driver()).expect("Redis connector");
+            let host = port
+                .bind((node, db, route.rank::<0>()), core.driver())
+                .expect("Redis connector");
             let port = peer
                 .try_build(core.driver().storage())
                 .expect("peer storage");
             let watch = listener::Watch::new();
-            let app = connect::App::try_listen::<1>(host, &port, bound, &watch, core.driver())
-                .expect("install peer");
+            let app = connect::App::try_listen::<Tcp, _, 1>(
+                host, &port, bound, &watch, core.driver(), grant,
+            )
+            .expect("install peer");
             let peer = app.listener.handle();
             PROPAGATE
                 .run(core, app, GUARD, |rt| {
@@ -297,9 +283,8 @@ fn waiter_slot_reclaims() {
                     assert!(matches!(result, Ok(Ok(()))));
                 })
                 .expect("application session");
-        },
-        |native| native.expect("native runtime"),
-    );
+        })
+        .expect("native runtime");
     reports.events().expect("valid reclaim observations");
 }
 

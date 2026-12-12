@@ -1,6 +1,8 @@
 use std::{
+    convert::Infallible,
     fmt,
     io::{self, Write as _},
+    mem::MaybeUninit,
     net::SocketAddr,
     process::ExitCode,
 };
@@ -8,51 +10,34 @@ use std::{
 use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     client::{
-        GeoUnit, Node,
+        GeoUnit, Node, plan,
         settings::{self, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM},
     },
     transaction,
 };
-use clap::{Arg, ArgAction, ArgGroup, Command, value_parser};
+use clap::{Command, arg, error::ErrorKind, value_parser};
 use dope::{
     core::{
-        client::provider,
+        BranchError,
+        client::provider::{self, Failure, Setup as _},
         dope_sys::{io::reactor::event::Report, table::token::host},
-        driver::retained::flight::Arena,
+        driver::{
+            life::{Core, domain::Place},
+            retained::flight::Arena,
+            settings::{Resource, errors::Claim},
+            storage::Loan,
+        },
+        executor::{Build as _, drive, session::Shutdown},
+        topology::lending,
     },
-    manifold::service,
+    manifold::{app::creation, service},
 };
-use o3::buffer::storage::Shared;
+use o3::{base::cell::region::Seed, buffer::storage::Shared};
 
-type Output = Result<Option<Shared>, ExitCode>;
+type Install = BranchError<Claim, provider::Build<plan::Error, creation::Error>>;
+type Output = (Result<Result<Option<Shared>, ExitCode>, drive::Error>, Option<Shutdown>);
 
 struct Diagnostic(Result<(), ExitCode>);
-
-impl Diagnostic {
-    fn finish(
-        &mut self,
-        result: Result<Output, provider::Diagnostic<'_, impl fmt::Debug, Output>>,
-    ) -> Result<(), ExitCode> {
-        self.0.and(match result {
-            Ok(Ok(None)) => Ok(()),
-            Ok(Ok(Some(info))) => io::stdout()
-                .lock()
-                .write_all(info.as_ref())
-                .map_err(output_error),
-            Ok(Err(code)) => Err(code),
-            Err(error) => {
-                let output = error.output.map(|root| {
-                    root.map(|status| status.as_ref().err().copied().unwrap_or(ExitCode::SUCCESS))
-                });
-                write_diagnostic(format_args!("Redis: {:?}; output={output:?}", error.cause))?;
-                Err(match output {
-                    Some(Ok(code)) if code != ExitCode::SUCCESS => code,
-                    _ => ExitCode::FAILURE,
-                })
-            }
-        })
-    }
-}
 
 impl Report for Diagnostic {
     type Event = <Arena as host::raw::Drain>::Reported;
@@ -108,67 +93,37 @@ fn main() -> ExitCode {
 
 impl Input {
     fn parse() -> Result<Self, clap::Error> {
-        let address = Arg::new("addr")
-            .long("addr")
-            .value_name("ADDR")
-            .action(ArgAction::Set)
+        let address = arg!(--addr <ADDR>)
             .env("REDIS_ADDR")
             .default_value("127.0.0.1:6379")
             .value_parser(value_parser!(SocketAddr));
-        let position = |id, name| {
-            Arg::new(id)
-                .value_name(name)
-                .required(true)
-                .action(ArgAction::Set)
-        };
-        let info = Command::new("info")
-            .group(ArgGroup::new("Info").multiple(true).arg("section"))
-            .arg(position("section", "SECTION"));
-        let float = |id, name| position(id, name).value_parser(value_parser!(f64));
-        let near = Command::new("near")
-            .group(
-                ArgGroup::new("Near")
-                    .multiple(true)
-                    .args(["key", "lon", "lat", "radius"]),
-            )
-            .args([
-                position("key", "KEY"),
-                float("lon", "LONGITUDE").allow_negative_numbers(true),
-                float("lat", "LATITUDE").allow_negative_numbers(true),
-                float("radius", "RADIUS_KM"),
-            ]);
+        let info = Command::new("info").arg(arg!(section: <SECTION>));
+        let near = Command::new("near").args([
+            arg!(key: <KEY>),
+            arg!(lon: <LONGITUDE>).value_parser(value_parser!(f64)).allow_negative_numbers(true),
+            arg!(lat: <LATITUDE>).value_parser(value_parser!(f64)).allow_negative_numbers(true),
+            arg!(radius: <RADIUS_KM>).value_parser(value_parser!(f64)),
+        ]);
         let mut args = Command::new("connection")
             .arg(address)
             .subcommands([info, near])
             .try_get_matches()?;
-        let addr = args
-            .remove_one("addr")
-            .unwrap_or_else(|| unreachable!("addr"));
-        let command = args
-            .remove_subcommand()
-            .map(|(name, mut args)| match name.as_str() {
+        let addr = args.remove_one("addr").ok_or_else(|| missing("addr"))?;
+        let command = match args.remove_subcommand() {
+            None => None,
+            Some((name, mut args)) => Some(match name.as_str() {
                 "info" => Action::Info {
-                    section: args
-                        .remove_one("section")
-                        .unwrap_or_else(|| unreachable!("section")),
+                    section: args.remove_one("section").ok_or_else(|| missing("section"))?,
                 },
-                "near" => {
-                    let key = args
-                        .remove_one("key")
-                        .unwrap_or_else(|| unreachable!("key"));
-                    let mut number = |id| {
-                        args.remove_one(id)
-                            .unwrap_or_else(|| unreachable!("number"))
-                    };
-                    Action::Near {
-                        key,
-                        lon: number("lon"),
-                        lat: number("lat"),
-                        radius: number("radius"),
-                    }
-                }
-                _ => unreachable!("subcommand"),
-            });
+                "near" => Action::Near {
+                    key: args.remove_one("key").ok_or_else(|| missing("key"))?,
+                    lon: args.remove_one("lon").ok_or_else(|| missing("lon"))?,
+                    lat: args.remove_one("lat").ok_or_else(|| missing("lat"))?,
+                    radius: args.remove_one("radius").ok_or_else(|| missing("radius"))?,
+                },
+                _ => return Err(clap::Error::raw(ErrorKind::InvalidSubcommand, name)),
+            }),
+        };
         Ok(Self { addr, command })
     }
 
@@ -190,7 +145,7 @@ impl Input {
             service::Revision::new(1),
             service::Endpoint::new(addr, addr),
         );
-        let plan: Node = Node::new(
+        let node: Node = Node::new(
             config,
             snap,
             DEFAULT_BACKOFF,
@@ -199,7 +154,48 @@ impl Input {
         )
         .map_err(|cause| fail(format_args!("Redis topology: {cause:?}")))?;
         let mut report = Diagnostic(Ok(()));
-        dope_fiber::fiber!((plan, &mut report, Diagnostic::finish) => async move |redis| {
+        let mut place = Place::default();
+        let mut close = MaybeUninit::uninit();
+        let result = match node.config() {
+            Err(cause) => Err(Failure::Build(BranchError::First(cause))),
+            Ok(config) => match ().try_build(config, &mut place) {
+                Err(cause) => Err(Failure::Create(cause)),
+                Ok(driver) => Failure::resolve(
+                    driver.run((), (node, command), Self::worker, &mut report),
+                    &mut close,
+                ),
+            },
+        };
+        report.0.and(match result {
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(info))) => io::stdout()
+                .lock()
+                .write_all(info.as_ref())
+                .map_err(output_error),
+            Ok(Err(code)) => Err(code),
+            Err(failure) => {
+                let error = failure.diagnostic();
+                let output = error.output.map(|root| {
+                    root.map(|status| status.as_ref().err().copied().unwrap_or(ExitCode::SUCCESS))
+                });
+                write_diagnostic(format_args!("Redis: {:?}; output={output:?}", error.cause))?;
+                Err(match output {
+                    Some(Ok(code)) if code != ExitCode::SUCCESS => code,
+                    _ => ExitCode::FAILURE,
+                })
+            }
+        })
+    }
+
+    fn worker<'d>(
+        (node, command): (Node, Option<Action>),
+        _: Loan<'_, '_, 'd, ()>,
+        core: &mut Core<'_, 'd, (), Diagnostic>,
+        domains: &'d mut <Node as Resource>::Domains,
+        seed: Seed<'d, ((), ())>,
+    ) -> Result<Output, lending::Error<Install, Infallible>> {
+        let (_, route) = seed.split().1.split();
+        dope_fiber::fiber!((node, core, (domains, route.rank::<0>())) => async move |redis| {
             redis.wait_active().await
                 .map_err(|error| fail(format_args!("Redis connection failed {error:?}")))?;
             match command {
@@ -233,4 +229,8 @@ impl Input {
             Ok(None)
         })
     }
+}
+
+fn missing(name: &str) -> clap::Error {
+    clap::Error::raw(ErrorKind::MissingRequiredArgument, name)
 }

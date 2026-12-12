@@ -15,6 +15,7 @@ use dope::{
     core::driver::{
         self, route,
         schedule::{clock::timer, ready},
+        settings::Resource,
     },
     manifold::{
         app::{Maintain, Park, creation, env},
@@ -35,7 +36,7 @@ use dope::{
 };
 use o3::{
     base::cell::region,
-    depot::queue::indexed::{fifo::store, shared},
+    depot::queue::indexed::{self, fifo::store},
     mem,
 };
 use parser::{frame, storage};
@@ -88,7 +89,7 @@ type Admitted<'app, 's, 'd, const N: usize = 0> = reply::raw::Receiver<&'app Rep
 #[derive(Clone, Copy)]
 pub(super) enum Stop<'d, const ID: u8> {
     Closed(close::Reason),
-    ParserWait(shared::Bounds),
+    ParserWait(indexed::Bounds),
     Exhausted {
         key: attempt::Id<'d, route::KeyTag<ID>>,
         cause: Exhaustion,
@@ -150,9 +151,7 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         let requests = Pools::try_new(config)?;
         let failures = Failures::try_new(replies.capacity())?;
         let routes = Routes::try_new(&replies)?;
-        let queue = queue::Arena::try_new(config.queue(), driver.region_token())?
-            .try_bind(replies.capacity())
-            .map_err(Error::Queue)?;
+        let queue = queue::Arena::try_new(config.queue(), driver.region_token())?;
         Ok(Self {
             routes,
             queue,
@@ -194,6 +193,10 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         plan: plan::Plan<route::KeyTag<ID>, { client::CONNECTOR_CONNECTION_LIMIT }>,
         set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
         driver: &mut driver::Local<'d>,
+        (seed, domains): (
+            region::Seed<'d, <route::KeyTag<ID> as route::Identity>::Path>,
+            &'d mut <client::Node<ID, E> as Resource>::Domains,
+        ),
     ) -> Result<Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>, creation::Error>
     where
         E: env::Spec<Wire = Identity> + 'd,
@@ -202,10 +205,9 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         let ingress = config.memory_bound().ingress.plan();
         let app = init.bind(self);
         let hash = random::HashState::new(driver, health::Domain::for_id(ID));
-        let pool = plan
-            .bind(Identity, hash)
-            .prepare::<_, _, _, sync::Replace, _, E, 16>(ingress, Root, app, set, driver)?;
-        Ok(pool)
+        let (origin, leaf) = seed.split();
+        plan.bind(Identity, hash, origin, leaf, domains)
+            .prepare::<_, _, _, sync::Replace, _, E, 16>(ingress, Root, app, set, driver)
     }
 
     pub(crate) fn activate<R>(&self, act: &Activation<'_, 'd, route::KeyTag<ID>, R>) -> Admission {
@@ -322,6 +324,8 @@ where
     <E::Transport as net::Transport>::Addr: Eq,
     I: Initial + Unpin + 'd,
 {
+    type Key = route::KeyTag<ID>;
+    type Domains = <client::Node<ID, E> as Resource>::Domains;
     type Error = creation::Error;
     type Root<'port>
         = Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>
@@ -331,18 +335,17 @@ where
 
     fn bind<'port>(
         &'port self,
-        client::Node {
-            config,
-            set,
-            plan,
-            init,
-        }: client::Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>,
+        (node, domains, seed): (
+            client::Node<ID, E, frame::Plan<I, EXPECTED, COUNT>>,
+            &'d mut Self::Domains,
+            region::Seed<'d, <Self::Key as route::Identity>::Path>,
+        ),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'port>, Self::Error>
     where
         'd: 'port,
     {
-        self.try_bind(&config, init, plan, set, driver)
+        self.try_bind(&node.config, node.init, node.plan, node.set, driver, (seed, domains))
     }
 }
 

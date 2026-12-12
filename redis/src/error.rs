@@ -1,7 +1,7 @@
 use dope::core::{Errno, driver::route, executor::task::wait};
 use o3::buffer::storage::Shared;
 use o3::buffer::write::consume::scope;
-use o3::depot::queue::indexed::shared;
+use o3::depot::queue::indexed;
 use o3::{
     alloc,
     buffer::{hold, resident, storage, write::consume},
@@ -22,7 +22,7 @@ use crate::{Block, Diagnostic};
 /// The originating driver and route identity remain invariant through reporting.
 pub enum Error<'d, const ID: u8 = 0> {
     Input(scope::Error),
-    ParserWait(shared::Bounds),
+    ParserWait(indexed::Bounds),
     Unavailable,
     ConnectionExhausted {
         key: attempt::Id<'d, route::KeyTag<ID>>,

@@ -2,7 +2,7 @@ use crate::{
     Bytes, ReplyFailure, client,
     protocol::parser::{
         frame::{
-            self, Array, NonemptyArray, ReplyNode,
+            self, Array, LiveArray, ReplyNode,
             groups::fault::Fault,
             members::{Decode, Members},
             rows,
@@ -15,7 +15,7 @@ use crate::{
         reply::{self, Expectation},
     },
 };
-use std::mem;
+use std::{mem, ops};
 
 pub(super) mod sealed;
 use sealed::items;
@@ -40,7 +40,7 @@ impl<'s, 'arena, 'region, const ID: u8> Reply<'s, 'arena, 'region, ID> {
 const _: [(); 4 * mem::size_of::<usize>()] = [(); mem::size_of::<Reply<'_, '_, '_>>()];
 
 impl<'s, 'arena, 'region: 'arena, const ID: u8> Reply<'s, 'arena, 'region, ID> {
-    fn pair(self) -> Result<NonemptyArray<'s, 'arena, 'region>, ReplyFailure<'arena, 'region, ID>> {
+    fn pair(self) -> Result<LiveArray<'s, 'arena, 'region>, ReplyFailure<'arena, 'region, ID>> {
         frame::raw::array::<2, ID, _>(self)
     }
 }
@@ -142,38 +142,50 @@ impl<'s, 'a, 'd: 'a, const ID: u8> TryFrom<Reply<'s, 'a, 'd, ID>>
 {
     type Error = ReplyFailure<'a, 'd, ID>;
     fn try_from(wire: Reply<'s, 'a, 'd, ID>) -> Result<Self, Self::Error> {
-        use o3::alloc::array::raw::Block;
+        use o3::alloc::array::raw::{Block, Fill};
         let Some((owner, first)) = frame::raw::array::<0, ID, _>(wire)? else {
             return Ok(Vec::new());
         };
         let array = owner.get();
         let mut input = Members::<false>::new(array, first, array.len);
-        Block::try_new(array.len(), ())
-            .map_err(crate::Error::Allocation)?
-            .try_init(|_slot| input.coordinate::<false>())
-            .map(Block::into_vec)
-            .map_err(|error| error.project(owner))
+        let block = Block::try_new(array.len(), ()).map_err(crate::Error::Allocation)?;
+        let mut fill = Fill::new(block);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => match input.coordinate::<false>() {
+                    Ok(value) => vacant.insert(value),
+                    Err(error) => return Err(error.project(owner)),
+                },
+                ops::ControlFlow::Break(block) => return Ok(block.into_vec()),
+            };
+        }
     }
 }
 
 impl<'s, 'a, 'd: 'a, const ID: u8> TryFrom<Reply<'s, 'a, 'd, ID>> for Vec<i64> {
     type Error = ReplyFailure<'a, 'd, ID>;
     fn try_from(wire: Reply<'s, 'a, 'd, ID>) -> Result<Self, Self::Error> {
-        use o3::alloc::array::raw::Block;
+        use o3::alloc::array::raw::{Block, Fill};
         let Some((owner, mut next)) = frame::raw::array::<0, ID, _>(wire)? else {
             return Ok(Vec::new());
         };
         let array = owner.get();
-        Block::try_new(array.len(), ())
-            .map_err(crate::Error::Allocation)?
-            .try_init(|_slot| {
-                let node = array.nodes.advance(&mut next);
-                match node.tag() {
-                    Tag::Integer => Ok(node.payload() as i64),
-                    _ => Err(Fault::Expected(Expectation::Integer, node.into())),
+        let block = Block::try_new(array.len(), ()).map_err(crate::Error::Allocation)?;
+        let mut fill = Fill::new(block);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let node = array.nodes.advance(&mut next);
+                    match node.tag() {
+                        Tag::Integer => vacant.insert(node.payload() as i64),
+                        _ => {
+                            let fault = Fault::Expected(Expectation::Integer, node.into());
+                            return Err(fault.project(owner));
+                        }
+                    }
                 }
-            })
-            .map(Block::into_vec)
-            .map_err(|error| error.project(owner))
+                ops::ControlFlow::Break(block) => return Ok(block.into_vec()),
+            };
+        }
     }
 }

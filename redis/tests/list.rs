@@ -173,8 +173,7 @@ fn array() {
             let values = members().expect("SMEMBERS");
             let (values, error) = values
                 .try_exact::<5>()
-                .err()
-                .expect("not exact")
+                .err().expect("not exact")
                 .into_parts();
             assert_eq!((error.width, error.actual), (5, 0));
             let chunks = values.try_chunks::<5>().ok().expect("empty chunks");

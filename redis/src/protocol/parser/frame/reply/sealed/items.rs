@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use o3::buffer;
-use std::{num::NonZero, ptr::NonNull};
+use std::{num::NonZero, ops, ptr::NonNull};
 
 pub(in crate::protocol::parser::frame) struct Input<'s, 'a, 'd, F> {
     nodes: Tape<'s>,
@@ -131,7 +131,7 @@ pub(in crate::protocol::parser::frame) fn collect<'a, 'd, S: Items<'a, 'd, T>, T
     next: Key<Occupied>,
     len: usize,
 ) -> Result<Vec<T>, S::Error> {
-    use o3::alloc::array::raw::Block;
+    use o3::alloc::array::raw::{Block, Fill};
     let output = Block::try_new(len, ()).map_err(list::Error::Allocation)?;
     let (Array { frame, nodes, .. }, keep) = batch.into_parts();
     let (credit, _values) = keep.into_parts();
@@ -141,7 +141,16 @@ pub(in crate::protocol::parser::frame) fn collect<'a, 'd, S: Items<'a, 'd, T>, T
         frame: Bytes::new(frame, credit),
         original: None,
     };
-    let output = output.try_init(|slot| S::read(&mut input, slot))?;
+    let mut fill = Fill::new(output);
+    let output = loop {
+        fill = match fill.next() {
+            ops::ControlFlow::Continue(mut vacant) => {
+                let value = S::read(&mut input, vacant.as_mut_ptr())?;
+                vacant.insert(value)
+            }
+            ops::ControlFlow::Break(block) => break block,
+        };
+    };
     if let Some(Original { slot, start, len }) = input.original {
         // SAFETY: the selected field holds its resource-free default in the completed block.
         // Its parsed range and original frame were reserved together.

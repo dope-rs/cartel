@@ -236,13 +236,11 @@ pub(crate) struct Conn<'d, const ID: u8> {
     pub(super) binding: cell::Cell<mem::MaybeUninit<Bound<'d, ID>>>,
 }
 
-impl<const ID: u8> Default for Conn<'_, ID> {
-    fn default() -> Self {
-        Self {
-            phase: cell::Cell::new(State::Vacant),
-            binding: cell::Cell::new(mem::MaybeUninit::uninit()),
-        }
-    }
+impl<const ID: u8> alloc::Blank for Conn<'_, ID> {
+    const BLANK: Self = Self {
+        phase: cell::Cell::new(State::Vacant),
+        binding: cell::Cell::new(mem::MaybeUninit::uninit()),
+    };
 }
 
 impl<'d, const ID: u8> Conn<'d, ID> {

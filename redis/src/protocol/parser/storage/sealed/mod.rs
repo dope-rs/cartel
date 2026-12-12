@@ -1,6 +1,6 @@
 use crate::protocol::parser::{self, Kind, Span, storage::Error};
-use o3::alloc::{self, BoxSliceExt};
-use std::{cell, marker, mem, num, ptr};
+use o3::alloc::{self, array};
+use std::{cell, marker, mem, num, ops, ptr};
 
 pub(in crate::protocol::parser) mod tape;
 use tape::Tape;
@@ -154,11 +154,18 @@ pub(in crate::protocol::parser) struct Pool {
 
 impl Pool {
     pub(in crate::protocol::parser) fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
-        let nodes = Box::<[Slot]>::try_from_fn(capacity, |index| {
-            let next = (index + 1 < capacity)
-                .then(|| num::NonZero::<u32>::MIN.saturating_add(index as u32 + 1));
-            cell::Cell::new(Node::new(next, Tag::Nil, Span::NIL))
-        })?;
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(capacity, ())?);
+        let nodes: Box<[Slot]> = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let next = (index + 1 < capacity)
+                        .then(|| num::NonZero::<u32>::MIN.saturating_add(index as u32 + 1));
+                    vacant.insert(cell::Cell::new(Node::new(next, Tag::Nil, Span::NIL)))
+                }
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
+            };
+        };
         Ok(Self {
             nodes,
             free: cell::Cell::new(

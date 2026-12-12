@@ -17,6 +17,7 @@ use dope::{
     core::{
         client::provider::{Bind as _, Setup as _},
         driver::{
+            life::{creation::Cause, domain::Place},
             route::{Id, KeyTag},
             schedule::clock::timer::Timer,
         },
@@ -112,30 +113,36 @@ impl<I: scripts::Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
         I: 'env,
     {
         let mut reports = Reports::new(self.layout, [Id::fixed::<0>()]);
-        ().run(
-            self.layout,
-            (),
-            (self.node, test),
-            &mut reports,
-            |(node, test), _, core| {
-                let mut parser = storage::Storage::default();
-                let (port, node) = node
-                    .prepare(&mut parser, core.driver())
-                    .map_err(manifold::BuildError::Factory)?;
-                let host = port.bind(node, core.driver())?;
-                let timer = core.driver().driver_ref().timer();
-                Ok::<_, manifold::BuildError<plan::Error>>(PROPAGATE.run(
-                    core,
-                    host,
-                    GUARD,
-                    |app| {
-                        let redis = app.root_client();
-                        test(app, redis, timer);
+        let mut place = Place::default();
+        let result = match ().try_build(self.layout, &mut place) {
+            Err(error) => Err(format!("{:?}", Cause::<Infallible>::Create(error.kind()))),
+            Ok(native) => native
+                .run(
+                    (),
+                    (self.node, test),
+                    |(node, test), _, core, domains, seed| {
+                        let (_, route) = seed.split().1.split();
+                        let mut parser = storage::Storage::default();
+                        let (port, node) = node
+                            .prepare(&mut parser, core.driver())
+                            .map_err(manifold::BuildError::Factory)?;
+                        let host = port.bind((node, domains, route.rank::<0>()), core.driver())?;
+                        let timer = core.driver().driver_ref().timer();
+                        Ok::<_, manifold::BuildError<plan::Error>>(PROPAGATE.run(
+                            core,
+                            host,
+                            GUARD,
+                            |app| {
+                                let redis = app.root_client();
+                                test(app, redis, timer);
+                            },
+                        ))
                     },
-                ))
-            },
-            |result| assert!(matches!(result, Ok(Ok(Ok(())))), "Redis session {result:?}"),
-        );
+                    &mut reports,
+                )
+                .map_err(|error| format!("{:?}", Cause::Domain(error.cause()))),
+        };
+        assert!(matches!(result, Ok(Ok(Ok(())))), "Redis session {result:?}");
         reports.into_events().map(Events)
     }
 }

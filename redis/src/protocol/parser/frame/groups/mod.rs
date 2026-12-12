@@ -119,7 +119,7 @@ impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
         place: &'p mut mem::MaybeUninit<Self>,
     ) -> ControlFlow<slot::Occupied<'p, Self>, Row<'p, 's, 'arena, 'region, W>> {
         let cursor = self.cursor;
-        frame::raw::next_row(slot::raw::Vacant::new(place).insert(self), cursor)
+        frame::raw::next_row(slot::Vacant::new(place).insert(self), cursor)
     }
 }
 

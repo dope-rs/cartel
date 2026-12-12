@@ -4,7 +4,7 @@ use dope::{
 };
 use o3::{
     alloc,
-    depot::queue::indexed::{fifo::store, shared},
+    depot::queue::indexed::{self, fifo::store},
 };
 use std::{cell, iter, mem, num};
 
@@ -168,7 +168,7 @@ impl<'d> Builder<'_, 'd> {
         &mut self,
         conn: conn::Id<'d, route::KeyTag<ID>>,
         target: ready::Target<'d>,
-    ) -> Result<(), shared::Bounds> {
+    ) -> Result<(), indexed::Bounds> {
         if self.waiting.is_none() {
             let slot = self.storage.waiters.try_entry(conn.index().into_usize())?;
             slot.push::<0>(target);

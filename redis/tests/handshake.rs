@@ -17,16 +17,11 @@ use common::{
 };
 use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::task::Join;
-use dope::core::executor::{Build as _, session::PROPAGATE};
-use dope::manifold::network::listener::topology::Layout;
-use dope::{
-    core::driver::route::Id,
-    manifold::{client::close, network::wire::Identity, timing::Throughput},
-};
+use dope::core::executor::session::PROPAGATE;
+use dope::manifold::{client::close, timing::Throughput};
 use dope_test::{
     fibers::{self, TEST},
-    harness::{GUARD, peer::AcceptScript},
-    reclaim::Reports,
+    harness::{Executor, GUARD, peer::AcceptScript},
 };
 use o3::base::time::Positive;
 use std::time::Duration;
@@ -405,15 +400,7 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
 
 #[test]
 fn lane_failure_survives() {
-    use dope::core::driver::settings::claim;
-    use dope::{
-        core::{
-            driver::route::{KeyTag, table::conn::Capacity},
-            io::socket,
-        },
-        manifold::{app::receive, network::listener},
-    };
-    use dope_fiber::net::server;
+    use dope::{core::io::socket, manifold::network::listener, net::tcp::Tcp};
 
     for invalid in [false, true] {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
@@ -433,27 +420,25 @@ fn lane_failure_survives() {
         .expect("valid redis configuration");
         let init = (Plan::new().password("secret")).expect("authentication storage must allocate");
         let node = topology::Prepared::try_node(config, addr, init).expect("Redis plan");
-        let peer = server::Plan::<Identity, KeyTag<1>>::new(Capacity::fixed::<2>(), Identity);
-        let layout = Layout::<KeyTag<1>, receive::Owned>::new(Capacity::fixed::<2>());
-        let layout = claim::Needs::from_tree(&(&node, &layout))
-            .and_then(|needs| needs.resolve::<Throughput>())
-            .expect("topology");
-        let mut reports = Reports::new(layout, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        ().run(
-            layout,
-            (),
-            (node, peer, bound, invalid),
-            &mut reports,
-            |(node, peer, bound, invalid), _, core| {
+        let connect::Peer(layout, peer, mut reports) =
+            connect::Peer::try_new::<Throughput, 2>(&node).expect("topology");
+        Executor((), layout)
+            .try_run(&mut reports, |core, (db, net): &mut (_, ()), seed| {
+                let (routes, route) = seed.split().1.split();
+                let grant = (routes.split().1.rank::<1>(), net);
                 let mut parser = storage::Storage::default();
                 let (port, node) = node.prepare(&mut parser, core.driver()).expect("Redis port");
-                let host = port.bind(node, core.driver()).expect("Redis connector");
+                let host = port
+                    .bind((node, db, route.rank::<0>()), core.driver())
+                    .expect("Redis connector");
                 let port = peer
                     .try_build(core.driver().storage())
                     .expect("peer storage");
                 let watch = listener::Watch::new();
-                let app = connect::App::try_listen::<2>(host, &port, bound, &watch, core.driver())
-                    .expect("install peer");
+                let app = connect::App::try_listen::<Tcp, _, 2>(
+                    host, &port, bound, &watch, core.driver(), grant,
+                )
+                .expect("install peer");
                 let peer = app.listener.handle();
                 PROPAGATE.run(core, app, GUARD, |rt| {
                     let redis = rt.client(connect::App::connector);
@@ -529,9 +514,8 @@ fn lane_failure_survives() {
                     }
                 })
                 .expect("application session");
-            },
-            |native| native.expect("native runtime"),
-        );
+            })
+            .expect("native runtime");
         reports.events().expect("valid reclaim observations");
     }
 }

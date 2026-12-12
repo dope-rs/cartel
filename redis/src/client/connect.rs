@@ -5,7 +5,7 @@ use dope::{
     core::client::{Bound, Context, Provider},
     core::driver::{
         self,
-        route::KeyTag,
+        route::{self, KeyTag, lease},
         schedule::ready::wake::Waker,
         settings::{self, claim, errors},
     },
@@ -24,9 +24,9 @@ use dope::{
         service::bindings::failures,
         timing::Balanced,
     },
-    net::tcp::Tcp,
+    net::{Transport, tcp::Tcp},
 };
-use o3::depot::capacity;
+use o3::{base::cell::region, depot::capacity};
 
 use crate::protocol::parser::frame;
 use crate::{
@@ -36,16 +36,17 @@ use crate::{
     protocol::parser::storage::Storage,
 };
 
-type Mailbox<'d, const ID: u8> = mailbox::Domain<'d, Tcp, (), Result<(), ConnectFault>, KeyTag<ID>>;
-type Completion<'a, 'r, 'd, const ID: u8> =
-    attempt::Completion<'a, 'd, KeyTag<ID>, &'r Mailbox<'d, ID>>;
-type Machine<'r, 'd, const ID: u8, App> = engine::Machine<
+type Mailbox<'d, const ID: u8, T> =
+    mailbox::Domain<'d, T, (), Result<(), ConnectFault>, KeyTag<ID>>;
+type Completion<'a, 'r, 'd, const ID: u8, T> =
+    attempt::Completion<'a, 'd, KeyTag<ID>, &'r Mailbox<'d, ID, T>>;
+type Machine<'r, 'd, const ID: u8, App, T> = engine::Machine<
     'r,
     'd,
     KeyTag<ID>,
     App,
-    &'r Mailbox<'d, ID>,
-    env::Bundle<Tcp, Identity, Balanced>,
+    &'r Mailbox<'d, ID, T>,
+    env::Bundle<T, Identity, Balanced>,
 >;
 
 pub struct Plan<const ID: u8 = 0, Init = frame::Plan> {
@@ -70,19 +71,19 @@ pub enum Error<'d, const ID: u8 = 0> {
     Ready(crate::Error<'d, ID>),
 }
 
-pub struct Endpoint<'s, 'd, const ID: u8> {
+pub struct Endpoint<'s, 'd, const ID: u8, T: Transport = Tcp> {
     pub(super) port: crate::Port<'s, 'd, ID>,
-    pending: Mailbox<'d, ID>,
+    pending: Mailbox<'d, ID, T>,
 }
 
-pub struct Contact<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
-    root: &'app Endpoint<'s, 'd, ID>,
+pub struct Contact<'app, 's, 'd: 'app, B: ?Sized, const ID: u8, T: Transport = Tcp> {
+    root: &'app Endpoint<'s, 'd, ID, T>,
     bound: Bound<'app, 'd, B>,
 }
 
-pub struct Connected<'app, 's, 'd: 'app, B: ?Sized, const ID: u8 = 0> {
-    contact: Contact<'app, 's, 'd, B, ID>,
-    _attempt: queue::Lease<'app, 'd, Tcp, KeyTag<ID>>,
+pub struct Connected<'app, 's, 'd: 'app, B: ?Sized, const ID: u8 = 0, T: Transport = Tcp> {
+    contact: Contact<'app, 's, 'd, B, ID, T>,
+    _attempt: queue::Lease<'app, 'd, T, KeyTag<ID>>,
 }
 
 impl<const ID: u8, I: Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
@@ -101,20 +102,21 @@ impl<const ID: u8, I: Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
 }
 
 impl<const ID: u8, Init> settings::Resource for Plan<ID, Init> {
+    type Domains = <Layout<KeyTag<ID>, 1> as settings::Resource>::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        settings::Resource::include_in(&self.layout, needs)
+        self.layout.include_in(needs)
     }
 }
 
-impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
+impl<'s, 'd, const ID: u8, T: Transport> Endpoint<'s, 'd, ID, T> {
     pub fn try_new(
         config: &Config,
         parser: &'s mut Storage<'d>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, CreateError> {
         let port = crate::Port::try_new(config, parser, driver).map_err(CreateError::Port)?;
-        let pending = Mailbox::try_new(capacity::Count::new(1), &mut driver.storage())
-            .map_err(CreateError::Native)?;
+        let pending = Mailbox::try_new(capacity::Count::new(1)).map_err(CreateError::Native)?;
         Ok(Self { port, pending })
     }
 
@@ -124,36 +126,39 @@ impl<'s, 'd, const ID: u8> Endpoint<'s, 'd, ID> {
         init: frame::Plan<I, EXPECTED, COUNT>,
         layout: Layout<KeyTag<ID>, 1>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Machine<'r, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'r Self>>, creation::Error>
+        seed: region::Seed<'d, <KeyTag<ID> as route::Identity>::Path>,
+        domains: &'d mut <Plan<ID> as settings::Resource>::Domains,
+    ) -> Result<Machine<'r, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'r Self>, T>, creation::Error>
     {
         let memory = config.memory_bound();
-        let app = init.bind(self);
-        let ingress = staging::Storage::try_new(
+        let count = layout.connections();
+        let (origin, leaf) = seed.split();
+        let (route, stage) = lease::Claim::new(leaf);
+        let ingress = staging::Storage::try_new::<KeyTag<ID>, _, _, _>(
             &self.port.codec,
             memory.ingress.plan(),
-            layout.connections(),
-            driver,
+            count,
+            origin,
+            stage,
+            domains,
         )?;
         engine::Machine::prepare(
             Identity,
-            (ingress, failures::Root, app),
+            (ingress, failures::Root, init.bind(self)),
             &self.pending,
             side::Disabled,
-            (
-                side::Capacities::standard(layout.connections()),
-                memory.egress,
-                None,
-            ),
+            (side::Capacities::standard(count), memory.egress, None),
+            route,
             driver,
         )
     }
 }
 
-impl<'s, 'd, const ID: u8> Root<'d, ID> for Endpoint<'s, 'd, ID> {
+impl<'s, 'd, const ID: u8, T: Transport> Root<'d, ID> for Endpoint<'s, 'd, ID, T> {
     type Port = crate::Port<'s, 'd, ID>;
     type Failure = failure::Observed;
     type Receipt<'r>
-        = &'r Mailbox<'d, ID>
+        = &'r Mailbox<'d, ID, T>
     where
         Self: 'r;
 
@@ -167,18 +172,18 @@ impl<'s, 'd, const ID: u8> Root<'d, ID> for Endpoint<'s, 'd, ID> {
 
     fn complete<'r>(
         &'r self,
-        key: &Completion<'_, 'r, 'd, ID>,
+        key: &Completion<'_, 'r, 'd, ID, T>,
         outcome: Result<(), ConnectFault>,
     ) -> Option<Waker<'d>> {
         key.try_settle(outcome).ok()?.1
     }
 }
 
-impl<'r, 's, 'd: 'r, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: usize> Provider<'d>
-    for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
+impl<'r, 's, 'd: 'r, I: Unpin, T: Transport, const ID: u8, const EXPECTED: i64, const COUNT: usize>
+    Provider<'d> for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID, T>>
 {
     type Client<'app>
-        = Contact<'app, 's, 'd, Self, ID>
+        = Contact<'app, 's, 'd, Self, ID, T>
     where
         Self: 'app,
         'd: 'app;
@@ -196,11 +201,13 @@ impl<'r, 's, 'd: 'r, I: Unpin, const ID: u8, const EXPECTED: i64, const COUNT: u
     }
 }
 
-impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8> Contact<'app, 's, 'd, B, ID> {
+impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8, T: Transport>
+    Contact<'app, 's, 'd, B, ID, T>
+{
     pub fn connect(
         self,
-        target: attempt::StreamTarget<Tcp>,
-    ) -> impl Fiber<'d, Output = Result<Connected<'app, 's, 'd, B, ID>, Error<'d, ID>>> {
+        target: attempt::StreamTarget<T>,
+    ) -> impl Fiber<'d, Output = Result<Connected<'app, 's, 'd, B, ID, T>, Error<'d, ID>>> {
         dope_fiber::fiber!('d => async move {
             let vacant = self.root.pending.try_reserve().map_err(Error::Reserve)?;
             let (result, attempt) = vacant.start((), target).await;
@@ -215,7 +222,7 @@ impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8> Contact<'app, 's, 'd, B, ID> 
     }
 }
 
-impl<'s, 'd, B: ?Sized, const ID: u8> Connected<'_, 's, 'd, B, ID> {
+impl<'s, 'd, B: ?Sized, const ID: u8, T: Transport> Connected<'_, 's, 'd, B, ID, T> {
     pub fn redis(&self) -> client::Redis<'_, 's, 'd, B, ID> {
         client::Redis {
             port: self.contact.bound.borrow().bind(&self.contact.root.port),
@@ -230,17 +237,18 @@ impl<
     'd: 's,
     I: Initial + Unpin + 'r,
     W,
+    T: Transport,
     const ID: u8,
     const EXPECTED: i64,
     const COUNT: usize,
-> app::Failed<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID>>
-    for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID>>
+> app::Failed<'w, 'd, W, KeyTag<ID>, &'r Mailbox<'d, ID, T>>
+    for frame::Plan<I, EXPECTED, COUNT, &'r Endpoint<'s, 'd, ID, T>>
 where
     W: wire::Spec + 'd,
 {
     fn failed(
         &mut self,
-        key: Completion<'_, 'r, 'd, ID>,
+        key: Completion<'_, 'r, 'd, ID, T>,
         cause: ConnectFault,
         _: &mut driver::Local<'d>,
     ) {

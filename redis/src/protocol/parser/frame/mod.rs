@@ -143,8 +143,8 @@ pub struct PendingRow<'a, 'p, 's, 'arena, 'region, E> {
 }
 
 type ArrayNode<'s, 'arena, 'd> = raw::Batch<'s, 'arena, 'd, NonNull<Array<'s, 'd>>>;
-type NonemptyArray<'s, 'a, 'd> = (ArrayNode<'s, 'a, 'd>, Key<Occupied>);
-impl Output<Self> for NonemptyArray<'_, '_, '_> {
+type LiveArray<'s, 'a, 'd> = (ArrayNode<'s, 'a, 'd>, Key<Occupied>);
+impl Output<Self> for LiveArray<'_, '_, '_> {
     const EXPECTED: Expectation = Expectation::Array;
 }
 type ReplyNode<'s, 'arena, 'region> = retain::raw::Node<

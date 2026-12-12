@@ -43,7 +43,7 @@ impl<T: Bulk> Sequence for &[T] {
     }
 }
 
-type PreparedSlices<'a, K, A> = Prepared<'a, &'a [K], &'a [A]>;
+type SlicePlan<'a, K, A> = Prepared<'a, &'a [K], &'a [A]>;
 
 /// A complete Redis EVAL invocation whose backing bytes remain owned by the
 /// caller until eager request encoding has completed.
@@ -59,7 +59,7 @@ pub trait Invocation {
         self.prepare().map(|call| call.length.get())
     }
 
-    fn prepare(&self) -> Result<PreparedSlices<'_, Self::Key, Self::Argument>, request::Error> {
+    fn prepare(&self) -> Result<SlicePlan<'_, Self::Key, Self::Argument>, request::Error> {
         Prepared::try_new(self.script(), self.keys(), self.arguments())
     }
 }
