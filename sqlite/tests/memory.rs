@@ -5,7 +5,7 @@ use common::{
 };
 use dope_core::{
     driver::{
-        life::{creation::Cause::Domain, domain::Cause::Storage},
+        life::{creation::Cause::Domain, domain::Cause::Storage, domain::Place},
         schedule::clock::timer::Exhausted,
         settings::{Schedule, demands::slots::Slots},
     },
@@ -106,21 +106,20 @@ fn native_profile() -> Result<(), plan::Error> {
     let (plan, config) =
         plan::Plan::<Commands>::try_memory(runtime, &[], catalog::LIMITS, catalog::MEMORY)?
             .into_parts();
-    ().run(
-        config.set_schedule(Schedule::new(config.schedule().ready(), Slots::ZERO)),
-        plan,
-        (),
-        &mut common::Shutdown,
-        |(), _, _| (),
-        |result| {
-            assert!(matches!(
-                result,
-                Err(Domain(Storage(runtime::Error::TimerCapacity(
-                    Exhausted::Slots
-                ))))
-            ))
-        },
-    );
+    let mut place = Place::default();
+    let config = config.set_schedule(Schedule::new(config.schedule().ready(), Slots::ZERO));
+    let driver = ()
+        .try_build(config, &mut place)
+        .unwrap_or_else(|error| panic!("SQLite driver: {:?}", error.kind()));
+    let result = driver
+        .try_run(plan, (), |(), _, _, _: &mut (), _| (), &mut common::Shutdown)
+        .map_err(|error| Domain(error.cause().map_storage(|rejected| rejected.cause)));
+    assert!(matches!(
+        result,
+        Err(Domain(Storage(runtime::Error::TimerCapacity(
+            Exhausted::Slots
+        ))))
+    ));
     let mut memory = catalog::MEMORY;
     memory.results.bytes = usize::MAX & !63;
     assert!(matches!(
@@ -133,7 +132,7 @@ fn native_profile() -> Result<(), plan::Error> {
         .access(cartel_sqlite::Access::Read)
         .open(runtime, path)?;
     let result =
-        plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install();
+        plan::Plan::<Commands>::try_new(target, catalog::LIMITS, catalog::MEMORY)?.try_install()?;
     assert!(matches!(result,
         Err(open::RunError::Install(
             open::Error::Step(Error::Sqlite {

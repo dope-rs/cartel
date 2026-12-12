@@ -7,8 +7,12 @@ use cartel_sqlite::{
 use cartel_sqlite::{database, open, runtime};
 use dope_core::{
     dope_sys::io::reactor::event,
-    driver::settings::{self, demands::slots},
-    executor::{boot, session},
+    driver::{
+        life::{Core, domain},
+        settings::{self, demands::slots},
+        storage::Loan,
+    },
+    executor::{Build as _, boot, session},
 };
 use dope_manifold::timing::Throughput;
 use dope_test::{fibers, harness::support::file};
@@ -21,15 +25,12 @@ pub enum Error {
     Directory(file::Error),
     Runtime(runtime::Error),
     Plan(database::Error),
+    Create(String),
+    Domain(domain::Cause<runtime::Error>, Result<(), open::Failure>),
+    Completion(open::Failure),
     Client(cartel_sqlite::Error),
     Call(cartel_sqlite::Error),
     Run(fibers::Run),
-}
-
-#[derive(Debug)]
-pub enum Scope {
-    Completion(open::Failure),
-    Driver(String),
 }
 
 impl From<runtime::Error> for Error {
@@ -44,7 +45,7 @@ impl From<cartel_sqlite::Error> for Error {
     }
 }
 
-type Run<R> = Result<R, open::RunError<R, Scope>>;
+type Run<R> = Result<R, open::RunError<R>>;
 type App<'app, 'env, 'local, 'd, I, Report> =
     session::App<'app, 'env, 'd, Installed<'local, 'd, I>, Report>;
 
@@ -158,6 +159,27 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self.storage.config(self.base)
     }
 
+    pub fn stored<R>(
+        self,
+        op: impl for<'d> FnOnce(
+            Loan<'_, '_, 'd, runtime::Layout<'sql, I>>,
+            &mut Core<'_, 'd, (), Shutdown>,
+        ) -> R,
+    ) -> Result<R, Error> {
+        let mut place = domain::Place::default();
+        let driver = ()
+            .try_build(self.layout(), &mut place)
+            .map_err(|error| Error::Create(format!("{:?}", error.kind())))?;
+        driver
+            .try_run(
+                self.storage,
+                op,
+                |op, loan, core, _: &mut (), _| op(loan, core),
+                &mut Shutdown,
+            )
+            .map_err(|error| Error::Domain(error.cause().map_storage(|op| op.cause), Ok(())))
+    }
+
     #[track_caller]
     pub fn try_run<F, R: fmt::Debug>(self, reason: &str, op: F) -> Result<R, Error>
     where
@@ -175,7 +197,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
                 op(app, conn).map_err(Error::Run)?.map_err(Error::Call)
             },
             &mut Shutdown,
-        );
+        )?;
         assert!(result.is_ok(), "{reason}: {result:?}");
         let Ok(result) = result else {
             unreachable!("scope")
@@ -187,29 +209,35 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         self,
         op: F,
         report: &mut Report,
-    ) -> Run<R>
+    ) -> Result<Run<R>, Error>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
     {
-        let (output, cleanup) = self.observe(op, report);
-        cleanup.map_err(|failure| open::RunError::Scope(Scope::Completion(failure)))?;
-        output
+        let (output, cleanup) = self.observe(op, report)?;
+        cleanup.map_err(Error::Completion)?;
+        Ok(output)
     }
 
     pub fn observe<F, R, Report: event::Report<Event = super::Reported>>(
         self,
         op: F,
         report: &mut Report,
-    ) -> (Run<R>, Result<(), open::Failure>)
+    ) -> Result<(Run<R>, Result<(), open::Failure>), Error>
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
     {
-        self.storage.run(self.base, report, op, |cause| {
-            Scope::Driver(format!("{cause:?}"))
-        })
+        let mut place = domain::Place::default();
+        let (result, cleanup) = self
+            .storage
+            .run(self.base, &mut place, report, op)
+            .map_err(|error| Error::Create(format!("{:?}", error.kind())))?;
+        match result {
+            Ok(output) => Ok((output, cleanup)),
+            Err(error) => Err(Error::Domain(error.cause().map_storage(|cause| *cause), cleanup)),
+        }
     }
 
-    pub fn try_install(self) -> Run<()> {
+    pub fn try_install(self) -> Result<Run<()>, Error> {
         self.try_app(|_| (), &mut Shutdown)
     }
 

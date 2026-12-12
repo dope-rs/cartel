@@ -45,7 +45,7 @@ fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
         } else {
             options.open_memory(runtime)?
         };
-        match plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install() {
+        match plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install()? {
             Ok(()) => assert!(pages == 0 || bytes == 0),
             Err(open::RunError::Install(open::Error::Step(error))) if pages != 0 => match error {
                 Error::Mapped { expected, actual } => {

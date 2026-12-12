@@ -1,5 +1,4 @@
 use crate::common::{
-    Shutdown,
     database::{COMMANDS, Db, UserQuery, UserQueryPeerIds, WritableRead},
     engine::capacity::Aligned,
     plan,
@@ -9,7 +8,7 @@ use cartel_sqlite::{
     All, Collect, Command, Error, First, Static, TransactionBehavior, Value, open,
 };
 use cartel_sqlite::{row, sql::Cursor as _};
-use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_core::executor::session::PROPAGATE;
 use dope_fiber::{dope, fiber};
 use dope_test::fibers;
 use std::mem;
@@ -38,13 +37,12 @@ fn query_dispatch() -> Result<(), plan::Error> {
             common::schema::LIMITS,
             common::schema::MEMORY
         )?
-        .try_install(),
+        .try_install()?,
         Err(open::RunError::Install(open::Error::Step(
             Error::WritableStatement { statement: 0 }
         )))
     ));
-    let (layout, config) = plan::Plan::try_schema(runtime)?.into_parts();
-    ().run(config, layout, (), &mut Shutdown, |(), stage, core| {
+    plan::Plan::try_schema(runtime)?.stored(|stage, core| {
         let mut cleanup = open::Completion::new();
         let state = stage.pinned();
         drop(state.install(&mut cleanup));
@@ -178,5 +176,5 @@ fn query_dispatch() -> Result<(), plan::Error> {
         cleanup.take().expect("SQLite cleanup");
         assert!(matches!(core.drive(state.install(&mut cleanup)), Ok(Err(open::Error::AlreadyStarted))));
         result
-    }, |result| result.expect("SQLite driver"))
+    }).expect("SQLite driver")
 }

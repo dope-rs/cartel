@@ -4,8 +4,8 @@ use crate::{
     config::Config,
     row,
 };
-use o3::alloc::{self, VecExt as _};
-use std::{convert::Infallible, marker::PhantomData, task::Poll};
+use o3::alloc::VecExt as _;
+use std::{convert::Infallible, marker::PhantomData, num::NonZero, task::Poll};
 
 #[doc(hidden)]
 pub trait Output: Sized {
@@ -229,21 +229,26 @@ impl<R: row::Owned> Output for exec::All<R> {
             });
         }
         let value = R::try_own(value, &mut self.bytes)?;
-        if len == self.values.capacity() {
-            let size = size_of::<R>();
-            let slots = self.bytes.checked_div(size).unwrap_or(usize::MAX);
-            let extra = len.max(1).min(limit - len).min(slots);
-            if extra == 0 {
-                return Err(Error::CollectRowBytes {
-                    required: size,
-                    available: self.bytes,
-                });
+        let vacant = match self.values.vacant() {
+            Some(vacant) => vacant,
+            None => {
+                let size = size_of::<R>();
+                let slots = self.bytes.checked_div(size).unwrap_or(usize::MAX);
+                let Some(extra) = NonZero::new(len.max(1).min(limit - len).min(slots)) else {
+                    return Err(Error::CollectRowBytes {
+                        required: size,
+                        available: self.bytes,
+                    });
+                };
+                let vacant = self
+                    .values
+                    .try_spare::<false>(extra)
+                    .map_err(Error::Allocation)?;
+                self.bytes -= extra.get() * size;
+                vacant
             }
-            self.values.try_grow(extra).map_err(Error::Allocation)?;
-            self.bytes -= extra * size;
-        }
-        // SAFETY: the exclusive vector had a spare slot or grew by at least one.
-        unsafe { alloc::raw::Vacant::new(&mut self.values) }.insert(value);
+        };
+        vacant.insert(value);
         Ok(())
     }
     fn finish(self, _: &Prepared<'_>) -> Result<Vec<R>, Error> {

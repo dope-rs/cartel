@@ -1,10 +1,8 @@
 use cartel_sqlite::{open, runtime};
 use common::{
-    Shutdown,
     forget::{self, Db, LIMITS, MEMORY},
     plan,
 };
-use dope_core::executor::Build as _;
 
 pub mod common;
 
@@ -17,14 +15,8 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
             forget::Stage::Pending => forget::COMMANDS,
             forget::Stage::Installed => forget::INSTALLED_COMMANDS,
         };
-        let (layout, config) =
-            plan::Plan::<Db>::try_memory(runtime, commands, LIMITS, MEMORY)?.into_parts();
-        ().run(
-            config,
-            layout,
-            expected,
-            &mut Shutdown,
-            |expected, stage, core| {
+        plan::Plan::<Db>::try_memory(runtime, commands, LIMITS, MEMORY)?
+            .stored(|stage, core| {
                 let mut cleanup = open::Completion::new();
                 let result = core.drive(forget::Forgotten {
                     root: stage.pinned().install(&mut cleanup),
@@ -34,9 +26,8 @@ fn forgotten_app_retires() -> Result<(), plan::Error> {
                     Ok(Err(forget::Error::Forgotten(stage))) if stage == expected));
                 drop(result);
                 assert!(cleanup.take().is_ok());
-            },
-            |native| native.expect("native runtime"),
-        );
+            })
+            .expect("native runtime");
     }
     let count = plan::Plan::<Db>::try_memory(runtime, forget::INSTALLED_COMMANDS, LIMITS, MEMORY)?
         .try_count("subsequent SQLite installation", Db::CHECK)?;

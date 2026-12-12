@@ -31,7 +31,7 @@ fn commit_failure_rollback() -> Result<(), plan::Error> {
     let runtime = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
     let path = dir.path().join("deferred.db");
     assert!(matches!(
-        plan::Plan::<Deferred>::try_file(runtime, &path, ORPHAN_COMMANDS, LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Deferred>::try_file(runtime, &path, ORPHAN_COMMANDS, LIMITS, MEMORY)?.try_install()?,
         Err(open::RunError::Install(open::Error::Step(
             Error::Sqlite { action: Action::Step, code }
         ))) if code.get() == libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY

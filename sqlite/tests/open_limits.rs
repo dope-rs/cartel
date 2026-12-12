@@ -2,7 +2,6 @@ use crate::common::{Shutdown, plan};
 use cartel_sqlite::runtime::{self, Runtime};
 use cartel_sqlite::{Access, Action, Error, OpenOptions, Progress, RequestPhase, Value, open};
 use common::catalog::*;
-use dope_core::executor::Build as _;
 use dope_core::{driver::settings::demands::slots::Slots, platform::thread};
 use dope_fiber::{dope, fiber};
 use dope_runtime::process;
@@ -18,9 +17,29 @@ fn work_limit_releases() -> Result<(), plan::Error> {
     // exclusively owned by their originating worker.
     let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
     let dir = Shutdown::try_dir("cartel-sqlite-open-limits")?;
+    path_is_admitted(runtime);
     open_work_is_aggregate(runtime, dir.path())?;
     short_commands_limit(runtime)?;
     startup_timeout_releases(runtime, &dir.path().join("contention.db"))
+}
+
+fn path_is_admitted(runtime: Runtime) {
+    let mut exact = OpenOptions::new();
+    exact.path_bytes(3);
+    assert!(exact.open(runtime, "abc").is_ok());
+    assert!(matches!(
+        exact.open(runtime, "abcd"),
+        Err(Error::PathBytes {
+            actual: 4,
+            capacity: 3
+        })
+    ));
+    for (path, position) in [("\0bc", 0), ("a\0c", 1), ("ab\0", 2), ("a\0\0", 1)] {
+        assert!(matches!(
+            exact.open(runtime, path),
+            Err(Error::PathNul(at)) if at == position
+        ));
+    }
 }
 
 fn open_work_is_aggregate(runtime: Runtime, dir: &Path) -> Result<(), plan::Error> {
@@ -33,7 +52,7 @@ fn open_work_is_aggregate(runtime: Runtime, dir: &Path) -> Result<(), plan::Erro
     ] {
         let path = dir.join(name);
         let result = plan::Plan::<Commands>::try_file(runtime, &path, commands, limits, MEMORY)?
-            .try_install();
+            .try_install()?;
         if let Some(rows) = rows {
             assert!(matches!(result,
                 Err(open::RunError::Install(open::Error::Step(Error::WorkLimit {
@@ -58,7 +77,7 @@ fn short_commands_limit(runtime: Runtime) -> Result<(), plan::Error> {
         (SHORT_WORK_COMMANDS, false),
     ] {
         let result =
-            plan::Plan::<Commands>::try_memory(runtime, commands, LIMITS, MEMORY)?.try_install();
+            plan::Plan::<Commands>::try_memory(runtime, commands, LIMITS, MEMORY)?.try_install()?;
         if fits {
             result.expect("short command prefix fits the open work budget");
         } else {
@@ -95,16 +114,10 @@ fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::E
                         limits.work.open.busy.window = time::Duration::MAX;
                         limits.work.open.busy.interval = time::Duration::ZERO;
                         limits.work.open.busy.retries = retries;
-                        let (layout, config) = plan::Plan::<Commands>::try_file(
+                        plan::Plan::<Commands>::try_file(
                             runtime, path, CONTENDED_COMMANDS, limits, MEMORY,
-                        ).expect("yielding contention plan").into_parts();
-                        let mut reports = Shutdown;
-                        ().run(
-                            config,
-                            layout,
-                            expected,
-                            &mut reports,
-                            |expected, stage, core| {
+                        ).expect("yielding contention plan")
+                            .stored(|stage, core| {
                                 let mut cleanup = open::Completion::new();
                                 let mut polls = 0;
                                 assert!(matches!(
@@ -118,15 +131,14 @@ fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::E
                                 ));
                                 assert!(expected.contains(&polls), "startup polls: {polls}");
                                 assert!(cleanup.take().is_ok(), "yielded startup cleanup");
-                            },
-                            |result| result.expect("yielding SQLite scope"),
-                        );
+                            })
+                            .expect("yielding SQLite scope");
                     }
                     let mut limits = LIMITS;
                     limits.work.open.busy.window = time::Duration::from_millis(20);
                     let result = plan::Plan::<Commands>::try_with(rival, limits, MEMORY, Slots::ZERO)
                         .expect("contention plan construction failed")
-                        .try_install();
+                        .try_install().expect("contention driver");
                     assert!(
                         matches!(result, Err(open::RunError::Install(
                         open::Error::Step(Error::RequestTimeout {
@@ -148,7 +160,7 @@ fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::E
         })?;
 
     plan::Plan::<Commands>::try_file(runtime, path, CONTENDED_COMMANDS, LIMITS, MEMORY)?
-        .try_install()
+        .try_install()?
         .expect("SQLite installation succeeds");
     assert_eq!(
         plan::Plan::try_new(

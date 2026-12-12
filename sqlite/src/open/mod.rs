@@ -6,8 +6,7 @@ pub mod journal;
 pub use error::Error;
 
 #[derive(Debug)]
-pub enum RunError<R, E> {
-    Scope(E),
+pub enum RunError<R> {
     Boot(drive::Error),
     Install(Error),
     Session(session::Error<R>),

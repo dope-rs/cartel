@@ -44,7 +44,7 @@ fn commands() -> Result<(), plan::Error> {
 
     let rejected = |path: &Path, sql: &[&str]| -> Result<_, plan::Error> {
         let plan = plan::Plan::<Commands>::try_file(runtime, path, sql, LIMITS, MEMORY)?;
-        match plan.try_install() {
+        match plan.try_install()? {
             Err(open::RunError::Install(open::Error::Step(error))) => Ok(error),
             other => panic!("unexpected command installation at {path:?}: {other:?}"),
         }
@@ -83,7 +83,7 @@ fn commands() -> Result<(), plan::Error> {
     ));
     let mut reports = Events::default();
     let result = plan::Plan::<Malformed>::try_memory(runtime, &[], LIMITS, MEMORY)?
-        .try_app(|_| (), &mut reports);
+        .try_app(|_| (), &mut reports)?;
     assert!(matches!(
         result,
         Err(open::RunError::Install(open::Error::Step(
@@ -128,7 +128,7 @@ fn commands() -> Result<(), plan::Error> {
         ));
     }
     assert!(matches!(
-        plan::Plan::<Unauthorized>::try_memory(runtime, &[], LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Unauthorized>::try_memory(runtime, &[], LIMITS, MEMORY)?.try_install()?,
         Err(open::RunError::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
             if code.get() == libsqlite3_sys::SQLITE_AUTH
     ));

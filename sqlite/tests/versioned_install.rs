@@ -3,7 +3,7 @@ use common::{
     catalog::{BrokenVault, Item, LIMITS, MEMORY, Stable, Vault, VaultTwo},
     plan,
 };
-use dope_core::{driver::schedule::LIMIT, executor::Build as _};
+use dope_core::driver::schedule::LIMIT;
 use dope_fiber::{dope, fiber};
 use dope_test::fibers;
 use std::num::NonZero;
@@ -49,20 +49,14 @@ fn versioned_install() -> Result<(), plan::Error> {
         let target = cartel_sqlite::OpenOptions::new()
             .access(cartel_sqlite::Access::Read)
             .open(runtime, file)?;
-        let (storage, config) = plan::Plan::<Vault>::try_new(target, limits, MEMORY)?.into_parts();
         let mut report = open::Completion::new();
-        let result = ().run(
-            config,
-            storage,
-            &mut report,
-            &mut common::Shutdown,
-            |report, storage, core| {
-                core.drive(storage.pinned().open(report))
+        let result = plan::Plan::<Vault>::try_new(target, limits, MEMORY)?
+            .stored(|storage, core| {
+                core.drive(storage.pinned().open(&mut report))
                     .expect("read-only driver")
                     .map(drop)
-            },
-            |result| result.expect("driver scope"),
-        );
+            })
+            .expect("driver scope");
         match expected {
             None => result.expect("provisioned version"),
             Some(value) => assert!(
@@ -73,13 +67,13 @@ fn versioned_install() -> Result<(), plan::Error> {
     }
 
     assert!(matches!(
-        plan::Plan::<VaultTwo>::try_file(runtime, &path, &[], limits, MEMORY)?.try_install(),
+        plan::Plan::<VaultTwo>::try_file(runtime, &path, &[], limits, MEMORY)?.try_install()?,
         Err(open::RunError::Install(open::Error::UnsupportedVersion {
             actual: 1
         }))
     ));
     assert!(matches!(
-        plan::Plan::<Vault>::try_file(runtime, &rejected, &[], limits, MEMORY)?.try_install(),
+        plan::Plan::<Vault>::try_file(runtime, &rejected, &[], limits, MEMORY)?.try_install()?,
         Err(open::RunError::Install(open::Error::UnsupportedVersion {
             actual: -7
         }))
@@ -91,7 +85,7 @@ fn versioned_install() -> Result<(), plan::Error> {
     );
     let broken = dir.path().join("broken.db");
     assert!(
-        matches!(plan::Plan::<BrokenVault>::try_file(runtime, &broken, &[], limits, MEMORY)?.try_install(),
+        matches!(plan::Plan::<BrokenVault>::try_file(runtime, &broken, &[], limits, MEMORY)?.try_install()?,
         Err(open::RunError::Install(open::Error::Step(Error::Sqlite { action: Action::Prepare, code })))
             if code.get() == libsqlite3_sys::SQLITE_ERROR)
     );
@@ -100,26 +94,19 @@ fn versioned_install() -> Result<(), plan::Error> {
     bounded.work.cleanup = Progress::new(NonZero::<u64>::MIN);
     let mut memory = MEMORY;
     memory.statement_bytes = 1 << 20;
-    let (storage, config) = plan::Plan::<BrokenVault<{ LIMIT * 3 / 4 }>>::try_file(
+    let plan = plan::Plan::<BrokenVault<{ LIMIT * 3 / 4 }>>::try_file(
         runtime,
         &broken,
         &[],
         bounded,
         memory,
-    )?
-    .into_parts();
+    )?;
     let mut report = open::Completion::new();
-    ().run(
-        config,
-        storage,
-        &mut report,
-        &mut common::Shutdown,
-        |report, storage, core| {
-            let install = storage.pinned().install(report);
-            assert!(core.drive(plan::Cancel(install)).expect("cancel"));
-        },
-        |result| result.expect("driver scope"),
-    );
+    plan.stored(|storage, core| {
+        let install = storage.pinned().install(&mut report);
+        assert!(core.drive(plan::Cancel(install)).expect("cancel"));
+    })
+    .expect("driver scope");
     assert!(matches!(report.take(), Err(open::Failure::Interrupted {
         cause: Error::Sqlite { action: Action::Prepare, code },
         cleanup: Some((Error::WorkExhausted, None)),

@@ -226,7 +226,7 @@ fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
     let mut memory = MEMORY;
     memory.results.bytes = 512;
     memory.statement_bytes = 4 << 10;
-    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_install();
+    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_install()?;
     assert!(
         matches!(result, Err(open::RunError::Install(open::Error::Step(
         Error::StatementBytes { required, available },

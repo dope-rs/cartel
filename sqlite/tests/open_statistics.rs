@@ -30,7 +30,7 @@ fn statistics_exhaust_open() -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.work.open.progress = Progress::new(NonZero::<u64>::MIN);
     let result =
-        plan::Plan::<Stable>::try_file(runtime, &stats_db, &[], limits, MEMORY)?.try_install();
+        plan::Plan::<Stable>::try_file(runtime, &stats_db, &[], limits, MEMORY)?.try_install()?;
     assert!(matches!(
         result,
         Err(open::RunError::Install(open::Error::Step(

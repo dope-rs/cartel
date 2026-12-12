@@ -27,7 +27,7 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
 
     let path = dir.path().join("broken.db");
     assert!(matches!(
-        plan::Plan::<Relations>::try_file(runtime, &path, BROKEN_COMMANDS, LIMITS, MEMORY)?.try_install(),
+        plan::Plan::<Relations>::try_file(runtime, &path, BROKEN_COMMANDS, LIMITS, MEMORY)?.try_install()?,
         Err(open::RunError::Install(open::Error::Step(
             Error::Sqlite { action: Action::Step, code }
         ))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY

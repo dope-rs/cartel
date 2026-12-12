@@ -10,7 +10,7 @@ use dope_core::{
     driver::retained::flight::Arena,
 };
 use dope_test::harness::support::file;
-use std::{num::NonZero, time::Duration};
+use std::{num::NonZero, path::Path, time::Duration};
 
 pub const LIMITS: Limits = Limits {
     parameters: Parameters {
@@ -72,7 +72,7 @@ impl Shutdown {
     pub fn try_dir(
         name: &str,
     ) -> Result<file::Directory<impl FnOnce(Result<(), file::Error>)>, plan::Error> {
-        file::Directory::try_new(name, |result| {
+        file::Directory::try_with(Path::new(env!("CARGO_TARGET_TMPDIR")), name, |result| {
             assert!(result.is_ok(), "SQLite fixture cleanup: {result:?}");
         })
         .map_err(plan::Error::Directory)

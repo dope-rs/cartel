@@ -2,10 +2,10 @@ use cartel_sqlite::{
     Budget, Busy, Cache, Limits, Lookaside, Memory, Parameters, Program, Progress, Results, Scan,
     Work, sql::Cursor as _,
 };
-use clap::{Arg, Command, value_parser};
+use clap::{Arg, Command, arg, value_parser};
 use dope_core::{
     dope_sys::{io::reactor::event, table::token::host},
-    driver::{retained::flight::Arena, settings::Config},
+    driver::{life::domain, retained::flight::Arena, settings::Config},
 };
 use dope_fiber::{dope, fiber};
 use dope_manifold::timing::Throughput;
@@ -51,36 +51,34 @@ enum Action {
     List,
 }
 
-fn input() -> (PathBuf, Action) {
-    let required = |id, name| Arg::new(id).value_name(name).required(true);
-    let number = |id, name| required(id, name).value_parser(value_parser!(i64));
+fn key() -> Arg {
+    arg!(key: <KEY>).value_parser(value_parser!(i64))
+}
+
+fn input() -> Result<(PathBuf, Action), String> {
+    let id = arg!(id: <ID>).value_parser(value_parser!(i64));
     let mut args = Command::new("cartel-sqlite")
-        .arg(required("database", "DATABASE").value_parser(value_parser!(PathBuf)))
+        .arg(arg!(database: <DATABASE>).value_parser(value_parser!(PathBuf)))
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .subcommand(Command::new("add").args([number("id", "ID"), number("key", "KEY")]))
-        .subcommand(Command::new("get").arg(number("key", "KEY")))
+        .subcommand(Command::new("add").args([id, key()]))
+        .subcommand(Command::new("get").arg(key()))
         .subcommand(Command::new("list"))
         .get_matches();
-    let Some(database) = args.remove_one("database") else {
-        unreachable!("database");
-    };
-    let value = |args: &clap::ArgMatches, id| match args.get_one::<i64>(id) {
-        Some(&value) => value,
-        None => unreachable!("argument"),
-    };
-    let action = match args.subcommand() {
-        Some(("add", args)) => Action::Add {
-            id: value(args, "id"),
-            key: value(args, "key"),
+    let database = args.remove_one("database").ok_or("missing database")?;
+    let (name, mut args) = args.remove_subcommand().ok_or("missing command")?;
+    let action = match name.as_str() {
+        "list" => Action::List,
+        "add" => Action::Add {
+            id: args.remove_one("id").ok_or("missing id")?,
+            key: args.remove_one("key").ok_or("missing key")?,
         },
-        Some(("get", args)) => Action::Get {
-            key: value(args, "key"),
+        "get" => Action::Get {
+            key: args.remove_one("key").ok_or("missing key")?,
         },
-        Some(("list", _)) => Action::List,
-        _ => unreachable!("command"),
+        _ => return Err("unknown command".into()),
     };
-    (database, action)
+    Ok((database, action))
 }
 
 fn message(error: impl Debug) -> String {
@@ -88,13 +86,15 @@ fn message(error: impl Debug) -> String {
 }
 
 fn main() -> Result<(), String> {
-    let (database, action) = input();
+    let (database, action) = input()?;
     let plan = ffi::install()
         .map_err(message)?
         .open::<Vault>(database, LIMITS, MEMORY)
         .map_err(message)?;
+    let mut place = domain::Place::default();
     let (result, cleanup) = plan.run(
         Config::for_profile::<Throughput>(),
+        &mut place,
         &mut Report,
         |app| {
             let mut db = app.root_client().map_err(message)?;
@@ -118,8 +118,13 @@ fn main() -> Result<(), String> {
             }))
             .map_err(message)?
         },
-        |cause| message(cause),
-    );
+    ).map_err(|error| message(error.kind()))?;
+    let result = result.map_err(|error| match error {
+        domain::Error::Storage(cause) => format!("storage {cause:?}, completion {cleanup:?}"),
+        domain::Error::Close(close) => format!(
+            "close {:?}, operation {:?}, completion {cleanup:?}", close.failure(), close.result()
+        ),
+    })?;
     if let Err(failure) = cleanup {
         return Err(format!("operation {result:?}, completion {failure:?}"));
     }

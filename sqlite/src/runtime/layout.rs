@@ -5,13 +5,19 @@ use crate::{
 };
 use dope_core::dope_sys::{io::reactor::event, table::token::host};
 use dope_core::driver::{
-    life::creation,
+    life::{self, domain},
     retained::flight::Arena,
     settings::{self, claim, errors},
     storage,
 };
-use dope_core::executor::{Build, session};
+use dope_core::executor::{self, Build, session};
+use o3::base::cell::region;
 use std::marker;
+
+type Reported = <Arena as host::raw::Drain>::Reported;
+type Output<R> = Result<R, open::RunError<R>>;
+type Outcome<R> = Result<Output<R>, domain::Error<runtime::Error, Output<R>>>;
+type App<'a, 'e, 'l, 'd, I, T> = session::App<'a, 'e, 'd, crate::Installed<'l, 'd, I>, T>;
 
 /// Exact SQLite storage factory for one driver domain and query catalog.
 pub struct Layout<'sql, I: catalogs::Catalog> {
@@ -36,35 +42,35 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
     }
 
     /// Runs the installed database on a dedicated driver and returns its cleanup receipt.
-    pub fn run<R, E, Report: event::Report<Event = <Arena as host::raw::Drain>::Reported>>(
+    pub fn run<'p, R, T: event::Report<Event = Reported>>(
         self,
         config: settings::Config,
-        report: &mut Report,
-        run: impl for<'app, 'env, 'local, 'd> FnOnce(
-            &mut session::App<'app, 'env, 'd, crate::Installed<'local, 'd, I>, Report>,
-        ) -> R,
-        scope: impl for<'a> FnOnce(creation::Cause<'a, &'a runtime::Error>) -> E,
-    ) -> (Result<R, open::RunError<R, E>>, Result<(), open::Failure>) {
-        use open::RunError;
-
+        place: &'p mut domain::Place,
+        report: &mut T,
+        run: impl FnOnce(&mut App<'_, '_, '_, '_, I, T>) -> R,
+    ) -> Result<(Outcome<R>, Result<(), open::Failure>), executor::Error<'p>> {
         let mut cleanup = open::Completion::new();
-        let result = ().run(
-            self.config(config),
-            self,
-            (run, &mut cleanup),
-            report,
-            |(run, cleanup), storage, core| {
-                let db = core
-                    .drive(storage.pinned().install(cleanup))
-                    .map_err(RunError::Boot)?
-                    .map_err(RunError::Install)?;
-                session::PROPAGATE
-                    .run(core, db, (), run)
-                    .map_err(RunError::Session)
-            },
-            |result| result.unwrap_or_else(|cause| Err(RunError::Scope(scope(cause)))),
-        );
-        (result, cleanup.take())
+        let result = ()
+            .try_build(self.config(config), place)?
+            .try_run(self, (run, &mut cleanup), Self::enter, report)
+            .map_err(|error| error.map_storage(|rejected| rejected.cause));
+        Ok((result, cleanup.take()))
+    }
+
+    fn enter<'d, R, T: event::Report<Event = Reported>>(
+        (run, cleanup): (impl FnOnce(&mut App<'_, '_, '_, '_, I, T>) -> R, &mut open::Completion),
+        storage: storage::Loan<'_, '_, 'd, Self>,
+        core: &mut life::Core<'_, 'd, (), T>,
+        _: &'d mut (),
+        _: region::Seed<'d, ((), ())>,
+    ) -> Output<R> {
+        let db = core
+            .drive(storage.pinned().install(cleanup))
+            .map_err(open::RunError::Boot)?
+            .map_err(open::RunError::Install)?;
+        session::PROPAGATE
+            .run(core, db, (), run)
+            .map_err(open::RunError::Session)
     }
 
     pub(super) const fn dimensions(&self) -> (&config::Config, usize, crate::Lookaside) {
@@ -116,6 +122,8 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
 }
 
 impl<I: catalogs::Catalog> settings::Resource for Layout<'_, I> {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         needs.include(claim::Claim::new(settings::Routes::EMPTY).schedule(self.schedule()))
     }

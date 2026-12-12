@@ -143,16 +143,14 @@ impl Filename {
                 capacity,
             });
         }
-        if let Some(position) = bytes.iter().position(|byte| *byte == 0) {
-            return Err(crate::Error::PathNul(position));
-        }
-        let total = bytes.len() + 1;
         let mut owned = Vec::new();
-        owned.try_grow(total).map_err(crate::Error::Allocation)?;
+        owned
+            .try_grow(bytes.len() + 1)
+            .map_err(crate::Error::Allocation)?;
         owned.extend_from_slice(bytes);
-        owned.push(0);
-        let path = unsafe { std::ffi::CString::from_vec_with_nul_unchecked(owned) };
-        Ok(Self(path))
+        std::ffi::CString::new(owned)
+            .map(Self)
+            .map_err(|error| crate::Error::PathNul(error.nul_position()))
     }
 }
 

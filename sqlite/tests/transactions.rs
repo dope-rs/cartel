@@ -10,7 +10,7 @@ use cartel_sqlite::{
     runtime::{self, Runtime},
 };
 use dope_core::executor::{
-    Build as _, drive,
+    drive,
     session::{Completed, PROPAGATE, Session},
     task::Task,
 };
@@ -54,7 +54,7 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
                 })).map_err(plan::Error::Run)?.map_err(plan::Error::Call)
             },
             &mut Shutdown,
-        );
+        )?;
         result.expect("SQLite transaction scope")?;
         if forget {
             assert!(
@@ -75,15 +75,9 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
 }
 
 fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
-    let (layout, config) = plan::Plan::try_schema(runtime)?.into_parts();
-    let entered = cell::Cell::new(false);
-    let mut report = Shutdown;
-    ().run(
-        config,
-        layout,
-        &entered,
-        &mut report,
-        |entered, storage, core| {
+    let entered = &cell::Cell::new(false);
+    plan::Plan::try_schema(runtime)?
+        .stored(|storage, core| {
             let mut cleanup = open::Completion::new();
             let live = core.drive(storage.pinned().install(&mut cleanup))
                 .expect("tail driver").expect("tail database installation");
@@ -122,8 +116,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
             output.expect("tail application scope").expect("tail reaches its active transaction");
             assert!(entered.get());
             assert!(matches!(cleanup.take(), Err(open::Failure::Cleanup(cartel_sqlite::Error::ReentrantQuery, None))));
-        },
-        |result| result.expect("tail driver scope"),
-    );
+        })
+        .expect("tail driver scope");
     Ok(())
 }
