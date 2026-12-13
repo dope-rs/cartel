@@ -4,7 +4,7 @@ use crate::{
     port::app::Root,
     protocol::{
         self,
-        parser::frame::{self, Plan},
+        parser::{self, frame::Plan},
     },
 };
 use dope::{
@@ -16,21 +16,36 @@ use dope::{
 };
 use std::task::Poll;
 
+pub struct Pending<'s, 'd> {
+    pub(in crate::protocol::parser) parsed: super::Parsed<'s, 'd>,
+    pub(in crate::protocol::parser) frame: super::Retained<'d>,
+    pub(in crate::protocol::parser) ends: parser::Tape<'s>,
+}
+
+impl Drop for Pending<'_, '_> {
+    fn drop(&mut self) {
+        self.parsed.discard((&mut self.frame, &mut self.ends));
+        if self.parsed.amount.values().get() > 1 {
+            self.parsed.storage.release();
+        }
+    }
+}
+
 impl<'r, 's: 'r, 'd: 's, P, I, const ID: u8, const EXPECTED: i64, const COUNT: usize>
     response::Resume<
         'd,
         Plan<I, EXPECTED, COUNT, &'r P>,
-        protocol::ConnState<'r, 's, 'd>,
+        protocol::ConnState<'r, 's, 'd, ID>,
         route::KeyTag<ID>,
-    > for frame::raw::Pending<'s, 'd>
+    > for Pending<'s, 'd>
 where
     I: Initial + Unpin + 'r,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>> + 'r,
 {
     fn resume<A: work::Admission>(
-        mut pending: response::raw::Ready<'_, Self>,
+        mut pending: response::Ready<'_, Self>,
         app: &mut Plan<I, EXPECTED, COUNT, &'r P>,
-        state: &mut protocol::ConnState<'r, 's, 'd>,
+        state: &mut protocol::ConnState<'r, 's, 'd, ID>,
         id: conn::Id<'d, route::KeyTag<ID>>,
         work: &mut A,
         close: &impl close::Request,
@@ -41,23 +56,16 @@ where
         }
         let value = pending.get_mut();
         let port = app.root.port();
-        // SAFETY: this pending record carries the original root, charge and tape pool.
-        let Ok(done) = unsafe {
-            value.parsed.publish::<ID, ()>(
-                (port, port.routes.bound(id)),
-                (&mut value.frame, &mut value.ends),
-                (),
-                (id, state),
-                close,
-                driver,
-            )
-        };
+        let Ok(done) = value.parsed.publish(
+            (port, port.routes.bound(id)),
+            (&mut value.frame, &mut value.ends),
+            (),
+            (id, state),
+            close,
+            driver,
+        );
         match done {
-            Poll::Ready(()) => {
-                value.release_lane();
-                // SAFETY: both payloads and the owned parser lane have been released.
-                unsafe { pending.release() };
-            }
+            Poll::Ready(()) => pending.clear(),
             Poll::Pending => pending.block(),
         }
     }

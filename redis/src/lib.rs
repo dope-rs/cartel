@@ -38,21 +38,24 @@ pub use error::Error;
 
 pub use cartel_core::{Bytes, deadline::RequestPhase};
 
-use cartel_core::{deadline::Elapsed, reply::recv::attach};
+use cartel_core::{deadline::Elapsed, frame::Policy, reply::recv::attach};
 use client::GeoCoord;
 use dope::core::driver::schedule::clock::timer;
-use dope::core::{Errno, driver::route::KeyTag, executor::task::wait};
+use dope::core::{
+    Errno,
+    driver::route::{Identity, KeyTag},
+};
 use dope::manifold::client::{attempt, close, conn, deadline};
 use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact, service};
-use dope::net::link::egress;
+use dope::net::link::egress::{self, data};
 use dope_fiber::{
-    reply,
-    reply::{order, usage},
+    reply::{order, store, usage},
+    task::wait,
 };
 use o3::{
     alloc,
     buffer::{hold, resident, storage::Shared, write::consume, write::consume::scope},
-    depot::queue::indexed,
+    depot::Bounds,
     mem::{Rejected, credit::fair, rc},
 };
 use port::command::Command;
@@ -63,6 +66,7 @@ use value::{
     reply::{Actual, Decode, Expectation, Failure, rows},
 };
 
+type Buffer = data::Frame<Policy>;
 type Endpoints<A> = service::Snapshot<service::Endpoint<A, A>>;
 type StoredError = Failure<Rejected<Value, alloc::Error>, Shared>;
 type ReplyFailure<'app, 'd, const ID: u8> = Failure<Error<'d, ID>, Bytes<'app, 'd>>;
@@ -70,7 +74,8 @@ type Response<'app, 's, 'd, T, R, const ID: u8, L = Infallible, K = conn::Id<'d,
     Command<'app, 's, 'd, T, Result<R, ReplyFailure<'app, 'd, ID>>, ID, L, K>;
 type Stored<'s, 'd> = value::Event<Shared<resident::State<'d>>, Array<'s, 'd>>;
 use port::submit::Queued;
-type Lane<'a, 's, 'd> = reply::raw::Lane<
+type Path<const ID: u8> = ((<KeyTag<ID> as Identity>::Path, ()), (((),),));
+type Lane<'a, 's, 'd, const ID: u8> = store::Lane<
     'a,
     'd,
     Stored<'s, 'd>,
@@ -79,6 +84,7 @@ type Lane<'a, 's, 'd> = reply::raw::Lane<
     Option<Queued>,
     true,
     0,
+    Path<ID>,
 >;
 
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +101,7 @@ pub enum Block {
 #[derive(Debug)]
 pub enum Diagnostic<'a, 'd, const ID: u8 = 0> {
     Input(&'a scope::Error),
-    ParserWait(&'a indexed::Bounds),
+    ParserWait(&'a Bounds),
     Unavailable,
     ConnectionExhausted {
         key: &'a attempt::Id<'d, KeyTag<ID>>,

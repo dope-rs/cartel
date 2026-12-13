@@ -2,16 +2,14 @@ use crate::{
     Port,
     client::ops::scripts::Initial,
     port::{
-        self,
         app::{Root, reply::reject},
         routes::Closing,
     },
     protocol::{
         self,
-        parser::frame::{Plan, Step},
+        parser::frame::{Plan, Step, record},
     },
 };
-use cartel_core::reply::order::Cutoff;
 use dope::core::driver::{self, route, schedule::app::Work};
 use dope::manifold::{
     app::receive,
@@ -19,12 +17,13 @@ use dope::manifold::{
         Destination, close, conn,
         session::{
             self,
+            codec::storage::{Access, Edit},
             response::{self, work},
         },
     },
     network::{conn::egress, wire},
 };
-use o3::{base::cell::region, buffer::resident};
+use o3::{base::cell::region, buffer::resident, depot::queue::indexed::fifo};
 use std::{mem, num, ops};
 
 impl<'w, 'r: 'w, 's: 'r, 'd: 's, P, I, W, const ID: u8, const EXPECTED: i64, const COUNT: usize>
@@ -36,14 +35,14 @@ where
 {
     fn received<const FRESH: bool>(
         &mut self,
-        receipt: (Option<Step>, Cutoff),
+        receipt: (Option<Step>, protocol::Cutoff<'d, ID>),
         prefix: bool,
         _: conn::Id<'d, route::KeyTag<ID>>,
         state: &mut Self::ConnState,
         _: &conn::Closing,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        sealed::received::<W, FRESH>(state, receipt, prefix, region);
+        sealed::received::<W, FRESH, ID>(state, receipt, prefix, region);
     }
 
     fn clear_send(
@@ -58,11 +57,8 @@ where
         let Some((conn, _)) = port.routes.bound(id) else {
             return egress::Cleared::Done;
         };
-        port.request_lane(conn.connection()).clear(
-            work,
-            driver.region_token(),
-            &port.activity.dispatch,
-        )
+        port.request_lane(conn.key)
+            .clear(work, driver.region_token(), &port.activity.dispatch)
     }
 
     fn quarantine(
@@ -84,7 +80,7 @@ where
 
     type Observation = Self;
     type Codec = protocol::Codec<'s, 'd>;
-    type Pending = frame::raw::Pending<'s, 'd>;
+    type Pending = record::Pending<'s, 'd>;
 
     const DRIVER_ADMISSION: bool = true;
 
@@ -103,26 +99,11 @@ where
     ) -> Result<bool, receive::Failure> {
         let id = output.id();
         let port = self.root.port();
-        match sealed::read(conn.parts(), port, id, budget, close, driver, EXPECTED) {
-            Ok(None) => conn.preserve(),
-            Ok(Some(again)) => {
+        match sealed::read(conn.parts(), port, id, budget, close, driver, EXPECTED)? {
+            None => conn.preserve(),
+            Some(again) => {
                 conn.direct();
                 Ok(again)
-            }
-            Err(shortage) => {
-                if matches!(shortage, storage::Error::Blocked)
-                    && let Some(target) = port.routes.target(id)
-                {
-                    let (_, parser, _, _) = conn.parts();
-                    match parser.builder.wait(id, target) {
-                        Ok(()) => {
-                            *conn.direct() = response::raw::Pending::InputBlocked;
-                            return Ok(false);
-                        }
-                        Err(cause) => port.activity.record_stop(port::Stop::ParserWait(cause)),
-                    }
-                }
-                Err(receive::Failure::ParseCapacity)
             }
         }
     }
@@ -137,8 +118,8 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let port = self.root.port();
-        let (source, parser, state, _) = conn.parts();
-        let failure = source.as_ref().len().checked_sub(1).map(|last| {
+        let (parser, _, state, _) = conn.parts();
+        let failure = parser.source.as_ref().len().checked_sub(1).map(|last| {
             match port.codec.frame.next(last as u64) {
                 Ok(actual) => protocol::Failure::Invalid(parser.state.finish(actual)),
                 Err(cause) => protocol::Failure::FrameCapacity(cause),
@@ -162,15 +143,19 @@ where
                 reject(port, failure, output.id(), state, close, driver);
             }
         }
-        *conn.clear(&port.codec) = response::raw::Pending::default();
+        *conn.clear(&port.codec) = response::Pending::default();
         Ok(true)
     }
 }
 
 use storage::sealed::{
-    Ends, Key, Node, Occupied, Pool, Vacant,
-    tape::{Cursor, Tape},
+    Node, Tag,
+    tape::{pop, skip},
 };
+
+type Tape<'s, P = ()> = fifo::raw::Chain<'s, Tag, u64, P>;
+type Cursor<'a, 's, P = (), S = u32> = fifo::raw::Cursor<'a, 's, Tag, u64, P, S>;
+type Walk<'r, 'a, 's, P, M = ()> = fifo::raw::Walk<'a, M, &'r mut Cursor<'a, 's, P>>;
 mod sealed;
 
 pub mod capacity;
@@ -182,30 +167,69 @@ pub mod storage;
 #[doc(hidden)]
 pub const MAX_DEPTH: usize = 64;
 
-type Kind = crate::value::Event<Span, u32>;
+type Kind<B = Span, A = u32> = crate::value::Event<B, A>;
+
+trait Source<B, A> {
+    fn bytes(self, span: Span) -> B;
+    fn group(self, len: u32) -> A;
+}
+
+impl<'a> Source<&'a [u8], usize> for &'a [u8] {
+    fn bytes(self, span: Span) -> &'a [u8] {
+        let Some(bytes) = self.get(span.range()) else {
+            unreachable!("range")
+        };
+        bytes
+    }
+
+    fn group(self, len: u32) -> usize {
+        len as usize
+    }
+}
+
+impl Source<Span, u32> for () {
+    fn bytes(self, span: Span) -> Span {
+        span
+    }
+
+    fn group(self, len: u32) -> u32 {
+        len
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     Reply,
-    Queued,
     Subscribe,
     Push,
 }
 
-pub struct Parser<'a, 'd> {
-    pub(in crate::protocol::parser) state: state::State,
-    pub(crate) builder: storage::Builder<'a, 'd>,
+pub struct Parser<'a, 'd, S> {
+    source: S,
+    state: state::State,
+    builder: storage::Builder<'a, 'd>,
 }
 
-impl<'a, 'd> Parser<'a, 'd> {
-    pub(super) fn new(store: &'a storage::Storage<'d>) -> Self {
+impl<S> Access<S> for Parser<'_, '_, S> {
+    fn source(&self) -> &S {
+        &self.source
+    }
+
+    fn edit(&mut self) -> Edit<'_, S> {
+        Edit::new(&mut self.source)
+    }
+}
+
+impl<'a, 'd, S> Parser<'a, 'd, S> {
+    pub(super) fn new(source: S, store: &'a storage::Storage<'d>) -> Self {
         Self {
+            source,
             state: state::State::default(),
             builder: store.builder(),
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    fn reset(&mut self) {
         self.state = state::State::default();
         self.builder.reset();
     }

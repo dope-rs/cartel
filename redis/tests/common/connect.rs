@@ -11,11 +11,14 @@ use dope::{
             route::{self, Id, KeyTag, table::conn::Capacity},
             settings::{self, Resource, claim::Needs, errors::Claim},
         },
-        executor::task::Fiber,
         io::socket,
     },
     manifold::{
-        app::{creation, env::quota, receive::{Delivery, Retained}},
+        app::{
+            creation,
+            env::quota,
+            receive::{Delivery, Retained},
+        },
         network::{
             listener::{self, conn, handler, topology::Layout},
             wire::{Identity, open, terminal},
@@ -24,20 +27,30 @@ use dope::{
     net,
     runtime::random::HashState,
 };
-use dope_fiber::net::{Io, error::read::Read, server};
+use dope_fiber::{
+    net::{Io, error::read::Read, server},
+    task::Fiber,
+};
 use dope_test::{
-    harness::{GUARD, peer::{self, Stream}},
+    harness::{
+        GUARD,
+        peer::{self, Stream},
+    },
     reclaim::Reports,
 };
 use o3::base::cell::region;
 
-pub struct Peer(pub settings::Config, pub server::Plan<Identity, KeyTag<1>>, pub Reports<2>);
+pub struct Peer(
+    pub settings::Config,
+    pub server::Plan<Identity, KeyTag<1>>,
+    pub Reports<2>,
+);
 
 impl Peer {
-    pub fn try_new<P: settings::Profile, const N: usize>(
+    pub fn try_new<P: settings::Profile>(
         client: &impl Resource,
+        cap: Capacity,
     ) -> Result<Self, Claim> {
-        let cap = Capacity::fixed::<N>();
         let peer = Layout::<KeyTag<1>, Delivery<Retained, false, false>>::new(cap);
         let config = Needs::from_tree(&(client, peer))?.resolve::<P>()?;
         let reports = Reports::new(config, [Id::fixed::<0>(), Id::fixed::<1>()]);
@@ -67,41 +80,28 @@ type Listening<'scope, 'w, 'd, C, T, F> = Result<
 >;
 
 impl<'d, C> App<'d, C, ()> {
-    pub fn try_listen<'scope, 'w, T, P, const BACKLOG: i32>(
+    pub fn try_listen<'scope, 'w, T, P>(
         client: C,
         port: &'scope server::ListenerPort<'w, 'd, Identity, KeyTag<1>>,
         bound: socket::Listener<P>,
         watch: &'scope listener::Watch<'d>,
         driver: &mut driver::Local<'d>,
-        grant: (region::Seed<'d, <KeyTag<1> as route::Identity>::Path>, &'d mut ()),
-    ) -> Listening<
-        'scope,
-        'w,
-        'd,
-        C,
-        T,
-        impl FnMut(open::Error<'w, Identity>) + use<'w, C, T, P, BACKLOG>,
-    >
+        grant: (
+            region::Seed<'d, <KeyTag<1> as route::Identity>::Path>,
+            &'d mut (),
+        ),
+    ) -> Listening<'scope, 'w, 'd, C, T, impl FnMut(open::Error<'w, Identity>) + use<'w, C, T, P>>
     where
         'd: 'w + 'scope,
         P: quota::Family,
         (): handler::For<P>,
-        T: net::Listen<
-                Prepared = P,
-                Addr = P::Local,
-                BoundListener = socket::Listener<P>,
-                StreamConfig: Default,
-                ListenerConfig: Default,
-            >,
+        T: net::Listen<Prepared = P, Addr = P::Local, BoundListener = socket::Listener<P>>,
     {
         let listener = server::Listener::adopt(
             port,
             server::Config {
                 direct_flights: 0.into(),
-                bind: bound.local_addr(),
-                backlog: socket::Backlog::fixed::<BACKLOG>(),
                 stream: Default::default(),
-                transport: Default::default(),
                 egress: Default::default(),
                 bound,
                 wire: Identity,

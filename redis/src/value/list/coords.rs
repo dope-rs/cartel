@@ -1,10 +1,11 @@
 use crate::{client::GeoCoord, protocol::parser::storage};
 use cartel_core::reply::retain;
+use o3::depot::queue::pool::fair::credit;
 
 /// Optional coordinates retaining a validated parser tape and its value credits.
 pub struct Coordinates<'s, 'arena, 'region> {
     pub(crate) coordinates: storage::Region<'s>,
-    pub(crate) _values: Option<retain::Values<'arena, 'region>>,
+    pub(crate) _values: Option<credit::DataEdge<'arena, 'region, retain::Wake<'region>, false>>,
 }
 
 impl<'s> Coordinates<'s, '_, '_> {

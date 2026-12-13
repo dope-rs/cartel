@@ -1,17 +1,22 @@
 use cartel_redis::client::ops::scripts;
 use cartel_redis::protocol::parser::storage;
 use dope::core::driver::settings;
+use dope_fiber::{
+    session::Drive,
+    task::{Fiber, PollFn, Task},
+};
 use o3::base::time::Positive;
-use std::{convert::Infallible, net, time::Duration};
+use std::{convert::Infallible, fmt::Debug, iter, net, pin::Pin, time::Duration};
 
 use crate::common::session::{CAPACITIES, held::Socket as _};
 use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
-    client,
-    client::plan,
+    Bytes, client,
     client::settings::{
         Builder, Capacities, Config, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM, Error,
     },
+    client::{conn::Connection, plan},
+    value::reply::Failure,
 };
 use dope::{
     core::{
@@ -19,17 +24,17 @@ use dope::{
         driver::{
             life::{creation::Cause, domain::Place},
             route::{Id, KeyTag},
-            schedule::clock::timer::Timer,
+            schedule::clock::timer::{Alarm, Timer},
         },
         executor::{
-            Build as _,
+            Build as _, drive,
             session::{self, PROPAGATE},
         },
     },
     manifold::{
         self,
         app::env,
-        client::conn::engine::Machine,
+        client::conn::engine,
         network::wire::Identity,
         service::{self, discover, sync},
         timing::Throughput,
@@ -44,26 +49,20 @@ use dope_test::{
 type Env = env::Bundle<Tcp, Identity, Throughput>;
 type Session<'port, 'parser, 'd, I = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0> =
     frame::Plan<I, EXPECTED, COUNT, &'port cartel_redis::Port<'parser, 'd>>;
+type Pool<'d> = service::Pool<
+    'd,
+    KeyTag<0>,
+    Tcp,
+    sync::Replace,
+    net::SocketAddr,
+    16,
+    discover::Silent<{ u32::MAX as usize }>,
+>;
 type Runtime<'app, 'env, 'port, 'd, S> = session::App<
     'app,
     'env,
     'd,
-    Machine<
-        'port,
-        'd,
-        KeyTag<0>,
-        S,
-        service::Pool<
-            'd,
-            KeyTag<0>,
-            Tcp,
-            sync::Replace,
-            net::SocketAddr,
-            16,
-            discover::Silent<{ u32::MAX as usize }>,
-        >,
-        Env,
-    >,
+    engine::Machine<'port, 'd, engine::Bundle<KeyTag<0>, S, Pool<'d>, Env>>,
     Reports<1>,
 >;
 
@@ -123,10 +122,10 @@ impl<I: scripts::Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
                     |(node, test), _, core, domains, seed| {
                         let (_, route) = seed.split().1.split();
                         let mut parser = storage::Storage::default();
-                        let (port, node) = node
-                            .prepare(&mut parser, core.driver())
+                        let (port, pending) = node
+                            .prepare(&mut parser, core.driver(), route.rank::<0>())
                             .map_err(manifold::BuildError::Factory)?;
-                        let host = port.bind((node, domains, route.rank::<0>()), core.driver())?;
+                        let host = port.bind((pending, domains), core.driver())?;
                         let timer = core.driver().driver_ref().timer();
                         Ok::<_, manifold::BuildError<plan::Error>>(PROPAGATE.run(
                             core,
@@ -179,6 +178,66 @@ impl<E> ReplyError<E> {
 type FailureCase<'a> = (&'a [&'a [u8]], &'a [u8], &'a [u8]);
 
 impl Prepared {
+    pub fn lease<'app, 's: 'app, 'd: 's, B>(
+        runtime: &mut impl Drive<'d>,
+        redis: client::Redis<'app, 's, 'd, B>,
+    ) -> Result<Connection<'app, 's, 'd, B, 0>, drive::Error> {
+        let lease = runtime.drive((), redis.connection())?;
+        Ok(Self::ok(lease.map_err(Failure::Control)))
+    }
+
+    pub fn saturated<'d, F: Fiber<'d>>(
+        runtime: &mut impl Drive<'d>,
+        mut task: Pin<&mut Task<F>>,
+        alarms: &mut Vec<Alarm<'d>>,
+    ) -> Result<F::Output, drive::Error> {
+        runtime.drive(
+            (),
+            PollFn::new(|context| {
+                let timer = context.driver().driver_ref().timer();
+                alarms.extend(iter::from_fn(|| timer.try_alarm().ok()));
+                let poll = context.poll(task.as_mut());
+                if poll.is_ready() {
+                    let alarm = timer.try_alarm();
+                    assert!(alarm.is_ok(), "completion releases timer");
+                    alarms.extend(alarm);
+                }
+                poll
+            }),
+        )
+    }
+
+    #[track_caller]
+    pub fn ok<'d, T>(result: Result<T, Failure<cartel_redis::Error<'d>, Bytes<'_, 'd>>>) -> T {
+        assert!(
+            result.is_ok(),
+            "Redis reply {:?}",
+            result.as_ref().err().map(Failure::diagnostic)
+        );
+        let Ok(value) = result else {
+            unreachable!("reply")
+        };
+        value
+    }
+
+    #[track_caller]
+    pub fn members<I: ExactSizeIterator, const N: usize>(mut iter: I, expected: [I::Item; N])
+    where
+        I::Item: Debug + PartialEq,
+    {
+        for (index, member) in expected.into_iter().enumerate() {
+            let left = N - index;
+            assert_eq!(iter.len(), left);
+            assert_eq!(iter.size_hint(), (left, Some(left)));
+            assert_eq!(iter.next(), Some(member));
+        }
+        for _ in 0..2 {
+            assert_eq!(iter.len(), 0);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.next(), None);
+        }
+    }
+
     pub fn isolated<'a, const HALF_CLOSE: bool>(
         config: Builder,
         cases: &[FailureCase<'a>],
@@ -246,7 +305,13 @@ impl Prepared {
             |server| {
                 Self::session(config, server, |runtime, redis, _| {
                     let ready = runtime.drive((), redis.wait_active());
-                    assert!(matches!(ready, Ok(Ok(()))), "Redis readiness {ready:?}");
+                    assert!(
+                        matches!(ready, Ok(Ok(()))),
+                        "Redis readiness {:?}",
+                        ready
+                            .as_ref()
+                            .map(|reply| reply.as_ref().map_err(|e| e.diagnostic()))
+                    );
                     run(runtime, redis);
                 })
             },

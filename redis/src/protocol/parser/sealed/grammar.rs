@@ -2,8 +2,8 @@ use crate::{
     protocol::{
         self, Failure, Line, Sideband,
         parser::{
-            Node, Parser, Span, limit,
-            state::Mode,
+            Node, Span, limit,
+            state::{Mode, State},
             storage::{self, sealed::Tag},
         },
     },
@@ -14,18 +14,18 @@ use std::{num::NonZero, str};
 pub(super) enum Packet {
     Partial,
     PushStart,
-    Complete(NonZero<u32>, Option<Node<()>>, NonZero<u32>),
+    Complete(NonZero<u32>, Option<Node>, NonZero<u32>),
     Rejected(Failure, NonZero<u32>),
 }
 
 pub(super) fn read(
-    parser: &mut Parser<'_, '_>,
+    grammar: &mut State,
+    builder: &mut storage::Builder<'_, '_>,
     sideband: &mut Sideband,
     bytes: &[u8],
     byte_max: limit::Bound<limit::Frame>,
     node_max: limit::Bound<limit::Value>,
 ) -> Result<Packet, storage::Error> {
-    let (grammar, builder) = (&mut parser.state, &mut parser.builder);
     let capacity = |cause| (Failure::FrameCapacity(cause), byte_max.consumed());
     let (failure, count) = 'parse: loop {
         let (end, slot, value) = match grammar.mode {
@@ -97,8 +97,7 @@ pub(super) fn read(
                 let len = 'complete: {
                     let pending = 'partial: {
                         if kind.is_raw() {
-                            let mut tail =
-                                input.get(line.scan..).unwrap_or_default().iter().copied();
+                            let mut tail = input.iter().copied().skip(line.scan);
                             let Some(marker) = tail.find(|byte| matches!(byte, b'\r' | b'\n'))
                             else {
                                 break 'partial input.len();
@@ -125,9 +124,8 @@ pub(super) fn read(
                         }
                         let signed = matches!(kind, Line::Integer);
                         let scan = grammar.number.read(input, line.scan, signed, signed);
-                        if let Some(at) = input
-                            .get(scan..)
-                            .and_then(|rest| rest.windows(2).position(|pair| pair == b"\r\n"))
+                        if let Some(at) =
+                            input.windows(2).skip(scan).position(|pair| pair == b"\r\n")
                         {
                             break 'complete scan + at;
                         }
@@ -337,12 +335,9 @@ fn scalar(line: Line, offset: u32) -> Failure {
 }
 
 fn payload(body: limit::Body, bytes: &[u8]) -> Result<Option<&[u8]>, protocol::Error> {
-    let Some(prefix) = bytes.get(..body.end().get()) else {
+    let Some(prefix @ &[.., cr, lf]) = bytes.get(..body.stop() as usize + 2) else {
         return Ok(None);
     };
-    let suffix = prefix.as_ptr_range().end.cast::<[u8; 2]>();
-    // SAFETY: Body admits both terminator bytes inside this exact prefix.
-    let [cr, lf] = unsafe { suffix.sub(1).read() };
     if cr == b'\r' && lf == b'\n' {
         return Ok(Some(prefix));
     }

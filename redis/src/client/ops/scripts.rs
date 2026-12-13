@@ -1,7 +1,7 @@
 //! Redis EVAL requests and their borrowed invocation contract.
 
 use crate::{
-    Port,
+    Buffer, Port,
     port::command::Command,
     request::{
         self, Bulk,
@@ -9,13 +9,10 @@ use crate::{
         sequence::Output,
     },
 };
-use cartel_core::{
-    deadline,
-    frame::{Buffer, Sensitivity},
-};
+use cartel_core::{deadline, frame::Sensitivity};
+use core::{convert::Infallible, fmt::NumBuffer, num::NonZero, ops::Index};
 use dope::manifold::network::conn::egress::NonEmpty;
 use o3::buffer::pool;
-use std::{convert::Infallible, fmt::NumBuffer, num::NonZero, ops::Index};
 
 pub trait Sequence {
     fn count(&self) -> usize;

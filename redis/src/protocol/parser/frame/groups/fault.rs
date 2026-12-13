@@ -1,5 +1,8 @@
 use crate::{
-    protocol::parser::{self, frame},
+    protocol::parser::{
+        self, Source as _,
+        frame::{self, record},
+    },
     value::reply,
 };
 use std::mem;
@@ -12,7 +15,7 @@ pub(in crate::protocol::parser::frame) enum Fault {
         actual: usize,
     },
     PairLength(u32),
-    Expected(reply::Expectation, parser::Node<()>),
+    Expected(reply::Expectation, parser::Node),
     Float {
         span: parser::Span,
         reason: reply::Float,
@@ -85,24 +88,31 @@ pub(in crate::protocol::parser::frame) trait Payload {
     fn bytes(self, span: parser::Span) -> Self::Bytes;
 }
 
-impl<'a> Payload for &'a frame::Array<'_, '_> {
+impl<'a> Payload for frame::Reader<'a, '_, '_> {
     type Bytes = &'a [u8];
     fn bytes(self, span: parser::Span) -> Self::Bytes {
-        self.slice(span)
+        self.cursor.payload().as_ref().bytes(span)
     }
 }
 
 impl<'a, 'd> Payload for &mut crate::Bytes<'a, 'd> {
     type Bytes = crate::Bytes<'a, 'd>;
     fn bytes(self, span: parser::Span) -> Self::Bytes {
-        frame::raw::project(mem::take(self), span)
+        record::project(mem::take(self), span)
     }
 }
 
-impl<'a, 'd> Payload for frame::ArrayNode<'_, 'a, 'd> {
+impl<'a, 'd> Payload for frame::GroupNode<'_, 'a, 'd> {
     type Bytes = crate::Bytes<'a, 'd>;
     fn bytes(self, span: parser::Span) -> Self::Bytes {
-        let (array, keep) = self.into_parts();
-        frame::take(array, keep, span)
+        let (archive, keep) = self.into_parts();
+        frame::take(archive.into_chain().into_parts().1, keep, span)
+    }
+}
+
+impl<'a, 'd> Payload for (frame::Array<'_, 'd>, frame::Held<'a, 'd>) {
+    type Bytes = crate::Bytes<'a, 'd>;
+    fn bytes(self, span: parser::Span) -> Self::Bytes {
+        frame::take(self.0.nodes.into_parts().1, self.1, span)
     }
 }

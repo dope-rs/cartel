@@ -1,36 +1,10 @@
 use crate::request::{
     Bulk, Error,
-    batch::Payload,
+    batch::{Meter, Payload},
     encode::{Length, Writer, add_count, digits},
 };
 
 use std::num::NonZero;
-
-/// # Safety
-/// Every projection of a row must yield the same immutable fields in wire order.
-pub(crate) unsafe trait Fixed<'a, const W: usize>: Copy {
-    fn fields(self) -> [&'a [u8]; W];
-}
-
-// SAFETY: the single field is returned unchanged.
-unsafe impl<'a> Fixed<'a, 1> for &'a [u8] {
-    fn fields(self) -> [&'a [u8]; 1] {
-        [self]
-    }
-}
-
-// SAFETY: standard tuple conversion preserves both borrowed fields in order.
-unsafe impl<'a> Fixed<'a, 2> for (&'a [u8], &'a [u8]) {
-    fn fields(self) -> [&'a [u8]; 2] {
-        self.into()
-    }
-}
-
-pub(crate) fn fields<'a, T: Fixed<'a, W>, const W: usize>(
-    rows: &[T],
-) -> impl Iterator<Item = &'a [u8]> {
-    rows.iter().copied().flat_map(Fixed::fields)
-}
 
 pub struct Items<I, const W: usize, C = NonZero<usize>> {
     declared: C,
@@ -180,15 +154,18 @@ where
 {
     type Scratch = ();
     const SCRATCH: Self::Scratch = ();
-    type Measured<'a> = ();
-    fn measure(&self, length: Length, _: &mut ()) -> Result<(Length, ()), Error> {
-        let length = Counted::new(self.declared.into(), self.items.clone())
-            .try_fold(length, |out, row| row?.write(out));
-        Ok((length?, ()))
+    type Ready<'a> = Self;
+
+    fn prepare(self, meter: &mut impl Meter, _: &mut ()) -> Result<Self, Error> {
+        if let Some(len) = meter.length() {
+            *len = Counted::new(self.declared.into(), self.items.clone())
+                .try_fold(*len, |out, row| row?.write(out))?;
+        }
+        Ok(self)
     }
 
-    fn write(self, out: &mut Writer, _: &()) -> Result<(), Error> {
-        Counted::new(self.declared.into(), self.items)
+    fn write(out: &mut Writer, rows: Self) -> Result<(), Error> {
+        Counted::new(rows.declared.into(), rows.items)
             .try_fold(out, |out, row| row?.write(out))
             .map(drop)
     }

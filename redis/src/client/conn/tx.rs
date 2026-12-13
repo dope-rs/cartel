@@ -5,8 +5,9 @@ use crate::{
         self,
         batch::{self, Program},
     },
+    value::reply::Failure,
 };
-use dope::core::executor::task::Fiber;
+use dope_fiber::task::Fiber;
 
 #[derive(Debug)]
 pub enum Error<E> {
@@ -15,7 +16,18 @@ pub enum Error<E> {
     Exec(E),
 }
 
-impl<const ID: u8> Error<crate::ReplyFailure<'_, '_, ID>> {
+impl<'d, const ID: u8> Error<crate::ReplyFailure<'_, 'd, ID>> {
+    pub fn diagnostic(&self) -> Error<Failure<crate::Diagnostic<'_, 'd, ID>, &[u8]>> {
+        match self {
+            Self::Begin(error) => Error::Begin(error.diagnostic()),
+            Self::Queued { index, cause } => Error::Queued {
+                index: *index,
+                cause: cause.diagnostic(),
+            },
+            Self::Exec(error) => Error::Exec(error.diagnostic()),
+        }
+    }
+
     pub(super) fn request(cause: request::Error) -> Self {
         Self::Exec(crate::Error::Request(cause).into())
     }

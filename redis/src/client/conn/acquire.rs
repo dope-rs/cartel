@@ -4,7 +4,7 @@ use crate::{
 };
 use cartel_core::deadline::{self, Start as _};
 use dope::core::driver::schedule::clock::timer;
-use dope::core::executor::task::{self, context::PollCall, wait};
+use dope_fiber::task::{self, context::PollCall, wait};
 use o3::{
     buffer::pool,
     mem::{Lease, Return, lease},

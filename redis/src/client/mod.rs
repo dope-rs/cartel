@@ -5,7 +5,8 @@
 
 use std::{convert::Infallible, mem};
 
-use dope::core::{client, executor::task::Fiber};
+use dope::core::client;
+use dope_fiber::task::Fiber;
 use o3::{
     buffer::pool,
     mem::{Lease, Return, lease},
@@ -37,7 +38,7 @@ pub mod settings;
 pub(crate) use failure::{Failure, Recorded};
 pub use node::Node;
 
-pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
+pub(super) const CONN_LIMIT: usize = u32::MAX as usize;
 
 type RawTarget<T> = Change<T, false, Conditional<true>>;
 type RawResponse<'app, 's, 'd, T, R, const ID: u8> =

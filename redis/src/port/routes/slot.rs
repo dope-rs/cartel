@@ -6,14 +6,14 @@ use dope::manifold::client::conn;
 use crate::{
     Port,
     port::{
-        Entry,
+        Key,
         routes::{Access, Closing, Conn, State},
-        sealed,
     },
 };
 
 pub(crate) struct Slot<'a, 'd, const ID: u8> {
-    pub(in crate::port) slot: Entry<'a, 'd, ID>,
+    pub(crate) key: Key<'d, ID>,
+    pub(in crate::port) conn: &'a Conn<'d, ID>,
     pub(in crate::port) id: conn::Id<'d, route::KeyTag<ID>>,
 }
 
@@ -57,28 +57,28 @@ impl<'d, const ID: u8> Slot<'_, 'd, ID> {
     }
 
     pub(super) fn live(&self) -> Option<(State, ready::Target<'d>)> {
-        let (phase, bound) = sealed::live(self)?;
-        (bound.connection == self.id).then_some((phase, bound.ready))
+        let (id, ready) = self.binding.current()?;
+        (id == self.id).then_some((self.phase.get(), ready))
     }
 
     pub(crate) fn exclusive(&self) -> Option<ready::Target<'d>> {
-        let (phase, bound) = sealed::live(self)?;
-        (matches!(
+        let (phase, ready) = self.live()?;
+        matches!(
             phase,
             State::Exclusive
                 | State::Pending
                 | State::Session
                 | State::Subscribing
                 | State::Subscribed
-        ) && bound.connection == self.id)
-            .then_some(bound.ready)
+        )
+        .then_some(ready)
     }
 
     pub(crate) fn ready(&self, port: &Port<'_, 'd, ID>, access: Access) {
         if access == Access::Released {
             self.phase.set(State::Shared);
         }
-        self.schedule();
+        port.routes.conns.push_if_idle(().into(), self.key);
         port.activity.wake_all();
     }
 
@@ -89,8 +89,8 @@ impl<'d, const ID: u8> Slot<'_, 'd, ID> {
         match (phase, FINISHED) {
             (State::Exclusive, _) | (State::Pending, true) => {
                 self.phase.set(State::Released);
-                port.lane(self.id).activate();
-                self.schedule();
+                port.responses.lane(self.key).activate();
+                port.routes.conns.push_if_idle(().into(), self.key);
             }
             (State::Pending | State::Session | State::Subscribing | State::Subscribed, _) => {
                 port.routes.close_active(self, Closing::Cancel, ready);
@@ -103,18 +103,12 @@ impl<'d, const ID: u8> Slot<'_, 'd, ID> {
     pub(crate) const fn connection(&self) -> conn::Id<'d, route::KeyTag<ID>> {
         self.id
     }
-
-    pub(super) fn schedule(&self) {
-        if !self.slot.is_linked::<0>() {
-            self.slot.push::<0>(());
-        }
-    }
 }
 
 impl<'d, const ID: u8> ops::Deref for Slot<'_, 'd, ID> {
     type Target = Conn<'d, ID>;
 
     fn deref(&self) -> &Self::Target {
-        self.slot.state()
+        self.conn
     }
 }

@@ -1,4 +1,4 @@
-use std::{fmt::NumBuffer, mem::MaybeUninit, num::NonZero};
+use core::{fmt::NumBuffer, mem::MaybeUninit, num::NonZero};
 
 pub trait Decimal: Copy {
     type Buffer;

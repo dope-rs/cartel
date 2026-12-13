@@ -1,8 +1,10 @@
-use crate::common::session::held::Socket as _;
+use crate::common::{Probe as _, session::held::Socket as _};
+use cartel_redis::client::ops::{Hashes, Keys, Server, Sets, Strings};
 use cartel_redis::client::settings::Bulk;
 use cartel_redis::protocol::parser::frame::Reply;
 use cartel_redis::{Bytes, Error, Value, value::reply};
-use dope_test::{alloc::Tracker, fibers};
+use dope_fiber::session::Drive as _;
+use dope_test::{alloc::Tracker, turn};
 use o3::buffer::storage::Shared;
 use std::{cell::Cell, iter, num::NonZero, time::Duration};
 
@@ -17,7 +19,7 @@ use cartel_redis::{
 use common::{
     command::{Changed, scripts::*},
     session::held::PING,
-    topology,
+    topology::{self, Prepared},
 };
 use dope_test::harness::{GUARD, peer::AcceptScript};
 
@@ -32,15 +34,15 @@ type CommandError<'app, 'd> = reply::Failure<Error<'d>, Bytes<'app, 'd>>;
 fn eval_owned() {
     use reply::{Actual, Decode, Expectation};
     let mut escaped = None;
-    topology::Prepared::replies(2, EVAL_OWNED, |runtime, redis| {
+    Prepared::replies(2, EVAL_OWNED, |runtime, redis| {
         let result = runtime.drive((), dope_fiber::fiber!('_ => async move {
             let keys = vec![b"event:42".to_vec(), vec![0, 1, 2]];
             let args = vec![b"first".to_vec(), b"second".to_vec()];
             let call = (RETURN_17, &keys, &args);
-            let raw = || redis.eval::<Reply>(&call);
             let pair = || redis.eval::<(Bytes, Bytes)>(&call);
             let coords = || redis.eval::<GeoCoord>(&call);
-            let mut conn = redis.connection().await.expect("leased connection");
+            let mut conn = redis.connection().await
+                .unwrap_or_else(|e| panic!("leased connection: {:?}", e.diagnostic()));
             let rows = [
                 Segmented { len: 8, chunks: [b"event:".as_slice(), b"42"] },
                 Segmented { len: 3, chunks: [b"\0".as_slice(), b"\x01\x02"] },
@@ -49,15 +51,15 @@ fn eval_owned() {
             let split = scripts::Prepared::try_new(RETURN_17, Rows { count: 2, items: &items }, args.as_slice())
                 .expect("segmented keys");
             let prepared = call.prepare().expect("prepared EVAL");
-            assert_eq!(conn.eval::<i64>(&split).await.expect("integer"), 17);
-            let reply = conn.eval::<Reply>(&prepared).await.expect("custom decoder retained the error");
+            assert_eq!(Prepared::ok(conn.eval::<i64>(&split).await), 17);
+            let reply = Prepared::ok(conn.eval::<Reply>(&prepared).await);
             drop(conn);
             assert!(matches!(reply.value(),
                 value::Event::Error(bytes) if bytes.as_ref() == b"ERR retained"));
             assert!(matches!(reply.decode::<Value>(),
                 Err(CommandError::Server(cause)) if cause.as_ref() == b"ERR retained"));
-            let (first, second) = pair().await.expect("two retained bulk owners");
-            assert_eq!(coords().await.expect("position"), GeoCoord::new(1.25, -2.0));
+            let (first, second) = Prepared::ok(pair().await);
+            assert_eq!(Prepared::ok(coords().await), GeoCoord::new(1.25, -2.0));
             assert!(matches!(pair().await, Err(CommandError::Decode(Decode::Expected {
                 expected: Expectation::Bulk, actual: Actual::Array { len: 3 },
             }))));
@@ -70,15 +72,16 @@ fn eval_owned() {
             drop(second);
             let empty = b"".as_slice();
             for (left, right) in [(empty, b"r".as_slice()), (b"l", empty), (empty, empty)] {
-                let (a, b) = pair().await.expect("empty bulks");
+                let (a, b) = Prepared::ok(pair().await);
                 assert_eq!((a.as_ref(), b.as_ref()), (left, right));
             }
-            let reply = raw().await.expect("admitted tree");
+            let reply = Prepared::ok(redis.eval::<Reply>(&call).await);
             assert!(matches!(Tracker::fail_after(1, || reply.decode::<Value>()),
                 Err(CommandError::Control(Error::Allocation(o3::alloc::Error::Exhausted)))));
-            let value = redis.acquire().await.expect("frame").eval::<Value>(&prepared)
-                .await.expect("owned tree");
-            let info = redis.info_owned(b"server").await.expect("independent INFO");
+            let frame = redis.acquire().await
+                .unwrap_or_else(|e| panic!("frame: {:?}", e.diagnostic()));
+            let value = Prepared::ok(frame.eval::<Value>(&prepared).await);
+            let info = Prepared::ok(redis.info_owned(b"server").await);
             (value, info)
         }));
         escaped = Some(result.expect("EVAL driver"));
@@ -163,12 +166,13 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
         );
     }
     assert!(!polled.get(), "length iterator advanced after rejection");
-    let config = topology::Prepared::config(SINGLE)?;
+    let config = Prepared::config(SINGLE)?;
     AcceptScript::with(
         |peer| peer.accept()?.replies(GUARD, RECYCLED),
-        |server| topology::Prepared::session(config, server, |runtime, redis, _| {
+        |server| Prepared::session(config, server, |runtime, redis, _| {
             runtime.drive((), dope_fiber::fiber!('_ => async move {
-                redis.wait_active().await.expect("Redis ready");
+                redis.wait_active().await
+                    .unwrap_or_else(|e| panic!("Redis ready: {:?}", e.diagnostic()));
                 let invalid = [Segmented { len: 1, chunks: [b"xx".as_slice()] }];
                 let error = redis.eval::<i64>(&(RETURN_17, NO_KEYS, &invalid)).await
                     .err().expect("invalid bulk before submission");
@@ -180,9 +184,8 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                 let staged = scripts::Prepared::try_new(RETURN_17, Rows { count: 1, items: &items }, NO_KEYS)
                     .expect("one key");
                 items.set(NO_KEYS);
-                let error = redis.encode::<Result<i64, CommandError<'_, '_>>>(Ok(staged))
-                    .await.expect("encode").await;
-                assert!(matches!(error, Err(CommandError::Control(Error::Request(
+                let encoded = redis.encode::<Result<i64, CommandError<'_, '_>>>(Ok(staged)).await;
+                assert!(matches!(Prepared::ok(encoded).await, Err(CommandError::Control(Error::Request(
                     request::Error::Items { declared: 1, actual: 0 }
                 )))));
                 let one = NonZero::<usize>::MIN;
@@ -190,7 +193,7 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                     let changed = Changed { measured: &[[b"x", b""]], emitted: &[[b"x", value]] };
                     let error = redis.hset_iter(b"key", one, changed).await.err().expect("changed length");
                     let CommandError::Control(Error::Request(request::Error::Write(cause))) = error else {
-                        panic!("write error: {error:?}")
+                        panic!("write error: {:?}", error.diagnostic())
                     };
                     let (need, remaining) = cause.into_parts();
                     assert_eq!((need.get(), remaining), (required, room));
@@ -213,14 +216,14 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                     let value = String::from("value");
                     redis.hset_iter(b"key", one, [(field.as_str(), value.as_bytes())].into_iter())
                 };
-                assert_eq!(hash.await.expect("HSET"), 1);
+                assert_eq!(Prepared::ok(hash.await), 1);
                 let direct = redis.command::<i64, _>(&[b"HSET", b"key", b"field", b"value"]);
-                assert_eq!(direct.await.expect("raw HSET"), 0);
+                assert_eq!(Prepared::ok(direct.await), 0);
                 let delete = {
                     let keys = [String::from("one"), String::from("two")];
                     redis.del_iter(NonZero::new(keys.len()).expect("two keys"), keys.iter())
                 };
-                assert_eq!(delete.await.expect("DEL"), 2);
+                assert_eq!(Prepared::ok(delete.await), 2);
                 let add = {
                     let key = String::from("set");
                     let members = [String::from("one"), String::from("two")];
@@ -228,7 +231,7 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                         key.as_bytes(), NonZero::new(members.len()).expect("two members"), members.iter()
                     )
                 };
-                assert_eq!(add.await.expect("SADD"), 2);
+                assert_eq!(Prepared::ok(add.await), 2);
                 let ack = {
                     let key = String::from("key");
                     let group = String::from("group");
@@ -238,11 +241,11 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                         ids.iter().map(|id| [id])
                     )
                 };
-                assert_eq!(ack.await.expect("XACK"), 2);
+                assert_eq!(Prepared::ok(ack.await), 2);
                 let call = (RETURN_17, NO_KEYS, &[b"ok".as_slice()]);
-                let empty = redis.eval::<Bytes>(&call).await.expect("empty bulk");
+                let empty = Prepared::ok(redis.eval::<Bytes>(&call).await);
                 let clone = empty.try_clone().expect("empty clone");
-                assert_eq!(redis.eval::<i64>(&call).await.expect("integer"), 17);
+                assert_eq!(Prepared::ok(redis.eval::<i64>(&call).await), 17);
                 assert!(empty.is_empty() && clone.is_empty());
             })).expect("command driver");
         }),
@@ -259,7 +262,7 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
     assert!(need > 256 * 1024);
 
     for capacity in [need, need - 1] {
-        let config = topology::Prepared::config(BULK.bulk(Bulk::new(1, capacity)))?;
+        let config = Prepared::config(BULK.bulk(Bulk::new(1, capacity)))?;
         AcceptScript::with(
             move |peer| {
                 let socket = peer.accept()?;
@@ -283,27 +286,17 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
                 }
             },
             |server| {
-                topology::Prepared::session(config, server, |runtime, redis, _| {
+                Prepared::session(config, server, |runtime, redis, _| {
                     assert!(matches!(runtime.drive((), redis.wait_active()), Ok(Ok(()))));
-                    let request = if capacity == need {
-                        use common::session::deadline::Release;
-                        let held = redis.eval::<i64>(&call);
-                        let wait =
-                            || redis.encode::<Result<i64, CommandError<'_, '_>>>(call.prepare());
-                        let reserved = runtime
-                            .drive((), Release::new(wait(), held))
-                            .expect("reservation drive")
-                            .expect("command return wakes reservation");
-                        runtime
-                            .drive((), Release::new(wait(), reserved))
-                            .expect("reservation drive")
-                            .expect("reservation return wakes reservation")
-                    } else {
-                        redis.eval::<i64>(&call)
-                    };
-                    let result = runtime.drive((), request);
+                    let mut request = redis.eval::<i64>(&call);
                     if capacity == need {
-                        assert!(matches!(result, Ok(Ok(17))));
+                        use common::session::deadline::Release;
+                        for owner in ["command", "reservation"] {
+                            let wait = redis.encode(call.prepare());
+                            let next = runtime.drive((), Release::new(wait, request)).expect(owner);
+                            request = Prepared::ok(next);
+                        }
+                        assert!(matches!(runtime.drive((), request), Ok(Ok(17))));
                         assert!(matches!(
                             runtime.drive((), redis.eval::<i64>(&call)),
                             Ok(Ok(17))
@@ -313,20 +306,15 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
                             Ok(Ok(()))
                         ));
                     } else {
-                        assert!(
-                            matches!(
-                                result,
-                                Ok(Err(CommandError::Control(
-                                    Error::Request(
-                                        request::Error::Capacity(cause)
-                                    )
-                                ))) if {
-                                    let (actual, cap) = cause.into_parts();
-                                    actual.get() == need && cap == need - 1
-                                }
-                            ),
-                            "oversized EVAL must fail before submission"
-                        );
+                        let result = runtime.drive((), request).expect("capacity drive");
+                        let Err(CommandError::Control(Error::Request(request::Error::Capacity(
+                            cause,
+                        )))) = result
+                        else {
+                            panic!("oversized EVAL must fail before submission")
+                        };
+                        let (actual, cap) = cause.into_parts();
+                        assert_eq!((actual.get(), cap), (need, need - 1));
                     }
                 })
             },
@@ -337,7 +325,7 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
 
 #[test]
 fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
-    use dope::core::executor::task::{Race, Task, time::sleep::Sleep};
+    use dope_fiber::task::{Race, Task, time::sleep::Sleep};
     use o3::base::Either;
     use reply::{Actual, Decode, Expectation};
     use std::pin::pin;
@@ -351,7 +339,7 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
             .prepare()
             .expect("EVAL")
             .wire_len();
-        let config = topology::Prepared::config(RETAINED.bulk(Bulk::new(1, need.get())))?;
+        let config = Prepared::config(RETAINED.bulk(Bulk::new(1, need.get())))?;
         AcceptScript::with(
             move |listener| {
                 let peer = listener.accept()?;
@@ -377,19 +365,19 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
                 peer.wait_closed()
             },
             |server| {
-                topology::Prepared::session(config, server, |runtime, redis, timer| {
+                Prepared::session(config, server, |runtime, redis, timer| {
                     let get = || redis.cmd::<Option<Shared>>(&[b"GET", b"next"]);
                     let held = runtime.drive((), dope_fiber::fiber!('_ => async move {
                         if complete {
-                            assert!(get().await.expect("nil").is_none());
-                            assert!(get().await.expect("empty bulk").is_some_and(|b| b.as_ref().is_empty()));
+                            assert!(Prepared::ok(get().await).is_none());
+                            assert!(Prepared::ok(get().await).is_some_and(|b| b.as_ref().is_empty()));
                         } else {
                             assert!(matches!(get().await, Err(CommandError::Decode(Decode::Expected {
                                 expected: Expectation::BulkOrNil, actual: Actual::Integer(17),
                             }))));
                             assert!(matches!(get().await, Err(CommandError::Server(bytes)) if bytes.as_ref() == b"ERR \xff"));
                         }
-                        redis.get(b"held").await.expect("source reply").expect("source bytes")
+                        Prepared::ok(redis.get(b"held").await).expect("source bytes")
                     })).expect("source drive");
                     let pointer = held.as_ptr();
                     let alias = held.try_clone().expect("shared source");
@@ -400,7 +388,7 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
                     let mut read = pin!(Task::new(get()));
                     let pending = read.as_mut();
                     runtime.drive((), dope_fiber::fiber!('_ => async move {
-                        assert!(fibers::TEST.poll_once(pending).await.is_none());
+                        assert!(turn::TEST.poll_once(pending).await.is_none());
                         Sleep::new(timer, Duration::from_millis(20)).expect("retain blocked reply").await;
                     })).expect("publish GET");
                     let mut send = pin!(Task::new(redis.eval::<i64>(&(RETURN_17, NO_KEYS, &args))));
@@ -410,22 +398,25 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
                         redis.encode::<Result<i64, CommandError<'_, '_>>>(call.prepare())
                     ));
                     runtime.drive((), dope_fiber::fiber!('_ => async move {
-                        assert!(fibers::TEST.poll_once(reserve.as_mut()).await.is_none());
+                        assert!(turn::TEST.poll_once(reserve.as_mut()).await.is_none());
                         let first = Race::new(read.as_mut(), Race::new(send.as_mut(), reserve.as_mut()));
                         let Either::Right(Either::Right(reserved)) = first.await else { panic!("early reply") };
-                        drop(reserved.expect("send returns bulk frame"));
-                        assert!(fibers::TEST.poll_once(read.as_mut()).await.is_none());
-                        assert!(fibers::TEST.poll_once(send.as_mut()).await.is_none());
+                        drop(Prepared::ok(reserved));
+                        assert!(turn::TEST.poll_once(read.as_mut()).await.is_none());
+                        assert!(turn::TEST.poll_once(send.as_mut()).await.is_none());
                         assert_eq!(held.as_ref(), &[b'x'; 41]);
-                        let owned = held.try_owned().expect("unique transfer");
+                        let owned = match held.try_owned() {
+                            Ok(owned) => owned,
+                            Err(bytes) => panic!("unique transfer: {:?}", bytes.as_ref()),
+                        };
                         assert_eq!(owned.as_ref().as_ptr(), pointer);
-                        let next = read.as_mut().await.expect("released credit").expect("next bytes");
+                        let next = Prepared::ok(read.as_mut().await).expect("next bytes");
                         assert_eq!(next.as_ref(), &[b'y'; 25]);
                         let Err(error) = send.as_mut().await else { panic!("old suffix rejected") };
                         assert!(matches!(&error, CommandError::Control(Error::ResponseFront(
                             cartel_core::reply::order::Front::Empty)) if complete)
                             || matches!(&error, CommandError::Control(Error::UnexpectedResponse) if !complete),
-                            "{error:?}");
+                            "{:?}", error.diagnostic());
                         assert_eq!(owned.as_ref(), &[b'x'; 41]);
                     })).expect("retained replies");
                 })
@@ -437,11 +428,11 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
 
 #[test]
 fn keeps_published_cohort() -> Result<(), topology::ReplyError> {
-    use dope::core::executor::task::Task;
+    use dope_fiber::task::Task;
     use std::pin::pin;
 
     const REQUEST: &[u8] = b"*2\r\n$4\r\nINCR\r\n$3\r\nkey\r\n";
-    let config = topology::Prepared::config(topology::Prepared::commands(3))?;
+    let config = Prepared::config(Prepared::commands(3))?;
     AcceptScript::with(
         |listener| {
             let peer = listener.accept()?;
@@ -456,7 +447,7 @@ fn keeps_published_cohort() -> Result<(), topology::ReplyError> {
             peer.wait_closed()
         },
         |server| {
-            topology::Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(config, server, |runtime, redis, _| {
                 assert!(matches!(runtime.drive((), redis.wait_active()), Ok(Ok(()))));
                 let call = || redis.command::<i64, _>(&[b"INCR", b"key"]);
                 let mut first = pin!(Task::new(call()));
@@ -464,7 +455,7 @@ fn keeps_published_cohort() -> Result<(), topology::ReplyError> {
                 for task in [first.as_mut(), second.as_mut()] {
                     assert!(
                         runtime
-                            .drive((), fibers::TEST.poll_once(task))
+                            .drive((), turn::TEST.poll_once(task))
                             .expect("publish INCR")
                             .is_none()
                     );
@@ -473,7 +464,7 @@ fn keeps_published_cohort() -> Result<(), topology::ReplyError> {
                 let mut third = pin!(Task::new(call()));
                 assert!(
                     runtime
-                        .drive((), fibers::TEST.poll_once(third.as_mut()))
+                        .drive((), turn::TEST.poll_once(third.as_mut()))
                         .expect("publish later INCR")
                         .is_none()
                 );
@@ -494,13 +485,19 @@ fn keeps_published_cohort() -> Result<(), topology::ReplyError> {
 #[test]
 fn split_is_one_bulk() -> Result<(), topology::ReplyError> {
     use std::io::Write as _;
-    let config = topology::Prepared::config(SINGLE)?;
+    let config = Prepared::config(SINGLE)?;
     AcceptScript::with(
         |listener| {
             let socket = listener.accept()?;
             let mut got = [0; LIMITS.request_frame_bytes];
+            let mut expected = Vec::with_capacity(LIMITS.request_frame_bytes);
             for (count, header) in KEY_COUNTS {
-                let got = &mut got[..header.len() + count * KEY_BULK.len() + SPLIT_BULK.len()];
+                expected.clear();
+                expected.extend_from_slice(header);
+                for _ in 0..count {
+                    expected.extend_from_slice(KEY_BULK);
+                }
+                expected.extend_from_slice(SPLIT_BULK);
                 assert_eq!(
                     Length::wire_len(
                         RETURN_17,
@@ -509,68 +506,58 @@ fn split_is_one_bulk() -> Result<(), topology::ReplyError> {
                         1,
                         iter::once(SPLIT[0].len),
                     ),
-                    Ok(got.len())
-                );
-                socket.read_exact(got)?;
-                let (actual, rest) = got.split_at(header.len());
-                assert_eq!(actual, header);
-                let (keys, argument) = rest.split_at(count * KEY_BULK.len());
-                assert!(
-                    keys.as_chunks::<{ KEY_BULK.len() }>()
-                        .0
-                        .iter()
-                        .all(|key| key == KEY_BULK)
-                );
-                assert_eq!(argument, SPLIT_BULK);
-                socket.write_all(b":17\r\n")?;
-            }
-            let mut expected = Vec::with_capacity(LIMITS.request_frame_bytes);
-            for len in ARG_LENGTHS {
-                expected.clear();
-                write!(
-                    expected,
-                    "*4\r\n$4\r\nEVAL\r\n$9\r\nreturn 17\r\n$1\r\n0\r\n${len}\r\n"
-                )
-                .expect("header");
-                expected.resize(expected.len() + len, b'x');
-                expected.extend_from_slice(b"\r\n");
-                assert_eq!(
-                    Length::wire_len(RETURN_17, 0, iter::empty(), 1, iter::once(len)),
                     Ok(expected.len())
                 );
                 socket.exchange(&mut got, &expected, b":17\r\n")?;
             }
-            expected.clear();
-            expected.extend_from_slice(b"*10\r\n$4\r\nEVAL\r\n$9\r\nreturn 17\r\n$1\r\n0\r\n");
-            for _ in 0..7 {
-                expected.extend_from_slice(b"$0\r\n\r\n");
+            for (len, count) in ARG_LENGTHS.into_iter().zip(iter::repeat(1)).chain([(0, 7)]) {
+                expected.clear();
+                write!(
+                    expected,
+                    "*{}\r\n$4\r\nEVAL\r\n$9\r\nreturn 17\r\n$1\r\n0\r\n",
+                    count + 3
+                )
+                .expect("header");
+                for _ in 0..count {
+                    write!(expected, "${len}\r\n").expect("length");
+                    expected.resize(expected.len() + len, b'x');
+                    expected.extend_from_slice(b"\r\n");
+                }
+                assert_eq!(
+                    Length::wire_len(
+                        RETURN_17,
+                        0,
+                        iter::empty(),
+                        count,
+                        iter::repeat_n(len, count)
+                    ),
+                    Ok(expected.len())
+                );
+                socket.exchange(&mut got, &expected, b":17\r\n")?;
             }
-            assert_eq!(
-                Length::wire_len(RETURN_17, 0, iter::empty(), 7, iter::repeat_n(0, 7)),
-                Ok(expected.len())
-            );
-            socket.exchange(&mut got, &expected, b":17\r\n")
+            Ok(())
         },
         |server| {
-            topology::Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(config, server, |runtime, redis, _| {
                 runtime
                 .drive((), dope_fiber::fiber!('_ => async move {
-                    redis.wait_active().await.expect("Redis ready");
+                    redis.wait_active().await
+                        .unwrap_or_else(|e| panic!("Redis ready: {:?}", e.diagnostic()));
                     let keys = [b"k".as_slice(); 10];
                     for (count, header) in KEY_COUNTS {
                         let call = (RETURN_17, &keys[..count], &SPLIT);
                         let expected = header.len() + count * KEY_BULK.len() + SPLIT_BULK.len();
                         assert_eq!(call.wire_len(), Ok(expected));
-                        assert_eq!(redis.eval::<i64>(&call).await.expect("split EVAL"), 17);
+                        assert_eq!(Prepared::ok(redis.eval::<i64>(&call).await), 17);
                     }
                     let mut args = [Vec::with_capacity(*ARG_LENGTHS.last().expect("length cases"))];
                     for len in ARG_LENGTHS {
                         args[0].resize(len, b'x');
                         let call = (RETURN_17, NO_KEYS, &args);
-                        assert_eq!(redis.eval::<i64>(&call).await.expect("bulk EVAL"), 17);
+                        assert_eq!(Prepared::ok(redis.eval::<i64>(&call).await), 17);
                     }
                     let call = (RETURN_17, NO_KEYS, &[b"".as_slice(); 7]);
-                    assert_eq!(redis.eval::<i64>(&call).await.expect("empty arguments"), 17);
+                    assert_eq!(Prepared::ok(redis.eval::<i64>(&call).await), 17);
                 }))
                 .expect("EVAL driver");
             })

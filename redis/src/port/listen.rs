@@ -3,21 +3,18 @@ use crate::{
     port::{Admitted, routes::slot::Slot},
     protocol::parser::frame::Reply,
 };
-use cartel_core::reply::{
-    self,
-    recv::{attach, groups},
-};
-use dope::core::executor::task::{context::Context, wait};
+use cartel_core::reply::recv::attach;
+use dope_fiber::task::{context::Context, wait};
 use o3::mem::credit::fair;
 use std::pin::Pin;
 use std::task::Poll;
 
 #[derive(Default)]
-pub(crate) struct Listen<'app, 's, 'd: 'app> {
-    pending: Option<Admitted<'app, 's, 'd>>,
+pub(crate) struct Listen<'app, 's, 'd: 'app, const ID: u8> {
+    pending: Option<Admitted<'app, 's, 'd, ID>>,
 }
 
-impl Drop for Listen<'_, '_, '_> {
+impl<const ID: u8> Drop for Listen<'_, '_, '_, ID> {
     fn drop(&mut self) {
         if let Some(reply) = self.pending.take() {
             reply.retire();
@@ -25,8 +22,8 @@ impl Drop for Listen<'_, '_, '_> {
     }
 }
 
-impl<'app, 's: 'app, 'd: 's> Listen<'app, 's, 'd> {
-    pub(crate) fn poll<const ID: u8>(
+impl<'app, 's: 'app, 'd: 's, const ID: u8> Listen<'app, 's, 'd, ID> {
+    pub(crate) fn poll(
         &mut self,
         port: &'app Port<'s, 'd, ID>,
         slot: &Slot<'app, 'd, ID>,
@@ -40,10 +37,9 @@ impl<'app, 's: 'app, 'd: 's> Listen<'app, 's, 'd> {
                 let Some(target) = slot.exclusive() else {
                     return Poll::Ready(Err(Error::Unavailable.into()));
                 };
-                let lane = port.lane(slot.connection());
+                let lane = port.responses.lane(slot.key);
                 let (io, issue) = cx.driver().regions_mut();
-                let admit = groups::raw::Registration::new(lane, issue);
-                let reply = match admit.try_register(io, [], (None, None)) {
+                let reply = match lane.try_register(io, issue, [], (None, None)) {
                     Ok(reply) => reply,
                     Err(
                         attach::Error::Full { .. }
@@ -64,7 +60,7 @@ impl<'app, 's: 'app, 'd: 's> Listen<'app, 's, 'd> {
                 reply
             }
         };
-        let polled = reply::raw::Front::poll_node(&reply, cx.region_token(), Some(wake));
+        let polled = reply.poll_node(cx.region_token(), Some(wake));
         let Poll::Ready::<Result<_, Error<'d, ID>>>(result) = polled else {
             self.pending = Some(reply);
             return Poll::Pending;

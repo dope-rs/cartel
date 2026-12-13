@@ -3,15 +3,18 @@ use crate::{
         Span,
         frame::{
             self, Iter,
+            groups::fault::Payload as _,
             rows::{
-                Bulk, Children, Fault, Field, Position, Raw, Scan, Shape, Text, decode, group_iter,
-                iter,
+                Bulk, Children, Fault, Field, Nested, Position, Raw, Scan, Shape, Text, decode,
+                group_iter,
             },
         },
         storage::sealed::Tag,
     },
     value::{self, numeric::Numeric, reply},
 };
+
+use std::marker::PhantomData;
 
 #[doc(hidden)]
 pub trait Stream {
@@ -27,7 +30,7 @@ impl Stream for Bulk {
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<&'a [u8], Fault<'a>> {
         match input.node.bulk() {
-            Some(span) => Ok(input.reader.source.slice(span)),
+            Some(span) => Ok(input.reader.bytes(span)),
             _ => Err(input.expected::<T>(reply::Expectation::Bulk)),
         }
     }
@@ -59,7 +62,7 @@ impl<N: Numeric> Stream for N {
             Tag::Double => N::double(f64::from_bits(input.node.payload()))
                 .ok_or_else(|| input.expected::<T>(N::EXPECTED)),
             Tag::Bulk | Tag::Status => {
-                let bytes = input.reader.source.slice(Span(input.node.payload()));
+                let bytes = input.reader.bytes(Span(input.node.payload()));
                 N::parse(bytes).map_err(|cause| N::failure(cause, bytes))
             }
             _ => Err(input.expected::<T>(N::EXPECTED)),
@@ -96,7 +99,7 @@ impl Stream for () {
         } else {
             return Ok(());
         };
-        Err(reply::Failure::Server(reader.source.slice(span)))
+        Err(reply::Failure::Server(reader.bytes(span)))
     }
 }
 
@@ -106,7 +109,7 @@ impl<const OK: bool> Stream for Text<OK> {
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<&'a [u8], Fault<'a>> {
         match input.node.tag() {
-            Tag::Bulk | Tag::Status => Ok(input.reader.source.slice(Span(input.node.payload()))),
+            Tag::Bulk | Tag::Status => Ok(input.reader.bytes(Span(input.node.payload()))),
             Tag::Ok if OK => Ok(b"OK"),
             _ => Err(input.expected::<T>(value::Text::<OK>::EXPECTED)),
         }
@@ -118,28 +121,10 @@ impl Stream for Raw {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         Field { node, reader }: Field<'_, 'a, 's, 'd>,
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        let source = reader.source;
         if matches!(node.tag(), Tag::Error) {
-            return Err(reply::Failure::Server(source.slice(Span(node.payload()))));
+            return Err(reply::Failure::Server(reader.bytes(Span(node.payload()))));
         }
-        Ok(node
-            .kind()
-            .map(|span| source.slice(span), |len| children::<T>(reader, len)))
-    }
-}
-
-fn children<'a, 's, 'd, T: Shape>(
-    reader: &mut frame::Reader<'a, 's, 'd>,
-    len: u32,
-) -> Children<'a, 's, 'd> {
-    let mut child = *reader;
-    if !T::EMPTY {
-        reader.skip::<false>(len);
-        child.cursor.remaining -= reader.cursor.remaining;
-    }
-    Children {
-        reader: child,
-        len: len as usize,
+        Ok(node.event(Nested(reader, PhantomData::<T>)))
     }
 }
 
@@ -164,8 +149,9 @@ impl Stream for Scan {
     fn field<'a, 's: 'a, 'd: 's, T: Shape>(
         input: Field<'_, 'a, 's, 'd>,
     ) -> Result<Self::Value<'a, 's, 'd>, Fault<'a>> {
-        let (cursor, keys, []) = decode::<T::Start, (), 2, Self>(input.reader, input.node)
-            .map_err(|fault| fault.project(input.reader.source))?;
-        Ok((cursor, iter(input.reader.source, keys)))
+        let (cursor, keys) =
+            decode::<T::Start, (), 2, Self>(input.reader.cursor.walk(), input.node)
+                .map_err(|fault| fault.project(*input.reader))?;
+        Ok((cursor, Iter::new(keys, keys.cursor.state)))
     }
 }

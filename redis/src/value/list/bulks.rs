@@ -38,5 +38,8 @@ const _: () = {
         size_of::<Option<frame::Groups<'_, '_, '_, 1, frame::Maybe>>>()
             == size_of::<frame::Groups<'_, '_, '_, 1, frame::Maybe>>()
     );
-    assert!(size_of::<frame::Exact<'_, '_, '_, 2>>() == size_of::<frame::Groups<'_, '_, '_, 1>>());
+    assert!(
+        size_of::<frame::Exact<'_, '_, '_, 2>>()
+            == size_of::<frame::Reply<'_, '_, '_>>() + size_of::<usize>()
+    );
 };

@@ -1,25 +1,14 @@
-use std::{task::Poll, time::Duration};
+use std::task::Poll;
 
-use dope::core::executor::task::{Fiber, Task, context::PollCall};
-use dope_test::harness::peer::{self, TcpAcceptor};
+use cartel_redis::client::settings::Capacities;
+use dope_fiber::task::{Fiber, Task, context::PollCall};
 
-pub trait Peer {
-    fn recover(&self) -> Result<(), peer::Error>;
-}
-
-impl Peer for TcpAcceptor<'_> {
-    fn recover(&self) -> Result<(), peer::Error> {
-        let first = self.accept_in(Some(Duration::from_secs(1)))?;
-        first.read_wait(Some(Duration::from_secs(1)))?;
-        let mut buf = [0_u8; 128];
-        assert_ne!(first.read(&mut buf)?, 0);
-        let next = self.accept_in(Some(Duration::from_secs(1)))?;
-        next.read_wait(Some(Duration::from_secs(1)))?;
-        let _ = first.write_all(b"-ERR stale generation\r\n");
-        assert_ne!(next.read(&mut buf)?, 0);
-        next.write_all(b"+PONG\r\n")
-    }
-}
+pub const PAIR: Capacities = Capacities {
+    connections: 2,
+    response_bytes: 256,
+    response_frame_values: 1,
+    ..super::CAPACITIES
+};
 
 #[pin_project::pin_project]
 pub struct Release<F, H> {

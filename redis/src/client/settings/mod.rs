@@ -1,7 +1,7 @@
 use o3::{
     base::time::Positive,
     buffer::{hold::limits::Bound, pool},
-    depot::{capacity::Count, queue::pool::fair},
+    depot::{capacity::Count, queue::pool::Plan},
 };
 mod error;
 use std::{num::NonZero, time};
@@ -10,13 +10,13 @@ use cartel_core::{
     memory::{self, Ingress, Layout},
     reply::layout,
 };
-use dope::core::{executor::task::wait, io::transfer};
+use dope::core::io::transfer;
 use dope::net::link::egress;
+use dope_fiber::{reply::usage, task::wait};
 pub use error::Error;
 use parser::{capacity, limit};
 
 use crate::protocol::parser::{self, storage};
-use dope_fiber::reply::usage;
 pub const DEFAULT_BACKOFF: time::Duration = time::Duration::from_millis(500);
 pub const DEFAULT_BACKOFF_MAXIMUM: time::Duration = time::Duration::from_secs(512);
 pub const MAX_FRAME_CAPACITY: usize = 16 * 1024 * 1024;
@@ -24,7 +24,7 @@ const _: () = {
     assert!(MAX_FRAME_CAPACITY != 0 && MAX_FRAME_CAPACITY <= transfer::MAX_BYTES);
     assert!(layout::MAXIMUM_ENTRIES.get() <= u32::MAX as usize / 2);
 };
-const DEFAULT_WINDOW: Positive = Positive::from_secs::<30>();
+const BASE_WINDOW: Positive = Positive::from_secs::<30>();
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Config {
     waiters: wait::Capacity,
@@ -33,7 +33,7 @@ pub struct Config {
     memory: MemoryBound,
     pool: pool::Layout,
     bulk: Option<pool::Layout>,
-    queue: fair::Plan,
+    queue: Plan<NonZero<u32>>,
     arena: layout::Layout<true>,
 }
 
@@ -185,7 +185,7 @@ impl Config {
         self.bulk
     }
 
-    pub const fn queue(&self) -> fair::Plan {
+    pub const fn queue(&self) -> Plan<NonZero<u32>> {
         self.queue
     }
 
@@ -223,7 +223,7 @@ impl Builder {
             caps: cap,
             bulk: None,
             parser_lanes: None,
-            window: DEFAULT_WINDOW,
+            window: BASE_WINDOW,
         }
     }
 }
@@ -314,7 +314,7 @@ impl<const FRAME: usize> Builder<FRAME> {
                 })?;
         let direct = pool::Layout::new(flight, req).map_err(Error::RequestPool)?;
         let large = self.bulk.map(|bulk| bulk.layout(req)).transpose()?;
-        let queue = fair::Plan::new(flight, conns).map_err(Error::RequestQueue)?;
+        let queue = Plan::fair(flight, conns).map_err(Error::RequestQueue)?;
         let arena = layout::Layout::one(
             layout::Lanes::new(conns),
             layout::Entries::new(flight),

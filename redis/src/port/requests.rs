@@ -1,7 +1,10 @@
 use std::{num, task::Poll};
 
-use cartel_core::reply::order::Depth;
-use o3::{alloc, buffer::pool};
+use cartel_core::{frame::Sensitivity, reply::order::Depth};
+use o3::{
+    alloc,
+    buffer::{pool, write::measured},
+};
 
 use crate::port::{
     app::Root,
@@ -9,7 +12,7 @@ use crate::port::{
 };
 use crate::protocol::parser::frame::Plan;
 use crate::{
-    Port,
+    Buffer, Port,
     client::{self, ops::scripts::Initial, settings},
     request::{Error, encode},
 };
@@ -20,12 +23,12 @@ use dope::{
             app::{self, request},
             close, deadline, session,
         },
-        network::wire,
+        network::{conn::egress::NonEmpty, wire},
     },
 };
 use o3::base::cell::region;
 
-pub(crate) struct Pools {
+pub struct Pools {
     pub(crate) direct: pool::Pool,
     bulk: Option<pool::Pool>,
 }
@@ -41,12 +44,17 @@ impl Pools {
         self.direct.acquire().ok_or(Error::NO_FRAME)
     }
 
-    pub(crate) fn copy<const N: usize>(&self, bytes: &[u8; N]) -> Result<pool::Span, Error> {
-        let copied = self
-            .direct
-            .try_copy_mut(bytes)
-            .or_else(|cause| self.bulk.as_ref().ok_or(cause)?.try_copy_mut(bytes));
-        copied.map_err(Error::Capacity)?.ok_or(Error::NO_FRAME)
+    pub(crate) fn try_copy<const N: usize>(
+        &self,
+        bytes: &[u8; N],
+    ) -> Result<NonEmpty<Buffer>, Error> {
+        let wire = NonEmpty::fixed(bytes);
+        let span = wire
+            .try_copy(&self.direct)
+            .or_else(|cause| wire.try_copy(self.bulk.as_ref().ok_or(cause)?))
+            .map_err(Error::Capacity)?
+            .ok_or(Error::NO_FRAME)?;
+        Ok(span.with_return(Sensitivity::Plain.policy()))
     }
 
     pub(crate) fn bind_direct(
@@ -67,6 +75,18 @@ impl Pools {
             .as_ref()
             .ok_or_else(|| Error::Capacity(consume::Error::empty(required)))?;
         Self::limit(pool, required)
+    }
+
+    pub(crate) fn bind_plan<I: measured::Source>(
+        &self,
+        plan: measured::Plan<I>,
+    ) -> Result<measured::Bound<'_, I>, Error> {
+        match plan.try_bind(&self.direct) {
+            Ok(bound) => Ok(bound),
+            Err((plan, cause)) => plan
+                .try_bind(self.bulk.as_ref().ok_or(Error::Capacity(cause))?)
+                .map_err(|refused| Error::Capacity(refused.1)),
+        }
     }
 
     pub(crate) fn bind(
@@ -135,7 +155,7 @@ where
             reqs.close(close::Directive::cut_retry(reason));
             return;
         }
-        match port.request_lane(token).drain(reqs) {
+        match port.request_lane(slot.key).drain(reqs) {
             (_, Err(cause)) => {
                 reqs.close(close::Directive::cut_retry(close::Reason::Capacity(
                     close::Capacity::Transport,
@@ -144,7 +164,7 @@ where
             }
             (true, Ok(Poll::Ready(())))
                 if matches!(phase, State::Released)
-                    && port.lane(token).depth(reqs.region()) == Depth::ZERO =>
+                    && port.responses.lane(slot.key).depth(reqs.region()) == Depth::ZERO =>
             {
                 slot.ready(port, Access::Released);
             }

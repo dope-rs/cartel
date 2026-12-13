@@ -2,43 +2,62 @@ use crate::{
     protocol::parser::{
         self,
         frame::{
-            self, Array, Bulk, Exact, Iter, Maybe, ReplyNode, Row, Scored, reply::sealed::items,
+            Archive, Bulk, Data, Exact, GroupNode, Held, Iter, Maybe, Placed, Row, Scored, Scores,
+            Seat, record, reply::sealed::items, values::Values,
         },
-        storage,
+        storage::{Length, sealed::Tag},
     },
     value::{list, reply::Decode},
 };
 use fault::Payload as _;
-use o3::mem::{Rejected, slot};
-use std::{marker, mem, ops::ControlFlow, ptr::NonNull, str};
+use o3::{
+    buffer::storage,
+    mem::{Rejected, slot},
+};
+use std::{mem, ops::ControlFlow, str};
 
 pub(in crate::protocol::parser::frame) mod fault;
+pub(in crate::protocol::parser::frame) mod members;
 mod shape;
 
 pub(super) use shape::Shape;
 
+pub(super) enum Owner<'s, 'a, 'd, K, T> {
+    Rows(Placed<'s, 'a, 'd, T>, u32),
+    Nil(Seat<'s, 'a, 'd>),
+    Empty(K),
+}
+
+impl<K, T> Owner<'_, '_, '_, K, T> {
+    pub(super) fn len(&self) -> u32 {
+        match self {
+            Self::Rows(_, len) => *len,
+            Self::Nil(_) | Self::Empty(_) => 0,
+        }
+    }
+}
+
 /// A retained child array carrying its validated row form.
 pub struct Groups<'s, 'arena, 'region, const W: usize, K = Bulk<W>> {
-    pub(super) owner: Result<ReplyNode<'s, 'arena, 'region>, K>,
-    pub(super) source: NonNull<Array<'s, 'region>>,
-    pub(super) cursor: parser::Cursor<K>,
+    pub(super) owner: Owner<'s, 'arena, 'region, K, Archive<'s, 'region>>,
 }
 
 impl<'s, 'a, 'region, const W: usize, K> Groups<'s, 'a, 'region, W, K> {
-    fn reshape<const N: usize, T>(self, count: u32) -> Result<Groups<'s, 'a, 'region, N, T>, K> {
-        Ok(Groups {
-            owner: Ok(self.owner?),
-            source: self.source,
-            cursor: parser::Cursor {
-                next: self.cursor.next,
-                remaining: count,
-                state: marker::PhantomData,
-            },
-        })
+    pub(super) fn new(batch: GroupNode<'s, 'a, 'region>, len: u32) -> Self {
+        Self {
+            owner: Owner::Rows(batch, len),
+        }
+    }
+
+    pub(super) fn archive(&self) -> &Archive<'s, 'region> {
+        let Owner::Rows(batch, _) = &self.owner else {
+            unreachable!("rows")
+        };
+        batch.get()
     }
 
     pub fn len(&self) -> usize {
-        self.cursor.remaining as usize
+        self.owner.len() as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -49,10 +68,9 @@ impl<'s, 'a, 'region, const W: usize, K> Groups<'s, 'a, 'region, W, K> {
     where
         K: Copy,
     {
-        Iter {
-            source: self.source,
-            cursor: self.cursor,
-            borrow: marker::PhantomData,
+        match &self.owner {
+            Owner::Rows(batch, len) => Iter::new(record::resume::<0>(batch.get()), *len),
+            Owner::Nil(_) | Owner::Empty(_) => Iter::empty(),
         }
     }
 }
@@ -73,80 +91,120 @@ where
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
     pub fn try_exact<const N: usize>(
         self,
-    ) -> Result<Exact<'s, 'arena, 'region, N>, Rejected<Self, storage::Length>> {
-        let (batch, first) = frame::raw::take_exact::<N>(self)?;
-        Ok(Exact { batch, first })
+    ) -> Result<Exact<'s, 'arena, 'region, N>, Rejected<Self, Length>> {
+        if let Err(cause) = record::exact::<N, _>(&self) {
+            return Err(Rejected::new(self, cause));
+        }
+        let Owner::Rows(batch, _) = self.owner else {
+            unreachable!("exact")
+        };
+        Ok(Exact { batch })
     }
 
     pub fn try_chunks<const N: usize>(
         self,
-    ) -> Result<Groups<'s, 'arena, 'region, N>, Rejected<Self, storage::Length>> {
-        const { assert!(N != 0 && N <= u32::MAX as usize) };
+    ) -> Result<Groups<'s, 'arena, 'region, N>, Rejected<Self, Length>> {
+        let width = Bulk::<N>::WIDTH.get() as usize;
         let actual = self.len();
-        if !actual.is_multiple_of(N) {
-            return Err(Rejected::new(self, storage::Length { width: N, actual }));
+        if !actual.is_multiple_of(width) {
+            return Err(Rejected::new(self, Length { width, actual }));
         }
-        let Ok(groups) = self.reshape((actual / N) as u32);
-        Ok(groups)
+        Ok(self.reshape((actual / width) as u32))
+    }
+}
+
+impl<'s, 'a, 'd> Groups<'s, 'a, 'd, 2> {
+    pub fn scan_values<E>(self) -> Values<'s, 'a, 'd, E> {
+        match self.owner {
+            Owner::Rows(batch, len) => {
+                let (archive, seat) = batch.take();
+                Values::new(seat, Some(archive), len)
+            }
+            Owner::Nil(seat) => Values::new(seat, None, 0),
+        }
     }
 }
 
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 2, Scored> {
     pub fn try_text(
         self,
-    ) -> Result<Groups<'s, 'arena, 'region, 2, Scored<true>>, Rejected<Self, (usize, str::Utf8Error)>>
-    {
-        for (index, (member, _)) in self.iter().enumerate() {
-            if let Err(error) = str::from_utf8(member) {
-                return Err(Rejected::new(self, (index, error)));
+    ) -> Result<Scores<'s, 'arena, 'region>, Rejected<Self, (usize, str::Utf8Error)>> {
+        let (batch, len) = match self.owner {
+            Owner::Rows(batch, len) => (batch, len),
+            Owner::Nil(seat) => return Ok(Scores(Owner::Nil(seat))),
+        };
+        let (archive, seat) = batch.take();
+        let (nodes, frame) = archive.into_chain().into_parts();
+        let nested = matches!(nodes.cursor().next(), Some((Tag::Array, _)));
+        match storage::raw::Pairs::try_new(nodes, frame, nested) {
+            Ok(pairs) => Ok(Scores(Owner::Rows(seat.place(pairs), len))),
+            Err(error) => {
+                let ((nodes, frame), (index, Some(cause))) = error.into_parts() else {
+                    unreachable!("pairs")
+                };
+                let batch = seat.place(Archive::new(nodes.bind(frame)));
+                Err(Rejected::new(
+                    Self::new(batch, len),
+                    (index as usize, cause),
+                ))
             }
         }
-        let count = self.cursor.remaining;
-        let Ok(groups) = self.reshape(count);
-        Ok(groups)
     }
 }
 
 impl<'s, 'arena, 'region, const W: usize> Groups<'s, 'arena, 'region, W> {
+    fn reshape<const N: usize>(self, len: u32) -> Groups<'s, 'arena, 'region, N> {
+        Groups {
+            owner: match self.owner {
+                Owner::Rows(batch, _) => Owner::Rows(batch, len),
+                Owner::Nil(seat) => Owner::Nil(seat),
+            },
+        }
+    }
+
     pub fn into_bulks(self) -> Groups<'s, 'arena, 'region, 1> {
-        let count = self.cursor.remaining * W as u32;
-        let Ok(groups) = self.reshape(count);
-        groups
+        let count = self.owner.len() * Bulk::<W>::WIDTH.get();
+        self.reshape(count)
     }
 
     pub fn first<'p>(
         self,
         place: &'p mut mem::MaybeUninit<Self>,
     ) -> ControlFlow<slot::Occupied<'p, Self>, Row<'p, 's, 'arena, 'region, W>> {
-        let cursor = self.cursor;
-        frame::raw::next_row(slot::Vacant::new(place).insert(self), cursor)
+        let len = self.owner.len();
+        record::next_row::<W, 0>(slot::Vacant::new(place).insert(self), len)
+    }
+
+    pub(super) fn take_frame(self) -> (Data<'region>, Held<'arena, 'region>) {
+        let Owner::Rows(batch, _) = self.owner else {
+            unreachable!("row")
+        };
+        let (archive, held) = batch.into_parts();
+        (archive.into_chain().into_parts().1, held)
     }
 }
 
 impl Default for Groups<'_, '_, '_, 1, Maybe> {
     fn default() -> Self {
         Self {
-            owner: Err(Maybe),
-            source: NonNull::dangling(),
-            cursor: parser::Cursor::empty(),
+            owner: Owner::Empty(Maybe),
         }
     }
 }
 
 impl<'arena, 'region> Groups<'_, 'arena, 'region, 1, Maybe> {
     pub fn into_member(self, index: usize) -> Option<Option<crate::Bytes<'arena, 'region>>> {
-        let ((batch, mut next), _) = frame::raw::optional(self, index)?;
-        let array = batch.get();
-        for _ in 0..index {
-            array.nodes.advance(&mut next);
-        }
-        let node = array.nodes.advance(&mut next);
-        Some(node.bulk().map(|span| batch.bytes(span)))
+        let (batch, _) = record::optional(self, index)?;
+        let (tag, span) = batch.get().cursor().nth(index)?;
+        Some(matches!(tag, Tag::Bulk).then(|| batch.bytes(parser::Span(span))))
     }
 
     pub fn try_into_vec(self) -> Result<Vec<Option<crate::Bytes<'arena, 'region>>>, list::Error> {
-        match frame::raw::optional(self, 0) {
-            Some(((array, first), len)) => items::collect::<Maybe, _>(array, first, len),
+        match record::optional(self, 0) {
+            Some((batch, len)) => {
+                let (archive, held) = batch.into_parts();
+                items::collect::<Maybe, _>(archive.into_chain(), held, len)
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -154,7 +212,7 @@ impl<'arena, 'region> Groups<'_, 'arena, 'region, 1, Maybe> {
     pub fn try_array<const N: usize>(
         &self,
     ) -> Result<[Option<&[u8]>; N], Decode<crate::Bytes<'arena, 'region>>> {
-        frame::raw::nullable_array::<N>(self).map_err(|length| Decode::ArrayLength {
+        record::maybe_array::<N>(self).map_err(|length| Decode::ArrayLength {
             expected: length.width,
             actual: length.actual,
         })

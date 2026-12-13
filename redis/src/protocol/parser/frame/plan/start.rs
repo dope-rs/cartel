@@ -1,4 +1,5 @@
 use crate::{
+    Buffer,
     client::{
         self,
         ops::{batch, scripts::Initial},
@@ -6,7 +7,6 @@ use crate::{
     protocol::{self, parser::frame::Step},
     request,
 };
-use cartel_core::frame::Buffer;
 use dope::{
     core::driver::{self, route},
     manifold::{
@@ -15,17 +15,13 @@ use dope::{
     },
     net::link::egress::Rejection,
 };
-use o3::{
-    alloc::{self, BoxSliceExt},
-    base::Either,
-    buffer::storage::Shared,
-};
+use o3::{alloc, base::Either, buffer::storage::Shared};
 use zeroize::Zeroizing;
 
 type Secret = Zeroizing<Box<[u8]>>;
 
 pub(super) fn try_secret(value: &[u8]) -> Result<Secret, alloc::Error> {
-    Ok(Zeroizing::new(Box::try_copy(value)?))
+    Ok(Zeroizing::new(alloc::Global.try_copy(value)?))
 }
 
 pub(super) enum Auth {
@@ -40,7 +36,7 @@ pub(super) enum Command<'a> {
     Name(&'a [u8]),
 }
 
-fn request_failed<'s, 'd, const ID: u8>(
+fn request_err<'s, 'd, const ID: u8>(
     port: &crate::Port<'s, 'd, ID>,
     cause: request::Error,
     id: conn::Id<'d, route::KeyTag<ID>>,
@@ -58,7 +54,7 @@ fn request_failed<'s, 'd, const ID: u8>(
 fn ready<'a, 's, 'd, const ID: u8>(
     port: &'a crate::Port<'s, 'd, ID>,
     id: conn::Id<'d, route::KeyTag<ID>>,
-    state: &mut protocol::ConnState<'a, 's, 'd>,
+    state: &mut protocol::ConnState<'a, 's, 'd, ID>,
     close: &conn::Closing,
     driver: &mut driver::Local<'d>,
 ) {
@@ -74,7 +70,7 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
     port: &'a crate::Port<'s, 'd, ID>,
     command: Option<Either<Command<'_>, &I>>,
     id: conn::Id<'d, route::KeyTag<ID>>,
-    state: &mut protocol::ConnState<'a, 's, 'd>,
+    state: &mut protocol::ConnState<'a, 's, 'd, ID>,
     close: &conn::Closing,
     queue: Queue<'_, 'd, Buffer>,
     driver: &mut driver::Local<'d>,
@@ -89,7 +85,7 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
             });
             let frame = match port.requests.frame() {
                 Ok(frame) => frame,
-                Err(cause) => return request_failed(port, cause, id, close, driver),
+                Err(cause) => return request_err(port, cause, id, close, driver),
             };
             match command {
                 Command::Authenticate(Auth::Password(pass)) => batch::auth(pass).frame(frame),
@@ -111,11 +107,11 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
             state.begin_init(Step::Eval);
             let call = match call.prepared() {
                 Ok(call) => call,
-                Err(cause) => return request_failed(port, cause, id, close, driver),
+                Err(cause) => return request_err(port, cause, id, close, driver),
             };
             let out = match port.requests.acquire(call.length) {
                 Ok(out) => out,
-                Err(cause) => return request_failed(port, cause, id, close, driver),
+                Err(cause) => return request_err(port, cause, id, close, driver),
             };
             call.write(out)
         }
@@ -125,7 +121,7 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
         Ok(frame) => frame,
         Err(cause) => {
             port.activity.wake_send();
-            return request_failed(port, cause, id, close, driver);
+            return request_err(port, cause, id, close, driver);
         }
     };
     if let Err(rejected) = queue.try_insert(driver.region_token(), frame) {

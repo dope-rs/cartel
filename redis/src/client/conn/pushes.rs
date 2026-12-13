@@ -5,11 +5,11 @@ use crate::{
     protocol::parser::frame::{Reply, Response},
     value::Event,
 };
-use dope::core::executor::task::{Fiber, context::PollCall, wait};
+use dope_fiber::task::{Fiber, context::PollCall, wait};
 use std::task::Poll;
 
 pub struct Subscription<'app, 's, 'd: 'app, B: ?Sized, const ID: u8> {
-    listen: Listen<'app, 's, 'd>,
+    listen: Listen<'app, 's, 'd, ID>,
     conn: Connection<'app, 's, 'd, B, ID>,
 }
 

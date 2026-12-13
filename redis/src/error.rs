@@ -1,13 +1,17 @@
-use dope::core::{Errno, driver::route, executor::task::wait};
-use o3::buffer::storage::Shared;
+use dope::core::{Errno, driver::route};
+use dope_fiber::{
+    reply::{order, usage},
+    task::wait,
+};
+use o3::buffer::storage::{Shared, alloc::Error::Allocation};
 use o3::buffer::write::consume::scope;
-use o3::depot::queue::indexed;
+use o3::depot::Bounds;
 use o3::{
     alloc,
     buffer::{hold, resident, storage, write::consume},
     mem::rc,
 };
-use std::{borrow::Borrow, fmt};
+use std::borrow::Borrow;
 
 use crate::{client::Failure, init, protocol, protocol::parser::limit, request};
 use cartel_core::{deadline::Elapsed, reply::recv::attach};
@@ -15,14 +19,13 @@ use dope::core::driver::schedule::clock::timer;
 use dope::manifold::client::{attempt, close, conn, deadline};
 use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact};
 use dope::net::link::egress;
-use dope_fiber::reply::{order, usage};
 
 use crate::{Block, Diagnostic};
 
 /// The originating driver and route identity remain invariant through reporting.
 pub enum Error<'d, const ID: u8 = 0> {
     Input(scope::Error),
-    ParserWait(indexed::Bounds),
+    ParserWait(Bounds),
     Unavailable,
     ConnectionExhausted {
         key: attempt::Id<'d, route::KeyTag<ID>>,
@@ -57,12 +60,6 @@ pub enum Error<'d, const ID: u8 = 0> {
     ResponseRetention(hold::Error),
     ResponseStorageCapacity(consume::Error),
     ResponseValueCapacity(limit::Exceeded<limit::Value>),
-}
-
-impl<const ID: u8> fmt::Debug for Error<'_, ID> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.diagnostic().fmt(f)
-    }
 }
 
 impl<'d, const ID: u8> Error<'d, ID> {
@@ -152,7 +149,7 @@ impl<const ID: u8> From<storage::AllocError> for Error<'_, ID> {
     fn from(error: storage::AllocError) -> Self {
         match error {
             storage::AllocError::Capacity(error) => Self::ResponseStorageCapacity(error),
-            storage::AllocError::Exhausted(error) => Self::Exhausted(error),
+            storage::AllocError::Alloc(Allocation(error)) => Self::Exhausted(error),
         }
     }
 }

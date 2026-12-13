@@ -1,37 +1,30 @@
+use cartel_redis::client::ops::Sorted;
 use cartel_redis::value::reply::{
     Actual, Decode, Expectation, Failure, Float, Invalid, Kind, Number,
 };
 use common::{command::scored::*, topology::Prepared};
+use dope_fiber::session::Drive as _;
 
 pub mod common;
 
 #[test]
 fn scored_reply_contracts() {
     use Scored::*;
-    let cases = [
-        Valid, Nested, Short, Odd, Member, Score, Prefix, Suffix, Encoding, Text,
-    ];
     Prepared::replies(
         1,
-        &cases.map(|case| (REQUEST, case.reply())),
+        &CASES.map(|(reply, _)| (REQUEST, reply)),
         |runtime, redis| {
-            for case in cases {
+            for (_, case) in CASES {
                 let result = runtime
                     .drive((), redis.zrev_range_with_scores(b"board", 0, -1))
                     .expect("ZREVRANGE");
                 match (case, result) {
-                    (Valid | Nested, Ok(values)) => {
+                    (Valid, Ok(values)) => {
                         let expected = [("alice", 42.5), ("bob", -7.0)];
-                        let mut iter = values.iter();
-                        for (index, (name, score)) in expected.into_iter().enumerate() {
-                            let left = expected.len() - index;
-                            assert_eq!(iter.size_hint(), (left, Some(left)));
-                            assert_eq!(iter.next(), Some((name.as_bytes(), score)));
-                        }
-                        for _ in 0..2 {
-                            assert_eq!(iter.size_hint(), (0, Some(0)));
-                            assert_eq!(iter.next(), None);
-                        }
+                        Prepared::members(
+                            values.iter(),
+                            expected.map(|(name, score)| (name.as_bytes(), score)),
+                        );
                         let text = values
                             .try_text()
                             .map_err(|e| e.into_parts().1)
@@ -61,7 +54,7 @@ fn scored_reply_contracts() {
                     ) => {
                         assert_eq!(bytes.as_ref(), b"alice");
                     }
-                    (Score | Prefix | Suffix, Err(failure)) => {
+                    (Parse(text, offset, byte), Err(failure)) => {
                         assert_eq!(failure.kind(), Kind::Number);
                         let Failure::Number(Number::Float {
                             value,
@@ -79,12 +72,7 @@ fn scored_reply_contracts() {
                             Invalid::Byte { offset, actual } => (offset, Some(actual)),
                             _ => panic!("score cause"),
                         };
-                        let (text, expected) = match case {
-                            Score => ("x.y", (0, Some(b'x'))),
-                            Prefix => ("-iNfi", (5, None)),
-                            _ => ("+NaN!", (4, Some(b'!'))),
-                        };
-                        assert_eq!(at, expected);
+                        assert_eq!(at, (offset, byte));
                         assert_eq!(value.as_ref(), text.as_bytes());
                         assert_eq!(Some(error), text.parse::<f64>().err());
                     }
@@ -105,7 +93,8 @@ fn scored_reply_contracts() {
                         let before = values.iter().nth(1).expect("second member").0.as_ptr();
                         let (values, (index, error)) = values
                             .try_text()
-                            .err().expect("invalid member text")
+                            .err()
+                            .expect("invalid member text")
                             .into_parts();
                         assert_eq!((index, error.valid_up_to()), (1, 0));
                         let mut iter = values.iter();

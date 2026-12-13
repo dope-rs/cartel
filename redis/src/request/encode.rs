@@ -1,16 +1,14 @@
-use std::{convert::Infallible, fmt, mem::MaybeUninit, num};
+use core::{fmt, mem::MaybeUninit, num};
 
-use cartel_core::frame::{Buffer, Sensitivity};
+use crate::Buffer;
+use cartel_core::frame::Sensitivity;
 use dope::manifold::network::conn::egress::NonEmpty;
 use dope::net::link::egress::Geometry;
-use o3::buffer::{
-    pool,
-    write::{self, Init as _, Sink, consume},
-};
+use o3::buffer::{pool, write::Sink};
 
 use crate::request::{
     self,
-    batch::{self, Decimal, Payload},
+    batch::{self, Decimal, Payload, sealed::frame},
     sequence::{Counted, Items, Output},
 };
 
@@ -25,51 +23,12 @@ pub(crate) const EVAL: &[u8; 12] = b"\r\n$4\r\nEVAL\r\n";
 #[repr(transparent)]
 pub struct Length(num::NonZero<usize>);
 
-pub trait Target: Sink {
-    type Fault;
-    fn fault<const N: usize>(cause: Self::Error, groups: [usize; N]) -> Self::Fault;
-}
-impl Target for write::raw::Cursor<'_> {
-    type Fault = Infallible;
-    fn fault<const N: usize>(cause: Infallible, _: [usize; N]) -> Infallible {
-        cause
-    }
-}
-impl Target for Limit {
-    type Fault = request::Error;
-    fn fault<const N: usize>(cause: Self::Error, groups: [usize; N]) -> request::Error {
-        request::Error::Write(cause.shortfall(groups))
-    }
-}
-
 type Limit = pool::Limit<pool::Span, ()>;
 pub struct Checked;
 pub struct Exact;
 
-pub struct Writer<W = Limit> {
-    pub(super) out: W,
-}
-
-struct Slices<'a, 'h, const N: usize> {
-    prefix: &'a [&'a [u8]; N],
-    tail: &'a [&'a [u8]],
-    count: &'h [u8],
-    length: Length,
-}
-
-// SAFETY: measurement and output use the same immutable fields and count.
-unsafe impl<const N: usize> write::raw::Bounded for Slices<'_, '_, N> {
-    fn limit(&self) -> usize {
-        self.length.get()
-    }
-
-    fn write<D: Sink>(&self, out: &mut D) -> Result<(), D::Error> {
-        out.write_framed(b"*", self.count, b"\r\n")?;
-        let mut digits = fmt::NumBuffer::new();
-        self.prefix.iter().chain(self.tail).try_for_each(|value| {
-            write_field(out, value.len().format_into(&mut digits).as_bytes(), value)
-        })
-    }
+pub struct Writer {
+    out: Limit,
 }
 
 fn check_length(value: usize) -> Result<(), request::Error> {
@@ -114,23 +73,11 @@ impl Encoder {
     }
 
     pub(crate) fn slices<const SECRET: bool, const N: usize>(
-        mut self,
+        self,
         prefix: &[&[u8]; N],
         tail: &[&[u8]],
     ) -> Result<NonEmpty<Buffer>, request::Error> {
-        let mut digits = fmt::NumBuffer::new();
-        let (base, count) = Length::array(add_count(N, tail.len())?, &mut digits)?;
-        let length = prefix.iter().copied().try_fold(base, Length::put)?;
-        let length = tail.iter().copied().try_fold(length, Length::put)?;
-        self.frame
-            .bounded(Slices {
-                prefix,
-                tail,
-                count,
-                length,
-            })
-            .map_err(request::Error::Capacity)?;
-        publish(Buffer::new(self.frame, batch::sensitivity(SECRET)))
+        frame::slices::<SECRET, N>(self.frame, prefix, tail)
     }
 
     pub(crate) fn sequence<const P: usize, const W: usize>(
@@ -141,14 +88,14 @@ impl Encoder {
     ) -> Result<NonEmpty<Buffer>, request::Error> {
         let rows = Items::<_, W, _>::new(declared, items);
         let mut digits = fmt::NumBuffer::new();
-        let (base, count) = Length::array(sequence_count::<W>(P, declared)?, &mut digits)?;
-        let prefix = batch::Bulks::<_, 1>(prefix);
-        let length = rows.measure(prefix.measure(base, &mut ())?.0, &mut ())?.0;
+        let (mut length, count) = Length::array(seq_count::<W>(P, declared)?, &mut digits)?;
+        let prefix = batch::Bulks::<_, 1>(prefix).prepare(&mut length, &mut ())?;
+        let rows = rows.prepare(&mut length, &mut ())?;
         let mut out = Writer::try_new(self.frame, length)?;
         let written = out
             .header_bytes::<false, _>(b'*', count, b"\r\n")
-            .and_then(|()| prefix.write(&mut out, &()))
-            .and_then(|()| rows.write(&mut out, &()));
+            .and_then(|()| batch::Bulks::<_, 1>::write(&mut out, prefix))
+            .and_then(|()| Items::<_, W, _>::write(&mut out, rows));
         out.finish(Sensitivity::Plain, written)
     }
 
@@ -199,14 +146,6 @@ impl Encoder {
     }
 }
 
-fn write_field<W: Sink>(out: &mut W, len: &[u8], value: &[u8]) -> Result<(), W::Error> {
-    if let &[digit] = len {
-        out.write_slices([&[b'$', digit, b'\r', b'\n'], value, b"\r\n"])
-    } else {
-        out.write_slices([b"$", len, b"\r\n", value, b"\r\n"])
-    }
-}
-
 impl Writer {
     pub(crate) const fn new(out: Limit) -> Self {
         Self { out }
@@ -225,7 +164,7 @@ impl Writer {
     ) -> Result<NonEmpty<Buffer>, request::Error> {
         let rest = self.out.remaining();
         let (span, ()) = self.out.into_parts();
-        let frame = Buffer::new(span, kind);
+        let frame = Buffer::new(span, kind.policy());
         written?;
         if let Some(rest) = num::NonZero::new(rest) {
             return Err(request::Error::Incomplete { remaining: rest });
@@ -274,25 +213,8 @@ impl Writer {
         }
         self.extend(b"\r\n")
     }
-}
-
-impl<W: Target> Writer<W> {
-    pub(super) fn emit<const TX: bool, P: Payload<W>>(
-        &mut self,
-        input: P,
-        measured: &P::Measured<'_>,
-    ) -> Result<(), W::Fault> {
-        input.write(self, measured)?;
-        if TX {
-            self.extend(EXEC)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn extend(&mut self, bytes: &[u8]) -> Result<(), W::Fault> {
-        self.out
-            .write_slice(bytes)
-            .map_err(|cause| W::fault(cause, []))
+    pub(crate) fn extend(&mut self, bytes: &[u8]) -> Result<(), request::Error> {
+        self.out.write_slice(bytes).map_err(request::Error::Write)
     }
 
     pub(crate) fn header_bytes<const SPLIT: bool, const N: usize>(
@@ -300,32 +222,34 @@ impl<W: Target> Writer<W> {
         marker: u8,
         digits: &[u8],
         end: &[u8; N],
-    ) -> Result<(), W::Fault> {
+    ) -> Result<(), request::Error> {
         const { assert!(!SPLIT || N >= 2) };
         self.out
-            .write_framed(&[marker], digits, end)
+            .write_group(&[marker], digits, end)
             .map_err(|cause| {
                 if SPLIT {
-                    W::fault(cause, [3 + digits.len(), N - 2])
+                    request::Error::Write(cause.shortfall([3 + digits.len(), N - 2]))
                 } else {
-                    W::fault(cause, [])
+                    request::Error::Write(cause)
                 }
             })
     }
 
-    pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), W::Fault> {
-        self.field(
-            value
-                .len()
-                .format_into(&mut fmt::NumBuffer::new())
-                .as_bytes(),
-            value,
-        )
+    pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<(), request::Error> {
+        let mut digits = fmt::NumBuffer::new();
+        self.field(value.len().format_into(&mut digits).as_bytes(), value)
     }
 
-    pub(super) fn field(&mut self, len: &[u8], value: &[u8]) -> Result<(), W::Fault> {
-        write_field(&mut self.out, len, value)
-            .map_err(|cause| W::fault(cause, [3 + len.len(), value.len(), 2]))
+    pub(super) fn field(&mut self, len: &[u8], value: &[u8]) -> Result<(), request::Error> {
+        let result = if let &[digit] = len {
+            self.out
+                .write_slices([&[b'$', digit, b'\r', b'\n'], value, b"\r\n"])
+        } else {
+            self.out.write_slices([b"$", len, b"\r\n", value, b"\r\n"])
+        };
+        result.map_err(|cause| {
+            request::Error::Write(cause.shortfall([3 + len.len(), value.len(), 2]))
+        })
     }
 }
 
@@ -345,22 +269,13 @@ impl Length {
         Self(num::NonZero::<usize>::MIN.saturating_add(2 + width))
     }
 
-    fn array(
+    pub(crate) fn array(
         count: usize,
         scratch: &mut fmt::NumBuffer<usize>,
     ) -> Result<(Self, &[u8]), request::Error> {
         check_length(count)?;
         let digits = count.format_into(scratch).as_bytes();
         Ok((Self::array_width(digits.len()), digits))
-    }
-
-    pub(crate) fn add_array(
-        self,
-        count: usize,
-        scratch: &mut fmt::NumBuffer<usize>,
-    ) -> Result<(Self, &[u8]), request::Error> {
-        let (length, digits) = Self::array(count, scratch)?;
-        Ok((self.add(length.get())?, digits))
     }
 
     pub(super) fn field(self, width: usize, bytes: usize) -> Result<Self, request::Error> {
@@ -423,7 +338,7 @@ impl Length {
     }
 }
 
-pub(crate) fn sequence_count<const WIDTH: usize>(
+pub(crate) fn seq_count<const WIDTH: usize>(
     base: usize,
     items: usize,
 ) -> Result<usize, request::Error> {

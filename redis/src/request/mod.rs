@@ -8,7 +8,10 @@ pub mod sequence;
 use std::{iter, num};
 
 use dope::net::link::egress::load;
-use o3::buffer::{segments::Chunks, write::consume};
+use o3::buffer::{
+    segments::Chunks,
+    write::{consume, measured::Overflow},
+};
 
 /// Exact request representation or pool limit that rejected one frame.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -23,6 +26,12 @@ pub enum Error {
     Items { declared: usize, actual: usize },
     Incomplete { remaining: num::NonZero<usize> },
     Egress(load::Error),
+}
+
+impl From<Overflow> for Error {
+    fn from(Overflow { left, right }: Overflow) -> Self {
+        Self::Add { left, right }
+    }
 }
 
 impl Error {

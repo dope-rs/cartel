@@ -5,20 +5,16 @@ use std::{
     task::{Poll, ready},
 };
 
-use cartel_core::{
-    deadline,
-    frame::Buffer,
-    reply::{self, recv::attach},
-};
-use dope::core::executor::task::{self, context, wait};
+use cartel_core::{deadline, reply::recv::attach};
 use dope::{
     core::driver::{route, schedule::clock::timer},
     manifold::{client::conn, network::conn::egress::NonEmpty},
 };
+use dope_fiber::task::{self, context, wait};
 use o3::{base::cell::region, mem};
 
 use crate::{
-    ReplyFailure,
+    Buffer, ReplyFailure,
     client::{self, conn::Connection},
     port::{self, Input, Pending, routes::slot::Slot, sealed},
     protocol::parser::frame,
@@ -29,9 +25,9 @@ pub(crate) mod sessions;
 
 type Id<'d, const ID: u8> = conn::Id<'d, route::KeyTag<ID>>;
 
-pub(super) struct Response<'app, 's, 'd, K> {
+pub(super) struct Response<'app, 's, 'd, K, const ID: u8> {
     pub(super) token: K,
-    pub(super) reply: port::Admitted<'app, 's, 'd>,
+    pub(super) reply: port::Admitted<'app, 's, 'd, ID>,
     pub(super) alarm: timer::Alarm<'d>,
 }
 
@@ -44,6 +40,16 @@ impl<'i, 'd, const ID: u8> Reject<'i, 'd, ID> {
     pub(super) fn exhausted(input: Input<'i, 'd>) -> Self {
         Self::Failed(input, crate::Error::Reply(attach::Error::IdentityExhausted))
     }
+}
+
+pub trait Direct<'app, 's: 'app, 'd: 's, const ID: u8>:
+    Sized + AsRef<&'app crate::Port<'s, 'd, ID>>
+{
+}
+
+impl<'app, 's: 'app, 'd: 's, const ID: u8, T: Target<'app, 's, 'd, ID>> Direct<'app, 's, 'd, ID>
+    for T
+{
 }
 
 trait Target<'app, 's: 'app, 'd: 's, const ID: u8>:
@@ -61,7 +67,7 @@ trait Target<'app, 's: 'app, 'd: 's, const ID: u8>:
         &self,
         input: Input<'input, 'd>,
         cx: &mut context::Context<'_, 'd>,
-    ) -> Result<Response<'app, 's, 'd, Self::Token>, Reject<'input, 'd, ID>>;
+    ) -> Result<Response<'app, 's, 'd, Self::Token, ID>, Reject<'input, 'd, ID>>;
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
@@ -73,12 +79,11 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         &self,
         input: Input<'input, 'd>,
         cx: &mut context::Context<'_, 'd>,
-    ) -> Result<Response<'app, 's, 'd, Self::Token>, Reject<'input, 'd, ID>> {
+    ) -> Result<Response<'app, 's, 'd, Self::Token, ID>, Reject<'input, 'd, ID>> {
         let Some(ready) = self.slot.exclusive() else {
             return Err(Reject::Failed(input, crate::Error::Unavailable));
         };
-        let target = (self.slot.connection(), ready);
-        sessions::pinned(self.as_ref(), target, input, cx)
+        sessions::pinned(self.as_ref(), (&self.slot, ready), input, cx)
     }
 }
 
@@ -91,12 +96,12 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Target<'app, 's, 'd, ID>
         &self,
         input: Input<'i, 'd>,
         cx: &mut context::Context<'_, 'd>,
-    ) -> Result<Response<'app, 's, 'd, Self::Token>, Reject<'i, 'd, ID>> {
+    ) -> Result<Response<'app, 's, 'd, Self::Token, ID>, Reject<'i, 'd, ID>> {
         sealed::shared(*self.port, input, cx)
     }
 }
 
-pub(super) fn blocked_route<'input, 'd, const ID: u8>(
+pub(super) fn route_block<'input, 'd, const ID: u8>(
     port: &crate::Port<'_, 'd, ID>,
     input: Input<'input, 'd>,
     region: &region::Token<region::Identity<'d>>,
@@ -111,12 +116,12 @@ pub(super) fn blocked_route<'input, 'd, const ID: u8>(
 }
 
 #[pin_project::pin_project(project = Project)]
-enum Phase<'app, 's, 'd, L, K> {
+enum Phase<'app, 's, 'd, L, K, const ID: u8> {
     Admission(
         mem::raw::Storage<Pending<'d>>,
         #[pin] wait::Waiter<'app, 'd>,
     ),
-    Response(mem::raw::Storage<Response<'app, 's, 'd, K>>),
+    Response(mem::raw::Storage<Response<'app, 's, 'd, K, ID>>),
     Request(request::Error),
     Deadline(timer::Exhausted),
     Empty(L),
@@ -146,7 +151,7 @@ where
 {
     target: T,
     #[pin]
-    phase: Phase<'app, 's, 'd, L, K>,
+    phase: Phase<'app, 's, 'd, L, K, ID>,
     output: marker::PhantomData<fn(R) -> R>,
 }
 
@@ -191,7 +196,7 @@ where
         Self::from_phase(target, phase)
     }
 
-    fn from_phase(target: T, phase: Phase<'app, 's, 'd, L, K>) -> Self {
+    fn from_phase(target: T, phase: Phase<'app, 's, 'd, L, K, ID>) -> Self {
         Self {
             target,
             phase,
@@ -253,7 +258,7 @@ where
                     return Poll::Pending;
                 };
                 let (input, error) = if port.deadline.poll(&input.get().1, cx).is_ready() {
-                    (input, crate::Error::from(port::ADMISSION_TIMEOUT))
+                    (input, crate::Error::from(port::ADMIT_DUE))
                 } else {
                     match this.target.try_admit(input, cx) {
                         Ok(response) => {
@@ -286,17 +291,18 @@ where
                     let (response, _) = response.take();
                     drop(response.alarm);
                     port.expire(response.reply, *response.token.borrow(), cx.region_token());
-                    return Poll::Ready(Err(crate::Error::from(port::RESPONSE_TIMEOUT).into()));
+                    return Poll::Ready(Err(crate::Error::from(port::REPLY_DUE).into()));
                 }
                 (port, response)
             }
         };
         let wake = cx.completion();
-        let result: Result<_, crate::Error<'d, ID>> = ready!(reply::raw::Front::poll_node(
-            &response.get().reply,
-            cx.region_token(),
-            Some(wake)
-        ));
+        let result: Result<_, crate::Error<'d, ID>> = ready!(
+            response
+                .get()
+                .reply
+                .poll_node(cx.region_token(), Some(wake))
+        );
         let (response, _) = response.take();
         drop(response.alarm);
         let output = (|| {

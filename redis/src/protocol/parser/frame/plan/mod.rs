@@ -1,19 +1,13 @@
 use crate::{
-    Port,
+    Buffer, Port,
     client::{self, ops::scripts::Initial},
     port::{Stop, app::Root, routes},
     protocol::{
         self, Phase,
-        parser::frame::{
-            Error, Step,
-            start::{Auth, Command, begin, try_secret},
-        },
+        parser::frame::{Error, Step},
     },
 };
-use cartel_core::{
-    frame::Buffer,
-    reply::order::{Cutoff, Depth},
-};
+use cartel_core::reply::order::Depth;
 use dope::manifold::app::Maintain;
 use dope::{
     core::{
@@ -49,6 +43,8 @@ use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 mod prepare;
+mod start;
+use start::{Auth, Command, begin, try_secret};
 
 /// State replayed on every physical Redis connection before pool admission.
 pub struct Plan<I: Unpin = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0, P = ()> {
@@ -248,31 +244,31 @@ where
 }
 
 impl<'r, 's: 'r, 'd: 's, P, I, const ID: u8, const EXPECTED: i64, const COUNT: usize>
-    session::Observation<'d, Self, protocol::ConnState<'r, 's, 'd>, route::KeyTag<ID>>
+    session::Observation<'d, Self, protocol::ConnState<'r, 's, 'd, ID>, route::KeyTag<ID>>
     for Plan<I, EXPECTED, COUNT, &'r P>
 where
     I: Initial + Unpin + 'r,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>> + 'r,
 {
-    type Receipt = (Option<Step>, Cutoff);
+    type Receipt = (Option<Step>, protocol::Cutoff<'d, ID>);
 
     fn receipt(
         _: &Self,
         _: conn::Id<'d, route::KeyTag<ID>>,
-        state: &protocol::ConnState<'r, 's, 'd>,
+        state: &protocol::ConnState<'r, 's, 'd, ID>,
         region: &region::Token<region::Identity<'d>>,
     ) -> Self::Receipt {
         match state.phase() {
-            Phase::Init(step) => (Some(step), Cutoff::EMPTY),
+            Phase::Init(step) => (Some(step), protocol::Cutoff::<ID>::EMPTY),
             Phase::Ready(lane) => (None, lane.cutoff(region)),
-            _ => (None, Cutoff::EMPTY),
+            _ => (None, protocol::Cutoff::<ID>::EMPTY),
         }
     }
 
     fn inbound(
         _: &Self,
         _: conn::Id<'d, route::KeyTag<ID>>,
-        state: &protocol::ConnState<'r, 's, 'd>,
+        state: &protocol::ConnState<'r, 's, 'd, ID>,
         base: Positive,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> app::Inbound {
@@ -339,7 +335,7 @@ where
     W: wire::Spec + 'd,
     P: Root<'d, ID, Port = Port<'s, 'd, ID>>,
 {
-    type ConnState = protocol::ConnState<'r, 's, 'd>;
+    type ConnState = protocol::ConnState<'r, 's, 'd, ID>;
     type Continuation = Retained;
     type Connect = Full;
     type Failure = P::Failure;

@@ -1,9 +1,7 @@
 use crate::client;
 use crate::port::{Stop, sealed::failures::Failures};
-use dope::{
-    core::{driver::schedule::app::Work, executor::task::wait},
-    manifold::client::app,
-};
+use dope::{core::driver::schedule::app::Work, manifold::client::app};
+use dope_fiber::task::wait;
 use o3::base::cell::region;
 use std::cell;
 

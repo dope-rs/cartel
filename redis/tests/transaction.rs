@@ -1,5 +1,6 @@
+use cartel_redis::client::ops::{Server, Sets, Strings};
 use cartel_redis::client::settings::{Builder, Bulk, Capacities};
-use cartel_redis::{Value, client::conn::tx, transaction, value::reply};
+use cartel_redis::{Value, client::conn::tx, protocol, transaction, value::reply};
 use common::{
     command::Changed,
     session::{
@@ -8,8 +9,9 @@ use common::{
     },
     topology::{Prepared, ReplyError},
 };
+use dope_fiber::session::Drive as _;
 use dope_test::harness::{GUARD, peer::AcceptScript};
-use std::{num::NonZero, time::Duration};
+use std::{net::Shutdown, num::NonZero, time::Duration};
 
 pub mod common;
 
@@ -39,8 +41,9 @@ fn pipelined_transaction() -> Result<(), ReplyError> {
                     cartel_redis::request::Error::Capacity(cause)
                 )))) if cause.into_parts() == (NonZero::new(163).expect("length"), TRANSACTION[1].0.len())
             ));
-            let replies = redis.transaction(session::mixed())
-                .await.expect("transaction").expect("committed transaction");
+            let replies = redis.transaction(session::mixed()).await
+                .unwrap_or_else(|e| panic!("transaction: {:?}", e.diagnostic()))
+                .expect("committed transaction");
             let (first, second, length, last) = replies.decode();
             assert_eq!(first.expect("GET"), Some(b"x".as_slice()));
             assert!(matches!(second, Err(reply::Failure::Server(b"WRONGTYPE integer"))));
@@ -49,48 +52,55 @@ fn pipelined_transaction() -> Result<(), ReplyError> {
             drop(replies);
 
             assert!(matches!(redis.transaction(session::read(b"a")).await, Ok(None)));
-            let conn = redis.connection().await.expect("lease");
-            let tx = conn.multi().await.expect("MULTI");
-            tx.discard().await.expect("DISCARD");
+            let conn = redis.connection().await.unwrap_or_else(|e| panic!("lease: {:?}", e.diagnostic()));
+            let tx = Prepared::ok(conn.multi().await);
+            Prepared::ok(tx.discard().await);
             assert!(matches!(
                 redis.transaction(session::read(b"a")).await,
                 Err(tx::Error::Begin(reply::Failure::Server(error))) if error.as_ref() == b"NOPERM MULTI"
             ));
-            redis.ping().await.expect("reused after MULTI rejection");
+            Prepared::ok(redis.ping().await);
         })).expect("driver")),
     )?.map(drop)
 }
 
 #[test]
-fn closes_dirty_leases() -> Result<(), ReplyError<held::Error>> {
+fn closes_dirty_leases() -> Result<(), ReplyError> {
     let config = Prepared::config(Prepared::commands(6))?;
     AcceptScript::with(
         |peer| {
-            for response in [
-                None,
-                Some(b"+QUEUED\r\n-ERR queued failure\r\n+QUEUED\r\n+QUEUED\r\n-EXECABORT rejected\r\n".as_slice()),
-                Some(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*-1\r\n".as_slice()),
+            let mixed = TRANSACTION[1].0;
+            for script in [
+                &[MULTI][..],
+                &[MULTI, (mixed, b"+QUEUED\r\n-ERR queued failure\r\n+QUEUED\r\n+QUEUED\r\n-EXECABORT rejected\r\n")],
+                &[MULTI, (mixed, b"+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*-1\r\n")],
             ] {
                 let socket = peer.accept_in(Some(GUARD))?;
-                socket.read_wait(Some(GUARD))?;
-                let mut request = [0; 128];
-                socket.exchange(&mut request, MULTI.0, MULTI.1)?;
-                if let Some(response) = response {
-                    socket.exchange(&mut request, TRANSACTION[1].0, response)?;
-                }
-                assert_eq!(socket.read(&mut request[..1])?, 0);
+                socket.replies(GUARD, script)?;
+                assert_eq!(socket.read(&mut [0])?, 0);
             }
-            peer.accept_in(Some(GUARD))?
-                .replies(GUARD, &[(held::PING, b"+QUEUED\r\n")])
-                .map_err(Into::into)
+            let socket = peer.accept_in(Some(GUARD))?;
+            let ping = (held::PING, b"+QUEUED\r\n".as_slice());
+            socket.replies(GUARD, &[ping, MULTI, (TRANSACTION[3].0, b"+QUEUED\r\n*1\r\n")])?;
+            socket.write_all(b"$3\r\nx")?;
+            socket.shutdown(Shutdown::Write)?;
+            assert_eq!(socket.read(&mut [0])?, 0);
+            Ok(())
         },
         |server| Prepared::session(config, server, |rt, redis, _| rt.drive((), dope_fiber::fiber!('_ => async move {
-            let conn = redis.connection().await.expect("lease");
-            let tx = conn.multi().await.expect("MULTI");
-            drop(tx);
-            let queued = redis.transaction(session::mixed()).await;
-            assert!(matches!(queued, Err(tx::Error::Queued { index: 1, cause: reply::Failure::Server(error) })
-                if error.as_ref() == b"ERR queued failure"));
+            let conn = redis.connection().await.unwrap_or_else(|e| panic!("lease: {:?}", e.diagnostic()));
+            drop(Prepared::ok(conn.multi().await));
+            {
+                let failure = redis.transaction(session::mixed()).await.err().expect("queued failure");
+                let tx::Error::Queued { index: 1, cause: reply::Failure::Server(bytes) } = &failure else {
+                    panic!("wrong queued failure");
+                };
+                assert_eq!(bytes.as_ref(), b"ERR queued failure");
+                assert!(matches!(failure.diagnostic(),
+                    tx::Error::Queued { index: 1, cause: reply::Failure::Server(data) }
+                        if std::ptr::eq(data, bytes.as_ref())
+                ));
+            }
             assert!(matches!(redis.transaction(session::mixed()).await,
                 Err(tx::Error::Queued { index: 0, cause: reply::Failure::Decode(reply::Decode::Expected {
                     expected: reply::Expectation::Queued, actual: reply::Actual::Ok,
@@ -98,8 +108,73 @@ fn closes_dirty_leases() -> Result<(), ReplyError<held::Error>> {
             ));
             assert!(matches!(redis.command::<Value, _>(&[b"PING"]).await,
                 Ok(Value::Status(bytes)) if bytes.as_ref() == b"QUEUED"));
+            assert!(matches!(redis.transaction(session::read(b"a")).await,
+                Err(tx::Error::Exec(reply::Failure::Control(cartel_redis::Error::Protocol(
+                    protocol::Error::Truncated(protocol::Truncated::Bulk { actual, required })
+                )))) if (actual.get(), required.get()) == (9, 13)
+            ));
         })).expect("driver")),
     )?.map(drop)
+}
+
+#[test]
+fn resumes_queued() -> Result<(), ReplyError> {
+    use common::{
+        Probe as _,
+        command::list::{ARRAY, MEMBERS},
+    };
+    use dope_fiber::task::Task;
+    use dope_test::turn;
+    use std::pin::pin;
+
+    let config = Prepared::config(Builder::new(Capacities {
+        inflight: 3,
+        response_bytes: ARRAY.len() + MULTI.1.len(),
+        response_frame_bytes: ARRAY.len(),
+        response_values: 5,
+        response_frame_values: 4,
+        ..CAPACITIES
+    }))?;
+    let list = (MEMBERS, ARRAY);
+    AcceptScript::with(
+        |peer| {
+            peer.accept()?
+                .replies(GUARD, &[list, MULTI, TRANSACTION[3], list])
+        },
+        |server| {
+            Prepared::session(config, server, |rt, redis, _| {
+                let held = Prepared::ok(
+                    turn::TEST
+                        .try_run(rt, redis.smembers(b"set"))
+                        .expect("array"),
+                );
+                let conn = turn::TEST
+                    .try_run(rt, redis.connection())
+                    .expect("drive")
+                    .unwrap_or_else(|e| panic!("lease: {:?}", e.diagnostic()));
+                let tx = Prepared::ok(turn::TEST.try_run(rt, conn.multi()).expect("MULTI"));
+                let mut read = pin!(Task::new(tx.transaction(session::read(b"a"))));
+                let guard = turn::Harness::new(Duration::from_millis(20));
+                assert!(matches!(
+                    rt.drive((), guard.within(read.as_mut())),
+                    Ok(Ok(None))
+                ));
+                drop(held);
+                assert!(matches!(turn::TEST.try_run(rt, read), Ok(Ok(None))));
+                let next = Prepared::ok(
+                    turn::TEST
+                        .try_run(rt, redis.smembers(b"set"))
+                        .expect("reuse"),
+                );
+                assert!(next.iter().eq([
+                    [b"one".as_slice()],
+                    [b"two".as_slice()],
+                    [b"three".as_slice()]
+                ]));
+            })
+        },
+    )?
+    .map(|events| events.assert_empty())
 }
 
 #[test]
@@ -117,23 +192,28 @@ fn variadic_transactions() -> Result<(), ReplyError> {
                 rt.drive((), dope_fiber::fiber!('_ => async move {
                     let keys = [b"a".as_slice(), b"b".as_slice()];
                     let pairs = [(keys[0], b"x".as_slice()), (keys[1], b"y".as_slice())];
-                    redis.wait_active().await.expect("ready");
-                    let direct = redis.mget(&keys).await.expect("MGET");
-                    assert!(direct.iter().eq([Some(b"x".as_slice()), None]));
+                    redis.wait_active().await.unwrap_or_else(|e| panic!("ready: {:?}", e.diagnostic()));
+                    let expected = [Some(b"x".as_slice()), None];
+                    let direct = Prepared::ok(redis.mget(&keys).await);
+                    assert!(direct.iter().eq(expected));
                     drop(direct);
-                    redis.mset(&pairs).await.expect("MSET");
+                    redis.transaction(session::empty()).await
+                        .unwrap_or_else(|e| panic!("transaction: {:?}", e.diagnostic()))
+                        .expect("empty EXEC").decode();
+                    Prepared::ok(redis.mset(&pairs).await);
                     let set = || transaction!(redis, mset(&pairs));
                     assert!(matches!(set().await, Ok(Some(replies)) if replies.decode().0.is_ok()));
                     let fields = Changed {
                         measured: &[[b"q", b"r"]],
                         emitted: &[[b"a", b"x"]],
                     };
-                    let replies = redis.transaction(session::variadic(&pairs, &keys, fields))
-                        .await.expect("transaction").expect("EXEC");
+                    let replies = redis.transaction(session::variadic(&pairs, &keys, fields)).await
+                        .unwrap_or_else(|e| panic!("transaction: {:?}", e.diagnostic()))
+                        .expect("EXEC");
                     let (set, get, hash) = replies.decode();
                     assert!(matches!(set, Err(reply::Failure::Server(b"ERR \xff"))));
                     assert_eq!(hash.expect("HSET"), 1);
-                    assert!(get.expect("MGET").eq([Some(b"x".as_slice()), None]));
+                    assert!(get.expect("MGET").eq(expected));
                 }))
                 .expect("driver")
             })
@@ -206,7 +286,7 @@ fn rich_program() -> Result<(), ReplyError> {
                         ),
                     )
                     .expect("driver")
-                    .expect("transaction")
+                    .unwrap_or_else(|e| panic!("transaction: {:?}", e.diagnostic()))
                     .expect("EXEC");
                 let (kind, ping, scored, coords, bad, wrong, scan, empty, raw) = rows.decode();
                 assert!(matches!(ping, Err(reply::Failure::Server(b"ERR first"))));

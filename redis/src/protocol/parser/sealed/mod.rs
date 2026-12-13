@@ -1,20 +1,17 @@
 use crate::{
     Port, client, init,
-    port::{app::reply::reject, routes::Access},
+    port::{Stop, app::reply::reject, routes::Access},
     protocol::{
         self, Phase, Sideband,
         parser::{
             Delivery, Kind, Parser, Span, Tape,
-            frame::{self, Step},
+            frame::{Step, record},
             state::Mode,
             storage::{self, sealed::Tag},
         },
     },
 };
-use cartel_core::{
-    memory,
-    reply::{order::Cutoff, usage},
-};
+use cartel_core::{memory, reply::usage};
 use dope::{
     core::{
         driver::{self, route},
@@ -35,15 +32,15 @@ use o3::{
     buffer::{self, hold, resident, storage::Shared},
     mem::slot,
 };
-use std::mem;
+use std::{mem, num::NonZero, task::Poll};
 
 mod grammar;
 
-fn is_resp3(tape: Tape<'_>, count: u32, bytes: &[u8]) -> bool {
-    let mut cursor = tape.cursor(count);
-    while let Some(key) = tape.pop(&mut cursor) {
-        tape.skip::<false>(&mut cursor, key.children());
-        let Some(value) = tape.pop(&mut cursor) else {
+fn is_resp3(tape: &Tape<'_>, count: u32, bytes: &[u8]) -> bool {
+    let mut cursor = tape.cursor().with_state(count);
+    while let Some(key) = super::pop(&mut cursor.walk()) {
+        super::skip::<false, _>(cursor.walk(), key.children());
+        let Some(value) = super::pop(&mut cursor.walk()) else {
             break;
         };
         if let Kind::Bulk(name) | Kind::Status(name) = key.kind()
@@ -51,22 +48,21 @@ fn is_resp3(tape: Tape<'_>, count: u32, bytes: &[u8]) -> bool {
         {
             return matches!(value.kind(), Kind::Integer(3));
         }
-        tape.skip::<false>(&mut cursor, value.children());
+        super::skip::<false, _>(cursor.walk(), value.children());
     }
     false
 }
 
-pub(super) fn received<'d, W: wire::Spec, const FRESH: bool>(
-    state: &mut protocol::ConnState<'_, '_, 'd>,
-    (step, mut cutoff): (Option<Step>, Cutoff),
+pub(super) fn received<'d, W: wire::Spec, const FRESH: bool, const ID: u8>(
+    state: &mut protocol::ConnState<'_, '_, 'd, ID>,
+    (step, mut cutoff): (Option<Step>, protocol::Cutoff<'d, ID>),
     prefix: bool,
     region: &region::Token<region::Identity<'d>>,
 ) {
     match state.phase() {
         Phase::Ready(lane) => {
             if !(FRESH && W::Receive::PRESERVES_RECEIPT) {
-                // SAFETY: the receipt and lane belong to this same native connection.
-                cutoff = unsafe { lane.live_cutoff::<true>(cutoff, region) };
+                cutoff = lane.saved_cutoff(cutoff, region);
             }
             state.cutoff = cutoff;
             if !prefix {
@@ -81,15 +77,6 @@ pub(super) fn received<'d, W: wire::Spec, const FRESH: bool>(
     }
 }
 
-/// The completed range belongs to the grammar's unchanged source bytes.
-unsafe fn view<'a, 'd, S: hold::raw::Retain<'d> + ?Sized>(
-    source: &'a S,
-    bytes: &'a [u8],
-    span: Span,
-) -> buffer::View<'a, S> {
-    unsafe { S::project(buffer::View::new(bytes.get_unchecked(span.range())), source) }
-}
-
 pub(super) fn retain<'out, 'd, S: hold::raw::Retain<'d> + ?Sized>(
     view: buffer::View<'_, S>,
     budget: &resident::Budget<'d, S::Payer>,
@@ -102,70 +89,96 @@ pub(super) fn retain<'out, 'd, S: hold::raw::Retain<'d> + ?Sized>(
     view.try_hold(*budget, memory::RETENTION, out)
 }
 
-type Input<'a, 'r, 's, 'd, S> = (
-    &'a mut S,
-    &'a mut Parser<'s, 'd>,
-    &'a mut protocol::ConnState<'r, 's, 'd>,
-    &'a mut response::raw::Pending<frame::raw::Pending<'s, 'd>>,
+type Input<'a, 'r, 's, 'd, S, const ID: u8> = (
+    &'a mut Parser<'s, 'd, S>,
+    &'a mut (),
+    &'a mut protocol::ConnState<'r, 's, 'd, ID>,
+    &'a mut response::Pending<record::Pending<'s, 'd>>,
 );
 
 /// Reads input admitted by Retained while the connection is receiving.
 pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, const ID: u8>(
-    (source, parser, state, pending): Input<'_, '_, 's, 'd, S>,
+    (parser, _, state, pending): Input<'_, '_, 's, 'd, S, ID>,
     port: &Port<'s, 'd, ID>,
     id: conn::Id<'d, route::KeyTag<ID>>,
     budget: &resident::Budget<'d, S::Payer>,
     close: &conn::Closing,
     driver: &mut driver::Local<'d>,
     expected: i64,
-) -> Result<Option<bool>, storage::Error> {
-    let bytes: &[u8] = source.as_ref();
-    let (count, again) = 'consume: {
-        let (count, root, values) = loop {
-            match grammar::read(
-                parser,
-                &mut state.sideband,
-                bytes,
-                port.codec.frame,
-                port.codec.values,
-            )? {
-                grammar::Packet::Partial => return Ok(None),
-                grammar::Packet::PushStart => {
-                    state.sideband = if matches!(
-                        port.routes.bound(id),
-                        Some((_, Some(Access::Subscribing | Access::Subscriber)))
-                    ) {
-                        Sideband::Push
-                    } else {
-                        Sideband::Ignore
-                    };
-                }
-                grammar::Packet::Complete(count, root, values) => break (count, root, values),
-                grammar::Packet::Rejected(failure, count) => {
-                    state.sideband = Sideband::Reply;
-                    parser.reset();
-                    reject(port, failure, id, state, close, driver);
-                    break 'consume (count, true);
-                }
+) -> Result<Option<bool>, receive::Failure> {
+    use o3::mem::raw::Storage;
+
+    let (count, packet) = loop {
+        match grammar::read(
+            &mut parser.state,
+            &mut parser.builder,
+            &mut state.sideband,
+            parser.source.as_ref(),
+            port.codec.frame,
+            port.codec.values,
+        ) {
+            Ok(grammar::Packet::Partial) => return Ok(None),
+            Ok(grammar::Packet::PushStart) => {
+                state.sideband = if matches!(
+                    port.routes.bound(id),
+                    Some((_, Some(Access::Subscribing | Access::Subscriber)))
+                ) {
+                    Sideband::Push
+                } else {
+                    Sideband::Ignore
+                };
             }
+            Ok(grammar::Packet::Complete(count, root, values)) => {
+                break (count, Some((root, values)));
+            }
+            Ok(grammar::Packet::Rejected(failure, count)) => {
+                state.sideband = Sideband::Reply;
+                parser.reset();
+                reject(port, failure, id, state, close, driver);
+                break (count, None);
+            }
+            Err(shortage) => {
+                if matches!(shortage, storage::Error::Blocked)
+                    && let Some(target) = port.routes.target(id)
+                {
+                    match parser.builder.wait(id, target) {
+                        Ok(()) => {
+                            *pending = response::Pending::InputBlocked;
+                            return Ok(Some(false));
+                        }
+                        Err(cause) => port.activity.record_stop(Stop::ParserWait(cause)),
+                    }
+                }
+                return Err(receive::Failure::ParseCapacity);
+            }
+        }
+    };
+    let len = NonZero::<usize>::MIN.saturating_add(count.get() as usize - 1);
+    let prefix = buffer::raw::Input::from(&mut parser.source)
+        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, len)
+        .map_err(receive::Failure::Input)?;
+    let again = 'consume: {
+        let Some((root, values)) = packet else {
+            break 'consume true;
         };
         let (grammar, builder) = (&mut parser.state, &mut parser.builder);
         let extent = mem::replace(&mut builder.retained, Span(0));
         grammar.mode = Mode::Start;
         let sideband = mem::take(&mut state.sideband);
         let Some(root) = root.filter(|_root| sideband != Sideband::Ignore) else {
-            if count.get() as usize != bytes.len() {
+            if prefix.left() != 0 {
                 state.advance();
             }
-            break 'consume (count, true);
+            break 'consume true;
         };
+        let wire = prefix.view();
+        let bytes = wire.as_slice();
         let storage = builder.storage;
-        let mut ends = builder.ends.take();
+        let mut ends = mem::replace(&mut builder.ends, storage.tapes.chain());
 
         let result = (|| {
             match state.phase() {
                 Phase::Init(step) => {
-                    let tapes = &storage.tapes;
                     let kind = match root.kind() {
                         Kind::Integer(actual) if step == Step::Eval => {
                             if actual != expected {
@@ -181,8 +194,7 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                             None
                         }
                         Kind::Map(_)
-                            if step == Step::Hello
-                                && is_resp3(tapes.finish(ends.take()), values.get() - 1, bytes) =>
+                            if step == Step::Hello && is_resp3(&ends, values.get() - 1, bytes) =>
                         {
                             None
                         }
@@ -192,10 +204,7 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                     };
                     if let Some(kind) = kind {
                         let mut retained = mem::MaybeUninit::uninit();
-                        // SAFETY: the grammar consumed this prefix of the same source.
-                        let view = unsafe { view(&*source, bytes, Span::extent(0, count.get())) };
-                        let frame = retain(view, budget, &mut retained)?.into_inner();
-                        tapes.release(ends.as_ref());
+                        let frame = retain(wire, budget, &mut retained)?.into_inner();
                         close.request(close::Directive::permanent(close::Reason::Protocol));
                         port.fail(
                             id,
@@ -216,15 +225,12 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                         match &bound {
                             Some((_, Some(Access::Subscriber))) => Delivery::Push,
                             Some((_, Some(Access::Subscribing))) => {
-                                let tape = storage.tapes.finish(ends.take());
                                 let ack = matches!(root.tag(), Tag::Array)
                                     && root.payload() == 3
-                                    && tape.pop(&mut tape.cursor(values.get() - 1)).is_some_and(
-                                        |node| {
-                                            matches!(node.tag(), Tag::Bulk | Tag::Status)
-                                                && bytes.get(Span(node.payload()).range())
-                                                    == Some(b"subscribe".as_slice())
-                                        },
+                                    && matches!(
+                                        ends.cursor().next(),
+                                        Some((Tag::Bulk | Tag::Status, raw))
+                                            if bytes.get(Span(raw).range()) == Some(b"subscribe".as_slice())
                                     );
                                 if !ack {
                                     port.fail_reply(
@@ -236,13 +242,9 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                                     );
                                     return Ok(true);
                                 }
-                                ends = tape.into_ends();
                                 Delivery::Subscribe
                             }
-                            _ => {
-                                storage.tapes.release(ends.as_ref());
-                                return Ok(true);
-                            }
+                            _ => return Ok(true),
                         }
                     } else {
                         Delivery::Reply
@@ -252,35 +254,35 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                     } else {
                         extent
                     };
-                    let mut retained = mem::MaybeUninit::uninit();
-                    // SAFETY: the parser admitted this extent before completing the response.
-                    let input = (unsafe { view(&*source, bytes, span) }, budget);
-                    let mut parsed = frame::raw::Parsed {
+                    let Some(view) = wire.get(span.range()) else {
+                        unreachable!("span")
+                    };
+                    let mut retained = Storage::new(());
+                    let parsed = record::Parsed {
                         root,
                         amount: usage::Counted::new(count.get(), values),
                         storage,
                         delivery,
                     };
-                    // SAFETY: this root's extent and tape belong to the admitted input.
-                    if unsafe {
-                        parsed.publish(
+                    if parsed
+                        .publish(
                             (port, bound),
                             (&mut retained, &mut ends),
-                            input,
+                            (view, budget),
                             (id, state),
                             close,
                             driver,
-                        )
-                    }?
-                    .is_pending()
+                        )?
+                        .is_pending()
                     {
-                        pending.clear().write(frame::raw::Pending {
-                            parsed,
-                            frame: retained,
-                            ends: ends.take(),
-                        });
-                        // SAFETY: this idle slot now owns the initialized pending reply.
-                        unsafe { pending.assume_block() };
+                        *pending = response::Pending::Value(
+                            Poll::Pending,
+                            record::Pending {
+                                parsed,
+                                frame: retained,
+                                ends,
+                            },
+                        );
                         return Ok(false);
                     }
                 }
@@ -292,16 +294,12 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                         close,
                         driver,
                     );
-                    storage.tapes.release(ends.as_ref());
                 }
             }
             Ok(true)
         })();
         if matches!(result, Ok(false)) {
-            break 'consume (count, false);
-        }
-        if result.is_err() {
-            storage.tapes.release(ends.as_ref());
+            break 'consume false;
         }
         if values.get() > 1 {
             storage.release();
@@ -315,10 +313,8 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                 driver,
             );
         }
-        (count, true)
+        true
     };
-    // SAFETY: the complete or rejected prefix was admitted in this unchanged input.
-    unsafe { buffer::raw::Input::from(source).prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) }
-        .commit();
+    prefix.commit();
     Ok(Some(again))
 }

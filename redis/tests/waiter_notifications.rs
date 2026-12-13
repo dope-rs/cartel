@@ -1,9 +1,10 @@
+use crate::common::{Counted, Probe as _};
 use common::session::held::{self, Socket as _};
 use common::{session, topology};
-use dope::core::executor::task::{Join, time::sleep::Sleep};
+use dope_fiber::task::{Join, time::sleep::Sleep};
 use dope_test::{
-    fibers::{self, Counted},
     harness::peer::AcceptScript,
+    turn::{self},
 };
 use std::{cell::Cell, time::Duration};
 
@@ -21,22 +22,23 @@ fn wakes_waiters() -> Result<(), topology::ReplyError<held::Error>> {
         },
         |server| {
             topology::Prepared::session(config, server, |runtime, redis, timer| {
-                let mut held = fibers::TEST
+                let mut held = turn::TEST
                     .try_run(runtime, redis.connection())
                     .expect("acquire runtime")
-                    .expect("held connection");
+                    .unwrap_or_else(|e| panic!("held connection: {:?}", e.diagnostic()));
                 let polls = [Cell::new(0), Cell::new(0)];
                 let [first, second] = polls.each_ref().map(|count| {
                     Counted::new(
                         dope_fiber::fiber!('_ => async move {
-                            drop(redis.connection().await.expect("waiting connection"));
+                            drop(redis.connection().await
+                                .unwrap_or_else(|e| panic!("waiting connection: {:?}", e.diagnostic())));
                         }),
                         count,
                     )
                 });
                 let observed = &polls;
                 let release = dope_fiber::fiber!('_ => async move {
-                    held.command::<(), _>(&[b"PING"]).await.expect("leased PING");
+                    topology::Prepared::ok(held.command::<(), _>(&[b"PING"]).await);
                     Sleep::new(timer, Duration::from_millis(20)).expect("settle timer").await;
                     let before = observed.each_ref().map(Cell::get);
                     Sleep::new(timer, Duration::from_millis(20)).expect("observe timer").await;
@@ -45,7 +47,7 @@ fn wakes_waiters() -> Result<(), topology::ReplyError<held::Error>> {
                     }
                     drop(held);
                 });
-                fibers::TEST
+                turn::TEST
                     .try_run(runtime, Join::new(Join::new(first, second), release))
                     .expect("wake after connection release");
             })

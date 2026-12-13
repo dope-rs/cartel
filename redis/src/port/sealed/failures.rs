@@ -25,14 +25,17 @@ impl<'d, const ID: u8> Failures<'d, ID> {
         })
     }
 
-    pub(in crate::port) fn for_replies(&self, lane: Lane<'_, '_, 'd>) -> Option<&client::Failure> {
+    pub(in crate::port) fn for_replies(
+        &self,
+        lane: Lane<'_, '_, 'd, ID>,
+    ) -> Option<&client::Failure> {
         match self.lanes.get(lane.index().get())?.as_ref()? {
             client::Recorded::Reply(cause) => Some(cause),
             client::Recorded::Handshake(_) => None,
         }
     }
 
-    pub(in crate::port) fn clear(&mut self, lane: Lane<'_, '_, 'd>) {
+    pub(in crate::port) fn clear(&mut self, lane: Lane<'_, '_, 'd, ID>) {
         let Some(first) = self.first else { return };
         let index = lane.index().get();
         let Some((slot, tail)) = self.lanes.get_mut(index..).and_then(<[_]>::split_first_mut)
@@ -48,7 +51,7 @@ impl<'d, const ID: u8> Failures<'d, ID> {
 
     pub(in crate::port) fn record(
         &mut self,
-        lane: Lane<'_, '_, 'd>,
+        lane: Lane<'_, '_, 'd, ID>,
         failure: client::Recorded<'d>,
     ) {
         let index = lane.index().get();

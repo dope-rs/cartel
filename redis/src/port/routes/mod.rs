@@ -2,7 +2,10 @@ use std::{cell, mem};
 
 use cartel_core::reply;
 
-use dope::manifold::network::conn::{egress, identity::Bind};
+use dope::manifold::network::conn::{
+    egress,
+    identity::{Bind, Binding},
+};
 use dope::{
     core::driver::{
         route,
@@ -13,27 +16,26 @@ use dope::{
         conn::{self, Id, Retired},
     },
 };
-use o3::alloc;
+use o3::{alloc, base::cell::region, depot::queue::links};
 
 use crate::{
     client,
-    port::{RESPONSE_TIMEOUT, Replies, Store, app::Root, sealed},
+    port::{Key, Path, REPLY_DUE, app::Root},
     protocol::parser::frame::Plan,
 };
-use o3::base::cell::region;
 
 pub(crate) mod slot;
 
 pub(crate) struct Routes<'d, const ID: u8> {
-    pub(super) conns: Store<'d, ID>,
+    pub(super) conns: links::raw::Rows<'d, Path<ID>, Conn<'d, ID>>,
     /// The number of ready generations, including exclusive leases.
     active: cell::Cell<usize>,
 }
 
 impl<'d, const ID: u8> Routes<'d, ID> {
-    pub(in crate::port) fn try_new(arena: &Replies<'_, 'd>) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(plan: links::raw::Plan<'d, Path<ID>>) -> Result<Self, alloc::Error> {
         Ok(Self {
-            conns: Store::try_new(arena.capacity().get() as usize)?,
+            conns: links::raw::Rows::try_new(plan, ())?,
             active: cell::Cell::new(0),
         })
     }
@@ -46,40 +48,31 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         &self,
         id: Id<'d, route::KeyTag<ID>>,
     ) -> Option<(slot::Slot<'_, 'd, ID>, State, ready::Target<'d>)> {
-        let slot = slot::Slot {
-            slot: self.conns.get(id.index().into_usize())?,
-            id,
-        };
+        let (key, conn) = self.conns.select(id.index().into_usize())?;
+        let slot = slot::Slot { key, conn, id };
         let (phase, ready) = slot.live()?;
         Some((slot, phase, ready))
-    }
-
-    pub(super) fn get(&self, lane: usize) -> Option<&Conn<'d, ID>> {
-        Some(self.conns.get(lane)?.state())
     }
 
     pub(crate) fn is_active(&self) -> bool {
         self.active.get() != 0
     }
 
-    pub(super) fn mark_ready(
-        &self,
-        token: Id<'d, route::KeyTag<ID>>,
-    ) -> Option<reply::raw::LaneIndex> {
+    pub(super) fn mark_ready(&self, token: Id<'d, route::KeyTag<ID>>) -> Option<Key<'d, ID>> {
         let (slot, State::Initializing, _) = self.live(token)? else {
             return None;
         };
         slot.phase.set(State::Shared);
         self.active.set(self.active.get().wrapping_add(1));
-        slot.schedule();
-        Some(reply::raw::LaneIndex::from_conn(token.lane()))
+        self.conns.push_if_idle(().into(), slot.key);
+        Some(slot.key)
     }
 
     pub(super) fn close(
         &self,
         token: Id<'d, route::KeyTag<ID>>,
         cause: Closing<&client::Recorded<'d>>,
-    ) -> Option<reply::raw::LaneIndex> {
+    ) -> Option<Key<'d, ID>> {
         let (slot, phase, ready) = self.live(token)?;
         let closing = match cause {
             Closing::Remote => Closing::Remote,
@@ -100,7 +93,7 @@ impl<'d, const ID: u8> Routes<'d, ID> {
                 _,
             ) => {
                 if matches!(phase, State::Shared | State::Released) {
-                    slot.slot.clear::<0>();
+                    self.conns.remove(slot.key);
                 }
                 self.close_active(&slot, closing, ready);
             }
@@ -117,7 +110,7 @@ impl<'d, const ID: u8> Routes<'d, ID> {
             ) => slot.phase.set(State::Closing(closing)),
             _ => return None,
         }
-        Some(reply::raw::LaneIndex::from_conn(token.lane()))
+        Some(slot.key)
     }
 
     fn close_active(&self, slot: &Conn<'d, ID>, closing: Closing<()>, ready: ready::Target<'d>) {
@@ -138,7 +131,11 @@ impl<'d, const ID: u8> Routes<'d, ID> {
         's: 'r,
         P: Root<'d, ID, Port = crate::Port<'s, 'd, ID>>,
     {
-        sealed::retired(&self.conns, proof).phase.set(State::Vacant);
+        let id = proof.connection();
+        let Some((_, row)) = self.conns.select(id.index().into_usize()) else {
+            unreachable!("retire")
+        };
+        row.binding.clear(id);
     }
 
     pub(crate) fn bound(
@@ -165,17 +162,17 @@ pub(crate) fn clear<'s, 'd, const ID: u8>(
     work: Work<'_, 'd>,
     region: &mut region::Token<region::Identity<'d>>,
 ) -> egress::Cleared {
-    let Some((_, State::Closing(closing), _)) = port.routes.live(token) else {
+    let Some((slot, State::Closing(closing), _)) = port.routes.live(token) else {
         return egress::Cleared::Done;
     };
-    let lane = port.lane(token);
+    let lane = port.responses.lane(slot.key);
     let cause = match closing {
         Closing::Remote => client::Failure::from_close(close::Reason::Remote),
         Closing::Native => client::Failure::from_close(native),
         Closing::Cancel => client::Failure::from_close(close::Reason::Local(
             close::LocalOrigin::OperationCancelled,
         )),
-        Closing::Timeout => client::Failure::RequestTimeout(RESPONSE_TIMEOUT),
+        Closing::Timeout => client::Failure::RequestTimeout(REPLY_DUE),
         Closing::Failure(()) => {
             let record = region.borrow(&port.activity.failures);
             let Some(cause) = record.for_replies(lane) else {
@@ -192,11 +189,7 @@ pub(crate) fn clear<'s, 'd, const ID: u8>(
 
 const _: [(); 32] = [(); mem::size_of::<Routes<'_, 0>>()];
 
-#[derive(Clone, Copy)]
-pub(super) struct Bound<'d, const ID: u8> {
-    pub(super) connection: Id<'d, route::KeyTag<ID>>,
-    pub(super) ready: ready::Target<'d>,
-}
+type Bound<'d, const ID: u8> = Binding<Id<'d, route::KeyTag<ID>>, ready::Target<'d>>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Closing<E> {
@@ -219,7 +212,6 @@ pub(crate) enum Access {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(super) enum State {
-    Vacant,
     Initializing,
     Shared,
     Released,
@@ -233,14 +225,16 @@ pub(super) enum State {
 
 pub(crate) struct Conn<'d, const ID: u8> {
     pub(super) phase: cell::Cell<State>,
-    pub(super) binding: cell::Cell<mem::MaybeUninit<Bound<'d, ID>>>,
+    pub(super) binding: Bound<'d, ID>,
 }
 
-impl<const ID: u8> alloc::Blank for Conn<'_, ID> {
-    const BLANK: Self = Self {
-        phase: cell::Cell::new(State::Vacant),
-        binding: cell::Cell::new(mem::MaybeUninit::uninit()),
-    };
+impl<const ID: u8> From<()> for Conn<'_, ID> {
+    fn from((): ()) -> Self {
+        Self {
+            phase: cell::Cell::new(State::Initializing),
+            binding: Binding::new(),
+        }
+    }
 }
 
 impl<'d, const ID: u8> Conn<'d, ID> {
@@ -249,15 +243,11 @@ impl<'d, const ID: u8> Conn<'d, ID> {
         id: conn::Id<'d, route::KeyTag<ID>>,
         ready: ready::Target<'d>,
     ) -> Bind {
-        if !matches!(self.phase.get(), State::Vacant) {
-            return Bind::Occupied;
+        let bound = self.binding.bind(id, ready);
+        if bound == Bind::Bound {
+            self.phase.set(State::Initializing);
         }
-        self.binding.set(mem::MaybeUninit::new(Bound {
-            connection: id,
-            ready,
-        }));
-        self.phase.set(State::Initializing);
-        Bind::Bound
+        bound
     }
 }
 

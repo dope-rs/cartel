@@ -9,7 +9,7 @@ pub(crate) fn reject<'d, const ID: u8>(
     port: &crate::Port<'_, 'd, ID>,
     failure: protocol::Failure,
     id: conn::Id<'d, route::KeyTag<ID>>,
-    state: &protocol::ConnState<'_, '_, 'd>,
+    state: &protocol::ConnState<'_, '_, 'd, ID>,
     close: &impl close::Request,
     driver: &mut driver::Local<'d>,
 ) {

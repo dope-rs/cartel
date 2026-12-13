@@ -15,15 +15,12 @@ use crate::{
     },
     request::{
         self,
-        batch::{
-            self, Program,
-            sealed::frame::{Frame, Path as _},
-        },
+        batch::{self, Program, sealed::frame::Path as _},
         encode,
     },
 };
 use cartel_core::deadline::Start as _;
-use dope::core::executor::task::Fiber;
+use dope_fiber::task::Fiber;
 use pushes::Subscription;
 use std::mem::{self, MaybeUninit};
 use tx::{Error, Transaction};
@@ -115,17 +112,17 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B
     ) -> impl Fiber<'d, Output = client::Outcome<'s, 'app, 'd, P::Shape, F, ID>> {
         dope_fiber::fiber!('d => async move {
             let port = *self.as_ref();
-            let lane = port.lane(self.slot.connection()).group::<N>()
+            let lane = port.responses.lane(self.slot.key).group::<N>()
                 .map_err(|cause| Error::Exec(crate::Error::Reply(cause).into()))?;
             let mut scratch = P::SCRATCH;
-            let batch = Frame::bind(program, &mut scratch, &port.requests).map_err(Error::request)?;
+            let batch = P::Path::bind(program, &mut scratch, &port.requests).map_err(Error::request)?;
             if BEGIN {
                 self.begin().await.map_err(Error::Begin)?;
             }
             let alarm = port.deadline.reserve()
                 .map_err(|cause| Error::Exec(crate::Error::Deadline(cause).into()))?;
-            let frame = batch.acquire().ok_or_else(|| Error::request(request::Error::NO_FRAME))?;
-            let frame = P::Path::encode(frame).map_err(|cause| {
+            let frame = P::Path::acquire(batch).ok_or_else(|| Error::request(request::Error::NO_FRAME))?;
+            let frame = frame.map_err(|cause| {
                 port.activity.wake_send();
                 Error::request(cause)
             })?;
@@ -133,7 +130,7 @@ impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B
             let group = submit::Submit::new(&self, lane, &alarm, frame, &mut storage)
                 .await.map_err(|cause| Error::Exec(cause.into()))?;
             let response = submit::receive(&self, &alarm, group).await?;
-            let value = frame::raw::finish::<P::Shape, F, ID, N>(response).map_err(Error::Exec)?;
+            let value = frame::record::finish::<P::Shape, F, ID, N>(response).map_err(Error::Exec)?;
             drop(alarm);
             self.slot.release::<true>(port);
             mem::forget(self);

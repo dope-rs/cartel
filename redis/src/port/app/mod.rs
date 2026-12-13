@@ -1,5 +1,5 @@
 use crate::Port;
-use dope::core::driver::{route::KeyTag, schedule::ready::wake::Waker};
+use dope::core::driver::{route::KeyTag, schedule::ready::wake::Address};
 use dope::manifold::client::{app::failure, attempt, close};
 
 pub(crate) mod reply;
@@ -17,7 +17,7 @@ pub trait Root<'d, const ID: u8> {
         &'r self,
         _: &attempt::Completion<'_, 'd, KeyTag<ID>, Self::Receipt<'r>>,
         _: Result<(), attempt::ConnectFault>,
-    ) -> Option<Waker<'d>> {
+    ) -> Option<Address<'d>> {
         None
     }
 

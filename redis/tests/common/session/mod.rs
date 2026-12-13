@@ -25,6 +25,7 @@ pub const BASE: Builder = Builder::new(CAPACITIES).window(Positive::from_secs::<
 
 pub const MULTI: (&[u8], &[u8]) = (b"*1\r\n$5\r\nMULTI\r\n", b"+OK\r\n");
 
+transaction! { pub fn empty() { () } }
 transaction! { pub fn five_pings() { (ping(), ping(), ping(), ping(), ping()) } }
 transaction! { pub fn read(key: &[u8]) { (get(key),) } }
 transaction! { pub fn mixed() { (get(b"a"), incr(b"b"), strlen(b"a"), get(b"c")) } }
@@ -53,6 +54,8 @@ pub const VARIADIC: &[(&[u8], &[u8])] = {
     const EXEC: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
     &[
         (GET, VARIADIC_ROWS),
+        MULTI,
+        (EXEC, b"*0\r\n"),
         (SET, b"+OK\r\n"),
         MULTI,
         (SET, b""),

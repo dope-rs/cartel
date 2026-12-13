@@ -1,12 +1,11 @@
 //! One TCP attempt whose connection remains owned by the returned client.
 
-use dope::core::executor::task::Fiber;
 use dope::{
     core::client::{Bound, Context, Provider},
     core::driver::{
         self,
-        route::{self, KeyTag, lease},
-        schedule::ready::wake::Waker,
+        route::{self, KeyTag},
+        schedule::ready::wake::Address,
         settings::{self, claim, errors},
     },
     manifold::network::wire::{self, Identity},
@@ -20,12 +19,13 @@ use dope::{
             session::codec::staging,
             side,
         },
-        network::client::topology::plan::Layout,
+        network::client::topology::plan::{Grant, Layout},
         service::bindings::failures,
         timing::Balanced,
     },
     net::{Transport, tcp::Tcp},
 };
+use dope_fiber::task::Fiber;
 use o3::{base::cell::region, depot::capacity};
 
 use crate::protocol::parser::frame;
@@ -43,10 +43,7 @@ type Completion<'a, 'r, 'd, const ID: u8, T> =
 type Machine<'r, 'd, const ID: u8, App, T> = engine::Machine<
     'r,
     'd,
-    KeyTag<ID>,
-    App,
-    &'r Mailbox<'d, ID, T>,
-    env::Bundle<T, Identity, Balanced>,
+    engine::Bundle<KeyTag<ID>, App, &'r Mailbox<'d, ID, T>, env::Bundle<T, Identity, Balanced>>,
 >;
 
 pub struct Plan<const ID: u8 = 0, Init = frame::Plan> {
@@ -62,13 +59,26 @@ pub enum CreateError {
 }
 
 #[derive(Debug)]
-pub enum Error<'d, const ID: u8 = 0> {
+pub enum Error<'d, const ID: u8 = 0, R = crate::Error<'d, ID>> {
     Reserve(mailbox::Error<'d, KeyTag<ID>>),
     Attempt {
         key: attempt::Id<'d, KeyTag<ID>>,
         cause: ConnectFault,
     },
-    Ready(crate::Error<'d, ID>),
+    Ready(R),
+}
+
+impl<'d, const ID: u8> Error<'d, ID> {
+    pub fn diagnostic(&self) -> Error<'d, ID, crate::Diagnostic<'_, 'd, ID>> {
+        match self {
+            Self::Reserve(error) => Error::Reserve(*error),
+            Self::Attempt { key, cause } => Error::Attempt {
+                key: *key,
+                cause: *cause,
+            },
+            Self::Ready(error) => Error::Ready(error.diagnostic()),
+        }
+    }
 }
 
 pub struct Endpoint<'s, 'd, const ID: u8, T: Transport = Tcp> {
@@ -114,10 +124,13 @@ impl<'s, 'd, const ID: u8, T: Transport> Endpoint<'s, 'd, ID, T> {
         config: &Config,
         parser: &'s mut Storage<'d>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Self, CreateError> {
-        let port = crate::Port::try_new(config, parser, driver).map_err(CreateError::Port)?;
+        seed: region::Seed<'d, <KeyTag<ID> as route::Identity>::Path>,
+    ) -> Result<(Self, Grant<'d, KeyTag<ID>>), CreateError> {
+        let (grant, replies) = Grant::new(seed);
+        let port =
+            crate::Port::try_new(config, parser, driver, replies).map_err(CreateError::Port)?;
         let pending = Mailbox::try_new(capacity::Count::new(1)).map_err(CreateError::Native)?;
-        Ok(Self { port, pending })
+        Ok((Self { port, pending }, grant))
     }
 
     pub fn try_bind<'r, I: Initial + Unpin + 'r, const EXPECTED: i64, const COUNT: usize>(
@@ -126,20 +139,18 @@ impl<'s, 'd, const ID: u8, T: Transport> Endpoint<'s, 'd, ID, T> {
         init: frame::Plan<I, EXPECTED, COUNT>,
         layout: Layout<KeyTag<ID>, 1>,
         driver: &mut driver::Local<'d>,
-        seed: region::Seed<'d, <KeyTag<ID> as route::Identity>::Path>,
+        grant: Grant<'d, KeyTag<ID>>,
         domains: &'d mut <Plan<ID> as settings::Resource>::Domains,
     ) -> Result<Machine<'r, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'r Self>, T>, creation::Error>
     {
         let memory = config.memory_bound();
         let count = layout.connections();
-        let (origin, leaf) = seed.split();
-        let (route, stage) = lease::Claim::new(leaf);
         let ingress = staging::Storage::try_new::<KeyTag<ID>, _, _, _>(
             &self.port.codec,
             memory.ingress.plan(),
             count,
-            origin,
-            stage,
+            grant.origin,
+            grant.stage,
             domains,
         )?;
         engine::Machine::prepare(
@@ -148,7 +159,7 @@ impl<'s, 'd, const ID: u8, T: Transport> Endpoint<'s, 'd, ID, T> {
             &self.pending,
             side::Disabled,
             (side::Capacities::standard(count), memory.egress, None),
-            route,
+            grant.route,
             driver,
         )
     }
@@ -174,7 +185,7 @@ impl<'s, 'd, const ID: u8, T: Transport> Root<'d, ID> for Endpoint<'s, 'd, ID, T
         &'r self,
         key: &Completion<'_, 'r, 'd, ID, T>,
         outcome: Result<(), ConnectFault>,
-    ) -> Option<Waker<'d>> {
+    ) -> Option<Address<'d>> {
         key.try_settle(outcome).ok()?.1
     }
 }
@@ -201,9 +212,7 @@ impl<'r, 's, 'd: 'r, I: Unpin, T: Transport, const ID: u8, const EXPECTED: i64, 
     }
 }
 
-impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8, T: Transport>
-    Contact<'app, 's, 'd, B, ID, T>
-{
+impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8, T: Transport> Contact<'app, 's, 'd, B, ID, T> {
     pub fn connect(
         self,
         target: attempt::StreamTarget<T>,
