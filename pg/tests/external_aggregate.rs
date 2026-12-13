@@ -4,6 +4,7 @@ use crate::common::external::{
     user::{Aggregate, AggregateRejectId, Lookup, Write},
 };
 use cartel_pg::{protocol::Reason, reply, schema::TypedQuery as _};
+use dope_fiber::session::Drive as _;
 
 pub mod common;
 
@@ -54,9 +55,9 @@ fn scalar_results() -> Result<(), runtime::Error> {
                 .map(|(id, name)| (id, name.to_owned(), 30, 1.0, true));
             let mut outcomes = Write::add_each(&client, &writes).await;
             outcomes.next().expect("first insert")?;
-            let failed = outcomes.next().expect("second insert");
-            assert_eq!(failed.as_ref().err().and_then(|error| error.as_server())
-                .map(|error| error.primary().code.as_str()), Some("23505"));
+            let Err(reply::Error::Server(error)) = outcomes.next().expect("second insert")
+                else { unreachable!("server") };
+            assert_eq!(error.primary().code.as_str(), "23505");
             outcomes.next().expect("third insert")?;
             for (row, id) in Lookup::by_id_each(&client, &[82, 81]).await.zip([82, 81]) {
                 assert_eq!(row?.decode().map_err(runtime::Operation::Decode)?.id, id);

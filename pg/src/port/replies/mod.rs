@@ -1,6 +1,8 @@
 use crate::{
+    api::traits,
     port::{
-        self, Orders, ready,
+        self, Orders, Publisher, Responses, State,
+        ready::{self, queue::Entry},
         requests::{self, Boundary},
         sessions::peers::{Readiness, Status},
     },
@@ -8,58 +10,58 @@ use crate::{
     reply::{Error, server},
 };
 use cartel_core::{
-    Bytes, memory,
-    reply::{self, order, usage},
+    Bytes,
+    reply::{order, store, usage},
 };
 use dope::{
-    core::driver::route::KeyTag,
-    manifold::{client::conn, network::conn::egress::metadata},
+    core::driver::schedule::{clock::timer::Alarm, ready::wake::Address},
+    manifold::network::conn::egress::{NonEmpty, metadata},
 };
 use o3::{
     base::cell::region,
-    buffer::{self, hold, hold::limits, resident, storage::Owned, storage::Shared},
-    depot::{
-        self,
-        arena::pool::{self, shared},
-    },
-    mem::slot,
+    buffer::{resident, storage::Shared, write::consume::Stored},
+    depot::{arena::pool, queue::links::wait::Watch},
 };
-use std::{cmp::Ordering, num::NonZero, ops::ControlFlow, ptr::NonNull};
+use std::{cmp::Ordering, mem::ManuallyDrop, num::NonZero, pin::Pin};
 
 mod batch;
 pub mod groups;
-pub(crate) mod raw;
 
 pub(crate) use batch::Batch;
-type State<'d> = region::Value<region::Identity<'d, 1>, groups::raw::Collector>;
-type Edge<'d> = NonNull<pool::raw::Entry<shared::Resident<State<'d>>>>;
-type Watch<'d> = NonNull<depot::raw::Entry<raw::Notice<'d>>>;
 
-pub(crate) enum Kind<'d> {
-    Sync(Edge<'d>),
-    Each(Watch<'d>),
-    EachRequired(Watch<'d>),
+pub(crate) enum Kind<'d, const ID: u8> {
+    Sync(ManuallyDrop<pool::raw::Peer<State<'d, ID>>>),
+    Each(u32),
+    EachRequired(u32),
     Required,
     Command,
     Ready,
     Begin,
     Commit,
-    Group(u32, NonNull<State<'d>>),
-    Last(u32, NonNull<State<'d>>),
+    Group(u32),
+    Last(u32),
 }
 
-pub struct Tag<'d> {
+pub struct Tag<'d, const ID: u8> {
     pub(crate) batch: Batch,
-    pub(crate) kind: Kind<'d>,
+    pub(crate) kind: Kind<'d, ID>,
 }
 
-impl<'d> Tag<'d> {
-    pub(crate) fn unwatch(&mut self) {
-        match self.kind {
-            Kind::Each(_) => self.kind = Kind::Ready,
-            Kind::EachRequired(_) => self.kind = Kind::Required,
-            _ => {}
-        }
+impl<'d, const ID: u8> Tag<'d, ID> {
+    pub(crate) fn watch<'q, X: traits::Sync>(
+        &mut self,
+        index: u32,
+        node: Pin<&Watch<'q, Alarm<'d>, Address<'d>>>,
+        watches: &'q [Publisher<'d>],
+    ) -> Result<(), crate::Error> {
+        node.try_watch(&watches[index as usize])
+            .map_err(crate::Error::Watch)?;
+        self.kind = if matches!(X::BOUNDARY, Boundary::Required) {
+            Kind::EachRequired(index)
+        } else {
+            Kind::Each(index)
+        };
+        Ok(())
     }
 
     pub(crate) const fn new(batch: Batch, boundary: Boundary) -> Self {
@@ -87,50 +89,72 @@ impl<'d> Tag<'d> {
         }
     }
 
-    pub(crate) fn kind(&self) -> &Kind<'d> {
+    pub(crate) fn kind(&self) -> &Kind<'d, ID> {
         &self.kind
+    }
+
+    fn release(self, arena: &Responses<'d, ID>, watches: &[Publisher<'d>]) {
+        match self.kind {
+            Kind::Sync(edge) => {
+                let owner = ManuallyDrop::into_inner(edge).into_unique();
+                groups::Collector::release(owner, arena);
+            }
+            Kind::Each(index) | Kind::EachRequired(index) => {
+                if let Some(wake) = watches[index as usize].publish(Alarm::poll_clear) {
+                    wake.wake();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
-impl<'d> Tag<'d> {
-    pub(crate) fn complete<'s>(
-        selected: reply::raw::Push<
-            '_,
-            's,
-            'd,
-            crate::ReplyRow<'d>,
-            usage::Counted,
-            ReplyFailure<'d>,
-            Self,
-        >,
-        lane: Orders<'s, 'd>,
+pub(crate) fn settle<'d, const ID: u8>(
+    mut removed: order::Removed<'_, '_, 'd, Tag<'d, ID>>,
+    port: &port::Port<'d, impl port::Instance, ID>,
+) -> order::Depth {
+    if let Some(tag) = removed.take_tag() {
+        tag.release(&port.responses, &port.watches);
+    }
+    removed.into()
+}
+
+type Push<'a, 's, 'd, const ID: u8> = store::Push<
+    'a,
+    's,
+    'd,
+    crate::ReplyRow<'d>,
+    usage::Counted,
+    ReplyFailure<'d>,
+    Tag<'d, ID>,
+    false,
+    1,
+    port::Path<ID>,
+>;
+
+impl<'d, const ID: u8> Tag<'d, ID> {
+    pub(crate) fn complete(
+        selected: Push<'_, '_, 'd, ID>,
+        port: &port::Port<'d, impl port::Instance, ID>,
     ) -> order::Depth {
         selected
             .complete_tag()
-            .map_or(order::Depth::ZERO, |popped| raw::settle(popped, lane))
+            .map_or(order::Depth::ZERO, |popped| settle(popped, port))
     }
 
-    pub(crate) fn fail<'s, C>(
-        selected: reply::raw::Push<
-            '_,
-            's,
-            'd,
-            crate::ReplyRow<'d>,
-            usage::Counted,
-            ReplyFailure<'d>,
-            Self,
-        >,
-        lane: Orders<'s, 'd>,
+    pub(crate) fn fail<C>(
+        selected: Push<'_, '_, 'd, ID>,
+        port: &port::Port<'d, impl port::Instance, ID>,
         cause: &C,
     ) -> Option<order::Depth>
     where
         ReplyFailure<'d>: for<'a> From<&'a C>,
     {
-        Some(raw::settle(selected.fail(cause)?, lane))
+        Some(settle(selected.fail(cause)?, port))
     }
 }
 
-const _: [(); size_of::<Tag<'_>>()] = [(); 3 * size_of::<usize>()];
+const _: [(); size_of::<Tag<'_, 0>>()] = [(); 3 * size_of::<usize>()];
 
 #[doc(hidden)]
 pub enum ReplyFailure<'d> {
@@ -144,55 +168,29 @@ pub enum ReplyFailure<'d> {
 pub struct Row<S>(S);
 
 impl<S: AsRef<[u8]>> Row<S> {
-    pub(crate) fn wire(&self) -> protocol::Wire<'_> {
-        protocol::Wire::from_raw(port::raw::extent(self))
-    }
-
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.0.as_ref()
     }
 }
 
-impl<'d> Row<Shared<hold::Owner<'d>>> {
-    pub(crate) fn try_retain<'p, S: hold::raw::Retain<'d> + ?Sized, const COLLECTED: bool, B>(
-        out: slot::Vacant<'p, Self, B>,
-        payload: buffer::View<'_, S>,
-        budget: &resident::Budget<'d, S::Payer>,
-        logical: u32,
-        headroom: limits::Bound,
-    ) -> Result<slot::Occupied<'p, Self, B>, hold::Error> {
-        match NonZero::new(logical as usize) {
-            Some(length) if memory::RETENTION.can_share(length, &payload) => {
-                S::try_retain(payload, *budget, out)
-            }
-            Some(_) => match S::try_share(payload, *budget, headroom, out) {
-                Ok(ControlFlow::Continue(row)) => Ok(row),
-                Ok(ControlFlow::Break(out)) => S::try_copy(payload, *budget, out),
-                Err(rejected) => S::try_copy(payload, *budget, rejected.into_parts().0),
-            },
-            None if COLLECTED => S::try_copy(payload, *budget, out),
-            None => Ok(out.insert(Self(Shared::<hold::Owner<'_>>::EMPTY))),
-        }
+impl<'d> Row<Stored<'d>> {
+    pub(crate) const fn new(stored: Stored<'d>) -> Self {
+        Self(stored)
+    }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = protocol::Wire<'_>> {
+        self.0.slices().map(protocol::Wire::from_raw)
     }
 }
 
-impl<'d> From<Shared<hold::Owner<'d>>> for Row<Shared<hold::Owner<'d>>> {
-    fn from(backing: Shared<hold::Owner<'d>>) -> Self {
-        Self(backing)
-    }
-}
-
-impl<'d> From<Owned<resident::Budget<'d>>> for Row<Shared<hold::Owner<'d>>> {
-    fn from(owned: Owned<resident::Budget<'d>>) -> Self {
-        Self(Shared::from(owned))
-    }
-}
-
-impl usage::Footprint for Row<Shared<hold::Owner<'_>>> {
+impl usage::Footprint for Row<Stored<'_>> {
     type Amount = usage::Counted;
 
     fn footprint(&self) -> Self::Amount {
-        usage::Counted::new(self.wire().length().get(), NonZero::<u32>::MIN)
+        usage::Counted::new(
+            protocol::Wire::from(self).length().get(),
+            NonZero::<u32>::MIN,
+        )
     }
 }
 
@@ -209,8 +207,8 @@ impl<'port, 'd> Payload<'port, 'd> {
     }
 
     pub(crate) fn into_source(self) -> Result<Row<Bytes<'port, 'd>>, crate::Error> {
-        let (row, held) = self.0.try_split()?;
-        Ok(Row(Bytes::new(row.0.into(), held.into_parts().0)))
+        let (row, split) = self.0.try_split()?;
+        Ok(Row(Bytes::new(row.0.into_shared().into(), split.bytes)))
     }
 }
 
@@ -222,7 +220,7 @@ impl<'p, 'd> Row<Bytes<'p, 'd>> {
 
 impl Payload<'_, '_> {
     pub(crate) fn wire(&self) -> protocol::Wire<'_> {
-        self.0.get().wire()
+        protocol::Wire::from(self.0.get())
     }
 }
 
@@ -278,21 +276,20 @@ impl From<&GroupServer> for ReplyFailure<'_> {
 }
 
 pub(crate) struct Lane<'life, 'd: 'life, const ID: u8, P: ready::Policy> {
-    entry: ready::raw::Entry<'life, 'd, ID, P>,
-    pub(crate) lane: Orders<'life, 'd>,
+    entry: Entry<'life, 'd, ID, P>,
+    pub(crate) lane: Orders<'life, 'd, ID>,
     region: &'life mut region::Token<region::Identity<'d>>,
 }
 
 impl<'life, 'd, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn new<I: port::Instance<Policy = P>>(
         port: &'life port::Port<'d, I, ID>,
-        conn: conn::Id<'d, KeyTag<ID>>,
-        entry: ready::raw::Entry<'life, 'd, ID, P>,
+        entry: Entry<'life, 'd, ID, P>,
         region: &'life mut region::Token<region::Identity<'d>>,
     ) -> Self {
         Self {
             entry,
-            lane: port.lane(conn.lane()),
+            lane: port.responses.lane(entry.slot().lane),
             region,
         }
     }
@@ -308,12 +305,12 @@ impl<'life, 'd, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
     pub(crate) fn try_flush<I: port::Instance<Policy = P>>(
         self,
         port: &port::Port<'d, I, ID>,
-        sink: &metadata::Queue<'_, 'd, requests::Frame<'d>>,
+        sink: &metadata::Queue<'_, 'd, crate::RequestFrame<'d>>,
     ) -> Result<(), crate::Error> {
         if let Some(sync) = self.entry.slot().auto_sync()
-            && port.requests.lane(self.lane.index()).is_empty(self.region)
+            && port.requests.lane(self.entry.slot()).is_empty(self.region)
         {
-            let frame = requests::Body::Borrowed(encode::SYNC).try_complete()?;
+            let frame = NonEmpty::try_new(crate::RequestFrame::Borrowed(encode::SYNC))?;
             requests::try_insert(sink, self.region, frame)?;
             sync.commit(&port.shared);
         }
@@ -333,21 +330,11 @@ impl<'life, 'd, const ID: u8, P: ready::Policy> Lane<'life, 'd, ID, P> {
         self.reindex(depth);
     }
 
-    pub(crate) fn current(&self, expected: Batch) -> Result<Option<&Tag<'d>>, crate::Error> {
+    pub(crate) fn current(&self, expected: Batch) -> Result<Option<&Tag<'d, ID>>, crate::Error> {
         Tag::current(self.lane.front_tag(self.region), expected)
     }
 
-    pub(crate) fn ordered(
-        &mut self,
-    ) -> reply::raw::Push<
-        '_,
-        'life,
-        'd,
-        crate::ReplyRow<'d>,
-        usage::Counted,
-        ReplyFailure<'d>,
-        Tag<'d>,
-    > {
-        reply::raw::Push::new(self.lane, self.region)
+    pub(crate) fn ordered(&mut self) -> Push<'_, 'life, 'd, ID> {
+        Push::new(self.lane, self.region)
     }
 }

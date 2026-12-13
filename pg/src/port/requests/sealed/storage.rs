@@ -1,97 +1,109 @@
 use crate::{
-    error,
+    Path, RequestFrame, error,
     port::{
         self, ready,
-        requests::Frame,
         sessions::{
             Shared,
             peers::{Lifecycle, Slot},
         },
     },
+    protocol::encode::Capacity,
 };
-use cartel_core::{frame, queue, reply};
+use cartel_core::{frame, queue};
 use dope::{
-    core::{
-        driver::route::KeyTag,
-        executor::task::{context::Context, wait},
+    core::driver::route::KeyTag,
+    manifold::{
+        client::{app::request, close},
+        network::conn::egress::NonEmpty,
     },
-    manifold::client::{app::request, close},
+    net::link::egress::data,
 };
-use o3::{buffer::pool, depot};
-use std::{marker::PhantomData, pin::Pin, task::Poll};
+use dope_fiber::task::{context::Context, wait};
+use o3::{
+    buffer::pool::{self, pattern},
+    depot::queue::pool::fair::credit::Peers,
+};
+use std::{pin::Pin, task::Poll};
 
 #[doc(hidden)]
-pub struct Buffer<I = ()>(pool::Span, PhantomData<fn(I) -> I>);
+pub struct Buffer<I = ()>(pub(crate) pattern::Slot<pool::Span, Capacity<I>>);
 
 impl<I> Buffer<I> {
     pub(crate) fn erase(self) -> Buffer {
-        Buffer(self.0, PhantomData)
+        Buffer(self.0.erase())
     }
 
     pub(crate) fn into_span(self) -> pool::Span {
-        self.0
+        self.0.into_span()
     }
 }
 
 #[doc(hidden)]
-pub struct Storage<'d, I> {
-    pub(in crate::port) instance: PhantomData<fn(I) -> I>,
-    pub(in crate::port) queue: queue::Arena<'d, Frame<'d>>,
-    pub(in crate::port) frames: pool::Pool,
+pub struct Storage<I>(pub(in crate::port) pattern::Slot<pool::Pool, Capacity<I>>);
+
+pub(crate) struct Outbound<'d, I, const ID: u8> {
+    pub(in crate::port) queue: Peers<'d, Path<ID>, NonEmpty<RequestFrame<'d>>, usize>,
+    pub(crate) frames: Storage<I>,
     pub(in crate::port) controls: pool::Pool,
 }
 
-impl<'d, I> Storage<'d, I> {
+impl<I> Storage<I> {
     pub(crate) fn acquire(&self) -> Result<Buffer<I>, error::Error> {
-        self.frames
+        self.0
             .acquire()
-            .map(|span| Buffer(span, PhantomData))
+            .map(Buffer)
             .ok_or(error::Error::RequestCapacity)
     }
+}
 
-    pub(crate) fn poll_frame<'a, const ID: u8, P: ready::Policy>(
+impl<'d, I, const ID: u8> Outbound<'d, I, ID> {
+    pub(crate) fn poll_frame<'a, P: ready::Policy>(
         &'a self,
         shared: &'a Shared<'d, ID, P>,
         cx: &Context<'_, 'd>,
         waiter: Pin<&wait::Waiter<'a, 'd>>,
     ) -> Poll<Result<Buffer<I>, crate::reply::Error<'d, ID>>> {
         shared.failure().map_or(Ok(()), Err)?;
-        if let Some(frame) = self.frames.acquire() {
-            return Poll::Ready(Ok(Buffer(frame, PhantomData)));
+        if let Some(frame) = self.frames.0.acquire() {
+            return Poll::Ready(Ok(Buffer(frame)));
         }
         shared
-            .signals
+            .signals()
             .frames
             .try_register(waiter, cx)
             .map_err(crate::reply::Error::Wait)?;
         Poll::Pending
     }
 
-    pub(crate) fn control(&self, kind: frame::Sensitivity) -> Result<frame::Buffer, error::Error> {
+    pub(crate) fn control(
+        &self,
+        kind: frame::Sensitivity,
+    ) -> Result<data::Frame<frame::Policy>, error::Error> {
         let span = self
             .controls
             .acquire()
             .ok_or(error::Error::RequestCapacity)?;
-        Ok(frame::Buffer::new(span, kind))
+        Ok(data::Frame::new(span, kind.policy()))
     }
 
-    pub(crate) fn lane(&self, index: reply::raw::LaneIndex) -> queue::raw::Lane<'_, 'd, Frame<'d>> {
-        // SAFETY: callers retain a lane admitted with this request and response storage pair.
-        unsafe { queue::raw::Lane::from_index(&self.queue, index) }
+    pub(crate) fn lane(&self, slot: &Slot<'d, ID>) -> queue::Lane<'_, 'd, RequestFrame<'d>> {
+        queue::Lane::from(self.queue.binding(slot.lane))
     }
 
-    pub(crate) fn drain<const ID: u8, P: ready::Policy>(
+    pub(crate) fn drain<P: ready::Policy>(
         &self,
         shared: &Shared<'d, ID, P>,
-        requests: &mut request::Requests<'_, '_, 'd, Frame<'d>, KeyTag<ID>>,
+        requests: &mut request::Requests<'_, '_, 'd, RequestFrame<'d>, KeyTag<ID>>,
     ) {
         let token = requests.connection();
-        let Some((slot, phase)) = shared.connection(token) else {
+        let Some((slot, state)) = shared.connection(token) else {
             return;
         };
-        if let Lifecycle::Closing { disposition: fate } = phase {
-            // SAFETY: the same generation was observed as Closing immediately above.
-            let cause = Slot::failure(unsafe { depot::raw::Proof::new(slot) });
+        if let Lifecycle::Closing {
+            disposition: fate,
+            cause,
+        } = state
+        {
             let reason = cause.close_reason();
             requests.close(match fate {
                 port::Disposition::Reconnect => close::Directive::cut_retry(reason),
@@ -99,16 +111,14 @@ impl<'d, I> Storage<'d, I> {
             });
             return;
         }
-        let (released, result) = self
-            .lane(reply::raw::LaneIndex::from_conn(token.lane()))
-            .drain(requests);
+        let (released, result) = self.lane(slot).drain(requests);
         if released {
-            shared.signals.egress.notify();
+            shared.signals().egress.notify();
         }
         let Err(cause) = result else {
             return;
         };
         shared.reconnect::<true>(token, crate::Error::RequestReserve(cause));
-        requests.close(close::Directive::cut_retry(crate::error::resource_failure()));
+        requests.close(close::Directive::cut_retry(crate::error::resource()));
     }
 }

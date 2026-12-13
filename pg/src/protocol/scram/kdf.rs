@@ -4,23 +4,23 @@ use sha2::block_api::compress256;
 use std::{iter, num, slice};
 use zeroize::Zeroizing;
 
-const ITERATIONS_PER_POLL: u32 = 256;
-const MIN_ITERATIONS: u32 = 4_096;
-const MAX_ITERATIONS: u32 = 100_000;
+const POLL_ROUNDS: u32 = 256;
+const MIN_ROUNDS: u32 = 4_096;
+const MAX_ROUNDS: u32 = 100_000;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct KdfKey {
     pub(super) first: secret32::Secret32,
-    pub(super) iterations: bounded::raw::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>,
+    pub(super) iterations: bounded::raw::NonZeroU32<MIN_ROUNDS, MAX_ROUNDS>,
 }
 
-pub(super) fn try_iterations(
+pub(super) fn try_rounds(
     rounds: num::NonZero<u32>,
-) -> Result<bounded::raw::NonZeroU32<MIN_ITERATIONS, MAX_ITERATIONS>, crate::Error> {
+) -> Result<bounded::raw::NonZeroU32<MIN_ROUNDS, MAX_ROUNDS>, crate::Error> {
     bounded::raw::NonZeroU32::new(rounds.get()).ok_or(crate::Error::ScramIterations {
         actual: rounds.get(),
-        minimum: MIN_ITERATIONS,
-        maximum: MAX_ITERATIONS,
+        minimum: MIN_ROUNDS,
+        maximum: MAX_ROUNDS,
     })
 }
 
@@ -33,7 +33,7 @@ pub(crate) struct Kdf {
 
 impl Kdf {
     pub(crate) fn advance(&mut self) -> Option<&[u8; 32]> {
-        let rounds = self.remaining.min(ITERATIONS_PER_POLL);
+        let rounds = self.remaining.min(POLL_ROUNDS);
         let mut state = Zeroizing::new([0u32; 8]);
         let block = &mut self.block;
         for _ in 0..rounds {
@@ -94,18 +94,17 @@ impl Entry {
 }
 
 impl Work {
-    pub(crate) fn complete(&mut self, inner: &[u32; 8], outer: &[u32; 8]) -> Option<&scram::Keys> {
+    pub(crate) fn complete(&mut self, inner: &[u32; 8], outer: &[u32; 8]) -> &scram::Keys {
         *self = Self::Ready(scram::Keys {
             client: secret32::Secret32::new([0; 32]),
             stored: secret32::Secret32::new([0; 32]),
             server: secret32::Secret32::new([0; 32]),
         });
-        if let Self::Ready(keys) = self {
-            keys.write(inner, outer);
-            Some(keys)
-        } else {
-            None
-        }
+        let Self::Ready(keys) = self else {
+            unreachable!("keys")
+        };
+        keys.write(inner, outer);
+        keys
     }
 }
 

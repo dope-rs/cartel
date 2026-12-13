@@ -21,7 +21,7 @@ impl<R: Row, const N: usize> Encoding<R, N> {
 }
 #[doc(hidden)]
 pub use registry::Registry;
-pub(crate) const DYNAMIC_LTREE: u8 = 1;
+pub(crate) const LTREE_FLAG: u8 = 1;
 
 pub(crate) const BYTEA: u32 = 17;
 pub(crate) const NAME: u32 = 19;
@@ -31,7 +31,7 @@ pub(crate) const VARCHAR: u32 = 1043;
 pub(crate) const NAME_ARRAY: u32 = 1003;
 pub(crate) const TEXT_ARRAY: u32 = 1009;
 pub(crate) const BPCHAR_ARRAY: u32 = 1014;
-pub(crate) const VARCHAR_ARRAY: u32 = 1015;
+pub(crate) const VARCHAR_ARR: u32 = 1015;
 pub(crate) const JSONB: u32 = 3802;
 
 #[doc(hidden)]
@@ -40,6 +40,31 @@ pub enum Target {
     String,
     StringArray,
     Ltree,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Count<T> {
+    Truncated { actual: usize },
+    Negative { actual: i16 },
+    Mismatch { actual: u16, expected: T },
+}
+
+impl<T: Copy + Into<usize>> Count<T> {
+    fn try_read(payload: &[u8], expected: T) -> Result<&[u8], Self> {
+        let Some((head, tail)) = payload.split_first_chunk::<2>() else {
+            return Err(Self::Truncated {
+                actual: payload.len(),
+            });
+        };
+        let signed = i16::from_be_bytes(*head);
+        let Ok(actual) = u16::try_from(signed) else {
+            return Err(Self::Negative { actual: signed });
+        };
+        if usize::from(actual) != expected.into() {
+            return Err(Self::Mismatch { actual, expected });
+        }
+        Ok(tail)
+    }
 }
 
 #[doc(hidden)]
@@ -56,25 +81,10 @@ impl<'a> Types<'a> {
         expected: u16,
         registry: Registry,
     ) -> Result<Self, crate::Error> {
-        let [count0, count1, bytes @ ..] = payload else {
-            return Err(crate::Error::DescriptionRowCountTruncated {
-                actual: payload.len(),
-            });
-        };
-        let signed = i16::from_be_bytes([*count0, *count1]);
-        if signed < 0 {
-            return Err(crate::Error::DescriptionRowCountNegative { actual: signed });
-        }
-        let count = signed as u16;
-        if count != expected {
-            return Err(crate::Error::DescriptionColumnCount {
-                actual: count,
-                expected,
-            });
-        }
+        let bytes = Count::try_read(payload, expected).map_err(crate::Error::ColumnCount)?;
         Ok(Self {
             bytes,
-            expected: count,
+            expected,
             index: 0,
             registry,
         })
@@ -204,10 +214,7 @@ impl<T: schema::Field> Validate for T {
             Target::String if matches!(actual, NAME | TEXT | BPCHAR | VARCHAR) => Ok(()),
             Target::String => Err(crate::Error::DescriptionStringOid { actual }),
             Target::StringArray
-                if matches!(
-                    actual,
-                    NAME_ARRAY | TEXT_ARRAY | BPCHAR_ARRAY | VARCHAR_ARRAY
-                ) =>
+                if matches!(actual, NAME_ARRAY | TEXT_ARRAY | BPCHAR_ARRAY | VARCHAR_ARR) =>
             {
                 Ok(())
             }
@@ -226,23 +233,8 @@ impl<T: schema::Field> Validate for T {
 
 impl Types<'_> {
     pub(crate) fn parameters(payload: &[u8], expected: &[u32]) -> Result<(), crate::Error> {
-        let [count0, count1, tail @ ..] = payload else {
-            return Err(crate::Error::DescriptionParameterCountTruncated {
-                actual: payload.len(),
-            });
-        };
-        let signed = i16::from_be_bytes([*count0, *count1]);
-        if signed < 0 {
-            return Err(crate::Error::DescriptionParameterCountNegative { actual: signed });
-        }
-        let count = signed as u16;
-        if usize::from(count) != expected.len() {
-            return Err(crate::Error::DescriptionParameterCount {
-                actual: count,
-                expected: expected.len(),
-            });
-        }
-        let mut bytes = tail;
+        let mut bytes =
+            Count::try_read(payload, expected.len()).map_err(crate::Error::ParamCount)?;
         for (index, want) in expected.iter().enumerate() {
             let [oid0, oid1, oid2, oid3, tail @ ..] = bytes else {
                 return Err(crate::Error::DescriptionParameterOidTruncated {

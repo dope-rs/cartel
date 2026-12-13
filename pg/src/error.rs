@@ -1,7 +1,8 @@
-use crate::scram::{self, Base64};
 use crate::{
     port,
     protocol::{Reason, encode},
+    schema::desc,
+    scram::{self, Base64},
 };
 use cartel_core::{
     deadline::Elapsed,
@@ -18,8 +19,9 @@ use dope::{
     net::link::egress::{self, load},
 };
 use o3::base::num::bounded;
+use o3::buffer::storage::alloc::Error::Allocation;
 use o3::buffer::write::consume::scope;
-use o3::depot::queue::indexed;
+use o3::depot::{Bounds, queue::links::wait};
 use o3::{
     alloc,
     buffer::{hold, resident, storage, write::consume},
@@ -54,20 +56,11 @@ pub enum Error {
         maximum: u32,
     },
     Scram(scram::Error),
-    ScramSlot(indexed::Bounds),
+    ScramSlot(Bounds),
     Protocol(Reason),
     NotificationDropOverflow,
     DescriptionLtreeOidZero,
-    DescriptionRowCountTruncated {
-        actual: usize,
-    },
-    DescriptionRowCountNegative {
-        actual: i16,
-    },
-    DescriptionColumnCount {
-        actual: u16,
-        expected: u16,
-    },
+    ColumnCount(desc::Count<u16>),
     DescriptionDecoderOverflow {
         actual: usize,
         expected: u16,
@@ -102,16 +95,7 @@ pub enum Error {
     DescriptionRowTrailing {
         actual: usize,
     },
-    DescriptionParameterCountTruncated {
-        actual: usize,
-    },
-    DescriptionParameterCountNegative {
-        actual: i16,
-    },
-    DescriptionParameterCount {
-        actual: u16,
-        expected: usize,
-    },
+    ParamCount(desc::Count<usize>),
     DescriptionParameterOidTruncated {
         index: usize,
         actual: usize,
@@ -158,6 +142,7 @@ pub enum Error {
     ReplyCapacity(usage::Capacity),
     ReplyFront(order::Front),
     Reply(attach::Error),
+    Watch(wait::Refused),
     ResponseRetention(hold::Error),
     ResponseRetain(rc::Error),
     Allocation(alloc::Error),
@@ -172,7 +157,7 @@ pub enum Error {
     },
 }
 
-pub(crate) fn resource_failure() -> close::Reason {
+pub(crate) fn resource() -> close::Reason {
     close::Reason::Local(close::LocalOrigin::ResourceFailure)
 }
 
@@ -193,7 +178,7 @@ impl Error {
                 Some(SubmitCause::IdentityExhausted) => {
                     close::Reason::Capacity(close::Capacity::IdentityExhausted)
                 }
-                None => close::Reason::Transport,
+                Some(SubmitCause::Reactor(_)) | None => close::Reason::Transport,
             },
             Self::Closed => close::Reason::Local(close::LocalOrigin::ApiRequest),
             Self::Timeout(kind) => close::Reason::Timeout(kind),
@@ -217,18 +202,21 @@ impl Error {
                 close::Reason::Capacity(close::Capacity::IngressRetention)
             }
             Self::Skipped => close::Reason::Local(close::LocalOrigin::Superseded),
-            _ => resource_failure(),
+            _ => resource(),
         }
     }
 
     pub(crate) fn try_copy(bytes: &[u8]) -> Result<Vec<u8>, Self> {
-        let owned: Box<[u8]> =
-            alloc::BoxSliceExt::try_copy(bytes).map_err(|error| Self::Allocation(error.into()))?;
+        let owned: Box<[u8]> = alloc::Global
+            .try_copy(bytes)
+            .map_err(|error| Self::Allocation(error.into()))?;
         Ok(owned.into_vec())
     }
 
     pub(crate) fn try_string(value: &str) -> Result<String, Self> {
-        alloc::StrExt::try_to_owned(value).map_err(|error| Self::Allocation(error.into()))
+        alloc::Global
+            .try_string(value)
+            .map_err(|error| Self::Allocation(error.into()))
     }
 }
 
@@ -254,7 +242,7 @@ impl From<storage::AllocError> for Error {
     fn from(error: storage::AllocError) -> Self {
         match error {
             storage::AllocError::Capacity(error) => Self::StorageCapacity(error),
-            storage::AllocError::Exhausted(error) => Self::StorageExhausted(error),
+            storage::AllocError::Alloc(Allocation(error)) => Self::StorageExhausted(error),
         }
     }
 }
@@ -263,10 +251,11 @@ const _: () = assert!(size_of::<Error>() == size_of::<egress::Rejection>());
 
 impl Error {
     pub(crate) fn startup(&self) -> port::Disposition {
-        use o3::buffer::storage::alloc;
         match self {
             Self::Transmit(failure) => match submit_cause(failure) {
-                Some(SubmitCause::IdentityExhausted) => port::Disposition::Permanent,
+                Some(SubmitCause::IdentityExhausted | SubmitCause::Reactor(_)) => {
+                    port::Disposition::Permanent
+                }
                 Some(SubmitCause::Full) | None => port::Disposition::Reconnect,
             },
             Self::Input(_)
@@ -294,9 +283,7 @@ impl Error {
             | Self::ScramIterations { .. }
             | Self::Protocol(_)
             | Self::DescriptionLtreeOidZero
-            | Self::DescriptionRowCountTruncated { .. }
-            | Self::DescriptionRowCountNegative { .. }
-            | Self::DescriptionColumnCount { .. }
+            | Self::ColumnCount(_)
             | Self::DescriptionDecoderOverflow { .. }
             | Self::DescriptionFieldName { .. }
             | Self::DescriptionFieldMetadata { .. }
@@ -307,9 +294,7 @@ impl Error {
             | Self::DescriptionLtreeOid { .. }
             | Self::DescriptionUnvalidated { .. }
             | Self::DescriptionRowTrailing { .. }
-            | Self::DescriptionParameterCountTruncated { .. }
-            | Self::DescriptionParameterCountNegative { .. }
-            | Self::DescriptionParameterCount { .. }
+            | Self::ParamCount(_)
             | Self::DescriptionParameterOidTruncated { .. }
             | Self::DescriptionParameterOid { .. }
             | Self::DescriptionParameterTrailing { .. }
@@ -352,13 +337,13 @@ impl Error {
             | Self::GroupBytesCapacity
             | Self::RequestQueue { .. }
             | Self::Reply(_)
+            | Self::Watch(_)
             | Self::ResponseRetention(
                 hold::Error::Resident(
                     resident::AllocError::Budget(_)
                     | resident::AllocError::Retain(_)
                     | resident::AllocError::Exhausted(_),
                 )
-                | hold::Error::Copy(alloc::Error::Budget(_) | alloc::Error::Allocation(_))
                 | hold::Error::Account(_),
             )
             | Self::ResponseRetain(_)

@@ -2,19 +2,19 @@ use crate::{
     port::{
         Build, Endpoints, Instance, Link, Port, Prepared,
         config::setup::{Installation, Plan},
-        replies::{self, groups},
+        replies::groups,
         requests,
         sessions::Shared,
     },
-    protocol,
+    protocol::frame::Codec,
 };
-use cartel_core::{deadline, queue, reply};
+use cartel_core::{deadline, queue, reply::store::Storage};
 use dope::{
     core::{
         client::provider,
         driver::{
             self,
-            route::KeyTag,
+            route::{self, KeyTag},
             settings::{self, claim, errors},
         },
     },
@@ -25,12 +25,16 @@ use dope::{
     },
     net::{self, tcp::Tcp},
 };
-use o3::buffer::pool;
-use std::marker::PhantomData;
+use o3::{
+    alloc::Global,
+    base::cell::region,
+    buffer::pool::{self, pattern},
+    depot::queue::{links, pool::fair::Lanes},
+};
 
 type Opened<'d, I, const ID: u8, E> = (
     Port<'d, I, ID>,
-    Prepared<ID, E, <I as Instance>::Installation>,
+    Prepared<'d, ID, E, <I as Instance>::Installation>,
 );
 
 pub struct Node<
@@ -62,7 +66,7 @@ where
     type NativeError = creation::Error;
     type Profile = E::Driver;
     type Pending<'d>
-        = Prepared<ID, E>
+        = Prepared<'d, ID, E>
     where
         Self: 'd;
     type Storage<'d>
@@ -79,58 +83,70 @@ where
         self,
         _: &'storage mut (),
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, <Self::Key as route::Identity>::Path>,
     ) -> Result<Opened<'d, I, ID, E>, Self::Error>
     where
         Self: 'd,
     {
-        self.open(driver)
+        self.open(driver, seed)
     }
 }
 
 impl<I: Instance, const ID: u8, E: env::Spec> Node<I, ID, E> {
-    pub fn open<'d>(self, driver: &mut driver::Local<'d>) -> Result<Opened<'d, I, ID, E>, Build> {
+    pub fn open<'d>(
+        self,
+        driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, <KeyTag<ID> as route::Identity>::Path>,
+    ) -> Result<Opened<'d, I, ID, E>, Build> {
         let Self {
             settings: Plan { database, config },
             set,
             plan,
         } = self;
-        let actual = config.capacities().requests.frame_bytes;
-        if actual < I::MIN_REQUEST_BYTES {
-            return Err(Build::RequestFrame {
-                minimum: I::MIN_REQUEST_BYTES,
-                actual,
-            });
-        }
         let layouts = &config.layouts;
-        let proof = driver.region_token().proof();
-        let shared = Shared::try_new(database, &config, driver.driver_ref(), proof)
+        let frames = pattern::Slot::try_new(layouts.requests.frames).map_err(|error| {
+            let (minimum, actual) = error.into_parts();
+            Build::RequestFrame {
+                minimum: minimum.get(),
+                actual,
+            }
+        })?;
+        let (io, state) = driver.regions();
+        let runtime = driver.driver_ref();
+        let (grant, replies) = plan::Grant::new(seed);
+        let (scope, _) = links::raw::Scope::new(layouts.response_arena.lane_count(), replies);
+        let shared = Shared::try_new(database, &config, runtime, io.proof(), &scope)
             .map_err(Build::Runtime)?;
-        let frames = pool::Pool::try_from(layouts.requests.frames).map_err(Build::Requests)?;
+        let frames = frames.try_pool().map_err(Build::Requests)?;
         let controls = pool::Pool::try_from(layouts.requests.controls).map_err(Build::Requests)?;
         let control = I::Installation::reserve(layouts.ready.capacity)?;
-        let queue = queue::Arena::try_new(layouts.requests.queue, driver.region_token())
-            .map_err(Build::Queue)?;
-        let deadline = deadline::Source::new(driver.driver_ref().timer(), config.operation_window);
-        let protocol = protocol::Codec::new(&config);
-        let storage =
-            reply::raw::Storage::try_new(layouts.response_arena, proof).map_err(Build::Replies)?;
-        let reports = layouts.groups
-            .map(|layout| groups::raw::Access::try_new(layout, driver.state_token().proof()))
+        let lanes = Lanes::try_new(layouts.requests.queue, io).map_err(Build::Queue)?;
+        let deadline = deadline::Source::new(runtime.timer(), config.operation_window);
+        let protocol = Codec::new(&config);
+        let storage = Storage::try_new(layouts.response_arena).map_err(Build::Replies)?;
+        let reports = layouts
+            .groups
+            .map(|layout| groups::Access::try_new(layout, state.proof()))
             .transpose()?;
-        let replies = storage
-            .try_arena::<replies::ReplyFailure<'d>, replies::Tag<'d>>()
-            .map_err(Build::Replies)?;
+        let replies = storage.bind(state, scope).map_err(Build::Replies)?;
+        let queue = replies.requests(lanes).map_err(|actual| {
+            Build::QueueMismatch(queue::Mismatch {
+                expected: replies.capacity(),
+                actual,
+            })
+        })?;
         let port = Port {
             shared,
             lifecycle: control,
             deadline,
-            inflight_limit: layouts.inflight,
+            watches: Global
+                .try_default(layouts.inflight.get())
+                .map_err(Build::Replies)?,
             retention_headroom: layouts.retention_headroom,
-            requests: requests::Storage {
+            requests: requests::Outbound {
                 queue,
-                frames,
+                frames: requests::Storage(frames),
                 controls,
-                instance: PhantomData,
             },
             responses: replies,
             diagnostics: reports,
@@ -138,6 +154,7 @@ impl<I: Instance, const ID: u8, E: env::Spec> Node<I, ID, E> {
         Ok((
             port,
             Prepared {
+                grant,
                 protocol,
                 ingress: config.memory_bound().ingress.plan(),
                 plan,

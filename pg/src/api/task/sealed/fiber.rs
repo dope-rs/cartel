@@ -7,11 +7,9 @@ use crate::{
     port::{self, Instance, ready::targets::Route, replies::groups},
     reply::Error,
 };
-use dope::{
-    core::executor::task::{Fiber, context::PollCall},
-    manifold::network::conn::egress::NonEmpty,
-};
-use o3::buffer::pool::Span;
+use dope::manifold::network::conn::egress::NonEmpty;
+use dope_fiber::task::{Fiber, context::PollCall};
+use o3::{base::cell::region, buffer::pool::Span};
 use std::task::{Poll, ready};
 
 impl<'out, 'port, 'd, I: Instance, T, const ID: u8, const N: usize, D: Route<'d, ID>> Fiber<'d>
@@ -24,38 +22,34 @@ impl<'out, 'port, 'd, I: Instance, T, const ID: u8, const N: usize, D: Route<'d,
         let this = this.project();
         let port = *this.port;
         let waiter = this.waiter.as_ref();
-        let (mut active, elapsed) = match ready!(Self::admit::<false>(this.state, port, cx, waiter))
-        {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                // SAFETY: admission consumed the failed phase. The output loan transfers exactly once.
-                return Poll::Ready(Err(unsafe {
-                    group::raw::Collected::reject(this.output, error)
-                }));
-            }
-        };
-        let terminal = &active.parts().0.terminal;
-        let lane = terminal.lane();
-        let wake = elapsed.is_none().then(|| cx.completion());
-        let sync = match terminal.poll_unit(cx.region_token(), wake) {
-            Poll::Ready(result) => Some(result.map_err(Error::from)),
-            Poll::Pending if elapsed.is_some() => None,
-            Poll::Pending => return Poll::Pending,
-        };
-        let (id, [observer], group, alarm) = active.take();
-        let (token, state) = cx.driver().regions_mut();
-        // SAFETY: no further poll can observe this output loan.
-        let built =
-            unsafe { group::raw::Collected::collect(this.output, group, token, sync.is_some()) };
-        // SAFETY: the terminal and observer come from the same received registration.
-        let notes = unsafe { groups::raw::Collector::snapshot(state, observer, lane) };
-        drop(alarm);
-        let cause = elapsed.map(|elapsed| {
-            let error = crate::Error::RequestTimeout(elapsed);
-            port.shared.reconnect::<false>(id, error);
-            Error::from(error)
-        });
-        Poll::Ready(built.finish(notes, sync, cause))
+        region::Seed::scope(this.state, |seed, request| {
+            let (mut active, elapsed) = match ready!(request.admit::<_, false>(port, cx, waiter)) {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    return Poll::Ready(Err(group::Failure::reject(this.output, seed, error)));
+                }
+            };
+            let terminal = active.terminal();
+            let wake = elapsed.is_none().then(|| cx.completion());
+            let sync = match terminal.poll_unit(cx.region_token(), wake) {
+                Poll::Ready(result) => Some(result.map_err(Error::from)),
+                Poll::Pending if elapsed.is_some() => None,
+                Poll::Pending => return Poll::Pending,
+            };
+            let (id, Some(observer), group) = active.group() else {
+                unreachable!("observer")
+            };
+            let (token, state) = cx.driver().regions_mut();
+            let built = group::Collected::collect(this.output, seed, group, token, sync.is_some());
+            let notes = groups::Collector::snapshot(state, observer, &port.responses);
+            active.collected();
+            let cause = elapsed.map(|elapsed| {
+                let error = crate::Error::RequestTimeout(elapsed);
+                port.shared.reconnect::<false>(id, error);
+                Error::from(error)
+            });
+            Poll::Ready(built.finish(notes, sync, cause))
+        })
     }
 }
 
@@ -66,7 +60,7 @@ impl<
     D: Route<'d, ID>,
     B: api::Wire<'d>,
     const ID: u8,
-    X: port::raw::Read<'port, 'd>,
+    X: port::Read<'port, 'd, ID>,
     K: Project<Result<X::Output, Error<'d, ID>>>,
 > Fiber<'d> for Single<'_, 'port, 'd, I, D, X, false, ID, B, K>
 {
@@ -77,7 +71,7 @@ impl<
         let this = this.project();
         let waiter = this.waiter.as_ref();
         let reply = match ready!(Self::receive::<false>(this.state, this.port, cx, waiter)) {
-            Ok(active) => active.read(cx),
+            Ok(active) => X::read(active, cx),
             Err(error) => Poll::Ready(Err(error)),
         };
         K::finish(reply)
@@ -89,7 +83,7 @@ impl<
     'd,
     I: Instance,
     D: Route<'d, ID>,
-    G: port::raw::Start<'port, 'd, ID, I::Policy, D>,
+    G: port::Start<'port, 'd, ID, I::Policy, D>,
     const ID: u8,
 > Fiber<'d> for Single<'_, 'port, 'd, I, D, api::ExtractUnit, true, ID, NonEmpty<Span>, (), G>
 {
@@ -102,11 +96,11 @@ impl<
         let waiter = this.waiter.as_ref();
         let mut active = ready!(Self::receive::<false>(this.state, port, cx, waiter))?;
         let wake = cx.completion();
-        let terminal = &active.parts().0.terminal;
+        let terminal = active.complete();
         let result: Result<(), Error<'d, ID>> =
             ready!(terminal.poll_unit(cx.region_token(), Some(wake))).map_err(Into::into);
-        let (target, [], terminal, alarm) = active.take();
-        terminal.into_inner().retire();
+        let (target, terminal, alarm) = active.0.take();
+        terminal.retire();
         drop(alarm);
         Poll::Ready(match result {
             Ok(()) => Ok(target),

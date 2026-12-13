@@ -242,7 +242,9 @@ impl<'row> Element<'row> for String {
     type Owned = Self;
 
     fn __value(bytes: Wire<'row>) -> Result<Self, ValueError> {
-        alloc::StrExt::try_to_owned(<&str>::__value(bytes)?).map_err(ValueError::Allocation)
+        alloc::Global
+            .try_string(<&str>::__value(bytes)?)
+            .map_err(ValueError::Allocation)
     }
 }
 

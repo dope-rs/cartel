@@ -3,12 +3,10 @@ use crate::{
     port::requests::cancel,
 };
 use dope::{
-    core::{
-        driver::{route::KeyTag, schedule::ready},
-        executor::task::{Fiber, context::PollCall},
-    },
+    core::driver::{route::KeyTag, schedule::ready},
     manifold::client::conn,
 };
+use dope_fiber::task::{Fiber, context::PollCall};
 use std::task::{Poll, ready};
 
 pub mod error;

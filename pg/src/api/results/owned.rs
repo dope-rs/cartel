@@ -18,7 +18,7 @@ impl<'d, T: schema::Row, const ID: u8> Convert for Result<results::Row<'_, 'd, T
 }
 
 impl<'d, T: schema::Row, const ID: u8> Convert
-    for Result<results::Collection<'_, 'd, T>, Error<'d, ID>>
+    for Result<results::Collection<'_, 'd, T, ID>, Error<'d, ID>>
 {
     type Output = Result<Vec<T>, Error<'d, ID>>;
     fn try_own(self) -> Self::Output {

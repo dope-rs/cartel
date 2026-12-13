@@ -1,8 +1,8 @@
 use dope_test::harness::peer;
 
 use crate::common::postgres::{
-    Error, Frame, read_empty,
-    startup::{self, Stream as _},
+    Error, Frame,
+    startup::{self, IDLE, Stream as _},
 };
 
 cartel_pg::pg_database! {
@@ -23,55 +23,57 @@ cartel_pg::pg_database! {
 
 #[derive(Clone, Copy)]
 pub enum Case {
+    Prefix(usize),
+    Arity(i16),
     Settle,
-    Malformed,
-    Empty,
-    Copy,
+    BadTag,
+    Reject(u8),
 }
 
 impl Case {
     pub fn serve(self, socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
         startup::read(socket)?;
         socket.write_all(startup::AUTHENTICATED)?;
-        read_empty(socket, b'S')?;
-        socket.write_all(&Frame::batch([
+        let oids = b"\0\x02\0\0\0\x17\0\0\0\x19";
+        let arity = match self {
+            Self::Arity(n) => n.to_be_bytes(),
+            _ => [0; 2],
+        };
+        let body: &[u8] = match self {
+            Self::Prefix(len) => &oids[..len],
+            Self::Arity(_) => &arity,
+            _ => oids,
+        };
+        socket.sync(&Frame::batch([
             Frame::new(b'1', b""),
-            Frame::new(b't', b"\0\x02\0\0\0\x17\0\0\0\x19"),
+            Frame::new(b't', body),
             Frame::new(b'n', b""),
             Frame::new(b'Z', b"I"),
         ]))?;
-
-        read_empty(socket, b'S')?;
         match self {
+            Self::Prefix(_) | Self::Arity(_) => return socket.read_closed(),
             Self::Settle => {
                 let empty = Frame::new(b'C', b"UPDATE 0\0").encode();
                 let pending = Frame::new(b'A', b"\0\0\0\x01required\0pending\0").encode();
-                for (late, count) in [
-                    (false, b"1".as_slice()),
-                    (true, b"18446744073709551615"),
-                    (false, b"1"),
-                ] {
-                    socket.write_all(&empty)?;
+                let one = Frame::new(b'C', b"UPDATE 1\0").encode();
+                let max = Frame::new(b'C', b"UPDATE 18446744073709551615\0").encode();
+                let late = Frame::batch([
+                    Frame::new(b'E', b"SERROR\0C23505\0Mlate sync\0\0"),
+                    Frame::new(b'Z', b"I"),
+                ]);
+                for (end, update) in [(IDLE, &one), (late.as_slice(), &max), (IDLE, &one)] {
+                    socket.sync(&empty)?;
                     socket.write_all(&pending)?;
-                    read_empty(socket, b'S')?;
-                    if late {
-                        socket.write_all(
-                            &Frame::new(b'E', b"SERROR\0C23505\0Mlate sync\0\0").encode(),
-                        )?;
-                    }
-                    socket.write_all(startup::IDLE)?;
-                    socket.write_all(
-                        &Frame::new(b'C', &[b"UPDATE ", count, b"\0"].concat()).encode(),
-                    )?;
-                    socket.write_all(startup::IDLE)?;
-                    read_empty(socket, b'S')?;
+                    socket.sync(end)?;
+                    socket.write_all(update)?;
+                    socket.write_all(IDLE)?;
                 }
-                socket.write_all(&empty)?;
-                socket.write_all(startup::IDLE)?;
+                socket.sync(&empty)?;
+                socket.write_all(IDLE)?;
             }
-            Self::Malformed => socket.write_all(&Frame::new(b'C', b"UPDATE 0x\0").encode())?,
-            Self::Empty => socket.write_all(&Frame::header(b'I', 0))?,
-            Self::Copy => socket.write_all(&Frame::new(b'G', b"\0\0\0").encode())?,
+            Self::BadTag => socket.sync(&Frame::new(b'C', b"UPDATE 0x\0").encode())?,
+            Self::Reject(b'G') => socket.sync(&Frame::new(b'G', b"\0\0\0").encode())?,
+            Self::Reject(tag) => socket.sync(&Frame::header(tag, 0))?,
         }
         socket.read_closed()
     }

@@ -3,29 +3,26 @@ mod sealed;
 use crate::port::{
     Disposition, Row, config, notify,
     ready::{
-        self,
+        self, queue,
         targets::{Finalizing, Transaction},
     },
     sessions::peers::{Lifecycle, Slot},
 };
 use dope::{
-    core::{
-        driver::{self, route::KeyTag},
-        executor::task::{context::Context, wait},
-    },
+    core::driver::{self, route::KeyTag},
     manifold::client::conn,
 };
-use o3::{alloc, base::cell::region};
-use sealed::signals::Signals;
+use dope_fiber::task::{context::Context, wait};
+use o3::{alloc, base::cell::region, depot::queue::links};
+pub(crate) use sealed::signals::Signals;
 use std::{cell, pin, task::Poll};
 
 pub struct Shared<'d, const ID: u8, P: ready::Policy> {
     pub(crate) database: crate::Config,
-    pub(crate) index: ready::raw::Index<'d, ID, P>,
+    pub(crate) index: queue::Index<'d, ID, P>,
     pub(super) next: cell::Cell<Step>,
     pub(crate) notifications: notify::Queue<'d>,
-    pub(crate) signals: Signals<'d, ID>,
-    pub(crate) scram: crate::port::raw::Scram<'d, ID>,
+    pub(crate) scram: crate::port::Scram<'d, ID>,
 }
 
 impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
@@ -34,13 +31,14 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         config: &config::Config<P, M>,
         driver: driver::Reference<'d>,
         proof: region::Identity<'d>,
+        scope: &links::raw::Scope<'d, crate::Path<ID>>,
     ) -> Result<Self, alloc::Error> {
         let layouts = &config.layouts;
         let cap = layouts.ready.capacity;
         let wait = wait::Capacity::new(config.admission_waiters);
         Ok(Self {
             database: db,
-            index: ready::raw::Index::try_new(layouts.ready, driver)?,
+            index: queue::Index::try_new(layouts.ready, driver, Signals::new(driver, wait), scope)?,
             next: cell::Cell::new(Step::Retire),
             notifications: notify::Queue::try_new(
                 driver,
@@ -49,27 +47,25 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
                 wait,
                 proof,
             )?,
-            signals: Signals::new(driver, wait),
-            scram: crate::port::raw::Scram::try_new(cap, proof)?,
+            scram: crate::port::Scram::try_new(cap, proof)?,
         })
     }
 
     /// Operations can use prepared peers while another connection is opening.
     pub(crate) fn failure(&self) -> Option<crate::reply::Error<'d, ID>> {
-        match self.signals.failure() {
+        match self.signals().failure() {
             Some(crate::reply::Error::Open(_)) if self.index.count() != 0 => None,
             failure => failure,
         }
     }
 
     pub(crate) fn fail(&self, error: crate::Error) {
-        self.signals.record_fatal(error);
+        self.signals().record_fatal(error);
         self.wake_all();
     }
 
-    pub(crate) fn wake_ready(&self) {
-        self.signals.ready.notify();
-        self.signals.egress.notify();
+    pub(crate) fn signals(&self) -> &Signals<'d, ID> {
+        &self.index.state().signals
     }
 
     pub(crate) fn reconnect<const WAKE: bool>(
@@ -77,7 +73,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         conn: conn::Id<'d, KeyTag<ID>>,
         mut cause: crate::Error,
     ) {
-        ready::raw::Entry::close::<WAKE, false>(self, conn, &mut cause, Disposition::Reconnect);
+        queue::Entry::close::<WAKE, false>(self, conn, &mut cause, Disposition::Reconnect);
     }
 
     pub(in crate::port) fn slot(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Option<&Row<'d, ID>> {
@@ -100,13 +96,13 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
     }
 
     pub(crate) fn wake_all(&self) {
-        self.wake_ready();
+        self.signals().wake_ready();
         self.notifications.waiters.notify();
-        self.signals.frames.notify();
+        self.signals().frames.notify();
     }
 
-    pub(crate) fn held(&self, id: Transaction<'d, ID>) -> Option<ready::raw::Entry<'_, 'd, ID, P>> {
-        let entry = ready::raw::Entry::lookup(self, id.conn.index().into())?;
+    pub(crate) fn held(&self, id: Transaction<'d, ID>) -> Option<queue::Entry<'_, 'd, ID, P>> {
+        let entry = queue::Entry::lookup(self, id.conn.index().into())?;
         entry.slot().held(id)?;
         Some(entry)
     }
@@ -117,7 +113,7 @@ impl<'d, const ID: u8, P: ready::Policy> Shared<'d, ID, P> {
         waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
         ctx: &Context<'_, 'd>,
     ) -> Poll<Result<(), wait::Error<'d>>> {
-        if let Some(entry) = ready::raw::Entry::lookup(self, target.conn.index().into())
+        if let Some(entry) = queue::Entry::lookup(self, target.conn.index().into())
             && entry.slot().owner::<true>(&target).is_some()
         {
             entry.try_register(waiter, ctx)?;

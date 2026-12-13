@@ -1,24 +1,31 @@
+use crate::common::Probe as _;
 use crate::common::{Runtime, external::runtime::Operation, topology, wire::checked::Database};
 use cartel_pg::port::config::setup::Plan;
 use cartel_pg::port::{self, Instance, ready::RoundRobin};
 use cartel_pg::{api::Client, port::config, reply};
-use dope::core::{BranchError, executor::task::wait};
+use dope::core::BranchError;
 use dope::{
+    core::driver::schedule::clock::timer::{Alarm, Timer},
     core::executor::drive,
     manifold::{network::client::topology::plan::Standard, timing},
 };
+use dope_fiber::{
+    session::Drive,
+    task::{Fiber, wait},
+};
+use dope_test::turn;
 use o3::base::time::Positive;
-use std::net::SocketAddr;
 use std::num::NonZero;
+use std::{iter, net::SocketAddr};
 
 #[derive(Debug)]
-pub struct Reply<'a, 'd> {
-    pub kind: &'a reply::Error<'d>,
+pub struct Reply<'a, 'd, const ID: u8> {
+    pub kind: reply::Kind<'a, 'd, ID>,
     pub wake: Option<(NonZero<u32>, u32)>,
 }
 
-impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
-    fn from(error: &'a reply::Error<'d>) -> Self {
+impl<'a, 'd, const ID: u8> From<&'a reply::Error<'d, ID>> for Reply<'a, 'd, ID> {
+    fn from(error: &'a reply::Error<'d, ID>) -> Self {
         let wake = match error {
             reply::Error::Wait(error) | reply::Error::Admission { error, .. } => match error {
                 wait::Error::QueueFull { wake, .. } | wait::Error::SlotFull(wake) => {
@@ -28,7 +35,10 @@ impl<'a, 'd> From<&'a reply::Error<'d>> for Reply<'a, 'd> {
             },
             _ => None,
         };
-        Self { kind: error, wake }
+        Self {
+            kind: error.kind(),
+            wake,
+        }
     }
 }
 
@@ -49,7 +59,32 @@ type Startup = Result<Option<cartel_pg::Error>, drive::Error>;
 type PlanError = BranchError<cartel_pg::ConfigError, config::Error>;
 
 pub(crate) fn try_plan<I: Instance>(capacity: config::Capacities) -> Result<Plan<I>, PlanError> {
-    plan(config::Config::new(capacity))
+    try_window(capacity, config::DEFAULT_OPERATION_WINDOW)
+}
+
+pub(crate) fn try_window<I: Instance>(
+    capacity: config::Capacities,
+    window: Positive,
+) -> Result<Plan<I>, PlanError> {
+    plan(config::Config::with_window(capacity, window))
+}
+
+#[allow(dead_code)]
+#[track_caller]
+pub(crate) fn assert_pending<'d>(runtime: &mut impl Drive<'d>, query: impl Fiber<'d>) {
+    let poll = runtime.drive((), turn::TEST.poll_once(query));
+    assert!(
+        matches!(poll, Ok(None)),
+        "one poll: {:?}",
+        poll.map(|out| out.is_none())
+    );
+}
+
+pub(crate) fn try_drive<'d, T>(
+    runtime: &mut impl Drive<'d>,
+    query: impl Fiber<'d, Output = Result<T, reply::Error<'d>>>,
+) -> Result<T, Operation> {
+    Ok(runtime.drive((), query)??)
 }
 
 fn plan<I: Instance>(
@@ -63,24 +98,32 @@ fn plan<I: Instance>(
 }
 
 impl Queries {
-    pub const CAPACITY: config::Capacities = config::Capacities {
-        connections: 1,
-        inflight: 2,
-        admission_waiters: 2,
-        requests: config::Request {
-            frames: 2,
-            frame_bytes: 512,
-        },
-        responses: config::Response {
-            items: 2,
-            bytes: 256,
-            frame_bytes: 128,
-        },
-        notifications: config::Notification {
-            items: 1,
-            bytes: 128,
-        },
-    };
+    pub fn alarms(timer: Timer<'_>) -> Vec<Alarm<'_>> {
+        iter::from_fn(|| timer.try_alarm().ok()).collect()
+    }
+
+    pub const CAPACITY: config::Capacities = Self::slots(1, 2);
+
+    pub const fn slots(peers: usize, inflight: usize) -> config::Capacities {
+        config::Capacities {
+            connections: peers,
+            inflight,
+            admission_waiters: 2,
+            requests: config::Request {
+                frames: inflight,
+                frame_bytes: 512,
+            },
+            responses: config::Response {
+                items: inflight,
+                bytes: 256,
+                frame_bytes: 128,
+            },
+            notifications: config::Notification {
+                items: 1,
+                bytes: 128,
+            },
+        }
+    }
 
     pub const ONE_INFLIGHT: config::Capacities = config::Capacities {
         inflight: 1,
@@ -118,7 +161,7 @@ impl Queries {
     };
 
     pub fn try_config() -> Result<cartel_pg::Config, cartel_pg::ConfigError> {
-        cartel_pg::Config::new(
+        cartel_pg::Config::try_new(
             String::from("user"),
             String::from("password"),
             String::from("database"),
@@ -168,7 +211,7 @@ impl Queries {
         runtime: &mut Runtime<'app, '_, 'port, 'd, I, P>,
     ) -> Result<Client<'app, 'port, 'd, I>, Operation> {
         let client = runtime.root_client();
-        runtime.drive((), client.wait_ready())??;
+        try_drive(runtime, client.wait_ready())?;
         Ok(client)
     }
 }

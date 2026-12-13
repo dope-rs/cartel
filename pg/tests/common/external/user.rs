@@ -218,10 +218,6 @@ cartel_pg::pg_database! {
     pub enum Aggregate {}
 
     impl Aggregate {
-        pub fn count_copy() -> i64 {
-            CopyItem::count()
-        }
-
         #[query(optional_value)]
         pub fn optional_id(take: bool, id: i64) -> Option<i64> {
             ("SELECT NULLIF($2::bigint, 0) WHERE $1::boolean", (take, id))

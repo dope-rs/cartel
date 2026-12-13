@@ -11,9 +11,14 @@ pub mod scram;
 
 use api::sql::Timeout;
 use api::traits::Sealed;
-use cartel_core::Bytes;
-use cartel_core::reply::{retain, usage::Counted};
-use o3::buffer::{hold, storage};
+use cartel_core::{
+    frame,
+    reply::{retain::Wake, store::Arena, usage},
+};
+use dope::{core::driver::route, net::link::egress::data};
+use o3::buffer::{storage, write::consume::Stored};
+use o3::depot::queue::pool::fair::credit::{Claim, Detached};
+use o3::mem::credit::fair::Counted;
 use o3::{alloc, base::marker::ThreadBound};
 use port::replies;
 use protocol::{
@@ -32,7 +37,7 @@ use std::{
 pub use cartel_core::deadline::RequestPhase;
 pub use cartel_core::{sql, sql::Rows};
 pub use cartel_gen::pg_database;
-pub use dope::core::executor::task::Fiber;
+pub use dope_fiber::task::Fiber;
 pub use o3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -66,8 +71,20 @@ impl<T: Copy> Range<T> {
     }
 }
 
-type ReplyRow<'d> = replies::Row<storage::Shared<hold::Owner<'d>>>;
-type Node<'p, 'd> = retain::raw::Node<'p, 'd, ReplyRow<'d>, Counted>;
+type RequestFrame<'d> = data::Body<'d, data::Frame<frame::Policy>>;
+type ReplyRow<'d> = replies::Row<Stored<'d>>;
+type Path<const ID: u8> = ((<route::KeyTag<ID> as route::Identity>::Path, ()), (((),),));
+type Responses<'d, const ID: u8> = Arena<
+    'd,
+    ReplyRow<'d>,
+    usage::Counted,
+    replies::ReplyFailure<'d>,
+    replies::Tag<'d, ID>,
+    false,
+    1,
+    Path<ID>,
+>;
+type Node<'p, 'd> = Detached<'p, ReplyRow<'d>, Counted, Claim<'p, 'd, Wake<'d>, Counted>>;
 
 fn owned_text(value: String) -> Value<String> {
     Value::from(if value.is_empty() {
@@ -172,7 +189,26 @@ impl Uuid {
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Value::hex(&self.0).as_str())
+        const TABLE: Result<&[storage::Str<[u8; 1]>; 17], ()> =
+            match storage::Str::try_table(b"0123456789abcdef-") {
+                Some(table) => Ok(table),
+                None => Err(()),
+            };
+        let hex = const {
+            match TABLE {
+                Ok(table) => table,
+                Err(_) => panic!("hex"),
+            }
+        };
+        let mut ascii = [hex[16]; 36];
+        let mut at = 0;
+        for (i, &byte) in self.0.iter().enumerate() {
+            at += usize::from(matches!(i, 4 | 6 | 8 | 10));
+            ascii[at] = hex[usize::from(byte >> 4)];
+            ascii[at + 1] = hex[usize::from(byte & 15)];
+            at += 2;
+        }
+        f.write_str(storage::Str::join(&ascii))
     }
 }
 
@@ -203,7 +239,7 @@ pub enum ConfigError {
 pub(crate) use scram::Password;
 
 impl Config {
-    pub fn new(user: String, password: String, database: String) -> Result<Self, ConfigError> {
+    pub fn try_new(user: String, password: String, database: String) -> Result<Self, ConfigError> {
         let mut password = Password::new(password);
         Self::without_nul(ConfigField::User, user.as_bytes(), 0)?;
         let bytes = password.as_bytes();

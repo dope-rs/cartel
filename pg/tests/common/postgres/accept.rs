@@ -91,7 +91,16 @@ pub const REPLIES: [(Frame<'static>, Option<Rejection<'static>>); 14] = [
     ),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    Idle,
+    Held,
+    Command,
+    Stream,
+}
+
 pub trait Listener<'a> {
+    fn prepared(&self, timeout: Option<Duration>) -> Result<peer::Stream<'a>, Error>;
     fn try_start(
         &self,
         timeout: Option<Duration>,
@@ -100,18 +109,23 @@ pub trait Listener<'a> {
     fn session(&self) -> Result<peer::Stream<'a>, Error>;
     fn group_settle(&self) -> Result<(), SettleError>;
     fn finalizer(&self) -> Result<(), Error>;
-    fn recovery(&self, idle: bool, held: bool) -> Result<(), Error>;
+    fn recovery(&self, case: Recovery) -> Result<(), Error>;
     fn least_loaded(&self, initial: usize, selected: usize) -> Result<(), Error>;
 }
 
 impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
+    fn prepared(&self, timeout: Option<Duration>) -> Result<peer::Stream<'a>, Error> {
+        let stream = self.accept_in(timeout)?;
+        stream.prepare()?;
+        Ok(stream)
+    }
+
     fn try_start(
         &self,
         timeout: Option<Duration>,
         key: Option<(i32, i32)>,
     ) -> Result<peer::Stream<'a>, Error> {
-        let stream = self.accept_in(timeout)?;
-        stream.prepare()?;
+        let stream = self.prepared(timeout)?;
         startup::read(&stream)?;
         if let Some((pid, secret)) = key {
             stream.write_all(startup::AUTH_OK)?;
@@ -184,30 +198,39 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         stream.read_closed()
     }
 
-    fn recovery(&self, idle: bool, held: bool) -> Result<(), Error> {
-        let first = self.try_start(Some(Duration::from_secs(1)), None)?;
-        if idle {
+    fn recovery(&self, case: Recovery) -> Result<(), Error> {
+        fn start<'p>(
+            peer: &peer::TcpAcceptor<'p>,
+            case: Recovery,
+        ) -> Result<peer::Stream<'p>, Error> {
+            let timeout = Some(Duration::from_secs(1));
+            if case != Recovery::Stream {
+                return peer.try_start(timeout, None);
+            }
+            let socket = peer.prepared(timeout)?;
+            Database::start(&socket)?;
+            Ok(socket)
+        }
+        let first = start(self, case)?;
+        if case == Recovery::Idle {
             first.write_all(startup::IDLE)?;
             first.read_closed()?;
         } else {
             read_empty(&first, b'S')?;
         }
-        let first = if held {
+        if case == Recovery::Held {
             first.write_all(&Frame::new(b'E', b"SERROR\0C23505\0Mheld response\0\0").encode())?;
             first.write_all(startup::IDLE)?;
             drop(first);
-            None
-        } else {
-            Some(first)
-        };
-        let next = self.try_start(Some(Duration::from_secs(1)), None)?;
-        if idle || held {
-            next.write_all(&Frame::new(b'A', b"\0\0\0\x02replacement\0ready\0").encode())?;
-        } else if let Some(first) = &first {
+        } else if case != Recovery::Idle {
+            let next = start(self, case)?;
             let _ = first
                 .write_all(&Frame::new(b'E', b"SERROR\0CXX000\0Mstale generation\0\0").encode());
             let _ = first.write_all(startup::IDLE);
+            return next.recover();
         }
+        let next = start(self, case)?;
+        next.notify(&[(2, "replacement", "ready")])?;
         next.recover()
     }
 

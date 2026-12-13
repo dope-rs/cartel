@@ -1,10 +1,10 @@
+use crate::port;
 use crate::protocol::{Length, Offset, Reason, Wire, encode, messages::Fe};
 use crate::scram::Base64;
 use base64::Engine as _;
 use base64::engine::general_purpose;
 use dope::core::{Backend, dope_sys::thread::Thread as _};
-use o3::buffer::write::Sink as _;
-use o3::depot::queue::links;
+use o3::buffer::{bytes::bounded, write::Sink as _};
 use sha2::block_api::compress256;
 use std::{iter, mem, slice};
 use subtle::ConstantTimeEq as _;
@@ -89,7 +89,7 @@ impl Keys {
 }
 
 pub(crate) struct Deriving {
-    server_first: parser::Retained,
+    server_first: bounded::raw::Field<Box<[u8]>, 2, CLIENT_NONCE_BYTES>,
     key: kdf::KdfKey,
 }
 
@@ -100,12 +100,12 @@ enum State {
     Complete,
 }
 
-pub(crate) struct Scram {
-    pub(crate) slot: links::Index,
+pub(crate) struct Scram<'p, 'd, const ID: u8> {
+    pub(crate) slot: port::Handshake<'p, 'd, ID>,
     state: State,
 }
 
-impl Scram {
+impl<'p, 'd, const ID: u8> Scram<'p, 'd, ID> {
     pub(super) fn write_first(
         out: &mut encode::Writer<'_>,
         nonce: &[u8; CLIENT_NONCE_BYTES],
@@ -130,7 +130,7 @@ impl Scram {
         Ok(encode_nonce(raw))
     }
 
-    pub(super) fn new(slot: links::Index, nonce: [u8; CLIENT_NONCE_BYTES]) -> Self {
+    pub(super) fn new(slot: port::Handshake<'p, 'd, ID>, nonce: [u8; CLIENT_NONCE_BYTES]) -> Self {
         Self {
             slot,
             state: State::AwaitServerFirst(nonce),
@@ -145,9 +145,12 @@ impl Scram {
         let mut first = Sha256::new(64);
         let mut outer = Zeroizing::new(IV);
         hmac(password, &mut first.state, &mut outer);
-        decode_base64(parsed.salt, &mut first)?;
-        let rounds = kdf::try_iterations(parsed.iterations)?;
-        let message = parsed.try_retain()?;
+        decode_salt(parsed.salt, &mut first)?;
+        let rounds = kdf::try_rounds(parsed.first.data())?;
+        let message = parsed
+            .first
+            .try_copy()
+            .map_err(crate::Error::StorageExhausted)?;
         let mut key = kdf::KdfKey {
             first: Secret32::new([0; 32]),
             iterations: rounds,
@@ -219,7 +222,7 @@ impl Deriving {
     ) -> Result<Signature, encode::Error> {
         let (first, nonce, client) = self.server_first.parts();
         let mut proof = Secret32::new([0; 32]);
-        hmac_auth_message(keys.stored.as_array(), client, first, nonce, &mut proof);
+        auth_mac(keys.stored.as_array(), client, first, nonce, &mut proof);
         for (left, right) in iter::zip(proof.as_array_mut(), keys.client.as_array()) {
             *left ^= *right;
         }
@@ -227,14 +230,14 @@ impl Deriving {
         general_purpose::STANDARD
             .internal_encode(proof.as_array(), &mut encoded[..PROOF_BYTES - 1]);
         let mut expected = Secret32::new([0; 32]);
-        hmac_auth_message(keys.server.as_array(), client, first, nonce, &mut expected);
+        auth_mac(keys.server.as_array(), client, first, nonce, &mut expected);
 
         out.write_slices([b"c=biws,r=", nonce, b",p=", encoded.as_slice()])?;
         Ok(Signature(expected))
     }
 }
 
-fn decode_base64(encoded: Wire<'_>, hash: &mut Sha256) -> Result<(), crate::Error> {
+fn decode_salt(encoded: Wire<'_>, hash: &mut Sha256) -> Result<(), crate::Error> {
     let mut chunks = (0u32..).zip(encoded.as_slice().chunks(4)).peekable();
     while let Some((index, chunk)) = chunks.next() {
         if chunks.peek().is_some()
@@ -251,7 +254,7 @@ fn decode_base64(encoded: Wire<'_>, hash: &mut Sha256) -> Result<(), crate::Erro
             .map_err(|error| {
                 crate::Error::ServerFirstBase64(Base64::at(error, (index * 4) as usize))
             })?;
-        hash.update(decoded.get(..len).unwrap_or(&decoded));
+        hash.update(decoded.split_at(len).0);
     }
     Ok(())
 }
@@ -350,13 +353,7 @@ fn write_state(state: &[u32; 8], output: &mut [u8; 32]) {
     }
 }
 
-fn hmac_auth_message(
-    key: &[u8; 32],
-    client: &[u8],
-    first: &[u8],
-    server: &[u8],
-    output: &mut Secret32,
-) {
+fn auth_mac(key: &[u8; 32], client: &[u8], first: &[u8], server: &[u8], output: &mut Secret32) {
     let mut mac = Sha256::new(64);
     let mut outer = Zeroizing::new(IV);
     hmac(key, &mut mac.state, &mut outer);

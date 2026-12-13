@@ -7,18 +7,18 @@ use cartel_pg::protocol::value::decode::RowReader;
 use cartel_pg::{
     api::{results::Row, traits::Stream as _},
     port::{Instance, config, ready::RoundRobin},
-    protocol::{Reason, value::encode::Parameters},
+    protocol::{Reason, Wire, value::encode::Parameters},
     reply,
-    schema::{self, QuerySet, result},
+    schema::{self, QuerySet, array::Element, result},
 };
 use dope::{
     core::{BranchError, executor::drive},
     manifold::{network::client::topology::plan::Side, timing::Throughput},
 };
+use dope_fiber::session::Drive as _;
 use dope_test::alloc::Tracker;
 use dope_test::harness::{GUARD, peer};
-use o3::depot::array::init::Guard;
-use std::{cell::Cell, fmt::Debug, mem::MaybeUninit, ops::ControlFlow};
+use std::cell::Cell;
 
 pub struct Database;
 
@@ -138,6 +138,13 @@ impl<const SCALAR: bool> schema::TypedQuery for ArrayQuery<SCALAR> {
 impl ArrayQuery {
     pub const NULL: &[u8] = b"\0\x01\xff\xff\xff\xff";
 
+    pub fn rejection<'a, T: Element<'a>>(input: &'a [u8], tail: &[u8]) -> Result<Reason, RowError> {
+        let mut bytes = Wire::try_new(input).map_err(|cause| RowError::Unexpected(Err(cause)))?;
+        let reason = Database::rejection(T::__read(&mut bytes).map(drop))?;
+        assert_eq!(bytes.as_slice(), tail);
+        Ok(reason)
+    }
+
     pub fn wire(values: &[&[u8]], trailing: &[u8]) -> Vec<u8> {
         let length =
             20 + values.iter().map(|value| 4 + value.len()).sum::<usize>() + trailing.len();
@@ -226,41 +233,31 @@ impl schema::QueryGroup for Bind {
 }
 
 impl Bind {
-    pub const BODY: &[u8] = b"\0bind\0\0\x01\0\x01\0\x03\
+    const BODY: &[u8] = b"\0bind\0\0\x01\0\x01\0\x03\
         \0\0\0\x04\0\0\0\x07\0\0\0\x02ok\
         \0\0\0\x19\0\0\0\x01\0\0\0\0\0\0\0\x19\
         \0\0\0\x01\0\0\0\x01\0\0\0\x01x\0\x01\0\x01";
 
-    pub fn serve(socket: &mut &peer::Stream<'_>) -> Result<Vec<Vec<u8>>, Error> {
+    pub fn serve(socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
         Database::start(socket)?;
-        let mut received = Vec::new();
-        loop {
-            let mut tag = [0];
-            if socket.read(&mut tag)? == 0 {
-                return Ok(received);
-            }
-            let body = startup::read(socket)?;
-            let tag = tag[0];
-            if tag != b'B' {
+        let select = (
+            b"\0count_projection\0\0\x01\0\x01\0\0\0\x01\0\x01".as_slice(),
+            b"SELECT 0\0".as_slice(),
+        );
+        for (expected, command) in [select, select, (Self::BODY, b"INSERT 0 1\0")] {
+            if socket.tagged(b'B')? != expected {
                 return Err(Error::UnexpectedRequest);
             }
-            let command = if body.as_slice() == Self::BODY {
-                &b"INSERT 0 1\0"[..]
-            } else {
-                b"SELECT 0\0"
-            };
-            received.push(body);
-            for (expected, bytes) in [(b'E', &b"\0\0\0\0\0"[..]), (b'S', &b""[..])] {
-                let (tag, body) = socket.frame()?;
-                if tag != expected || body != bytes {
-                    return Err(Error::UnexpectedRequest);
-                }
-            }
+            Database::execute(socket)?;
             socket.write_all(&Frame::batch([
                 Frame::new(b'2', &[]),
                 Frame::new(b'C', command),
                 Frame::new(b'Z', b"I"),
             ]))?;
+        }
+        match socket.read(&mut [0])? {
+            0 => Ok(()),
+            _ => Err(Error::UnexpectedRequest),
         }
     }
 }
@@ -396,15 +393,25 @@ impl Database {
     }
 
     fn accept(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        loop {
-            let (tag, _) = socket.frame()?;
-            match tag {
-                b'B' | b'E' => {}
-                b'S' => break,
-                _ => return Err(Error::UnexpectedRequest),
-            }
+        let body = socket.tagged(b'B')?;
+        let id = body.strip_suffix(b"\0\0\x01\0\x01\0\0\0\x01\0\x01");
+        let valid = matches!(
+            id,
+            Some(b"\0text" | b"\0recover" | b"\0namearray" | b"\0scalararray")
+        ) || body.as_slice() == b"\0MixedRow.all_rows\0\0\0\0\0\0\x01\0\x01"
+            || body.starts_with(b"\0RangeQuery.bounds\0");
+        if !valid {
+            return Err(Error::UnexpectedRequest);
         }
+        Self::execute(socket)?;
         socket.write_all(&Frame::header(b'2', 0)).map_err(Error::Io)
+    }
+
+    fn execute(socket: &peer::Stream<'_>) -> Result<(), Error> {
+        if socket.tagged(b'E')? != [0; 5] || !socket.tagged(b'S')?.is_empty() {
+            return Err(Error::UnexpectedRequest);
+        }
+        Ok(())
     }
 
     pub const CAPACITY: config::Capacities = config::Capacities {
@@ -433,10 +440,10 @@ impl Database {
         }
     }
 
-    pub fn rows<Q, G, I, T: Debug, const N: usize>(
+    pub fn rows<Q, G, I, const N: usize>(
         bytes: [&[u8]; N],
-        mut check: impl for<'p, 'd> FnMut(usize, Row<'p, 'd, Q::Row>) -> T,
-    ) -> Result<([T; N], [usize; 4]), RowError>
+        mut check: impl for<'p, 'd> FnMut(usize, Row<'p, 'd, Q::Row>) -> Result<(), RowError>,
+    ) -> Result<[usize; 4], RowError>
     where
         Q: schema::TypedQuery<Result = result::Rows>,
         Self: schema::Contains<(Q, G, I)>,
@@ -446,7 +453,7 @@ impl Database {
             |socket| Self::serve(socket, [bytes]),
             |server| {
                 let plan = try_plan::<Self>(Self::CAPACITY).map_err(RowError::Plan)?;
-                let row = topology::Scope::default().session::<true, _, _>(
+                let (checked, counts) = topology::Scope::default().session::<true, _, _>(
                     plan,
                     server.addr(),
                     (1, 1_000),
@@ -458,24 +465,18 @@ impl Database {
                             Err(error) => Ok(Err(error)),
                             Ok(()) => app.drive((), dope_fiber::fiber!('_ => async move {
                                 let mut stream = (N != 1).then(|| Q::stream::<G, I, _, _, _, (), 0, _>(client, Default::default()));
-                                let mut storage = MaybeUninit::uninit();
-                                let mut output = Guard::<_, N>::new(&mut storage);
-                                let values = loop {
-                                    let slot = match output.next() {
-                                        ControlFlow::Break(full) => break full.into_array(),
-                                        ControlFlow::Continue(slot) => slot,
-                                    };
+                                let mut observed = Ok(());
+                                for index in 0..N {
                                     let row = match &mut stream {
                                         Some(rows) => rows.next().await?.ok_or(cartel_pg::Error::NotFound)?,
                                         None => client.run_first::<Q, G, I, Row<'_, '_, _>>(Default::default()).await?,
                                     };
-                                    let index = slot.as_slice().len();
-                                    output = slot.insert(check(index, row));
+                                    observed = observed.and(check(index, row));
                                 };
                                 if let Some(mut rows) = stream {
                                     ::core::assert!(rows.next().await?.is_none(), "extra row");
                                 }
-                                Ok::<_, reply::Error<'_>>(values)
+                                Ok::<_, reply::Error<'_>>(observed)
                             })),
                         });
                         Ok::<_, drive::Error>(result?.map(|value| (value, counts)).map_err(|error| format!("{:?}", Reply::from(&error))))
@@ -490,7 +491,8 @@ impl Database {
                     .finish()
                     .map_err(RowError::Finish)?
                     .map_err(RowError::Script)?;
-                Ok(row)
+                checked?;
+                Ok(counts)
             },
         )
         .map_err(RowError::Spawn)?

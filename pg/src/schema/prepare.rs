@@ -12,13 +12,13 @@ use crate::{
 pub(super) const PROBE: &[u8] = &{
     const SQL: &str = "SELECT NULL::ltree";
     const LENGTHS: FrameLengths = const {
-        match groups::statement_lengths(schema::LTREE_PROBE_NAME, SQL, &[]) {
+        match groups::stmt_lengths(schema::LTREE_PROBE, SQL, &[]) {
             Ok(value) => value,
             Err(_) => panic!("probe"),
         }
     };
     let mut bytes = [0; groups::wire_size(LENGTHS)];
-    write_statement(&mut bytes, schema::LTREE_PROBE_NAME, SQL, &[], LENGTHS);
+    write_stmt(&mut bytes, schema::LTREE_PROBE, SQL, &[], LENGTHS);
     bytes
 };
 
@@ -70,7 +70,7 @@ impl<'a, I: schema::QuerySet> Prepare<'a, I> {
             result: result::Kind::Command,
         }; N];
         let mut tail = bytes.as_mut_slice();
-        if layout.flags & desc::DYNAMIC_LTREE != 0 {
+        if layout.flags & desc::LTREE_FLAG != 0 {
             tail = encode::put(tail, PROBE);
         }
         let mut stmts = Statements::new(I::Groups::ENTRIES);
@@ -80,7 +80,7 @@ impl<'a, I: schema::QuerySet> Prepare<'a, I> {
                 Ok(value) => value,
                 Err(error) => return Err(error),
             };
-            tail = write_statement(tail, query.name, query.sql, query.param_oids, lengths);
+            tail = write_stmt(tail, query.name, query.sql, query.param_oids, lengths);
             replies[at] = Reply {
                 param_oids: query.param_oids,
                 result: query.result,
@@ -111,7 +111,7 @@ impl<'a, I: schema::QuerySet> Prepare<'a, I> {
     }
 }
 
-const fn write_statement<'a>(
+const fn write_stmt<'a>(
     out: &'a mut [u8],
     name: &str,
     sql: &str,
@@ -143,7 +143,7 @@ impl<I: schema::QuerySet> Cursor<I> {
     }
 
     fn query_types(&self) -> Option<desc::Registry> {
-        if Prepare::<I>::LAYOUT.flags & desc::DYNAMIC_LTREE == 0 {
+        if Prepare::<I>::LAYOUT.flags & desc::LTREE_FLAG == 0 {
             return Some(desc::Registry::default());
         }
         self.registry.ltree.and(Some(self.registry))

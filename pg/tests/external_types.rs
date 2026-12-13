@@ -1,7 +1,8 @@
 use crate::common::external::{
-    row::{AllTypes, AllTypesOrderedOptional},
+    row::{AllTypes, AllTypesOrderedOptional, Numbers},
     runtime::{self, Limits},
 };
+use dope_fiber::session::Drive as _;
 
 use cartel_pg::{Binary, Date, Range, Timestamp, Uuid, schema::TypedQuery};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -11,6 +12,13 @@ pub mod common;
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn type_roundtrips_full() -> Result<(), runtime::Error> {
+    fn numbers(row: &Numbers, ints: (i16, i32, i64), floats: (f32, f64), flag: bool, text: &str) {
+        assert_eq!((row.v_i16, row.v_i32, row.v_i64), ints);
+        assert!((row.v_f32 - floats.0).abs() < 1e-6);
+        assert!((row.v_f64 - floats.1).abs() < 1e-9);
+        assert_eq!((row.v_bool, row.v_string.as_str()), (flag, text));
+    }
+
     Limits::default().try_database::<AllTypes>(|rt, client| {
         rt.drive((), dope_fiber::fiber!('_ => async move {
             client.command(
@@ -29,30 +37,20 @@ fn type_roundtrips_full() -> Result<(), runtime::Error> {
             {
                 let row = AllTypes::by_id(client, 1).await?;
                 ::core::assert_eq!(row.0.0.id, 1);
-                ::core::assert_eq!(row.0.0.v_i16, 12345);
-                ::core::assert_eq!(row.0.0.v_i32, 123456789);
-                ::core::assert_eq!(row.0.0.v_i64, 9876543210);
-                ::core::assert!((row.0.0.v_f32 - 1.5).abs() < 1e-6);
-                ::core::assert!((row.0.0.v_f64 - 2.5).abs() < 1e-9);
-                ::core::assert!(row.0.0.v_bool);
-                ::core::assert_eq!(row.0.0.v_string, "rust √");
+                numbers(&row.0.0, (12345, 123456789, 9876543210), (1.5, 2.5), true, "rust √");
                 ::core::assert_eq!(row.0.1.v_bytes, ::std::vec![0xca, 0xfe, 0xba, 0xbe]);
                 assert_eq!(row.0.1.v_uuid.to_string(), "00112233-4455-6677-8899-aabbccddeeff");
                 ::core::assert_eq!(row.0.1.v_ltree.as_ref(), "a.b.c");
-                ::core::assert_eq!(row.1.0.o_i32, Some(42));
-                ::core::assert_eq!(row.1.0.o_i64, Some(43));
-                ::core::assert_eq!(row.1.0.o_bool, Some(true));
+                assert_eq!((row.1.0.o_i32, row.1.0.o_i64, row.1.0.o_bool),
+                           (Some(42), Some(43), Some(true)));
                 ::core::assert_eq!(row.1.0.label.as_deref(), Some("opt"));
                 ::core::assert_eq!(row.1.0.o_bytes, Some(::std::vec![0xde, 0xad]));
                 assert_eq!(row.1.0.o_uuid, Some(Uuid::from_bytes([0x20; 16])));
 
                 let row2 = AllTypes::by_id(client, 2).await?;
-                ::core::assert!(row2.1.0.o_i32.is_none());
-                ::core::assert!(row2.1.0.o_i64.is_none());
-                ::core::assert!(row2.1.0.o_bool.is_none());
-                ::core::assert!(row2.1.0.label.is_none());
-                ::core::assert!(row2.1.0.o_bytes.is_none());
-                ::core::assert!(row2.1.0.o_uuid.is_none());
+                let empty = &row2.1.0;
+                assert_eq!((empty.o_i32, empty.o_i64, empty.o_bool), (None, None, None));
+                assert_eq!((&empty.label, &empty.o_bytes, &empty.o_uuid), (&None, &None, &None));
                 assert_eq!(AllTypesOrderedOptional::STATEMENT_NAME, "AllTypes.ordered_optional");
                 assert!(matches!(AllTypes::ordered_optional(client).await?.as_slice(),
                     [(second, -2), (first, -1)] if second == &row2.1.0 && first == &row.1.0));
@@ -96,13 +94,7 @@ fn type_roundtrips_full() -> Result<(), runtime::Error> {
             AllTypes::set_temporal(client, 1, uuid, ts, date, ltree)
                 .await?;
             let row = AllTypes::by_id(client, 1).await?;
-            ::core::assert_eq!(row.0.0.v_i16, 321);
-            ::core::assert_eq!(row.0.0.v_i32, 654);
-            ::core::assert_eq!(row.0.0.v_i64, 987);
-            ::core::assert!((row.0.0.v_f32 - 1.25).abs() < 1e-6);
-            ::core::assert!((row.0.0.v_f64 - 6.5).abs() < 1e-9);
-            ::core::assert!(!row.0.0.v_bool);
-            ::core::assert_eq!(row.0.0.v_string, "updated");
+            numbers(&row.0.0, (321, 654, 987), (1.25, 6.5), false, "updated");
             ::core::assert_eq!(row.0.1.v_bytes, ::std::vec![0xaa, 0xbb]);
             assert_eq!(row.1.0.o_i64, Some(4_000_000_000));
             assert_eq!((row.1.0.label, row.1.0.o_bytes), (None, Some(vec![])));

@@ -44,7 +44,9 @@ fn validates_capacities() {
     ));
     caps.connections = 0x0080_0000;
     let primary = conn::Capacity::try_from(caps.connections).expect("valid primary");
-    let sides = <side::Capacity>::try_new(primary).err().expect("side capacity");
+    let sides = <side::Capacity>::try_new(primary)
+        .err()
+        .expect("side capacity");
     rejects(
         caps,
         config::Error::Connections(config::Connection::Side(sides)),
@@ -58,31 +60,23 @@ fn validates_capacities() {
         caps.connections
     );
 
-    let mut caps = valid;
-    caps.inflight = 1;
-    rejects(
-        caps,
-        config::Error::Inflight {
-            actual: 1,
-            minimum: 2,
-            maximum: 4,
-        },
-    );
+    for (actual, maximum) in [(1, 4), (3, 2)] {
+        let mut caps = valid;
+        caps.inflight = actual;
+        caps.requests.frames = maximum;
+        rejects(
+            caps,
+            config::Error::Inflight {
+                actual,
+                minimum: 2,
+                maximum,
+            },
+        );
+    }
 
     let mut caps = valid;
     caps.admission_waiters = 0;
     rejects(caps, config::Error::AdmissionWaitersZero);
-
-    let mut caps = valid;
-    caps.requests.frames = 2;
-    rejects(
-        caps,
-        config::Error::Inflight {
-            actual: 3,
-            minimum: 2,
-            maximum: 2,
-        },
-    );
 
     let mut caps = valid;
     caps.responses.items = 2;
@@ -220,7 +214,7 @@ fn validates_capacities() {
                 bytes,
             },
         ),
-        (one, config::Error::GroupPool(LayoutError::CapacityTooLarge)),
+        (one, config::Error::GroupPool(LayoutError::CapTooWide)),
     ] {
         let limits = config::Groups {
             active,

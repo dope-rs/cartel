@@ -36,15 +36,12 @@ fn reuses_string_storage() {
         assert_eq!(view.as_ptr(), pointer);
     }
     let mut buf = [0; 20];
-    let (done, count) =
-        Tracker::count(|| write!(&mut buf[..], "{text:·^5.3}|{:.2}", Ltree::from(SOURCE)));
-    done.expect("write into slice");
-    assert_eq!(count, 0);
+    Tracker::no_alloc(|| write!(&mut buf[..], "{text:·^5.3}|{:.2}", Ltree::from(SOURCE)))
+        .expect("write into slice");
     assert_eq!(buf.as_slice(), "·잎한글·|잎한".as_bytes());
-    assert!(
-        sources
-            .iter()
-            .all(|source| source.is_empty() && source.capacity() == 0)
+    assert_eq!(
+        sources.each_ref().map(|s| (s.len(), s.capacity())),
+        [(0, 0); 3]
     );
     let ((), counts) = Tracker::measure(|| drop((name, text, json)));
     assert_eq!(counts, [0, 0, 3, bytes]);
@@ -72,23 +69,17 @@ fn clones_ltree() {
 fn shares_text_storage() {
     let value = Jsonb::from(String::from("{}"));
     let pointer = value.as_ptr();
-    let shared = Tracker::fail_after(0, || value.try_share());
-    let Err((value, alloc::Exhausted)) = shared else {
-        assert!(shared.is_err(), "header allocation must fail");
-        return;
-    };
+    let (value, alloc::Exhausted) = Tracker::fail_after(0, || value.try_share())
+        .err()
+        .expect("header allocation must fail");
     assert_eq!((value.as_ref(), value.as_ptr()), ("{}", pointer));
 
     let (owner, count) = Tracker::count(|| value.try_share().expect("retry sharing"));
     assert_eq!(count, 1);
-    let (copy, count) = Tracker::count(|| owner.try_clone().expect("retain owner"));
+    let copy = Tracker::no_alloc(|| owner.try_clone()).expect("retain owner");
     drop(owner);
-    assert_eq!(
-        (copy.as_ref(), copy.as_param().as_ptr(), count),
-        ("{}", pointer, 0)
-    );
+    assert_eq!((copy.as_ref(), copy.as_param().as_ptr()), ("{}", pointer));
 
-    let (empty, count) = Tracker::count(|| Text::from(String::new()).try_share());
+    let empty = Tracker::no_alloc(|| Text::from(String::new()).try_share());
     assert!(empty.expect("empty owner").is_empty());
-    assert_eq!(count, 0);
 }

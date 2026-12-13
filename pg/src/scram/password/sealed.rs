@@ -1,6 +1,6 @@
 use crate::scram::password::bidi;
-use o3::alloc::VecExt as _;
-use std::{cell::Cell, iter, mem, ptr};
+use o3::alloc::{self, Global};
+use std::{cell::Cell, iter, mem};
 use stringprep::tables;
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_compatible};
 use zeroize::Zeroizing;
@@ -9,56 +9,43 @@ pub(super) fn prepare(value: &mut Zeroizing<String>) -> Result<(), crate::Config
     let Some((length, scratch)) = measure(value)? else {
         return Ok(());
     };
+    let capacity = length.saturating_add(scratch);
     let mut chars = Zeroizing::new(
-        Vec::<char>::try_new(length.saturating_add(scratch))
+        Global
+            .try_vec(capacity)
             .map_err(crate::ConfigError::Allocation)?,
     );
-    let Some((source, scratch)) = chars.spare_capacity_mut().split_at_mut_checked(length) else {
-        return Err(crate::ConfigError::PasswordCapacity);
-    };
-    let mut vacant = source.iter_mut();
     for ch in mapped(value) {
         decompose_compatible(ch, |ch| {
-            if let Some(slot) = vacant.next() {
-                slot.write(ch);
+            if let Some(slot) = alloc::raw::Vacant::spare(&mut chars) {
+                slot.insert(ch);
             }
         });
     }
-    if vacant.len() != 0 {
+    if chars.len() != length {
         return Err(crate::ConfigError::PasswordCapacity);
     }
-    // SAFETY: the exhausted cursor initialized the whole measured prefix. Composition only
-    // overwrites that prefix and publishes its final length once.
-    let bytes = unsafe {
-        let (written, bytes) = normalize(source.assume_init_mut(), scratch);
-        chars.set_len(written);
-        bytes
-    };
-    let mut output = if value.capacity() == bytes {
-        mem::take(&mut **value).into_bytes()
+    chars.resize(capacity, '\0');
+    let (source, scratch) = chars.split_at_mut(length);
+    let (written, bytes) = normalize(source, scratch);
+    if value.capacity() == bytes {
+        value.clear();
     } else {
-        Vec::try_new(bytes).map_err(crate::ConfigError::Allocation)?
-    };
-    let mut cursor = output.as_mut_ptr();
-    let mut encoded = Zeroizing::new([0; 4]);
-    for ch in chars.iter() {
-        let encoded = ch.encode_utf8(&mut encoded[..]);
-        // SAFETY: normalize counted each final character once. Each copy fits
-        // in the admitted output and comes from a distinct stack buffer.
-        unsafe {
-            ptr::copy_nonoverlapping(encoded.as_ptr(), cursor, encoded.len());
-            cursor = cursor.add(encoded.len());
-        }
+        let empty = Global
+            .try_vec(bytes)
+            .map_err(crate::ConfigError::Allocation)?;
+        let Ok(output) = String::from_utf8(empty) else {
+            unreachable!("empty")
+        };
+        *value = Zeroizing::new(output);
     }
-    // SAFETY: encode_utf8 initialized all bytes, including the entire reused allocation.
-    unsafe {
-        output.set_len(bytes);
-        *value = Zeroizing::new(String::from_utf8_unchecked(output));
+    for &ch in source.iter().take(written) {
+        value.push(ch);
     }
     Ok(())
 }
 /// Scratch fits every disordered segment, and is empty only for ordered input.
-fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) -> (usize, usize) {
+fn normalize(chars: &mut [char], scratch: &mut [char]) -> (usize, usize) {
     let chars = Cell::from_mut(chars).as_slice_of_cells();
     let mut rest = chars;
     let mut written = 0;
@@ -101,13 +88,11 @@ fn normalize(chars: &mut [char], scratch: &mut [mem::MaybeUninit<char>]) -> (usi
                 let ch = ch.get();
                 let at = &mut buckets[canonical_combining_class(ch) as usize];
                 if let Some(slot) = sorted.get_mut(*at) {
-                    slot.write(ch);
+                    *slot = ch;
                 }
                 *at += 1;
             }
-            // SAFETY: the class counts partition this segment-sized scratch. The source-order
-            // scatter initialized each position once and preserved ties.
-            Cell::from_mut(unsafe { sorted.assume_init_mut() }).as_slice_of_cells()
+            Cell::from_mut(sorted).as_slice_of_cells()
         } else {
             segment
         };
@@ -153,7 +138,7 @@ fn measure(value: &str) -> Result<Option<(usize, usize)>, crate::ConfigError> {
     let mut unsorted = false;
     let mut scratch = 0;
     for ch in iter::once(first).chain(chars) {
-        if is_prohibited(ch) || tables::unassigned_code_point(ch) || bidi::contains(excluded, ch) {
+        if is_banned(ch) || tables::unassigned_code_point(ch) || bidi::contains(excluded, ch) {
             return Ok(None);
         }
         end = ch;
@@ -194,7 +179,7 @@ fn mapped(value: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-fn is_prohibited(ch: char) -> bool {
+fn is_banned(ch: char) -> bool {
     tables::ascii_control_character(ch)
         || tables::non_ascii_control_character(ch)
         || tables::private_use(ch)

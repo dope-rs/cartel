@@ -1,31 +1,38 @@
-use crate::protocol::{Offset, Reason, Text, Wire};
+use crate::{
+    protocol::{Length, Offset, Reason},
+    reply,
+};
+use o3::buffer::storage::text::tagged;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Code<'a>(&'a str);
 
 impl<'a> Code<'a> {
-    pub(super) const LEN: u32 = 5;
+    pub(crate) const LEN: usize = 5;
 
     pub(super) const fn from_valid(value: &'a str) -> Self {
         Self(value)
     }
 
-    pub(crate) fn try_new(value: Text<'a>) -> Result<Self, Reason> {
-        let bytes = Wire::from(value);
-        let actual = bytes.length();
-        for (offset, &byte) in bytes.as_slice().iter().enumerate() {
+    pub(super) fn try_bind<S: ?Sized>(
+        end: tagged::End<'a, S, b'C'>,
+    ) -> Result<(Self, reply::Plan<'a, S>), Reason> {
+        let value = end.fixed();
+        for (offset, &byte) in value.as_bytes().iter().enumerate() {
             if !byte.is_ascii_uppercase() && !byte.is_ascii_digit() {
                 return Err(Reason::DiagnosticSqlstateByte {
-                    actual,
+                    actual: Length::from_u32(value.len() as u32),
                     offset: Offset::from_u32(offset as u32),
                     byte,
                 });
             }
         }
-        if actual.get() != Self::LEN {
-            return Err(Reason::DiagnosticSqlstateLength { actual });
-        }
-        Ok(Self(value.as_str()))
+        let payload = end
+            .try_bind()
+            .map_err(|actual| Reason::DiagnosticSqlstateLength {
+                actual: Length::from_u32(actual as u32),
+            })?;
+        Ok((Self(value), reply::Plan { payload }))
     }
 
     pub const fn as_str(&self) -> &'a str {

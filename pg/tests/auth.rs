@@ -3,6 +3,7 @@ use cartel_pg::{api, port, port::config};
 use common::port::{Empty, Queries};
 use common::{topology, wire::auth};
 use dope::manifold::timing::Throughput;
+use dope_fiber::session::Drive as _;
 use dope_test::harness::peer;
 use std::iter;
 use unicode_normalization::UnicodeNormalization as _;
@@ -58,9 +59,12 @@ fn authenticates_peers() -> Result<(), topology::Failure> {
                 };
                 let limits: config::Config =
                     config::Config::new(capacity).expect("valid pg configuration");
-                let login =
-                    cartel_pg::Config::new("user".into(), password.to_owned(), "database".into())
-                        .expect("valid PostgreSQL credentials");
+                let login = cartel_pg::Config::try_new(
+                    "user".into(),
+                    password.to_owned(),
+                    "database".into(),
+                )
+                .expect("valid PostgreSQL credentials");
                 {
                     let plan = port::Port::<Empty>::plan(login, limits);
                     topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {

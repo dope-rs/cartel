@@ -205,11 +205,24 @@ fn column_bytes(column: u16, tail: Wire<'_>, required: u32) -> Reason {
     }
 }
 
+pub(super) trait Number<const N: usize> {
+    fn decode(bytes: [u8; N]) -> Self;
+}
+
+impl Number<4> for i32 {
+    fn decode(bytes: [u8; 4]) -> Self {
+        Self::from_be_bytes(bytes)
+    }
+}
+
+impl Number<8> for i64 {
+    fn decode(bytes: [u8; 8]) -> Self {
+        Self::from_be_bytes(bytes)
+    }
+}
+
 impl<'row> Column<'row> {
-    pub(super) fn range<T, const N: usize>(
-        mut self,
-        number: impl Fn([u8; N]) -> T,
-    ) -> Result<Range<T>, Reason> {
+    pub(super) fn range<T: Number<N>, const N: usize>(mut self) -> Result<Range<T>, Reason> {
         let length = self.buf.length();
         let [flags] = self.take_fixed::<1, false>()?;
         let value = if flags == EMPTY {
@@ -239,7 +252,7 @@ impl<'row> Column<'row> {
                         expected: N as u8,
                     });
                 }
-                let value = number(self.take_fixed::<N, false>()?);
+                let value = T::decode(self.take_fixed::<N, false>()?);
                 Ok(if side & INCLUDED != 0 {
                     Bound::Included(value)
                 } else {

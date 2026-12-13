@@ -2,16 +2,17 @@ use cartel_pg::{
     api::sql::{Error, Timeout},
     protocol::{self, Reason},
     reply,
-    schema::{self, desc},
+    schema::{self, QuerySet as _, desc, groups::List},
 };
 use common::postgres::startup::Stream as _;
 use common::{
     port::{Empty, Queries, try_plan},
     postgres::{group, startup},
     topology,
-    wire::prepare::*,
+    wire::{checked, prepare::*},
 };
 use dope::manifold::timing::Throughput;
+use dope_fiber::session::Drive as _;
 use dope_test::harness::peer::TcpScript;
 use std::time::Duration;
 
@@ -22,39 +23,31 @@ const PROBE: &[u8] = &group::scalar(42);
 #[test]
 fn parameter_casts() {
     use cartel_pg::sql::Table as _;
-    use schema::{QuerySet as _, TypedQuery as _};
+    use schema::TypedQuery as _;
     assert_eq!((Paths::TABLE, Paths::PRIMARY_KEY), ("$1", r#""$10",id"#));
-    let wire = Casts::PREPARE.wire();
-    let size = u32::from_be_bytes(wire[1..5].try_into().expect("parse length")) as usize;
-    assert_eq!(wire[0], b'P');
-    assert_eq!(wire[size + 1], b'D');
-    let mut payload = wire[5..=size].splitn(3, |byte| *byte == 0);
-    assert_eq!(payload.next(), Some(PathsLabels::STATEMENT_NAME.as_bytes()));
-    assert_eq!(payload.next(), Some(PathsLabels::SQL.as_bytes()));
-    let params = payload.next().expect("parameter description");
-    assert_eq!(&params[..2], &10u16.to_be_bytes());
+    assert_eq!(PathsLabels::STATEMENT_NAME, "Paths.labels");
     assert_eq!(
-        params[2..],
-        [25u32, 20, 20, 20, 20, 20, 20, 20, 20, 20]
-            .map(u32::to_be_bytes)
-            .as_flattened()[..]
+        PathsLabels::SQL,
+        "SELECT E'$1::text $10'::text FROM \"$1\" AS q0 WHERE \
+         ((q0.\"$10\" <@ $1::ltree) AND q0.\"id\" = \
+         (((((((($2 + $3) + $4) + $5) + $6) + $7) + $8) + $9) + $10))"
     );
-    let sql = PathsLabels::SQL;
-    assert_eq!(sql.matches("::ltree").count(), 1);
-    for expected in [
-        r#"FROM "$1""#,
-        r#""$10" <@ $1::ltree"#,
-        "+ $10)",
-        "E'$1::text $10'::text",
-    ] {
-        assert!(sql.contains(expected), "{sql}");
-    }
+    let oids = [25u32, 20, 20, 20, 20, 20, 20, 20, 20, 20].map(u32::to_be_bytes);
+    let frames = [
+        b"P\0\0\0\xd2Paths.labels\0".as_slice(),
+        PathsLabels::SQL.as_bytes(),
+        b"\0\0\n",
+        oids.as_flattened(),
+        b"D\0\0\0\x12SPaths.labels\0S\0\0\0\x04",
+    ];
+    assert!(frames.into_iter().flatten().eq(Casts::PREPARE.wire()));
 }
 
 #[test]
 fn probe_precedes_query() {
+    assert_eq!(Empty::PREPARE.wire(), b"S\0\0\0\x04");
     assert_eq!(
-        LTREE.wire(),
+        Set::PREPARE.wire(),
         b"P\0\0\0-__cartel_type_ltree\0SELECT NULL::ltree\0\0\0\
           D\0\0\0\x19S__cartel_type_ltree\0\
           P\0\0\0\x14test\0SELECT 1\0\0\0D\0\0\0\nStest\0S\0\0\0\x04"
@@ -95,21 +88,52 @@ fn probe_keeps_preparation() -> Result<(), topology::Failure> {
 
 #[test]
 fn ltree_absent() {
+    use cartel_pg::Error::{ColumnCount, Protocol, QueryMetadata};
+    use desc::Count::{Mismatch, Negative, Truncated};
+
+    let query = <(checked::TextQuery, (checked::Empty, (LtreeQuery, ()))) as List>::validate;
+    let types = desc::Registry::default();
     assert!(matches!(
-        desc::Types::query::<LtreeQuery>(&PROBE[5..], desc::Registry::default()),
-        Err(cartel_pg::Error::Protocol(Reason::LtreeMissing))
+        query(2, &[0], types),
+        Err(ColumnCount(Truncated { actual: 1 }))
     ));
+    assert!(matches!(
+        query(2, &[255, 255], types),
+        Err(ColumnCount(Negative { actual: -1 }))
+    ));
+    assert!(matches!(
+        query(2, &[0, 2], types),
+        Err(ColumnCount(Mismatch {
+            actual: 2,
+            expected: 1
+        }))
+    ));
+    assert!(matches!(
+        query(2, &PROBE[5..], types),
+        Err(Protocol(Reason::LtreeMissing))
+    ));
+    assert!(matches!(query(3, &[], types), Err(QueryMetadata)));
 }
 
 #[test]
 fn duplicate_name_rejects() {
-    assert!(matches!(
-        <(Duplicates, ()) as schema::groups::List>::LAYOUT,
-        Err(protocol::encode::Error::DuplicateStatement {
-            first: protocol::encode::Position { group: 0, query: 0 },
-            second: protocol::encode::Position { group: 0, query: 1 },
-        })
-    ));
+    use protocol::encode::{Error::DuplicateStatement, Position};
+    for (layout, group, query) in [
+        (<(Duplicates, ()) as List>::LAYOUT, 0, 1),
+        (
+            <(LtreeQuery, (checked::Empty, (LtreeQuery, ()))) as List>::LAYOUT,
+            2,
+            0,
+        ),
+    ] {
+        assert_eq!(
+            layout.err(),
+            Some(DuplicateStatement {
+                first: Position { group: 0, query: 0 },
+                second: Position { group, query },
+            })
+        );
+    }
 }
 
 #[test]

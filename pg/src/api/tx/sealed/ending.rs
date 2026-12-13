@@ -1,45 +1,36 @@
+use crate::api::task::sealed::storage::Storage;
 use crate::api::tx::End;
 use crate::{
     api::task::lease::Target as _,
     port::{
         self, Instance,
         ready::targets::{Finalizing, Transaction},
-        replies::groups,
         requests::Boundary,
     },
     reply::Error,
 };
-use dope::{core::driver::schedule::clock::timer, manifold::network::conn::egress::NonEmpty};
-use std::mem::{self, ManuallyDrop};
+use dope::core::driver::schedule::clock::timer;
+use o3::base::Either;
+use std::mem;
 
-type Receiving<'port, 'd, const ID: u8> =
-    port::raw::Receiving<'port, 'd, Finalizing<'d, ID>, [groups::raw::Owner<'port, 'd>; 0], 0>;
-
-type Encoded<'port, 'd, const ID: u8> = port::raw::Transfer<
-    'port,
-    'd,
-    Transaction<'d, ID>,
-    NonEmpty<&'d [u8]>,
-    Boundary,
-    Finalizing<'d, ID>,
-    0,
+type Request<'port, 'd, const ID: u8> = Storage<
+    (Transaction<'d, ID>, &'port End<'d>, Boundary),
+    port::Receiving<'port, 'd, Finalizing<'d, ID>, 0, ID>,
+    (),
 >;
 
 #[repr(C, u8)]
 pub(super) enum Ending<'port, 'd: 'port, const ID: u8> {
     Done,
     Initial(Transaction<'d, ID>, &'port End<'d>),
-    Encoded(Encoded<'port, 'd, ID>),
-    Receiving(Receiving<'port, 'd, ID>),
+    Request(Request<'port, 'd, ID>),
     Settling(Finalizing<'d, ID>, Error<'d, ID>),
     Rejected(Transaction<'d, ID>, timer::Exhausted),
 }
 
 impl<'port, 'd, const ID: u8> Ending<'port, 'd, ID> {
-    pub(super) fn encoded(target: Transaction<'d, ID>, end: &End<'d>) -> Self {
-        Self::Encoded(port::raw::Transfer {
-            encoded: ManuallyDrop::new((target, end.0, end.1)),
-        })
+    pub(super) fn encoded(target: Transaction<'d, ID>, end: &'port End<'d>) -> Self {
+        Self::Request(Storage::encoded((target, end, end.1), ()))
     }
     pub(super) fn abort<I: Instance>(
         &mut self,
@@ -51,14 +42,19 @@ impl<'port, 'd, const ID: u8> Ending<'port, 'd, ID> {
                 target.abort::<true>(port, cause);
                 None
             }
-            Self::Encoded(encoded) => {
-                // SAFETY: this variant retains the admitted transaction and its borrowed frame.
-                unsafe { &encoded.encoded.0 }.abort::<true>(port, crate::Error::Closed);
-                None
-            }
-            Self::Receiving(entry) => {
-                entry.target.abort::<false>(port, cause);
-                entry.terminal.retire();
+            Self::Request(mut storage) => {
+                match storage.select() {
+                    Ok(Either::Left(mut encoded)) => {
+                        let ((target, _, _), ()) = encoded.0.get_mut();
+                        target.abort::<true>(port, crate::Error::Closed);
+                    }
+                    Ok(Either::Right(active)) => {
+                        let (target, terminal, ()) = active.take();
+                        target.abort::<false>(port, cause);
+                        terminal.retire();
+                    }
+                    Err(error) => return Some(error.into()),
+                }
                 None
             }
             Self::Settling(target, first) => {

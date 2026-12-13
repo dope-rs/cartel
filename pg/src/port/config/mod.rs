@@ -18,11 +18,11 @@ pub use error::Error;
 use o3::{
     base::{num::bounded, time::Positive},
     buffer::{hold::limits, pool},
-    depot::{capacity, queue::pool::fair},
+    depot::{capacity, queue::pool::Plan},
 };
 use reply::{layout, usage};
 
-pub(crate) const FRAME_HEADER_BYTES: usize = 5;
+pub(crate) const HEADER_BYTES: usize = 5;
 pub const DEFAULT_OPERATION_WINDOW: Positive = Positive::from_secs::<30>();
 
 #[derive(Clone)]
@@ -32,7 +32,7 @@ pub struct Config<P: ready::Policy = ready::RoundRobin, M = plan::Side> {
     request_frame_bytes: usize,
     response_items: usize,
     response_wire:
-        bounded::raw::NonZeroU32<{ FRAME_HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
+        bounded::raw::NonZeroU32<{ HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
     pub(super) operation_window: Positive,
     memory_bound: Memory,
     pub(super) layouts: Layouts<P>,
@@ -159,7 +159,7 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
         let pool = pool::Layout::new(frames, frame).map_err(Error::RequestPool)?;
         let control =
             pool::Layout::new(primary.scale::<3>().get(), frame).map_err(Error::RequestPool)?;
-        let queue = fair::Plan::new(frames, conns).map_err(Error::RequestQueue)?;
+        let queue = Plan::fair(frames, conns).map_err(Error::RequestQueue)?;
         if items < inflight || items > u32::MAX as usize {
             return Err(Error::ResponseItems {
                 actual: items,
@@ -173,10 +173,10 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
         let bound =
             bounded::raw::NonZeroU32::from_usize(wire).ok_or(Error::ResponseFrameBytes {
                 actual: wire,
-                minimum: FRAME_HEADER_BYTES,
+                minimum: HEADER_BYTES,
                 maximum: transfer::MAX_BYTES,
             })?;
-        let payload = wire - FRAME_HEADER_BYTES;
+        let payload = wire - HEADER_BYTES;
         if payload > bytes {
             return Err(Error::ResponseFrameExceedsCapacity {
                 frame_bytes: wire,
@@ -219,7 +219,7 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
             .map_err(Error::Memory)?;
         let owners = capacity::Count::try_from(items + conns + notices.get() as usize)
             .map_err(Error::Owners)?;
-        let headroom = if payload < FRAME_HEADER_BYTES {
+        let headroom = if payload < HEADER_BYTES {
             limits::Bound::new(0)
         } else {
             retained.admitted()
@@ -227,7 +227,7 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
         let mut ingress = retained.ingress(owners);
         ingress.retained = ingress
             .retained
-            .try_add(items * FRAME_HEADER_BYTES)
+            .try_add(items * HEADER_BYTES)
             .map_err(Error::ResponseHeaders)?;
         ingress.retained = ingress
             .retained

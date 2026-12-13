@@ -1,8 +1,8 @@
 use crate::{
     port::{
-        self, Disposition, Instance, ready,
+        self, Disposition, Instance,
+        ready::queue::Entry,
         replies::{self, Kind, Tag, groups},
-        requests,
         sessions::{
             Shared,
             peers::{self, Status},
@@ -31,7 +31,6 @@ use o3::{
     base::cell::region,
     buffer::{hold, resident},
 };
-use std::mem::MaybeUninit;
 
 pub struct State<'p, 'd, I: Instance, const ID: u8> {
     pub(super) phase: Phase<'p, 'd, I, ID>,
@@ -63,7 +62,7 @@ pub(super) enum Progress {
 }
 
 impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
-    pub(super) fn entry(&self) -> Option<ready::raw::Entry<'p, 'd, ID, I::Policy>> {
+    pub(super) fn entry(&self) -> Option<Entry<'p, 'd, ID, I::Policy>> {
         match self.phase {
             Phase::Ready(entry) | Phase::Retiring(entry) => Some(entry),
             Phase::Startup
@@ -78,14 +77,14 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
 pub(super) enum Phase<'p, 'd, I: Instance, const ID: u8> {
     Startup,
     Sasl {
-        scram: scram::Scram,
+        scram: scram::Scram<'p, 'd, ID>,
     },
     AwaitingReady,
     Preparing {
         remaining: Option<Startup<I::Queries>>,
     },
-    Ready(ready::raw::Entry<'p, 'd, ID, I::Policy>),
-    Retiring(ready::raw::Entry<'p, 'd, ID, I::Policy>),
+    Ready(Entry<'p, 'd, ID, I::Policy>),
+    Retiring(Entry<'p, 'd, ID, I::Policy>),
     Failed,
 }
 
@@ -96,15 +95,15 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         &mut self,
         port: &port::Port<'d, I, ID>,
         id: conn::Id<'d, KeyTag<ID>>,
-        sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
+        sink: metadata::Queue<'_, 'd, crate::RequestFrame<'d>>,
         driver: &mut driver::Local<'d>,
         input: Input,
     ) -> Result<(), crate::Error> {
         let region = driver.region_token();
         match &mut self.phase {
-            state::Phase::Sasl { scram } => port.drive_scram(&sink, region, scram)?,
+            state::Phase::Sasl { scram } => port::Scram::drive(port, &sink, region, scram)?,
             state::Phase::Ready(entry) => {
-                let mut lane = replies::Lane::new(port, id, *entry, region);
+                let mut lane = replies::Lane::new(port, *entry, region);
                 let receive = match input {
                     Input::Empty => false,
                     Input::Partial => lane.current(self.batch)?.is_none(),
@@ -127,35 +126,32 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
     pub(super) fn ready(
         &mut self,
         port: &port::Port<'d, I, ID>,
-        id: conn::Id<'d, KeyTag<ID>>,
         token: &mut region::Token<region::Identity<'d>>,
         typ: u8,
         data: Wire<'_>,
-        entry: ready::raw::Entry<'p, 'd, ID, I::Policy>,
+        entry: Entry<'p, 'd, ID, I::Policy>,
     ) -> Result<(), crate::Error> {
-        if !matches!(self.progress, state::Progress::Running) && typ != Be::PARAMETER_STATUS {
+        if !matches!(self.progress, state::Progress::Running) && typ != Be::PARAM_STATUS {
             return Err(crate::Error::UnexpectedReadyMessage(typ));
         }
         match typ {
-            Be::ROW_DESCRIPTION | Be::PARAMETER_DESCRIPTION => {}
-            Be::PARAMETER_STATUS => payloads::parameter(data)?,
-            Be::PARSE_COMPLETE | Be::BIND_COMPLETE | Be::NO_DATA | Be::PORTAL_SUSPENDED => {
+            Be::PARAM_STATUS => payloads::parameter(data)?,
+            Be::PARSE_DONE | Be::BIND_DONE | Be::NO_DATA | Be::SUSPENDED => {
                 payloads::empty(typ, data)?;
             }
-            Be::COMMAND_COMPLETE | Be::EMPTY_QUERY_RESPONSE => {
-                let mut queue = replies::Lane::new(port, id, entry, token);
-                let lane = queue.lane;
+            Be::COMMAND_DONE | Be::EMPTY_QUERY => {
+                let mut queue = replies::Lane::new(port, entry, token);
                 let selected = queue.ordered();
                 let end = Tag::current(selected.tag(), self.batch).map(|tag| tag.map(Tag::kind));
                 let validate = || match typ {
-                    Be::COMMAND_COMPLETE => payloads::command(typ, data),
+                    Be::COMMAND_DONE => payloads::command(typ, data),
                     _ => payloads::empty(typ, data),
                 };
                 match end {
                     Ok(Some(kind @ (Kind::Command | Kind::Group(..) | Kind::Last(..)))) => {
                         let last = matches!(kind, Kind::Last(..));
                         validate()?;
-                        let depth = Tag::complete(selected, lane);
+                        let depth = Tag::complete(selected, port);
                         queue.reindex(depth);
                         if last {
                             self.progress = Progress::Complete;
@@ -165,9 +161,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                         validate()?;
                         self.progress = Progress::Complete;
                     }
-                    Ok(Some(Kind::Required | Kind::EachRequired(_)))
-                        if typ == Be::COMMAND_COMPLETE =>
-                    {
+                    Ok(Some(Kind::Required | Kind::EachRequired(_))) if typ == Be::COMMAND_DONE => {
                         self.progress = if payloads::update(data)? {
                             Progress::Complete
                         } else {
@@ -177,10 +171,10 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     Ok(Some(Kind::Commit)) => {
                         let body = data.as_slice();
                         self.progress = match typ {
-                            Be::COMMAND_COMPLETE if body == b"COMMIT\0" => Progress::Complete,
-                            Be::COMMAND_COMPLETE if body == b"ROLLBACK\0" => {
+                            Be::COMMAND_DONE if body == b"COMMIT\0" => Progress::Complete,
+                            Be::COMMAND_DONE if body == b"ROLLBACK\0" => {
                                 let depth =
-                                    Tag::fail(selected, lane, &crate::Error::CommitRolledBack);
+                                    Tag::fail(selected, port, &crate::Error::CommitRolledBack);
                                 queue.failed(depth);
                                 Progress::Skipping
                             }
@@ -211,13 +205,13 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         id: conn::Id<'d, KeyTag<ID>>,
         token: &mut region::Token<region::Identity<'d>>,
         data: Wire<'_>,
-        entry: ready::raw::Entry<'p, 'd, ID, I::Policy>,
+        entry: Entry<'p, 'd, ID, I::Policy>,
     ) -> Result<Status, crate::Error> {
         let status = payloads::ready_status(data)?;
         match (status, entry.slot().access(id)) {
             (Status::Transaction, Some((peers::Kind::Reserved, _))) => {
                 let batch = self.batch;
-                let queue = replies::Lane::new(port, id, entry, token);
+                let queue = replies::Lane::new(port, entry, token);
                 if !matches!(queue.current(batch)?.map(Tag::kind), Some(Kind::Begin)) {
                     return Err(crate::Error::Protocol(Reason::TransactionLease));
                 }
@@ -240,20 +234,19 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         id: conn::Id<'d, KeyTag<ID>>,
         driver: &mut driver::Local<'d>,
         data: frame::Payload<'input, S>,
-        pending: &mut response::raw::Pending<logic::Pending<'d>>,
+        pending: &mut response::Pending<logic::Pending<'d>>,
         budget: &resident::Budget<'d, S::Payer>,
     ) -> Result<(), crate::Error> {
         use crate::api::results::group::Position;
 
         let (plan, scope, fate) = reply::Plan::parse(data)?;
-        let mut storage = MaybeUninit::uninit();
         let mut entry = match self.phase {
             Phase::Ready(entry) => entry,
             Phase::Startup
             | Phase::AwaitingReady
             | Phase::Sasl { .. }
             | Phase::Preparing { .. } => {
-                let report = reply::raw::try_build(plan, budget, &mut storage)?;
+                let report = plan.try_build(budget)?;
                 self.retire(
                     &port.shared,
                     id,
@@ -262,18 +255,17 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     fate,
                 );
                 if fate == Disposition::Permanent {
-                    port.shared.signals.record_reply(report.into_inner());
+                    port.shared.signals().record_reply(report);
                 }
                 return Ok(());
             }
             Phase::Retiring(_) | Phase::Failed => return Ok(()),
         };
         let regions = driver.regions_mut();
-        let mut queue = replies::Lane::new(port, id, entry, &mut regions.0);
-        let lane = queue.lane;
+        let mut queue = replies::Lane::new(port, entry, &mut regions.0);
         let mut selected = queue.ordered();
         let Some(tag) = Tag::current(selected.tag(), self.batch)? else {
-            let _report = reply::raw::try_build(plan, budget, &mut storage)?;
+            let _report = plan.try_build(budget)?;
             self.retire(
                 &port.shared,
                 id,
@@ -283,7 +275,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
             );
             return Ok(());
         };
-        if let Some((group, command)) = groups::raw::Collector::diagnostic(tag) {
+        if let Some((group, command)) = groups::Collector::diagnostic(tag, &selected) {
             let skipping = matches!(
                 self.progress,
                 state::Progress::Skipping | state::Progress::Unknown
@@ -302,7 +294,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
                     return Ok(());
                 }
                 Position::Command(_) => {
-                    let depth = Tag::fail(selected, lane, &replies::GroupServer);
+                    let depth = Tag::fail(selected, port, &replies::GroupServer);
                     queue.failed(depth);
                 }
                 Position::Sync | Position::Connection => {}
@@ -310,19 +302,19 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         } else {
             match selected.try_failure() {
                 Ok(slot) => {
-                    let report = reply::raw::try_build(plan, budget, &mut storage)?;
-                    match port::raw::try_report(slot, lane, report) {
-                        Ok(depth) => entry.reindex(depth),
-                        Err((Acquire::Backpressure(_), report)) => {
-                            *pending = logic::Pending::blocked(report.into_inner());
+                    let report = plan.try_build(budget)?;
+                    match slot.try_fail(replies::ReplyFailure::Server(report)) {
+                        Ok(removed) => entry.reindex(replies::settle(removed, port)),
+                        Err((report, Acquire::Backpressure(_))) => {
+                            *pending = logic::Pending::blocked(report);
                         }
-                        Err((Acquire::Capacity(cause), _)) => {
+                        Err((_, Acquire::Capacity(cause))) => {
                             return Err(crate::Error::ReplyCapacity(cause));
                         }
                     };
                 }
                 Err(Front::Detached) => {
-                    let depth = Tag::complete(selected, lane);
+                    let depth = Tag::complete(selected, port);
                     queue.reindex(depth);
                 }
                 Err(Front::Empty) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
@@ -367,7 +359,7 @@ impl<'d, I: Instance, const ID: u8> State<'_, 'd, I, ID> {
         };
         self.retire(shared, conn, region, &mut error, fate);
         if fate == Disposition::Permanent {
-            shared.signals.record_fatal(error);
+            shared.signals().record_fatal(error);
         }
     }
 
@@ -384,6 +376,6 @@ impl<'d, I: Instance, const ID: u8> State<'_, 'd, I, ID> {
             .entry()
             .map_or(state::Phase::Failed, state::Phase::Retiring);
         self.progress = state::Progress::Running;
-        ready::raw::Entry::close::<true, false>(shared, conn, cause, fate);
+        Entry::close::<true, false>(shared, conn, cause, fate);
     }
 }

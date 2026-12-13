@@ -3,13 +3,11 @@ pub mod frame;
 pub mod logic;
 pub(crate) mod messages;
 pub(crate) mod scram;
-mod sealed;
 pub mod value;
 mod wire;
 
 use std::str;
 
-pub use frame::Codec;
 pub use wire::Wire;
 
 /// Valid UTF-8 retaining the same wire extent bound.

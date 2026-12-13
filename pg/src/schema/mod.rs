@@ -43,7 +43,7 @@ pub use bind::Bind;
 pub(crate) use prepare::Cursor;
 pub use prepare::Prepare;
 
-const LTREE_PROBE_NAME: &str = "__cartel_type_ltree";
+const LTREE_PROBE: &str = "__cartel_type_ltree";
 type FrameLengths = (i32, i32);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -71,7 +71,7 @@ impl<'a> QueryMeta<'a> {
         if Q::STATEMENT_NAME.is_empty() {
             return Err(Error::StatementNameEmpty);
         }
-        if crate::sql::Parts::is_equal(Q::STATEMENT_NAME.as_bytes(), LTREE_PROBE_NAME.as_bytes()) {
+        if crate::sql::Parts::is_equal(Q::STATEMENT_NAME.as_bytes(), LTREE_PROBE.as_bytes()) {
             return Err(Error::StatementNameReserved);
         }
         if let Some(position) = nul(Q::STATEMENT_NAME) {
@@ -230,7 +230,7 @@ pub trait TypedQuery {
         I: Instance<Queries: Contains<(Self, GroupPath, ItemPath)> + 'd>,
         R: Route<'d, ID>,
         S: Input<'d>,
-        X: port::raw::Read<'port, 'd, Row = Self::Row, Shape = Self::Result>,
+        X: port::Read<'port, 'd, ID, Row = Self::Row, Shape = Self::Result>,
         P: Project<Result<X::Output, reply::Error<'d, ID>>>,
     {
         typed::<I, R, Self, S, X, ID, _>(client, params, P::default())
@@ -257,7 +257,7 @@ pub trait TypedQuery {
         Self: Sized,
         I: Instance<Queries: Contains<(Self, GroupPath, ItemPath)> + 'd>,
         R: Route<'d, ID>,
-        X: port::raw::Read<'port, 'd, Row = Self::Row, Shape = Self::Result>,
+        X: port::Read<'port, 'd, ID, Row = Self::Row, Shape = Self::Result>,
         P: Project<Result<X::Output, reply::Error<'d, ID>>>,
     {
         repeat::<I, R, Self, X, _, ID, N>(client, params)

@@ -1,17 +1,23 @@
 use crate::{
-    port::{self, Instance, config::FRAME_HEADER_BYTES, notify, replies, sessions::Shared},
+    port::{Instance, config::HEADER_BYTES, notify, sessions::Shared},
     protocol::{
         Reason, Wire, frame,
         logic::{State, payloads, state::Phase},
     },
-    reply,
 };
-use cartel_core::reply::{input, usage};
+use cartel_core::{
+    memory,
+    reply::{input, usage},
+};
 use dope::{core::io::transfer::MAX_BYTES, manifold::client::session::response};
 use o3::{
     base::cell::region,
-    buffer::{self, bytes::bounded, hold, hold::limits, resident, write::consume::scope},
-    depot,
+    buffer::{
+        self, hold,
+        hold::limits,
+        resident,
+        write::consume::{Replay, Stored, scope},
+    },
     mem::slot,
 };
 use std::num::NonZero;
@@ -27,9 +33,7 @@ pub(super) fn cancel<'d, I: Instance, const ID: u8>(
     let Phase::Sasl { scram } = &state.phase else {
         return;
     };
-    // SAFETY: this connection's SASL phase retains the slot admitted by its own Port.
-    let slot = unsafe { depot::raw::Proof::new((&shared.scram, scram.slot)) };
-    if let Some(next) = port::raw::Scram::cancel(slot, token) {
+    if let Some(next) = shared.scram.cancel(&scram.slot, token) {
         shared.wake(next);
     }
 }
@@ -45,9 +49,7 @@ pub(super) fn notification<'d>(
             actual: bytes.length(),
         }));
     };
-    let text = payloads::notification(body)?;
-    // SAFETY: both strings are disjoint parts of this u32-bounded body.
-    let fields = unsafe { reply::raw::Fields::new(text) };
+    let fields = payloads::notification(body)?;
     queue.try_push(fields, u32::from_be_bytes(*pid), budget, token)
 }
 
@@ -65,7 +67,7 @@ pub(super) fn read<'a, S: buffer::raw::Source>(
 ) -> Result<Read<'a, S>, scope::Error> {
     let bytes = source.as_ref();
     let Some(header) = bytes.first_chunk() else {
-        return Ok(Read::Wait(FRAME_HEADER_BYTES));
+        return Ok(Read::Wait(HEADER_BYTES));
     };
     match frame::Codec::length(codec.max_frame_bytes, header, bytes.len()) {
         Err((reason, discard)) => {
@@ -75,14 +77,57 @@ pub(super) fn read<'a, S: buffer::raw::Source>(
                 buffer::raw::Input::from(source).try_prefix(0, count)?,
             ))
         }
-        Ok(count) if count.get() as usize > bytes.len() => Ok(Read::Wait(count.get() as usize)),
         Ok(count) => {
             let tag = header[0];
-            // SAFETY: this unchanged source contains the frame; its admitted size includes the header.
-            let selected =
-                unsafe { buffer::raw::Input::from(source).prefix(FRAME_HEADER_BYTES, count) };
-            Ok(Read::Frame(tag, selected))
+            let size = NonZero::<usize>::MIN.saturating_add(count.get() as usize - 1);
+            match buffer::raw::Input::from(source).try_prefix(HEADER_BYTES, size) {
+                Ok(selected) => Ok(Read::Frame(tag, selected)),
+                Err(scope::Error::Range(short)) => Ok(Read::Wait(short.end())),
+                Err(error) => Err(error),
+            }
         }
+    }
+}
+
+struct Frame<'a, 'd, S: hold::raw::Retain<'d>, const RUN: bool> {
+    payload: &'a Replay<'a, S>,
+    budget: &'a resident::Budget<'d, S::Payer>,
+    bytes: u32,
+    rows: NonZero<u32>,
+    headroom: limits::Bound,
+}
+
+impl<'d, S: hold::raw::Retain<'d>, const RUN: bool> usage::Footprint for Frame<'_, 'd, S, RUN> {
+    type Amount = usage::Counted;
+
+    fn footprint(&self) -> Self::Amount {
+        usage::Counted::new(self.bytes, self.rows)
+    }
+}
+
+impl<'d, S: buffer::raw::Source + hold::raw::Retain<'d>, const RUN: bool>
+    input::Record<crate::ReplyRow<'d>> for Frame<'_, 'd, S, RUN>
+{
+    type Error = hold::Error;
+
+    fn try_write<'p, B>(
+        self,
+        out: slot::Vacant<'p, crate::ReplyRow<'d>, B>,
+    ) -> Result<slot::Occupied<'p, crate::ReplyRow<'d>, B>, Self::Error> {
+        let payload = self.payload;
+        let budget = *self.budget;
+        let stored = match NonZero::new(self.bytes as usize) {
+            Some(length) if memory::RETENTION.can_share(length, &payload.view()) => {
+                payload.try_retain(budget)?
+            }
+            Some(_) => match payload.try_share(budget, self.headroom) {
+                Ok(Some(owner)) => owner,
+                Ok(None) | Err(_) => payload.try_copy(budget)?,
+            },
+            None if RUN => payload.try_copy(budget)?,
+            None => Stored::EMPTY,
+        };
+        Ok(out.insert(crate::ReplyRow::new(stored)))
     }
 }
 
@@ -93,73 +138,44 @@ pub(super) fn collect<'a, 'd, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     budget: &resident::Budget<'d, S::Payer>,
     headroom: limits::Bound,
 ) -> (Selected<'a, S>, Result<(), crate::Error>) {
-    let (source, prefix) = first.into_parts();
-    let count = prefix.count();
-    let bytes = source.as_ref();
-    let bytes = bytes.get(..MAX_BYTES).unwrap_or(bytes);
-    let offset = count.get() as usize;
-    // SAFETY: the first frame fits both this source and MAX_BYTES.
-    let tail = unsafe { Wire::from_raw(bounded::raw::Input::new(bytes.get_unchecked(offset..))) };
-    let (left, rows) = frame::Codec::rows(codec.max_frame_bytes, tail);
-    // SAFETY: the prefix grew by complete frames within MAX_BYTES.
-    let end = unsafe { NonZero::new_unchecked((bytes.len() - left) as u32) };
-    // SAFETY: the positive first count only grew by complete frames in that bounded slice.
-    let selected = unsafe { buffer::raw::Input::from(source).prefix(0, end) };
-    let payload = selected.view();
-    let bytes = (payload.len() - rows.get() as usize * FRAME_HEADER_BYTES) as u32;
-    let result = match target.reserve(usage::Counted::new(bytes, rows)) {
-        Ok(mut slot) => {
-            match replies::Row::try_retain::<_, true, _>(
-                slot::Vacant::new(slot.get_mut()),
-                payload,
-                budget,
-                bytes,
-                headroom,
-            )
-            .map(slot::Occupied::detach)
-            {
-                Ok(_) => {
-                    unsafe { slot.assume_init() };
-                    Ok(())
-                }
-                Err(error) => Err(crate::Error::ResponseRetention(error)),
-            }
-        }
-        Err(usage::Acquire::Backpressure(cause)) => Err(crate::Error::ReplyCapacity(
+    let (series, rows) = frame::Codec::rows(codec.max_frame_bytes, first);
+    let payload = series.replay();
+    let result = match target.try_record(Frame::<_, true> {
+        payload: &payload,
+        budget,
+        bytes: payload.view().len() as u32 - rows.get() * HEADER_BYTES as u32,
+        rows,
+        headroom,
+    }) {
+        Ok(result) => result.map_err(crate::Error::ResponseRetention),
+        Err((_, usage::Acquire::Backpressure(cause))) => Err(crate::Error::ReplyCapacity(
             usage::Capacity::Unavailable(cause),
         )),
-        Err(usage::Acquire::Capacity(cause)) => Err(crate::Error::ReplyCapacity(cause)),
+        Err((_, usage::Acquire::Capacity(cause))) => Err(crate::Error::ReplyCapacity(cause)),
     };
-    (selected, result)
+    (series.into_inner(), result)
 }
 
 pub(super) fn single<'d, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     target: input::Single<'_, '_, 'd, crate::ReplyRow<'d>, usage::Counted>,
     selected: &Selected<'_, S>,
-    pending: &mut response::raw::Pending<Pending<'d>>,
+    pending: &mut response::Pending<Pending<'d>>,
     budget: &resident::Budget<'d, S::Payer>,
     headroom: limits::Bound,
 ) -> Result<(), crate::Error> {
-    let payload = selected.view();
-    let bytes = payload.len() as u32;
-    match target.reserve(usage::Counted::new(bytes, NonZero::<u32>::MIN)) {
-        Ok(mut slot) => {
-            replies::Row::try_retain::<_, false, _>(
-                slot::Vacant::new(slot.get_mut()),
-                payload,
-                budget,
-                bytes,
-                headroom,
-            )
-            .map_err(crate::Error::ResponseRetention)?
-            .detach();
-            unsafe { slot.assume_init() };
-            Ok(())
+    let payload = Replay::single(selected);
+    match target.try_record(Frame::<_, false> {
+        payload: &payload,
+        budget,
+        bytes: payload.view().len() as u32,
+        rows: NonZero::<u32>::MIN,
+        headroom,
+    }) {
+        Ok(result) => result,
+        Err((frame, usage::Acquire::Backpressure(_))) => Pending::try_retain(pending, frame),
+        Err((_, usage::Acquire::Capacity(cause))) => {
+            return Err(crate::Error::ReplyCapacity(cause));
         }
-        Err(usage::Acquire::Backpressure(_)) => {
-            Pending::try_retain(pending, payload, budget, bytes, headroom)
-                .map_err(crate::Error::ResponseRetention)
-        }
-        Err(usage::Acquire::Capacity(cause)) => Err(crate::Error::ReplyCapacity(cause)),
     }
+    .map_err(crate::Error::ResponseRetention)
 }

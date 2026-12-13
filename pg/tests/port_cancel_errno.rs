@@ -2,36 +2,54 @@ use crate::common::postgres::startup;
 use crate::common::postgres::{Frame, accept::Listener as _, read_empty, retire, startup::Stream};
 use cartel_pg::api::tx::control::error::Kind;
 use common::{port::*, topology};
-use dope::core::platform::thread;
+use dope::core::dope_sys::thread;
 use dope::manifold::{client::side, network::conn::oneshot, timing::Throughput};
 use dope::runtime::process;
+use dope_fiber::session::Drive as _;
 use dope_test::harness::peer;
 use std::{net::SocketAddr, net::TcpListener, time::Duration};
 
 pub mod common;
 
 #[test]
-fn rejects_second_key() {
-    use cartel_pg::{Error::Protocol, protocol::Reason};
+fn rejects_startup() {
+    use cartel_pg::{
+        Error,
+        protocol::{Reason, encode::Error::Capacity},
+    };
 
-    for width in [7, 8] {
+    for width in [Some(7), Some(8), None] {
         peer::TcpScript::with(
             move |socket| {
-                socket.prepare()?;
-                startup::read(socket)?;
-                socket.write_all(&Frame::new(b'R', &[0; 4]).encode())?;
-                socket.write_all(&Frame::new(b'K', &[0; 8]).encode())?;
-                socket.write_all(&Frame::new(b'K', &[0; 8][..width]).encode())?;
+                if let Some(width) = width {
+                    socket.prepare()?;
+                    startup::read(socket)?;
+                    socket.write_all(startup::AUTH_OK)?;
+                    for length in [8, width] {
+                        socket.write_all(&Frame::new(b'K', &[0; 8][..length]).encode())?;
+                    }
+                }
                 socket.read_closed()
             },
             |server| {
-                let error = Queries::startup(server.addr(), Queries::CAPACITY)
+                let mut capacity = Queries::CAPACITY;
+                if width.is_none() {
+                    capacity.requests.frame_bytes = 1;
+                }
+                let error = Queries::startup(server.addr(), capacity)
                     .expect("PostgreSQL topology")
                     .expect("PostgreSQL driver");
-                assert!(match error {
-                    Some(Protocol(Reason::BackendKeyWidth { actual })) =>
-                        width == 7 && actual.get() == 7,
-                    Some(Protocol(Reason::DuplicateBackendKey)) => width == 8,
+                assert!(match (width, error) {
+                    (Some(7), Some(Error::Protocol(Reason::BackendKeyWidth { actual }))) =>
+                        actual.get() == 7,
+                    (Some(8), Some(Error::Protocol(Reason::DuplicateBackendKey))) => true,
+                    (
+                        None,
+                        Some(Error::Request(Capacity {
+                            required,
+                            capacity: 1,
+                        })),
+                    ) => required.get() == 4,
                     _ => false,
                 });
                 server.finish().expect("peer").expect("startup protocol");
@@ -39,28 +57,6 @@ fn rejects_second_key() {
         )
         .expect("listener");
     }
-}
-
-#[test]
-fn closes_before_send() {
-    use cartel_pg::protocol::encode::Error::Capacity;
-
-    let mut capacity = Queries::CAPACITY;
-    capacity.requests.frame_bytes = 1;
-    peer::TcpScript::with(
-        |socket| socket.read_closed(),
-        |server| {
-            let error = Queries::startup(server.addr(), capacity)
-                .expect("PostgreSQL topology")
-                .expect("PostgreSQL driver");
-            assert!(
-                matches!(error, Some(cartel_pg::Error::Request(Capacity { required, capacity: 1 }))
-                if required.get() == 4)
-            );
-            server.finish().expect("peer").expect("empty connection");
-        },
-    )
-    .expect("listener");
 }
 
 #[test]
@@ -88,10 +84,7 @@ fn cancel_errno() -> Result<(), topology::Failure> {
                 let plan = try_plan::<Empty>(Queries::CAPACITY).expect("cancel config");
                 topology::try_run(plan, addr, (1, 1_024), Throughput, |runtime| {
                     let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-                    let tx = runtime
-                        .drive((), client.begin())
-                        .expect("runtime")
-                        .expect("tx");
+                    let tx = try_drive(runtime, client.begin()).expect("transaction");
                     let token = tx.cancel_token().expect("backend key data");
                     assert_eq!((tx.backend_pid(), token.pid()), (Some(0), 0));
                     let failure = runtime

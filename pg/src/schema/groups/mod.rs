@@ -68,7 +68,7 @@ impl<Head: schema::TypedQuery, Tail: Items> Items for (Head, Tail) {
     const ENTRIES: Queries<'_> = Entries::prepend(&(
         &const {
             let query = Head::BIND.metadata();
-            let lengths = statement_lengths(query.name, query.sql, query.param_oids);
+            let lengths = stmt_lengths(query.name, query.sql, query.param_oids);
             (query, lengths)
         },
         Tail::ENTRIES,
@@ -182,7 +182,7 @@ impl Layout {
         }
 
         let mut bytes = encode::SYNC.len();
-        if flags & desc::DYNAMIC_LTREE != 0 {
+        if flags & desc::LTREE_FLAG != 0 {
             if total == u32::MAX {
                 return Err(encode::Error::StatementCount {
                     current: total,
@@ -226,7 +226,7 @@ const fn add(scope: encode::Scope, current: usize, added: usize) -> Result<usize
 
 /// Each string terminator fits usize. Parse field additions retain wire order.
 /// The admitted Parse length bounds the shorter Describe frame.
-pub(super) const fn statement_lengths(
+pub(super) const fn stmt_lengths(
     name: &str,
     sql: &str,
     oids: &[u32],

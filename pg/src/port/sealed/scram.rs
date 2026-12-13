@@ -1,30 +1,37 @@
 use crate::{
-    port::{ready, sessions::Shared},
+    port::{Instance, Port, requests},
+    protocol::encode,
     protocol::scram::{
         self,
         kdf::{Entry, KdfKey, Work},
     },
 };
+use cartel_core::frame::Sensitivity;
 use dope::{
     core::driver::route::{self, table::conn::Capacity},
-    manifold::client::conn,
+    manifold::{
+        client::conn,
+        network::conn::egress::{NonEmpty, metadata},
+    },
 };
 use o3::{
     alloc,
     base::{cell::region, num::bounded},
+    buffer::write::{Commit, SpareExt as _},
     depot::{
-        self, array, capacity,
-        queue::{indexed, links, round::values},
+        self, array,
+        queue::{At, round::values},
     },
     mem,
 };
 use zeroize::Zeroizing;
 
-const CACHE_ENTRIES: usize = 2;
+const CACHE_SIZE: usize = 2;
 const KDF_LANES: usize = 4;
-const ENTRIES: usize = KDF_LANES + CACHE_ENTRIES;
+const ENTRIES: usize = KDF_LANES + CACHE_SIZE;
 type Index = array::Index<ENTRIES>;
-type Waiter<'a, 'd, const ID: u8> = values::Slot<'a, Member<'d, ID>, 1, { ENTRIES + 1 }>;
+type Waiter<'a, 'd, const ID: u8> =
+    At<'a, values::Values<Member<'d, ID>, 1, { ENTRIES + 1 }>, values::Slot>;
 
 fn lane(index: Option<Index>) -> bounded::raw::U32<0, 6> {
     index.map_or(bounded::raw::U32::exact::<6>(), Index::into_u32)
@@ -32,7 +39,7 @@ fn lane(index: Option<Index>) -> bounded::raw::U32<0, 6> {
 
 #[derive(Default)]
 struct Cache {
-    slots: [Option<Index>; CACHE_ENTRIES],
+    slots: [Option<Index>; CACHE_SIZE],
     second: bool,
 }
 
@@ -44,8 +51,9 @@ struct Coordinator {
 impl Coordinator {
     fn select(&mut self, key: &KdfKey, password: Option<&[u8]>) -> Option<Index> {
         for index in self.cache.slots.iter().copied().flatten() {
-            // SAFETY: only a completed resident enters the cache, and eviction removes the index first.
-            if &unsafe { index.get(&self.entries).project() }.key == key {
+            if let Some(entry) = index.get(&self.entries).get()
+                && &entry.key == key
+            {
                 return Some(index);
             }
         }
@@ -85,6 +93,17 @@ struct Member<'d, const ID: u8> {
     job: Option<Index>,
 }
 
+pub(crate) struct Grant<'a, 'd, const ID: u8>(Waiter<'a, 'd, ID>, Member<'d, ID>);
+
+pub(crate) struct Handshake<'a, 'd, const ID: u8>(Waiter<'a, 'd, ID>);
+
+impl<'a, 'd, const ID: u8> Grant<'a, 'd, ID> {
+    pub(crate) fn publish(self) -> Handshake<'a, 'd, ID> {
+        self.0.write(self.1);
+        Handshake(self.0)
+    }
+}
+
 pub(crate) struct Scram<'d, const ID: u8> {
     waiters: values::Values<Member<'d, ID>, 1, { ENTRIES + 1 }>,
     state: region::Value<region::Identity<'d>, Coordinator>,
@@ -107,15 +126,9 @@ impl<'d, const ID: u8> Scram<'d, ID> {
     pub(crate) fn try_entry(
         &self,
         owner: conn::Id<'d, route::KeyTag<ID>>,
-    ) -> Result<links::Index, indexed::Bounds> {
+    ) -> Result<Grant<'_, 'd, ID>, depot::Bounds> {
         let waiter = self.waiters.try_slot(owner.index().into_usize())?;
-        waiter.write(Member { owner, job: None });
-        Ok(waiter.index())
-    }
-
-    fn waiter(&self, slot: links::Index) -> Waiter<'_, 'd, ID> {
-        // SAFETY: poll takes the resident handshake's slot and cancel consumes its physical proof.
-        values::Values::slot(unsafe { depot::raw::Proof::new((&self.waiters, slot)) })
+        Ok(Grant(waiter, Member { owner, job: None }))
     }
 
     fn front(&self, index: Option<Index>) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
@@ -125,15 +138,69 @@ impl<'d, const ID: u8> Scram<'d, ID> {
             .map(|front| front.owner)
     }
 
-    pub(in crate::port) fn poll<'r, P: ready::Policy>(
-        shared: &'r Shared<'d, ID, P>,
-        session: &scram::Scram,
-        key: &KdfKey,
-        token: &'r mut region::Token<region::Identity<'d>>,
-    ) -> Option<&'r scram::Keys> {
+    pub(crate) fn cancel(
+        &self,
+        slot: &Handshake<'_, 'd, ID>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
+        let waiter = &slot.0;
+        let member = waiter.get()?;
+        let front = self.front(member.job) == Some(member.owner);
+        let state = token.borrow_mut(&self.state);
+        self.release::<false>(waiter, member, front, state).0
+    }
+
+    fn release<const READY: bool>(
+        &self,
+        waiter: &Waiter<'_, 'd, ID>,
+        member: Member<'d, ID>,
+        front: bool,
+        state: &mut Coordinator,
+    ) -> (Option<conn::Id<'d, route::KeyTag<ID>>>, bool) {
+        waiter.take();
+        if let Some(index) = member.job {
+            let next = self.front(Some(index));
+            if next.is_none() {
+                let vacant = if READY
+                    || matches!(
+                        index.get(&state.entries).get(),
+                        Some(Entry {
+                            work: Work::Ready(_),
+                            ..
+                        })
+                    ) {
+                    let cache = &mut state.cache;
+                    let previous = cache.slots[usize::from(cache.second)].replace(index);
+                    cache.second = !cache.second;
+                    previous
+                } else {
+                    Some(index)
+                };
+                if let Some(vacant) = vacant {
+                    *vacant.get_mut(&mut state.entries) = mem::raw::Storage::new(());
+                }
+                return (self.front(None), false);
+            }
+            return (front.then_some(next).flatten(), true);
+        }
+        (front.then(|| self.front(None)).flatten(), false)
+    }
+
+    pub(crate) fn drive<I: Instance>(
+        port: &Port<'d, I, ID>,
+        sink: &metadata::Queue<'_, 'd, crate::RequestFrame<'d>>,
+        token: &mut region::Token<region::Identity<'d>>,
+        session: &mut scram::Scram<'_, 'd, ID>,
+    ) -> Result<(), crate::Error> {
+        let Some(derive) = session.deriving() else {
+            return Ok(());
+        };
+        let shared = &port.shared;
         let runtime = &shared.scram;
-        let waiter = runtime.waiter(session.slot);
-        let mut member = waiter.get()?;
+        let waiter = &session.slot.0;
+        let Some(mut member) = waiter.get() else {
+            return Ok(());
+        };
         let state = token.borrow_mut(&runtime.state);
         let (index, was_head) = match member.job {
             Some(index) => (index, false),
@@ -142,19 +209,16 @@ impl<'d, const ID: u8> Scram<'d, ID> {
                 let first = front == Some(member.owner);
                 let allowed =
                     (front.is_none() || first).then_some(shared.database.password().as_bytes());
-                let Some(index) = state.select(key, allowed) else {
-                    // SAFETY: get retained this member, and selection leaves the waiter storage untouched.
-                    unsafe {
-                        values::Snapshot::insert(depot::raw::Proof::new(&waiter.lane(lane(None))))
-                    };
-                    return None;
+                let Some(index) = state.select(derive.key(), allowed) else {
+                    waiter.lane(lane(None)).attach();
+                    return Ok(());
                 };
                 (index, first)
             }
         };
-        let rows = state.entries.as_mut_ptr();
-        // SAFETY: selection initializes this bounded slot, or a live job lane already retains it.
-        let entry = unsafe { (*rows.add(index.index())).project_mut() };
+        let Some(entry) = index.get_mut(&mut state.entries).get_mut() else {
+            unreachable!("entry")
+        };
         let (keys, front, done) = match entry.work {
             Work::Computing(ref mut kdf) => {
                 if member.job.is_none() {
@@ -165,11 +229,11 @@ impl<'d, const ID: u8> Scram<'d, ID> {
                     }
                 }
                 if runtime.front(Some(index)) != Some(member.owner) {
-                    return None;
+                    return Ok(());
                 }
                 let Some(salted) = kdf.advance() else {
                     shared.wake(member.owner);
-                    return None;
+                    return Ok(());
                 };
                 let mut inner = Zeroizing::new(scram::IV);
                 let mut outer = Zeroizing::new(scram::IV);
@@ -182,13 +246,11 @@ impl<'d, const ID: u8> Scram<'d, ID> {
                 } else {
                     was_head
                 };
-                (Some(keys), front, false)
+                (keys, front, false)
             }
         };
-        // SAFETY: the live region retains all rows. A completed job may evict only a different,
-        // already cached slot. A cache hit has no job membership and evicts nothing.
-        let (next, more) =
-            unsafe { runtime.release::<true>(&waiter, member, front, rows, &mut state.cache) };
+        let result = Self::try_final(port, derive, keys);
+        let (next, more) = runtime.release::<true>(waiter, member, front, state);
         if let Some(next) = next {
             shared.wake(next);
         }
@@ -198,62 +260,21 @@ impl<'d, const ID: u8> Scram<'d, ID> {
         {
             shared.wake(next);
         }
-        keys
+        let (frame, sign) = result?;
+        session.await_final(sign);
+        requests::try_insert(sink, token, frame)
     }
 
-    pub(crate) fn cancel(
-        source: depot::raw::Proof<(&Self, links::Index), capacity::Physical>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<conn::Id<'d, route::KeyTag<ID>>> {
-        let (runtime, slot) = source.into_inner();
-        let waiter = runtime.waiter(slot);
-        let member = waiter.get()?;
-        let front = runtime.front(member.job) == Some(member.owner);
-        let state = token.borrow_mut(&runtime.state);
-        // SAFETY: this exclusive region loan has no outstanding job or key loan.
-        unsafe {
-            runtime.release::<false>(
-                &waiter,
-                member,
-                front,
-                state.entries.as_mut_ptr(),
-                &mut state.cache,
-            )
-        }
-        .0
-    }
-
-    unsafe fn release<const READY: bool>(
-        &self,
-        waiter: &Waiter<'_, 'd, ID>,
-        member: Member<'d, ID>,
-        front: bool,
-        rows: *mut mem::raw::Storage<Entry>,
-        cache: &mut Cache,
-    ) -> (Option<conn::Id<'d, route::KeyTag<ID>>>, bool) {
-        waiter.take();
-        if let Some(index) = member.job {
-            let next = self.front(Some(index));
-            if next.is_none() {
-                let vacant = if READY
-                    || matches!(
-                        unsafe { (*rows.add(index.index())).project() }.work,
-                        Work::Ready(_)
-                    ) {
-                    let previous = cache.slots[usize::from(cache.second)].replace(index);
-                    cache.second = !cache.second;
-                    previous
-                } else {
-                    Some(index)
-                };
-                if let Some(vacant) = vacant {
-                    // SAFETY: the released computation or evicted cached slot has no surviving borrower.
-                    unsafe { *rows.add(vacant.index()) = mem::raw::Storage::new(()) };
-                }
-                return (self.front(None), false);
-            }
-            return (front.then_some(next).flatten(), true);
-        }
-        (front.then(|| self.front(None)).flatten(), false)
+    fn try_final<I: Instance>(
+        port: &Port<'d, I, ID>,
+        derive: &scram::Deriving,
+        keys: &scram::Keys,
+    ) -> Result<(NonEmpty<crate::RequestFrame<'d>>, scram::Signature), crate::Error> {
+        let mut frame = port.requests.control(Sensitivity::Secret)?;
+        let mut out = encode::Writer::new(frame.item_mut().spare());
+        let result = out.sasl_final(derive, keys);
+        Commit::commit(out.0);
+        let sign = result?;
+        Ok((NonEmpty::try_new(crate::RequestFrame::Owned(frame))?, sign))
     }
 }

@@ -1,13 +1,11 @@
-use crate::port::{
-    Disposition,
-    requests::cancel::{self, Payload},
-};
+use crate::port::{Disposition, requests::cancel};
 use dope::{
     core::driver::route::KeyTag,
     manifold::client::{
         conn,
         side::{self, registry},
     },
+    net::link::egress::data,
 };
 use std::num::NonZero;
 
@@ -38,7 +36,7 @@ pub enum Kind<'a, 'd, const ID: u8> {
     },
     Reserve {
         target: conn::Id<'d, KeyTag<ID>>,
-        cause: &'a registry::Rejected<'d, Payload, KeyTag<ID>>,
+        cause: &'a registry::Rejected<'d, data::Frame<cancel::Wipe>, KeyTag<ID>>,
     },
     Delivery {
         target: conn::Id<'d, KeyTag<ID>>,
@@ -52,7 +50,7 @@ pub(super) enum Failure<'tx, 'd: 'tx, const ID: u8> {
     Backend(cancel::Rejected<'tx, 'd, ID>),
     Reserve {
         backend: cancel::Bound<'tx, 'd, ID>,
-        cause: registry::Rejected<'d, Payload, KeyTag<ID>>,
+        cause: registry::Rejected<'d, data::Frame<cancel::Wipe>, KeyTag<ID>>,
     },
     Delivery {
         backend: cancel::Bound<'tx, 'd, ID>,

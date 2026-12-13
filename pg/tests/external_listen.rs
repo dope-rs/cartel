@@ -1,10 +1,12 @@
 use crate::common::{
+    Probe as _,
     env::Env,
     external::runtime::{self, Limits, try_name},
     port::Empty,
 };
 use cartel_pg::api::Client;
-use dope_test::fibers;
+use dope_fiber::session::Drive as _;
+use dope_test::turn;
 use std::num::NonZero;
 
 pub mod common;
@@ -22,13 +24,13 @@ fn listen_cancel() -> Result<(), runtime::Error> {
                 let notify = format!("NOTIFY \"{channel}\"");
                 for opening in [true, false] {
                     if opening {
-                        assert!(fibers::TEST.poll_once(client.listen(&channel)).await.is_none());
+                        assert!(turn::TEST.poll_once(client.listen(&channel)).await.is_none());
                     } else {
                         let guard = client.listen(&channel).await?;
-                        assert!(fibers::TEST.poll_once(guard.unlisten()).await.is_none());
+                        assert!(turn::TEST.poll_once(guard.unlisten()).await.is_none());
                     }
                     client.command(&notify).await?;
-                    assert!(fibers::TEST.poll_once(client.next()).await.is_none());
+                    assert!(turn::TEST.poll_once(client.next()).await.is_none());
                 }
                 Ok(())
             }),

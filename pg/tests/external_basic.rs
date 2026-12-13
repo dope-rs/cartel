@@ -2,6 +2,7 @@ use crate::common::external::runtime::{self, Limits};
 use cartel_pg::api::ExtractFirst;
 use cartel_pg::api::results::Row;
 use cartel_pg::{api::traits::Stream as _, reply, schema::TypedQuery as _};
+use dope_fiber::session::Drive as _;
 
 use crate::common::external::user::{Basic, Copy, Lookup, LookupById};
 

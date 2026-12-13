@@ -2,11 +2,14 @@ use cartel_core::{memory, reply::layout};
 use o3::{
     alloc,
     buffer::{hold::limits, pool},
-    depot::{capacity, queue::pool::fair},
+    depot::{
+        capacity,
+        queue::{pool::fair, round},
+    },
 };
 use std::num::NonZero;
 
-use crate::port::{config::Connection, ready};
+use crate::port::config::Connection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -61,7 +64,7 @@ pub enum Error {
     },
     RequestPool(pool::LayoutError),
     RequestQueue(fair::Error),
-    Ready(ready::Error),
+    Ready(round::Error),
     Arena(layout::Error),
     Memory(memory::Error),
     ResidentFixed(limits::Error),

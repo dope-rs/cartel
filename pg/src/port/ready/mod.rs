@@ -1,33 +1,13 @@
 pub mod targets;
-use crate::{api::traits::Sealed, port::Row};
+use crate::{
+    api::traits::Sealed,
+    port::{Row, sessions::peers::Slot},
+};
 use cartel_core::reply::layout::Layout;
 use dope::core::driver::route::table::conn::Capacity;
-use std::alloc;
-pub(crate) mod layout;
-pub mod raw;
-
-use std::alloc::LayoutError;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Part {
-    Values,
-    Nodes,
-    Heads,
-    Words,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Error {
-    Array {
-        part: Part,
-        len: usize,
-        source: LayoutError,
-    },
-    Join {
-        part: Part,
-        source: LayoutError,
-    },
-}
+use o3::depot::queue::round;
+use std::{cell::Cell, num::NonZero};
+pub mod queue;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RoundRobin;
@@ -46,7 +26,8 @@ pub enum PickPolicy {
 
 pub trait Policy: Sealed + Copy {
     #[doc(hidden)]
-    type Order: raw::Order;
+    type Order: round::Policy;
+    type Mode: Default + AsRef<[Cell<PickPolicy>]>;
 }
 
 impl Sealed for RoundRobin {}
@@ -54,36 +35,38 @@ impl Sealed for LeastLoad {}
 impl Sealed for PickPolicy {}
 
 impl Policy for RoundRobin {
-    type Order = raw::Round;
+    type Order = round::Rotation;
+    type Mode = [Cell<PickPolicy>; 0];
 }
 
 impl Policy for LeastLoad {
-    type Order = raw::Buckets;
+    type Order = round::Priority;
+    type Mode = [Cell<PickPolicy>; 0];
 }
 
 impl Policy for PickPolicy {
-    type Order = raw::Buckets<1>;
+    type Order = round::Dual;
+    type Mode = [Cell<PickPolicy>; 1];
 }
-
-type Offsets<P> = <<P as Policy>::Order as raw::Order>::Layout;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Plan<P: Policy = RoundRobin> {
     pub(in crate::port) capacity: Capacity,
-    pub(in crate::port) allocation: alloc::Layout,
-    pub(in crate::port) offsets: Offsets<P>,
+    pub(in crate::port) allocation:
+        round::Plan<P::Order, { size_of::<Row<'_, 0>>() }, { align_of::<Row<'_, 0>>() }>,
 }
 
 impl<P: Policy> Plan<P> {
-    pub(crate) fn new(capacity: Capacity, replies: Layout) -> Result<Self, Error> {
-        use raw::Order as _;
-        let slots = capacity.entries().get();
-        let values = layout::array::<Row<'_, 0>>(slots, Part::Values)?;
-        let (alloc, offsets) = P::Order::layout(values, slots, replies)?;
+    pub(crate) fn new(capacity: Capacity, replies: Layout) -> Result<Self, round::Error> {
+        let count = capacity.count();
+        let buckets = if count.get() == 1 {
+            NonZero::<u32>::MIN
+        } else {
+            replies.order_limit().saturating_add(3)
+        };
         Ok(Self {
             capacity,
-            allocation: alloc.pad_to_align(),
-            offsets,
+            allocation: round::Plan::try_new::<Slot<'_, 0>>(count, buckets)?,
         })
     }
 }

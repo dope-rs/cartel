@@ -1,30 +1,30 @@
-use cartel_pg::api::ExtractAll;
-use cartel_pg::api::ExtractFirst;
-use cartel_pg::api::results::Row;
-use cartel_pg::api::results::owned::Value;
-use cartel_pg::schema::TypedQuery as _;
+use crate::common::Probe as _;
 use cartel_pg::{
     Error::Protocol,
     api::{
-        results::{CollectError, Collection},
+        ExtractAll,
+        results::{CollectError, Collection, Row, owned::Value},
         traits::Stream as _,
     },
-    protocol::{Reason, Wire, encode},
+    protocol::{Reason, Utf8, Wire, encode},
     reply::Error::Decode,
-    schema::{Bind, array::Element as _},
+    schema::{Bind, TypedQuery as _, array::Element as _},
     sql::Cursor as _,
 };
-use common::port::{Queries, Reply, try_plan};
-use common::topology;
 use common::wire::checked::{
     ArrayQuery, Database, MixedRow, MixedRowAllRows, RangeQuery, RangeQueryBounds, RecoverQuery,
     RowError, TextQuery, TextRow,
 };
-use dope::core::executor::task::Task;
+use common::{
+    external::runtime::Operation,
+    port::{Queries, try_plan},
+};
+use common::{postgres::Frame, topology};
 use dope::manifold::timing::Throughput;
+use dope_fiber::{session::Drive as _, task::Task};
 use dope_test::alloc::Tracker;
-use dope_test::fibers;
 use dope_test::harness::peer::TcpScript;
+use dope_test::turn;
 use std::pin::pin;
 
 pub mod common;
@@ -43,6 +43,7 @@ fn collects_multiple_rows() -> Result<(), topology::Failure> {
     let invalid = ArrayQuery::wire(&[b"\xff"], &[]);
     let mut trailing = ArrayQuery::NULL.to_vec();
     trailing.push(9);
+    let body = Wire::try_new(&[]).expect("empty body");
     TcpScript::with(
         |socket| {
             Database::serve(
@@ -59,6 +60,8 @@ fn collects_multiple_rows() -> Result<(), topology::Failure> {
                     &[ArrayQuery::NULL][..],
                     &[trailing.as_slice()][..],
                     &[b"\0\0".as_slice()][..],
+                    &[body.as_slice()][..],
+                    &[body.as_slice(); 2][..],
                 ],
             )
         },
@@ -80,45 +83,57 @@ fn collects_multiple_rows() -> Result<(), topology::Failure> {
                 let mut cursor = MixedRowAllRows::cursor(client, ());
                 let first = Tracker::no_alloc(|| app.drive((), cursor.next()));
                 assert!(matches!(first, Ok(Ok(Some(row))) if row.tags == "[]"));
-                assert!(matches!(app.drive((), cursor.finish()),
-                    Ok(Err(Decode(Protocol(Reason::ColumnBytes { column: 4, .. }))))));
+                assert!(matches!(
+                    app.drive((), cursor.finish()),
+                    Ok(Err(Decode(Protocol(Reason::ColumnBytes { column: 4, .. }))))
+                ));
                 let unread = ArrayQuery::<false>::cursor(client, ());
-                assert!(matches!(app.drive((), unread.finish()),
-                    Ok(Err(Decode(Protocol(Reason::ArrayTextUtf8 { .. }))))));
+                assert!(matches!(
+                    app.drive((), unread.finish()),
+                    Ok(Err(Decode(Protocol(Reason::ArrayTextUtf8 { .. }))))
+                ));
                 let held = client.command("SELECT 1");
                 let mut query = pin!(Task::new(MixedRow::all_rows(client)));
-                assert!(
-                    app.drive((), fibers::TEST.poll_once(query.as_mut()))
-                        .expect("frame pressure")
-                        .is_none()
-                );
+                let blocked = app.drive((), turn::TEST.poll_once(query.as_mut()));
+                assert!(blocked.expect("frame pressure").is_none());
                 drop(held);
-                let rows = Tracker::no_alloc(|| app.drive((), query.as_mut()).expect("driver query"))
-                    .unwrap_or_else(|error| panic!("query rows: {:?}", Reply::from(&error)));
+                let rows =
+                    Tracker::no_alloc(|| app.drive((), query.as_mut()).expect("driver query"))
+                        .map_err(Operation::from)
+                        .expect("query rows");
                 let (usage, values) = rows.view();
                 assert_eq!((usage.values(), usage.bytes().get()), (2, total));
                 assert_eq!(total - 2 * Collection::<MixedRow>::ROW_OVERHEAD, 6);
                 Tracker::no_alloc(|| {
-                    let mut values = values.map(|row| {
+                    let values = values.map(|row| {
                         let row = row.expect("decoded row");
                         (row.low, row.middle, row.active, row.tags, row.high)
                     });
-                    assert_eq!(values.next(), Some((3, 4, false, "[]", 5)));
-                    assert_eq!(values.next(), Some((7, 8, true, "{}", 9)));
-                    assert_eq!(values.next(), None);
+                    assert!(values.eq([(3, 4, false, "[]", 5), (7, 8, true, "{}", 9)]));
                 });
                 let (_, values) = rows.collect::<2, 0>([]).expect("collected rows");
-                assert!(matches!(values.as_slice(), [first, last] if first.low == 3 && last.low == 7));
+                assert!(
+                    matches!(values.as_slice(), [first, last] if first.low == 3 && last.low == 7)
+                );
                 drop(values);
                 Tracker::no_alloc(|| rows.validate()).expect("validated rows");
                 let bad = app.drive((), MixedRow::all_rows(client)).expect("driver");
                 assert!(matches!(
-                    bad.expect("rows").collect::<0, 0>([]),
-                    Err(CollectError::Decode(Protocol(Reason::ColumnCount { actual: 0, expected: 5 })))
+                    bad.map_err(Operation::from)
+                        .expect("rows")
+                        .collect::<0, 0>([]),
+                    Err(CollectError::Decode(Protocol(Reason::ColumnCount {
+                        actual: 0,
+                        expected: 5
+                    })))
                 ));
                 let owned = app
-                    .drive((), MixedRowAllRows::run::<_, _, _, _, _, ExtractAll<_>, Value, _>(client, ()))
+                    .drive(
+                        (),
+                        MixedRowAllRows::run::<_, _, _, _, _, ExtractAll<_>, Value, _>(client, ()),
+                    )
                     .expect("driver")
+                    .map_err(Operation::from)
                     .expect("owned rows");
                 assert_eq!((owned[0].low, owned[1].high), (3, 9));
                 for expected in [
@@ -127,45 +142,62 @@ fn collects_multiple_rows() -> Result<(), topology::Failure> {
                     Ok(None),
                     Err(()),
                 ] {
+                    let query = client
+                        .run_first::<ArrayQuery<true>, _, _, Option<Row<'_, '_, _, true>>>(());
                     let row = app
-                        .drive((), ArrayQuery::<true>::run::<
-                            _, _, _, _, _, ExtractFirst<Option<Row<'_, '_, _, true>>>, (), _,
-                        >(client, ()))
+                        .drive((), query)
                         .expect("driver scalar")
-                        .unwrap_or_else(|error| panic!("scalar query: {:?}", Reply::from(&error)))
+                        .map_err(Operation::from)
+                        .expect("scalar query")
                         .expect("scalar row");
-                    match expected {
-                        Ok(expected) => {
-                            let view = row.decode().expect("scalar decode");
-                            assert_eq!(
-                                view.map(|array| array.len()),
-                                expected.map(|value| value.0),
+                    let Ok(expected) = expected else {
+                        for error in [row.decode().err(), row.into_owned().err()] {
+                            assert!(
+                                matches!(error, Some(Protocol(Reason::RowTrailing { actual }))
+                                if actual.get() == 1)
                             );
-                            let Some(expected) = expected else {
-                                row.validate().expect("null scalar");
-                                continue;
-                            };
-                            let owned = row.into_owned().expect("owned scalar").expect("value");
-                            assert_eq!((owned.len(), owned.first().map(String::as_str)), expected,);
                         }
-                        Err(()) => {
-                            for error in [row.decode().err(), row.into_owned().err()] {
-                                assert!(matches!(
-                                    error,
-                                    Some(Protocol(Reason::RowTrailing { actual }))
-                                        if actual.get() == 1
-                                ));
-                            }
-                        }
+                        continue;
+                    };
+                    let view = row.decode().expect("scalar decode");
+                    assert_eq!(view.map(|array| array.len()), expected.map(|value| value.0));
+                    if let Some(expected) = expected {
+                        let owned = row.into_owned().expect("owned scalar").expect("value");
+                        assert_eq!((owned.len(), owned.first().map(String::as_str)), expected);
+                    } else {
+                        row.validate().expect("null scalar");
                     }
                 }
-                let row = Tracker::no_alloc(|| app.drive((), TextQuery::run::<_, _, _, _, _, ExtractFirst<Row<'_, '_, _>>, (), _>(client, ())))
+                let short = Reason::RowTruncated {
+                    actual: body.length(),
+                };
+                for expected in [
+                    Reason::ColumnCount {
+                        actual: 0,
+                        expected: 2,
+                    },
+                    short,
+                ] {
+                    let row = Tracker::no_alloc(|| {
+                        app.drive((), client.run_first::<TextQuery, _, _, Row<'_, '_, _>>(()))
+                    })
                     .expect("driver tiny row")
-                    .unwrap_or_else(|error| panic!("tiny row: {:?}", Reply::from(&error)));
-                assert!(matches!(
-                    row.validate(),
-                    Err(Protocol(reason)) if reason == (Reason::ColumnCount { actual: 0, expected: 2 })
-                ));
+                    .map_err(Operation::from)
+                    .expect("tiny row");
+                    assert!(matches!(row.validate(), Err(Protocol(reason)) if reason == expected));
+                }
+                let rows = app
+                    .drive((), MixedRow::all_rows(client))
+                    .expect("driver")
+                    .map_err(Operation::from)
+                    .expect("headers");
+                let (usage, values) = rows.view();
+                assert_eq!((usage.values(), usage.bytes().get()), (2, 0));
+                assert!(
+                    values
+                        .map(|row| matches!(row, Err(Protocol(reason)) if reason == short))
+                        .eq([true; 2])
+                );
             })?;
             server.finish()??;
             Ok(())
@@ -182,34 +214,30 @@ fn owned_batch_failure() -> Result<(), topology::Failure> {
     TcpScript::with(
         |socket| Database::serve(socket, [[first.as_slice(), second.as_slice()]]),
         |server| {
-            let plan = try_plan::<Database>(Database::CAPACITY).expect("bounded PostgreSQL config");
+            let header = Frame::header(b'D', 0).len();
+            let mut caps = Database::CAPACITY;
+            caps.responses.bytes = caps.responses.frame_bytes - header;
+            let plan = try_plan::<Database>(caps).expect("bounded PostgreSQL config");
             topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |app| {
                 let client = Queries::try_ready(app).expect("PostgreSQL ready");
                 let (rows, receive) = Tracker::measure(|| {
-                    app.drive(
-                        (),
-                        TextQuery::run::<_, _, _, _, _, ExtractAll<_>, (), _>(client, ()),
-                    )
-                    .expect("driver query")
+                    let query = TextQuery::run::<_, _, _, _, _, ExtractAll<_>, (), _>(client, ());
+                    app.drive((), query).expect("driver query")
                 });
-                let rows = rows.expect("query rows");
-                {
+                let rows = rows.map_err(Operation::from).expect("query rows");
+                assert!(receive[1] >= receive[3] + first.len() + second.len() + 2 * header);
+                let borrowed = {
                     let mut views = rows.iter();
-                    let first = views.next().expect("first row").expect("decoded row");
-                    assert_eq!(first.name, "first");
-                    assert!(matches!(
-                        views.next(),
-                        Some(Err(cartel_pg::Error::Protocol(Reason::RowTrailing { actual })))
-                            if actual.get() == 1
-                    ));
-                }
+                    assert!(matches!(views.next(), Some(Ok(row)) if row.name == "first"));
+                    views.next().expect("second row").err()
+                };
                 let (result, counts) = Tracker::measure(|| rows.into_owned());
-                assert!(matches!(
-                    result,
-                    Err(cartel_pg::Error::Protocol(Reason::RowTrailing {
-                        actual
-                    })) if actual.get() == 1
-                ));
+                for error in [borrowed, result.err()] {
+                    assert!(
+                        matches!(error, Some(Protocol(Reason::RowTrailing { actual }))
+                        if actual.get() == 1)
+                    );
+                }
                 let bytes = 2 * size_of::<TextRow>() + 11;
                 assert_eq!(counts[..2], [3, bytes]);
                 assert_eq!(receive[0] + counts[0], receive[2] + counts[2]);
@@ -241,7 +269,7 @@ fn rejects_malformed_ranges() -> Result<(), topology::Failure> {
             assert!(matches!(error.as_driver(), Some(cartel_pg::Error::Request(
                 encode::Error::Capacity { required, capacity: 3 }
             )) if required.get() == 8));
-            let rows = app.drive((), RangeQuery::bounds(client, &label, cartel_pg::Range::Empty)).expect("driver").expect("ranges");
+            let rows = app.drive((), RangeQuery::bounds(client, &label, cartel_pg::Range::Empty)).expect("driver").map_err(Operation::from).expect("ranges");
             let mut errors = rows.iter();
             use cartel_pg::Error::Protocol;
             assert!(matches!(errors.next(), Some(Err(Protocol(Reason::RangeFlags {column: 0, actual: 10})))));
@@ -267,57 +295,66 @@ fn rejects_malformed_text() -> Result<(), RowError> {
     let mut utf8 = Database::text(3, b"seventeen ascii b\xff");
     utf8.push(0);
     let short = &tail[..tail.len() - 2];
-    let good = Database::text(
-        i64::MIN,
-        "sixteen ascii in+여름 then an ascii tail".as_bytes(),
-    );
+    let text = "sixteen ascii in+여름 then an ascii tail";
+    let good = Database::text(i64::MIN, text.as_bytes());
     let missing = &[0, 2, 0, 0, 0, 7, 0, 0];
     let rows: [&[u8]; _] = [&good, missing, &utf8, &width, &null, &count, &tail, short];
-    let ([good, missing, utf8, width, null, count, tail, short], _) =
-        Database::rows::<TextQuery, _, _, _, _>(rows, |index, row| match index {
-            0 => Tracker::no_alloc(|| row.decode()).map(|view| {
-                assert_eq!(
-                    (view.lease, view.name),
-                    (i64::MIN, "sixteen ascii in+여름 then an ascii tail")
-                );
-            }),
-            1 | 2 | 3 | 4 | 6 | 7 => row.decode().map(drop),
-            _ => row.validate(),
-        })?;
-    good.expect("decoded row");
-    let reject = Database::rejection;
-    for (result, expected) in [(missing, (0, 2, 7)), (short, (1, 3, 4))] {
-        assert!(
-            matches!(reject(result)?, Reason::ColumnBytes { column, actual, required }
-            if (column, actual.get(), required.get()) == expected)
-        );
-    }
-    assert!(matches!(
-        reject(utf8)?,
-        Reason::TextUtf8 { column: 1, valid, error }
-        if valid.get() == 17 && error == cartel_pg::protocol::Utf8::One
-    ));
-    assert!(matches!(
-        reject(width)?,
-        Reason::ColumnWidth { column: 0, .. }
-    ));
-    assert_eq!(reject(null)?, Reason::ColumnNull { column: 1 });
-    assert_eq!(
-        reject(count)?,
-        Reason::ColumnCount {
-            actual: 1,
-            expected: 2
+    Database::rows::<TextQuery, _, _, _>(rows, |index, row| {
+        if index == 0 {
+            let view = Tracker::no_alloc(|| row.decode()).expect("decoded row");
+            assert_eq!((view.lease, view.name), (i64::MIN, text));
+            return Ok(());
         }
-    );
-    assert!(matches!(reject(tail)?, Reason::RowTrailing { actual } if actual.get() == 1));
+        let result = if index == 5 {
+            row.validate()
+        } else {
+            row.decode().map(drop)
+        };
+        let reason = Database::rejection(result)?;
+        let expected = match (index, reason) {
+            (
+                1 | 7,
+                Reason::ColumnBytes {
+                    column,
+                    actual,
+                    required,
+                },
+            ) => {
+                let widths = if index == 1 { (0, 2, 7) } else { (1, 3, 4) };
+                (column, actual.get(), required.get()) == widths
+            }
+            (
+                2,
+                Reason::TextUtf8 {
+                    column: 1,
+                    valid,
+                    error: Utf8::One,
+                },
+            ) => valid.get() == 17,
+            (3, Reason::ColumnWidth { column: 0, .. })
+            | (4, Reason::ColumnNull { column: 1 })
+            | (
+                5,
+                Reason::ColumnCount {
+                    actual: 1,
+                    expected: 2,
+                },
+            ) => true,
+            (6, Reason::RowTrailing { actual }) => actual.get() == 1,
+            _ => false,
+        };
+        assert!(expected, "row {index} {reason:?}");
+        Ok(())
+    })?;
     Ok(())
 }
 
 #[test]
 fn manual_error_recovers() -> Result<(), RowError> {
     let bytes = b"\0\x02\0\0\0\x01x\0\0\0\x02ok";
-    Database::rows::<RecoverQuery, _, _, _, 1>([bytes], |_, row| {
+    Database::rows::<RecoverQuery, _, _, 1>([bytes], |_, row| {
         assert_eq!(row.decode().expect("row"), (true, "ok"));
+        Ok(())
     })?;
     Ok(())
 }
@@ -335,98 +372,100 @@ fn retains_mixed_widths() -> Result<(), RowError> {
         &mixed(1, b"\x02[]"),
         &mixed(1, b"\x01[\xff]"),
     ];
-    let ([valid, width, boolean, version, utf8], _) =
-        Database::rows::<MixedRowAllRows, _, _, _, _>(rows, |index, row| {
-            if index != 0 {
-                return row.validate();
-            }
-            Tracker::no_alloc(|| row.decode()).map(|view| {
-                assert_eq!(
-                    (view.low, view.middle, view.active, view.tags, view.high),
-                    (i64::MIN, i32::MIN, true, "[\"여름\"]", i64::MAX)
-                );
-            })
-        })?;
-    valid.expect("mixed scalar fields");
-    let reject = Database::rejection;
-    assert!(matches!(
-        reject(width)?,
-        Reason::ColumnWidth { column: 1, .. }
-    ));
-    assert_eq!(
-        reject(boolean)?,
-        Reason::Bool {
-            column: 2,
-            actual: 2
+    Database::rows::<MixedRowAllRows, _, _, _>(rows, |index, row| {
+        if index == 0 {
+            let view = Tracker::no_alloc(|| row.decode()).expect("mixed scalar fields");
+            assert_eq!(
+                (view.low, view.middle, view.active, view.tags, view.high),
+                (i64::MIN, i32::MIN, true, "[\"여름\"]", i64::MAX)
+            );
+        } else {
+            let reason = Database::rejection(row.validate())?;
+            let expected = match (index, reason) {
+                (1, Reason::ColumnWidth { column: 1, .. })
+                | (
+                    2,
+                    Reason::Bool {
+                        column: 2,
+                        actual: 2,
+                    },
+                )
+                | (
+                    3,
+                    Reason::JsonVersion {
+                        column: 3,
+                        actual: 2,
+                    },
+                ) => true,
+                (
+                    4,
+                    Reason::JsonUtf8 {
+                        column: 3,
+                        valid,
+                        error: Utf8::One,
+                    },
+                ) => valid.get() == 1,
+                _ => false,
+            };
+            assert!(expected, "row {index} {reason:?}");
         }
-    );
-    assert_eq!(
-        reject(version)?,
-        Reason::JsonVersion {
-            column: 3,
-            actual: 2
-        }
-    );
-    assert!(
-        matches!(reject(utf8)?, Reason::JsonUtf8 { column: 3, valid, error }
-        if valid.get() == 1 && error == cartel_pg::protocol::Utf8::One)
-    );
+        Ok(())
+    })?;
     Ok(())
 }
 
 #[test]
-fn owns_json_once() -> Result<(), RowError> {
+fn json_ownership() -> Result<(), RowError> {
     let bytes = Database::mixed(3, 4, 1, b"\x01[]", 5);
-    for allowed in 0..=1 {
-        Database::rows::<MixedRowAllRows, _, _, _, 1>([&bytes], |_, row| {
-            let (result, counts) =
-                Tracker::measure(|| Tracker::fail_after(allowed, || row.into_owned()));
-            if allowed == 0 {
-                assert!(matches!(
+    for (input, allowed) in [
+        (bytes.as_slice(), Some(0)),
+        (&bytes, Some(1)),
+        (&bytes[..bytes.len() - 1], None),
+    ] {
+        let total = Database::rows::<MixedRowAllRows, _, _, 1>([input], |_, row| {
+            let (result, usage) = Tracker::usage(|| match allowed {
+                Some(n) => Tracker::fail_after(n, || row.into_owned()),
+                None => row.into_owned(),
+            });
+            assert_eq!(usage, if allowed == Some(0) { (0, 0) } else { (1, 2) });
+            match allowed {
+                Some(0) => assert!(matches!(
                     result,
                     Err(cartel_pg::Error::Allocation(o3::alloc::Error::Exhausted))
-                ));
-                assert_eq!(&counts[..2], &[0, 0]);
-            } else {
-                let row = result.expect("owned JSON row");
-                assert_eq!(row.tags.as_ref(), "[]");
-                assert_eq!(&counts[..2], &[1, 2]);
-                let ((), counts) = Tracker::measure(|| drop(row));
-                assert_eq!(counts, [0, 0, 1, 2]);
+                )),
+                Some(_) => {
+                    let row = result.expect("owned JSON row");
+                    assert_eq!(row.tags.as_ref(), "[]");
+                    assert_eq!(Tracker::measure(|| drop(row)).1, [0, 0, 1, 2]);
+                }
+                None => assert!(matches!(
+                    result,
+                    Err(Protocol(Reason::ColumnBytes { column: 4, actual, required }))
+                        if actual.get() == 7 && required.get() == 8
+                )),
             }
+            Ok(())
         })?;
+        if allowed.is_none() {
+            assert_eq!(&total[..2], &total[2..]);
+        }
     }
-    let ([()], total) =
-        Database::rows::<MixedRowAllRows, _, _, _, 1>([&bytes[..bytes.len() - 1]], |_, row| {
-            let (result, bytes) = Tracker::usage(|| row.into_owned());
-            assert!(matches!(
-                result,
-                Err(cartel_pg::Error::Protocol(Reason::ColumnBytes { column: 4, actual, required }))
-                    if actual.get() == 7 && required.get() == 8
-            ));
-            assert_eq!(bytes, (1, 2));
-        })?;
-    assert_eq!(&total[..2], &total[2..]);
-    Ok(())
-}
-
-#[test]
-fn retains_json_field() -> Result<(), RowError> {
-    let bytes = Database::mixed(3, 4, 1, b"\x01[]", 5);
-    let ([json], _) = Database::rows::<MixedRowAllRows, _, _, _, 1>([&bytes], |_, row| {
+    let mut json = None;
+    Database::rows::<MixedRowAllRows, _, _, 1>([&bytes], |_, row| {
         let original = row.decode().expect("row").tags.as_ptr();
         let model = Tracker::no_alloc(|| row.try_retain()).expect("retained");
         let tags = model.tags;
         assert_eq!(tags.as_ptr(), original);
         assert_eq!(tags.as_ref(), "[]");
-        tags.try_owned().map_err(|(_, error)| error).expect("owned")
+        json = Some(tags.try_owned().map_err(|(_, error)| error).expect("owned"));
+        Ok(())
     })?;
-    assert_eq!(json.as_ref(), "[]");
+    assert_eq!(json.expect("retained past shutdown").as_ref(), "[]");
     Ok(())
 }
 
 #[test]
-fn array_keeps_tail() {
+fn array_progress() -> Result<(), RowError> {
     let mut bytes = Wire::try_new(&[
         0, 0, 0, 4, 255, 255, 255, 255, 0, 0, 0, 8, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0xe2,
         0x82, 0xac, 9,
@@ -436,99 +475,96 @@ fn array_keeps_tail() {
     assert_eq!(i64::__read(&mut bytes).expect("array i64"), i64::MIN);
     assert_eq!(<&str>::__read(&mut bytes).expect("array text"), "€");
     assert_eq!(bytes.as_slice(), &[9]);
-}
-
-#[test]
-fn array_error_progress() {
-    let mut bytes = Wire::try_new(&[0, 0, 0]).expect("bounded array");
     assert!(matches!(
-        i32::__read(&mut bytes),
-        Err(cartel_pg::Error::Protocol(Reason::ArrayLength { .. }))
+        ArrayQuery::rejection::<i32>(&[0, 0, 0], &[0, 0, 0])?,
+        Reason::ArrayLength { .. }
     ));
-    assert_eq!(bytes.as_slice(), &[0, 0, 0]);
-    let mut bytes = Wire::try_new(&[0x7f, 0xff, 0xff, 0xff, 1, 2]).expect("bounded array");
     assert!(matches!(
-        i32::__read(&mut bytes),
-        Err(cartel_pg::Error::Protocol(Reason::ArrayBytes { actual, required }))
-            if actual.get() == 2 && required.get() == i32::MAX as u32
+        ArrayQuery::rejection::<i32>(&[0x7f, 0xff, 0xff, 0xff, 1, 2], &[1, 2])?,
+        Reason::ArrayBytes { actual, required } if actual.get() == 2 && required.get() == i32::MAX as u32
     ));
-    assert_eq!(bytes.as_slice(), &[1, 2]);
-    let mut bytes = Wire::try_new(&[0, 0, 0, 3, 1, 2, 3, 9]).expect("bounded array");
     assert!(matches!(
-        i32::__read(&mut bytes),
-        Err(cartel_pg::Error::Protocol(Reason::ArrayI32Width { .. }))
+        ArrayQuery::rejection::<i32>(&[0, 0, 0, 3, 1, 2, 3, 9], &[9])?,
+        Reason::ArrayI32Width { .. }
     ));
-    assert_eq!(bytes.as_slice(), &[9]);
-    let mut bytes = Wire::try_new(&[0, 0, 0, 4, 1, 2, 3, 4, 9]).expect("bounded array");
     assert!(matches!(
-        i64::__read(&mut bytes),
-        Err(cartel_pg::Error::Protocol(Reason::ArrayI64Width { .. }))
+        ArrayQuery::rejection::<i64>(&[0, 0, 0, 4, 1, 2, 3, 4, 9], &[9])?,
+        Reason::ArrayI64Width { .. }
     ));
-    assert_eq!(bytes.as_slice(), &[9]);
-    let mut bytes = Wire::try_new(&[0, 0, 0, 2, b'a', 0xff, 9]).expect("bounded array");
-    assert!(matches!(
-        <&str>::__read(&mut bytes),
-        Err(cartel_pg::Error::Protocol(Reason::ArrayTextUtf8 { valid, error }))
-            if valid.get() == 1 && error == cartel_pg::protocol::Utf8::One
-    ));
-    assert_eq!(bytes.as_slice(), &[9]);
-}
-
-#[test]
-fn array_collect_owns() -> Result<(), RowError> {
-    for (len, count, bytes) in [(0, 0, 0), (2, 3, 2 * size_of::<String>() + 11)] {
-        let values: &[&[u8]] = &[b"first", b"second"];
-        let input = ArrayQuery::wire(&values[..len], &[]);
-        Database::rows::<ArrayQuery, _, _, _, 1>([&input], |_, row| {
-            let array = row.decode().expect("array row");
-            let (owned, counts) =
-                Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
-            let owned = owned.expect("owned array");
-            assert_eq!(owned, &["first", "second"][..len]);
-            assert_eq!(counts, [count, bytes, 0, 0]);
-            let ((), counts) = Tracker::measure(|| drop(owned));
-            assert_eq!(counts, [0, 0, count, bytes]);
-        })?;
+    for (input, at, expected) in [
+        (b"\0\0\0\x02a\xff\x09".as_slice(), 1, Utf8::One),
+        (
+            b"\0\0\0\x200123456789abcdef0123456789abcde\xe2\x09",
+            31,
+            Utf8::Incomplete,
+        ),
+    ] {
+        assert!(matches!(
+            ArrayQuery::rejection::<&str>(input, &[9])?,
+            Reason::ArrayTextUtf8 { valid, error } if valid.get() == at && error == expected
+        ));
     }
     Ok(())
 }
 
 #[test]
-fn array_collect_fails() -> Result<(), RowError> {
-    use cartel_pg::Error::{Allocation, Protocol};
+fn array_collect() -> Result<(), RowError> {
+    use o3::alloc::Error::Exhausted;
+
+    let values = ["", "", "first", "second"];
+    let wire = values.map(str::as_bytes);
     let outer = 2 * size_of::<String>();
-    type Case<'a, 'b, 'c> = (&'a [&'b [u8]], &'c [u8], usize, usize);
-    let cases: [Case<'_, '_, '_>; 3] = [
-        (&[], &[9], 0, 0),
-        (&[b"first", b"second"], &[9], 3, outer + 11),
-        (&[b"first", b"a\xff"], &[], 2, outer + 5),
-    ];
-    for (values, trailing, count, size) in cases {
-        let bytes = ArrayQuery::wire(values, trailing);
-        Database::rows::<ArrayQuery, _, _, _, 1>([&bytes], |_, row| {
-            let array = row.decode().expect("array row");
-            if count == 3 {
-                for (allows, bytes) in [0, outer, outer + 5].into_iter().enumerate() {
-                    let (result, counts) =
-                        Tracker::measure(|| Tracker::fail_after(allows, || array.try_collect()));
-                    assert!(matches!(
-                        result,
-                        Err(Allocation(o3::alloc::Error::Exhausted))
-                    ));
-                    assert_eq!(counts, [allows, bytes, allows, bytes]);
+    let costs = [(0, 0), (1, outer), (2, outer + 5), (3, outer + 11)];
+    let one = Wire::try_new(&[9]).expect("one byte").length();
+    let tail = Reason::ArrayTrailing { actual: one };
+    let utf8 = Reason::ArrayTextUtf8 {
+        valid: one,
+        error: Utf8::One,
+    };
+    for (items, suffix, expected, budgets) in [
+        (&wire[..0], &[][..], Ok(&values[..0]), &costs[..1]),
+        (&wire[..2], &[], Ok(&values[..2]), &costs[1..2]),
+        (&wire[..], &[], Ok(&values[..]), &[(3, 2 * outer + 11)]),
+        (&wire[..0], &[9], Err(tail), &costs[..1]),
+        (&wire[2..], &[9], Err(tail), &costs[..]),
+        (
+            &[b"first".as_slice(), b"a\xff"],
+            &[],
+            Err(utf8),
+            &costs[..3],
+        ),
+    ] {
+        let bytes = ArrayQuery::wire(items, suffix);
+        Database::rows::<ArrayQuery, _, _, 1>([&bytes], |_, row| {
+            let array = Tracker::no_alloc(|| row.decode()).expect("array row");
+            for &(allowed, size) in budgets {
+                let (result, counts) =
+                    Tracker::measure(|| Tracker::fail_after(allowed, || array.try_collect()));
+                match expected {
+                    Ok(values) => {
+                        let owned = result.expect("owned array");
+                        assert_eq!(owned, values);
+                        assert_eq!(counts, [allowed, size, 0, 0]);
+                        assert_eq!(Tracker::measure(|| drop(owned)).1, [0, 0, allowed, size]);
+                    }
+                    Err(reason) => {
+                        if allowed + 1 < budgets.len() {
+                            assert!(matches!(
+                                result,
+                                Err(cartel_pg::Error::Allocation(Exhausted))
+                            ));
+                        } else {
+                            assert!(matches!(result, Err(Protocol(error)) if error == reason));
+                        }
+                        assert_eq!(counts, [allowed, size, allowed, size]);
+                    }
                 }
             }
-            let (result, counts) =
-                Tracker::measure(|| Tracker::fail_after(count, || array.try_collect()));
-            for result in [result.map(drop), Tracker::fail_after(0, || row.validate())] {
-                assert!(matches!(result, Err(Protocol(reason)) if match reason {
-                    Reason::ArrayTrailing { actual } => !trailing.is_empty() && actual.get() == 1,
-                    Reason::ArrayTextUtf8 { valid, error } => trailing.is_empty()
-                        && valid.get() == 1 && error == cartel_pg::protocol::Utf8::One,
-                    _ => false,
-                }));
+            if let Err(reason) = expected {
+                let checked = Tracker::fail_after(0, || row.validate());
+                assert!(matches!(checked, Err(Protocol(error)) if error == reason));
             }
-            assert_eq!(counts, [count, size, count, size]);
+            Ok(())
         })?;
     }
     Ok(())

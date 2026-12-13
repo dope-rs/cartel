@@ -8,21 +8,19 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
 
     pub(crate) fn activate(&self, entry: &conn::Activation<'_, 'd, KeyTag<ID>>) -> Admission {
         let ready = entry.ready();
-        let bound = match self.shared.slot(entry.lane()) {
-            Some(slot) => slot.try_bind(entry.connection(), ready),
-            None => Err(crate::error::resource_failure()),
+        let cause = match self.shared.slot(entry.lane()) {
+            Some(slot) => match slot.try_bind(entry.connection(), ready) {
+                Ok(()) => {
+                    self.responses.lane(slot.lane).bind_retire(ready);
+                    return Admission::Attached;
+                }
+                Err(cause) => cause,
+            },
+            None => crate::error::resource(),
         };
-        match bound {
-            Ok(()) => {
-                self.lane(entry.lane()).bind_retire(ready);
-                Admission::Attached
-            }
-            Err(cause) => {
-                let reason = close::Directive::cut_final(cause);
-                self.shared.fail(crate::Error::Connection(reason.reason()));
-                Admission::Rejected(reason)
-            }
-        }
+        let reason = close::Directive::cut_final(cause);
+        self.shared.fail(crate::Error::Connection(reason.reason()));
+        Admission::Rejected(reason)
     }
 
     pub(super) fn is_idle<const INBOUND: bool>(
@@ -38,7 +36,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
                 receiving: recv, ..
             } => (!INBOUND || !recv) && slot.is_settled(),
             Lifecycle::Handshaking | Lifecycle::Closing { .. } => {
-                self.lane(token.lane()).depth(region) == order::Depth::ZERO
+                self.responses.lane(slot.lane).depth(region) == order::Depth::ZERO
             }
         }
     }
@@ -49,12 +47,8 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         region: &mut region::Token<region::Identity<'d>>,
     ) {
         if self.responses.maintain(work, region).is_some() {
-            self.shared.signals.egress.notify();
+            self.shared.signals().egress.notify();
         }
-    }
-
-    pub(crate) fn lane(&self, lane: conn::Lane<'d, KeyTag<ID>>) -> Orders<'_, 'd> {
-        reply::raw::Arena::lane(raw::physical(self, lane))
     }
 
     pub(crate) fn retire(
@@ -63,10 +57,10 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         work: Work<'_, 'd>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> egress::Cleared {
-        let Some(cause) = Slot::close_error(&self.shared, token) else {
+        let Some((slot, Lifecycle::Closing { cause, .. })) = self.shared.connection(token) else {
             return egress::Cleared::Done;
         };
-        let lane = self.lane(token.lane());
+        let lane = self.responses.lane(slot.lane);
         loop {
             let Some(lease) = work.lease() else {
                 return if lane.depth(region) == order::Depth::ZERO {
@@ -75,8 +69,8 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
                     egress::Cleared::Retry
                 };
             };
-            let selected = reply::raw::Push::new(lane, region);
-            if replies::Tag::fail(selected, lane, &cause).is_none() {
+            let selected = store::Push::new(lane, region);
+            if replies::Tag::fail(selected, self, &cause).is_none() {
                 drop(lease);
                 return egress::Cleared::Done;
             }
@@ -84,49 +78,27 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         }
     }
 
-    pub(crate) fn drive_scram(
-        &self,
-        sink: &metadata::Queue<'_, 'd, requests::Frame<'d>>,
-        region: &mut region::Token<region::Identity<'d>>,
-        scram: &mut scram::Scram,
-    ) -> Result<(), crate::Error> {
-        let Some(derive) = scram.deriving() else {
-            return Ok(());
-        };
-        let Some(keys) = raw::Scram::poll(&self.shared, scram, derive.key(), region) else {
-            return Ok(());
-        };
-        let mut frame = self.requests.control(Sensitivity::Secret)?;
-        let mut out = encode::Writer::new(frame.spare());
-        let result = out.sasl_final(derive, keys);
-        Commit::commit(out.0);
-        let sign = result?;
-        let frame = Body::Owned(frame).try_complete()?;
-        scram.await_final(sign);
-        requests::try_insert(sink, region, frame)
-    }
-
     fn notify_frame(&self) {
-        if self.requests.frames.available() != 0 {
-            self.shared.signals.frames.notify();
+        if self.requests.frames.0.available() != 0 {
+            self.shared.signals().frames.notify();
         }
     }
 
-    fn admission(&self) -> Option<&wait::Notifier<'d>> {
-        (self.responses.inflight().get() < self.inflight_limit.get()
+    fn admission(&self) -> Option<&Notifier<'d>> {
+        (self.responses.inflight().get() < self.watches.len()
             || matches!(self.responses.work(), reply::Work::Pending))
-        .then_some(&self.shared.signals.egress)
+        .then_some(&self.shared.signals().egress)
     }
 
     pub(crate) fn progress(&self) -> ControlFlow<()> {
         self.notify_frame();
         let shared = &self.shared;
         if matches!(self.responses.work(), reply::Work::Pending)
-            || shared.signals.ready.is_pending()
-            || !shared.index.transactions.is_empty()
+            || shared.signals().ready.is_pending()
+            || shared.index.has_waiters()
             || shared.notifications.waiters.is_pending()
-            || self.admission().is_some_and(wait::Notifier::is_pending)
-            || shared.signals.frames.is_pending()
+            || self.admission().is_some_and(Notifier::is_pending)
+            || shared.signals().frames.is_pending()
         {
             ControlFlow::Break(())
         } else {
@@ -137,7 +109,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
     pub(crate) fn poll_idle<'target>(
         &'target self,
         target: Transaction<'d, ID>,
-        waiter: pin::Pin<&wait::Waiter<'target, 'd>>,
+        waiter: pin::Pin<&Waiter<'target, 'd>>,
         cx: &Context<'_, 'd>,
     ) -> Poll<Result<(), crate::reply::Error<'d, ID>>> {
         let entry = self.shared.held(target).ok_or(crate::Error::Closed)?;
@@ -161,7 +133,7 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
         };
         let phase = match phase {
             Lifecycle::Closing { .. } => {
-                slot.phase.set(None);
+                slot.retire();
                 return;
             }
             Lifecycle::Handshaking => Retirement::Handshaking,
@@ -173,17 +145,19 @@ impl<'d, I: Instance, const ID: u8> Port<'d, I, ID> {
                 Kind::Draining => Retirement::Draining,
             },
         };
-        self.shared.signals.record_fatal(crate::Error::Retirement {
-            slot: token.index(),
-            phase,
-        });
+        self.shared
+            .signals()
+            .record_fatal(crate::Error::Retirement {
+                slot: token.index(),
+                phase,
+            });
     }
 }
 
 mod node;
 pub use node::Node;
 
-type Link<const ID: u8, M> = plan::Plan<KeyTag<ID>, CONNECTOR_CONNECTION_LIMIT, M>;
+type Link<const ID: u8, M> = plan::Plan<KeyTag<ID>, CONN_LIMIT, M>;
 
 type Connector<
     'w,
@@ -192,28 +166,30 @@ type Connector<
     I,
     const ID: u8,
     E,
-    X = side::Enabled<&'port registry::Table<'d, Payload, KeyTag<ID>>>,
+    X = side::Enabled<&'port registry::Table<'d, data::Frame<Wipe>, KeyTag<ID>>>,
     F = failures::Root,
-> = Machine<
+> = engine::Machine<
     'w,
     'd,
-    KeyTag<ID>,
-    logic::Session<'port, 'd, I, ID>,
-    service::Pool<
-        'd,
+    engine::Bundle<
         KeyTag<ID>,
-        <E as env::Spec>::Transport,
-        sync::Replace,
-        <<E as env::Spec>::Transport as net::Transport>::Addr,
-        16,
-        discover::Silent<CONNECTOR_CONNECTION_LIMIT>,
+        logic::Session<'port, 'd, I, ID>,
+        service::Pool<
+            'd,
+            KeyTag<ID>,
+            <E as env::Spec>::Transport,
+            sync::Replace,
+            <<E as env::Spec>::Transport as net::Transport>::Addr,
+            16,
+            discover::Silent<CONN_LIMIT>,
+        >,
+        E,
+        X,
+        F,
     >,
-    E,
-    X,
-    F,
 >;
 
-impl<'d, I, const ID: u8, E> provider::Bind<'d, Prepared<ID, E>> for Port<'d, I, ID>
+impl<'d, I, const ID: u8, E> provider::Bind<'d, Prepared<'d, ID, E>> for Port<'d, I, ID>
 where
     I: Instance<Installation = plan::Side>,
     E: env::Spec<Wire = Identity> + 'd,
@@ -230,11 +206,7 @@ where
 
     fn bind<'port>(
         &'port self,
-        (pending, domains, seed): (
-            Prepared<ID, E>,
-            &'d mut Self::Domains,
-            region::Seed<'d, <Self::Key as route::Identity>::Path>,
-        ),
+        (pending, domains): (Prepared<'d, ID, E>, &'d mut Self::Domains),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'port>, Self::Error>
     where
@@ -244,11 +216,9 @@ where
             port: self,
             codec: pending.protocol,
         };
-        let hash = random::HashState::new(driver, health::Domain::for_id(ID));
-        let (origin, leaf) = seed.split();
         pending
             .plan
-            .bind(Identity, hash, origin, leaf, domains)
+            .bind_local(Identity, driver, pending.grant, domains)
             .prepare::<_, _, _, _, sync::Replace, _, E, 16>(
                 pending.ingress,
                 failures::Root,
@@ -287,7 +257,13 @@ impl<Q: schema::QuerySet, P: ready::Policy> Instance for (Q, P) {
 
 pub mod config;
 pub(crate) mod notify;
-pub(crate) mod raw;
+mod sealed;
+pub use sealed::read::Read;
+pub(crate) use sealed::{
+    Mode, Receiving,
+    scram::{Handshake, Scram},
+    start::Start,
+};
 pub mod ready;
 pub mod replies;
 #[doc(hidden)]
@@ -295,49 +271,51 @@ pub mod requests;
 pub mod sessions;
 use crate::{
     api,
-    port::{
-        ready::targets::Transaction,
-        replies::groups,
-        requests::{Body, cancel::Payload},
-    },
-    protocol::{encode, logic, scram},
+    port::{ready::targets::Transaction, replies::groups, requests::cancel::Wipe},
+    protocol::logic,
     schema,
 };
 use cartel_core::{
-    deadline,
-    frame::Sensitivity,
-    reply::{self, layout, order, usage},
+    deadline, queue,
+    reply::{self, order, store, usage},
 };
 use config::setup::{Installation, Plan, Prepared};
 use dope::{
     core::{
         client::{self, provider},
-        driver::{self, route, route::KeyTag, schedule::app::Work, settings::Resource},
-        executor::task::{context::Context, wait},
+        driver::{
+            self,
+            route::KeyTag,
+            schedule::{app::Work, clock::timer::Alarm, ready::wake::Address},
+            settings::Resource,
+        },
     },
     manifold::{
         app::{Maintain, Park, creation, env},
         client::{
             app::{Admission, Stop},
             close,
-            conn::{self, engine::Machine},
+            conn::{self, engine},
             side::{self, registry},
         },
-        network::{
-            client::topology::plan,
-            conn::egress::{self, metadata},
-            wire::Identity,
-        },
-        service::{self, bindings::failures, discover, health, sync},
+        network::{client::topology::plan, conn::egress, wire::Identity},
+        service::{self, bindings::failures, discover, sync},
     },
-    net,
-    runtime::random,
+    net::{self, link::egress::data},
+};
+use dope_fiber::task::{
+    context::Context,
+    wait::{Notifier, Waiter},
 };
 use o3::{
     alloc,
     base::cell::region,
-    buffer::{hold::limits, pool::CreateError, write::Commit},
-    depot,
+    buffer::{hold::limits, pool::CreateError},
+    depot::{
+        self,
+        arena::pool,
+        queue::{links, links::wait},
+    },
 };
 use sessions::{
     Shared, Step,
@@ -345,17 +323,14 @@ use sessions::{
 };
 use std::{marker::PhantomData, ops::ControlFlow, pin, task::Poll};
 
+type Publisher<'d> = wait::Publisher<Alarm<'d>, Address<'d>>;
+use crate::{Path, Responses};
+type LaneKey<'d, const ID: u8> = links::raw::Key<'d, Path<ID>>;
+type State<'d, const ID: u8> = region::Value<region::Identity<'d, 1>, groups::Collector<'d, ID>>;
+type Owner<'a, 'd, const ID: u8> = pool::raw::Shared<'a, State<'d, ID>>;
 type Row<'d, const ID: u8> = depot::raw::Node<Slot<'d, ID>>;
-type Responses<'d> = reply::raw::Arena<
-    'd,
-    crate::ReplyRow<'d>,
-    usage::Counted,
-    replies::ReplyFailure<'d>,
-    replies::Tag<'d>,
->;
-type Registration<'p, 'd, const N: usize = 0> = reply::raw::Receiver<&'p Responses<'d>, N>;
 
-pub(super) const CONNECTOR_CONNECTION_LIMIT: usize = u32::MAX as usize;
+pub(super) const CONN_LIMIT: usize = u32::MAX as usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Build {
@@ -365,6 +340,7 @@ pub enum Build {
     Cancel(alloc::Error),
     CancelBuffer(CreateError),
     Queue(alloc::Error),
+    QueueMismatch(queue::Mismatch),
     Replies(alloc::Error),
     GroupRecords(alloc::Exhausted),
     GroupRecordPool(alloc::Error),
@@ -379,10 +355,10 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(super) lifecycle: <I::Installation as Installation>::Control<'d, ID>,
     pub(super) deadline: deadline::Source<'d>,
     pub(super) retention_headroom: limits::Bound,
-    inflight_limit: layout::Entries,
-    pub(crate) requests: requests::Storage<'d, I>,
-    responses: Responses<'d>,
-    pub(crate) diagnostics: Option<groups::raw::Access<'d>>,
+    pub(crate) watches: Box<[Publisher<'d>]>,
+    pub(crate) requests: requests::Outbound<'d, I, ID>,
+    pub(crate) responses: Responses<'d, ID>,
+    pub(crate) diagnostics: Option<groups::Access<'d, ID>>,
 }
 
 impl<'port, 'd, I: Instance + 'port, const ID: u8> client::Provider<'d> for &'port Port<'d, I, ID> {
@@ -410,7 +386,7 @@ impl<'port, 'd, I: Instance + 'port, const ID: u8> client::Provider<'d> for &'po
 impl<I: Instance, const ID: u8> Drop for Port<'_, I, ID> {
     fn drop(&mut self) {
         if let Some(groups) = &self.diagnostics {
-            groups.drain(&mut self.responses);
+            groups.drain(&mut self.responses, &self.watches);
         }
     }
 }
@@ -432,13 +408,16 @@ pub enum Retirement {
     Draining,
 }
 
-type Orders<'a, 'd> = reply::raw::Lane<
+type Orders<'a, 'd, const ID: u8> = store::Lane<
     'a,
     'd,
     crate::ReplyRow<'d>,
     usage::Counted,
     replies::ReplyFailure<'d>,
-    replies::Tag<'d>,
+    replies::Tag<'d, ID>,
+    false,
+    1,
+    Path<ID>,
 >;
 
 impl<'d, I: Instance, const ID: u8> Maintain<'d> for &Port<'d, I, ID> {
@@ -447,13 +426,13 @@ impl<'d, I: Instance, const ID: u8> Maintain<'d> for &Port<'d, I, ID> {
         let shared = &self.shared;
         if work.remaining() >= 6 {
             self.maintain(work, &mut regions.0);
-            shared.signals.ready.flush(work);
+            shared.signals().ready.flush(work);
             shared.index.flush(work);
             shared.notifications.waiters.flush(work);
             self.admission()
                 .into_iter()
                 .for_each(|egress| egress.flush(work));
-            shared.signals.frames.flush(work);
+            shared.signals().frames.flush(work);
             return;
         }
         let first = match work.remaining() {
@@ -468,14 +447,14 @@ impl<'d, I: Instance, const ID: u8> Maintain<'d> for &Port<'d, I, ID> {
         loop {
             match step {
                 Step::Retire => self.maintain(work, &mut regions.0),
-                Step::Ready => shared.signals.ready.flush(work),
+                Step::Ready => shared.signals().ready.flush(work),
                 Step::Transaction => shared.index.flush(work),
                 Step::Notification => shared.notifications.waiters.flush(work),
                 Step::Admission => self
                     .admission()
                     .into_iter()
                     .for_each(|egress| egress.flush(work)),
-                Step::Frame => shared.signals.frames.flush(work),
+                Step::Frame => shared.signals().frames.flush(work),
             }
             step = step.next();
             if step == first {

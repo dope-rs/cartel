@@ -1,11 +1,13 @@
+use crate::common::Probe as _;
 use crate::common::external::runtime::{Error, Limits, Operation};
 use crate::{
     common::external::runtime::try_name,
     common::{external::Db, port::Empty},
 };
-use cartel_pg::reply::Kind;
+use cartel_pg::reply;
 use common::env::Env;
-use dope_test::fibers;
+use dope_fiber::session::Drive as _;
+use dope_test::turn;
 use std::num::NonZero;
 
 pub mod common;
@@ -22,10 +24,9 @@ fn deferred_commit_fails() -> Result<(), Error> {
             "DROP TABLE cartel_pg_deferred",
         ]))?;
         assert!(
-            matches!(&conflict, Err(error) if matches!(error.kind(),
-                Kind::Server(fields) if fields.code.as_str() == "23505"
-            )),
-            "Sync must report its deferred constraint failure: {conflict:?}"
+            matches!(&conflict, Err(reply::Error::Server(error))
+                if error.primary().code.as_str() == "23505"),
+            "Sync must report its deferred constraint failure: {:?}", conflict.as_ref().map_err(reply::Error::kind)
         );
         drop(conflict);
 
@@ -48,7 +49,7 @@ fn failure_stops_retry() -> Result<(), Error> {
         ),
         None,
         |rt, client| {
-            let ready = fibers::TEST
+            let ready = turn::TEST
                 .try_run(rt, client.wait_ready())
                 .expect("PostgreSQL startup driver");
             assert!(

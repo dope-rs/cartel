@@ -1,17 +1,31 @@
-use crate::common::postgres;
+use crate::common::{Probe as _, Yield, postgres};
 use cartel_pg::{port, port::config};
 use common::{
+    external::runtime::Operation,
     port::*,
-    postgres::{SELECT_ONE_IDLE, accept::Listener as _, startup::Stream},
+    postgres::{
+        Frame, SELECT_ONE_IDLE,
+        accept::Listener as _,
+        group::{CATALOG_READY, COMMAND_ERROR, DUPLICATE_AND_NOTIFY, MIXED_ROW_AND_NOTIFY},
+        startup::{IDLE, Request, Stream},
+    },
     topology,
+    wire::checked::{Database, MixedRow},
 };
 use dope::core::Backend;
 use dope::core::Errno;
 use dope::core::dope_sys::io::poll::Entry;
 use dope::core::dope_sys::io::poll::Poll as _;
-use dope::core::executor::task::{self, PollFn, batch};
 use dope::manifold::timing::Throughput;
-use dope_test::harness::peer::AcceptScript;
+use dope_fiber::{
+    session::Drive as _,
+    task::{self, PollFn, batch},
+};
+use dope_test::{
+    harness::peer::{AcceptScript, TcpScript},
+    turn,
+};
+use o3::base::time::Positive;
 use std::array;
 use std::os::fd::AsFd as _;
 use std::pin::pin;
@@ -22,29 +36,14 @@ pub mod common;
 #[test]
 fn batch_wake_after_yield() -> Result<(), topology::Failure> {
     use cartel_pg::{Error::RequestTimeout, reply::Error::Driver};
-    use common::{
-        postgres::{
-            group::{CATALOG_READY, DUPLICATE_AND_NOTIFY, MIXED_ROW_AND_NOTIFY},
-            startup::Request,
-        },
-        wire::checked::{Database, MixedRow},
-    };
     use dope::core::driver::route::table::conn::Capacity;
-    use dope_test::fibers;
-    use o3::base::time::Positive;
     use std::task::Poll;
 
-    let mut capacity = Queries::CAPACITY;
-    capacity.connections = 3;
-    capacity.inflight = 3;
-    capacity.requests.frames = 3;
-    capacity.responses.items = 3;
-    let config = config::Config::with_window(capacity, Positive::from_millis::<300>())
-        .expect("request window");
-    let plan = port::Port::<port::Configured<Database>>::plan(
-        Queries::try_config().expect("database"),
-        config,
-    );
+    let plan = try_window::<port::Configured<Database>>(
+        Queries::slots(3, 3),
+        Positive::from_millis::<300>(),
+    )
+    .expect("request window");
     let peer = topology::Peer::try_bind(Capacity::fixed::<3>()).expect("listener");
     peer.try_run(plan, Duration::from_secs(1), |runtime| {
         let client = runtime.client(topology::App::connector);
@@ -55,7 +54,7 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
                 .drive((), dope_fiber::fiber!('_ => async move {
                     let io = Request::try_accept(peer, CATALOG_READY).await.ok().expect("peer handshake");
                     while client.live_count() != index + 1 {
-                        fibers::Yield::new().await;
+                        Yield::new().await;
                     }
                     io
                 }))
@@ -63,12 +62,12 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
         });
         let results = runtime
             .drive((), dope_fiber::fiber!('_ => async move {
-                assert!(fibers::TEST.poll_once(batch.as_mut()).await.is_none());
+                assert!(turn::TEST.poll_once(batch.as_mut()).await.is_none());
                 for io in &mut peers {
                     Request::Sync.try_read(io).await.expect("one query per peer");
                 }
                 assert!(peers[2].write_all(MIXED_ROW_AND_NOTIFY).await.is_ok());
-                assert_eq!(client.next().await.expect("third reply").payload(), "f");
+                assert_eq!(client.next().await.map_err(Operation::from).expect("third reply").payload(), "f");
                 PollFn::new(|cx| {
                     let work = cx.work();
                     while work.remaining() > 2 {
@@ -78,7 +77,7 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
                     Poll::Ready(())
                 }).await;
                 assert!(peers[1].write_all(DUPLICATE_AND_NOTIFY).await.is_ok());
-                assert_eq!(client.next().await.expect("second reply").payload(), "f");
+                assert_eq!(client.next().await.map_err(Operation::from).expect("second reply").payload(), "f");
                 batch.as_mut().await
             }))
             .expect("batch");
@@ -101,104 +100,72 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn batch_cancel_late_reply() -> Result<(), topology::Failure> {
-    use common::{
-        postgres::{Frame, group::COMMAND_ERROR, startup::IDLE},
-        wire::checked::{Database, MixedRow},
-    };
-    use dope_test::{fibers, harness::peer::TcpScript};
-
-    TcpScript::with(|peer| {
-        Database::begin(peer)?;
-        for _ in 0..2 { postgres::read_empty(peer, b'S')?; }
-        peer.write_all(&SELECT_ONE_IDLE)?;
-        peer.notify(&[(1, "batch", "first")])?;
-        postgres::read_empty(peer, b'S')?;
-        peer.write_all(&SELECT_ONE_IDLE)?;
-        peer.notify(&[(1, "batch", "second")])?;
-        for _ in 0..3 { postgres::read_empty(peer, b'S')?; }
-        for _ in 0..2 { peer.write_all(&SELECT_ONE_IDLE)?; }
-        peer.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
-        peer.write_all(IDLE)?;
-        for _ in 0..2 { peer.write_all(&SELECT_ONE_IDLE)?; }
-        peer.read_closed()
-    }, |peer| {
-        let capacity = config::Capacities {
-            inflight: 6,
-            requests: config::Request { frames: 6, ..Queries::CAPACITY.requests },
-            responses: config::Response { items: 6, ..Queries::CAPACITY.responses },
-            ..Queries::CAPACITY
-        };
-        let plan = try_plan::<Database>(capacity).expect("database");
-        topology::try_run(plan, peer.addr(), (1, 1_024), Throughput, |runtime| {
-            let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-            let input = [(); 3];
-            let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &input)));
-            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
-            assert!(matches!(runtime.drive((), client.next()), Ok(Ok(marker)) if marker.payload() == "first"));
-            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
-            let mut fence = pin!(task::Task::new(client.command("SELECT 1")));
-            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(fence.as_mut())), Ok(None)));
-            assert!(matches!(runtime.drive((), client.next()), Ok(Ok(marker)) if marker.payload() == "second"));
-            batch.as_mut().set(task::Task::new(MixedRow::all_rows_each(client, &input)));
-            let mut results = runtime.drive((), batch.as_mut()).expect("replacement batch");
-            assert!(matches!(runtime.drive((), fence.as_mut()), Ok(Ok(()))));
-            assert!(matches!(results.next(), Some(Err(error))
-                if matches!(error.as_server(), Some(report) if report.primary().code.as_str() == "23505")));
-            assert!(matches!(results.next(), Some(Ok(rows)) if rows.is_empty()));
-        })?;
-        peer.finish()??;
-        Ok(())
-    }).expect("listener")
-}
-
-#[test]
-fn batch_native_deadline() -> Result<(), topology::Failure> {
-    use common::{
-        postgres::{Frame, group::COMMAND_ERROR, startup::IDLE},
-        wire::checked::{Database, MixedRow},
-    };
-    use dope_test::{fibers, harness::peer::TcpScript};
-    use o3::base::time::Positive;
-
-    TcpScript::with(|peer| {
-        Database::begin(peer)?;
-        for _ in 0..2 { postgres::read_empty(peer, b'S')?; }
-        peer.write_all(&SELECT_ONE_IDLE)?;
-        peer.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
-        peer.write_all(IDLE)?;
-        peer.notify(&[(1, "batch", "early")])?;
-        postgres::read_empty(peer, b'S')?;
-        peer.write_all(&SELECT_ONE_IDLE)?;
-        peer.write_all(&SELECT_ONE_IDLE)?;
-        peer.read_closed()
-    }, |peer| {
-        let capacity = config::Capacities {
-            inflight: 4,
-            requests: config::Request { frames: 4, ..Queries::CAPACITY.requests },
-            responses: config::Response { items: 4, ..Queries::CAPACITY.responses },
-            ..Queries::CAPACITY
-        };
-        let config = <config::Config>::with_window(capacity, Positive::from_millis::<150>())
-            .expect("request window");
-        let plan = port::Port::<Database>::plan(Queries::try_config().expect("database"), config);
-        topology::try_run(plan, peer.addr(), (1, 1_024), Throughput, |runtime| {
-            let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-            let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &[(); 3])));
-            assert!(matches!(runtime.drive((), fibers::TEST.poll_once(batch.as_mut())), Ok(None)));
-            assert!(matches!(runtime.drive((), client.next()), Ok(Ok(marker)) if marker.payload() == "early"));
-            fibers::TEST.try_pause(runtime, Duration::from_millis(225)).expect("deadline");
-            assert!(matches!(runtime.drive((), client.command("SELECT 1")), Ok(Ok(()))));
-            let mut results = runtime.drive((), batch.as_mut()).expect("batch");
-            assert!(matches!(results.next(), Some(Ok(rows)) if rows.is_empty()));
-            assert!(matches!(results.next(), Some(Err(error))
-                if matches!(error.as_server(), Some(report) if report.primary().code.as_str() == "23505")));
-            assert!(matches!(results.next(), Some(Err(cartel_pg::reply::Error::Driver(
-                cartel_pg::Error::RequestTimeout(elapsed)))) if elapsed.phase() == cartel_pg::RequestPhase::Response));
-        })?;
-        peer.finish()??;
-        Ok(())
-    }).expect("listener")
+fn batch_late_reply() -> Result<(), topology::Failure> {
+    for (replace, slots, window) in [
+        (true, 6, config::DEFAULT_OPERATION_WINDOW),
+        (false, 4, Positive::from_millis::<150>()),
+    ] {
+        TcpScript::with(|peer| {
+            Database::begin(peer)?;
+            postgres::read_empty(peer, b'S')?;
+            peer.recover()?;
+            if replace {
+                peer.notify(&[(1, "batch", "first")])?;
+                peer.recover()?;
+                peer.notify(&[(1, "batch", "second")])?;
+                for _ in 0..3 {
+                    postgres::read_empty(peer, b'S')?;
+                }
+                for _ in 0..2 {
+                    peer.write_all(&SELECT_ONE_IDLE)?;
+                }
+            }
+            peer.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
+            peer.write_all(IDLE)?;
+            if !replace {
+                peer.notify(&[(1, "batch", "early")])?;
+                postgres::read_empty(peer, b'S')?;
+            }
+            for _ in 0..2 {
+                peer.write_all(&SELECT_ONE_IDLE)?;
+            }
+            peer.read_closed()
+        }, |peer| -> Result<(), topology::Failure> {
+            let plan = try_window::<Database>(Queries::slots(1, slots), window).expect("window");
+            topology::try_run(plan, peer.addr(), (1, 1_024), Throughput, |runtime| {
+                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+                let input = [(); 3];
+                let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &input)));
+                assert_pending(runtime, batch.as_mut());
+                let marker = if replace { "first" } else { "early" };
+                assert_eq!(try_drive(runtime, client.next()).expect("batch").payload(), marker);
+                if replace {
+                    assert_pending(runtime, batch.as_mut());
+                    let mut fence = pin!(task::Task::new(client.command("SELECT 1")));
+                    assert_pending(runtime, fence.as_mut());
+                    assert_eq!(try_drive(runtime, client.next()).expect("batch").payload(), "second");
+                    batch.as_mut().set(task::Task::new(MixedRow::all_rows_each(client, &input)));
+                    let mut results = runtime.drive((), batch.as_mut()).expect("replacement batch");
+                    try_drive(runtime, fence.as_mut()).expect("fence");
+                    assert!(matches!(results.next(), Some(Err(error))
+                        if matches!(error.as_server(), Some(report) if report.primary().code.as_str() == "23505")));
+                    assert!(matches!(results.next(), Some(Ok(rows)) if rows.is_empty()));
+                } else {
+                    turn::TEST.try_pause(runtime, Duration::from_millis(225)).expect("deadline");
+                    try_drive(runtime, client.command("SELECT 1")).expect("response deadline command");
+                    let mut results = runtime.drive((), batch.as_mut()).expect("batch");
+                    assert!(matches!(results.next(), Some(Ok(rows)) if rows.is_empty()));
+                    assert!(matches!(results.next(), Some(Err(error))
+                        if matches!(error.as_server(), Some(report) if report.primary().code.as_str() == "23505")));
+                    assert!(matches!(results.next(), Some(Err(cartel_pg::reply::Error::Driver(
+                        cartel_pg::Error::RequestTimeout(elapsed)))) if elapsed.phase() == cartel_pg::RequestPhase::Response));
+                }
+            })?;
+            peer.finish()??;
+            Ok(())
+        }).expect("listener")?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -258,11 +225,8 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
             }
         },
         |server| {
-            let mut capacity = Queries::CAPACITY;
-            capacity.connections = 3;
-            capacity.inflight = 4;
+            let mut capacity = Queries::slots(3, 4);
             capacity.requests.frames = 6;
-            capacity.responses.items = 4;
             capacity.responses.bytes = 512;
             {
                 let plan = try_plan::<Empty>(capacity).expect("valid pg configuration");

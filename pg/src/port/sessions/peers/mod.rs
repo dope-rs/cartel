@@ -19,7 +19,6 @@ use std::{
 
 mod sealed;
 pub(crate) use sealed::slot::Slot;
-use sealed::slot::{binding, publish};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Sync {
@@ -34,18 +33,27 @@ pub(crate) struct Bound<'d, const ID: u8> {
 }
 
 #[derive(Clone, Copy)]
-#[repr(u8)]
+pub(crate) struct Window {
+    pub(in crate::port) batch: replies::Batch,
+    pending: u32,
+    pub(in crate::port) sync: Sync,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Lifecycle {
     Handshaking,
-    Ready { access: Kind, receiving: bool },
-    Closing { disposition: Disposition },
+    Ready {
+        access: Kind,
+        receiving: bool,
+        window: Window,
+    },
+    Closing {
+        disposition: Disposition,
+        cause: crate::Error,
+    },
 }
 
 impl Sync {
-    pub(in crate::port) fn is_synced(self) -> bool {
-        matches!(self, Sync::Synced)
-    }
-
     pub(in crate::port) fn try_change(
         self,
         edge: requests::Boundary,
@@ -83,36 +91,11 @@ pub(crate) struct Permit<'a, 'd, const ID: u8, S = ()> {
 
 impl<'a, 'd, const ID: u8, S> Ready<'a, 'd, ID, S> {
     pub(crate) fn connection(&self) -> conn::Id<'d, KeyTag<ID>> {
-        binding(self).token
-    }
-
-    pub(in crate::port) fn commit_sync<P: ready::Policy>(
-        &self,
-        core: &Shared<'d, ID, P>,
-        change: Option<Sync>,
-        batch: replies::Batch,
-    ) {
-        if let Some(change) = change {
-            self.slot.sync.set(change);
-            if !matches!(change, Sync::Synced) {
-                return;
-            }
-        }
-        publish(self.slot, batch);
-        if change.is_some() {
-            core.wake_ready();
-        }
+        self.slot.live().0.token
     }
 
     pub(crate) fn wake(self) {
-        binding(&self).ready.wake();
-    }
-    pub(in crate::port) fn permit(self, change: Option<Sync>) -> Permit<'a, 'd, ID, S> {
-        Permit {
-            current: self.slot.batch.get(),
-            change,
-            ready: self,
-        }
+        self.slot.live().0.ready.wake();
     }
 }
 
@@ -127,7 +110,21 @@ impl<'a, 'd, const ID: u8, S> Permit<'a, 'd, ID, S> {
         self,
         core: &Shared<'d, ID, P>,
     ) -> Ready<'a, 'd, ID, S> {
-        self.ready.commit_sync(core, self.change, self.current);
+        let mut current = self.ready.slot.live();
+        let Lifecycle::Ready { window, .. } = &mut current.1 else {
+            unreachable!("publish")
+        };
+        if let Some(change) = self.change {
+            window.sync = change;
+        }
+        if !matches!(self.change, Some(Sync::Automatic(_))) {
+            window.batch = self.current.next();
+            window.pending += 1;
+        }
+        self.ready.slot.phase.set(Some(current));
+        if matches!(self.change, Some(Sync::Synced)) {
+            core.signals().wake_ready();
+        }
         self.ready
     }
 }

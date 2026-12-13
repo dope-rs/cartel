@@ -36,8 +36,8 @@ impl From<drive::Error> for Operation {
     }
 }
 
-impl From<reply::Error<'_>> for Operation {
-    fn from(error: reply::Error<'_>) -> Self {
+impl<const ID: u8> From<reply::Error<'_, ID>> for Operation {
+    fn from(error: reply::Error<'_, ID>) -> Self {
         match error {
             reply::Error::Driver(error) => Self::Driver(error),
             reply::Error::Decode(error) => Self::Decode(error),

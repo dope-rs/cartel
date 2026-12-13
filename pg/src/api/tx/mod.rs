@@ -1,5 +1,5 @@
 use crate::{
-    Name,
+    Name, RequestFrame,
     api::{
         self,
         request::{Quoted, Request},
@@ -8,23 +8,25 @@ use crate::{
             lease::{Lease, Target},
             sealed::{Operation, begin, request},
         },
+        traits::Sealed,
     },
     port::{
         self, Instance,
         ready::targets::{Route, Transaction},
-        requests::{Boundary, cancel::Key},
+        requests::{Boundary, cancel},
     },
     protocol::encode::bind,
     reply::Error,
     sql::FinishError,
 };
 use dope::{
-    core::{client::Bound, driver::route::KeyTag, executor::task::Fiber},
+    core::{client::Bound, driver::route::KeyTag},
     manifold::{
         client::conn,
         network::{client::topology::plan, conn::egress::NonEmpty},
     },
 };
+use dope_fiber::task::Fiber;
 
 pub mod control;
 
@@ -91,7 +93,7 @@ impl Options {
         bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     ) -> impl Fiber<'d, Output = Result<Guard<Held<'app, 'port, 'd, I, ID>>, Error<'d, ID>>> {
         dope_fiber::fiber!('d => async move {
-            let frame = Request::begin::<I, DEFAULT>(&port.requests, self)?;
+            let frame = Request::begin::<I, DEFAULT>(&port.requests.frames, self)?;
             let target = begin(port, bound, frame).await?;
             if port.shared.held(target).is_none() {
                 let error = crate::Error::Protocol(crate::protocol::Reason::TransactionLease);
@@ -169,7 +171,7 @@ impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8> Guard<Held<'_, 'port, 'd
 
     pub fn backend_pid(&self) -> Option<i32> {
         let client = &self.lease.client;
-        Some(Key::lookup(&client.port.shared, client.target.conn)?.1)
+        Some(cancel::Bound::lookup(&client.port.shared, client.target.conn)?.1)
     }
 
     pub fn cancel_token(&self) -> Option<control::CancelToken<'_, 'd, ID>>
@@ -178,7 +180,7 @@ impl<'port, 'd, I: Instance<Queries: 'd>, const ID: u8> Guard<Held<'_, 'port, 'd
     {
         let client = &self.lease.client;
         let port = client.port;
-        let (backend, pid) = Key::lookup(&port.shared, client.target.conn)?;
+        let (backend, pid) = cancel::Bound::lookup(&port.shared, client.target.conn)?;
         Some(control::CancelToken {
             lifecycle: &port.lifecycle,
             backend,
@@ -296,3 +298,11 @@ use sealed::finish;
 type End<'d> = (NonEmpty<&'d [u8]>, Boundary);
 const COMMIT: &End<'_> = &(NonEmpty::fixed(bind::COMMIT), Boundary::Commit);
 const ROLLBACK: &End<'_> = &(NonEmpty::fixed(bind::ROLLBACK), Boundary::Close);
+
+impl Sealed for &End<'_> {}
+
+impl<'d> api::Wire<'d> for &End<'d> {
+    fn into_frame(self) -> NonEmpty<RequestFrame<'d>> {
+        self.0.borrowed()
+    }
+}

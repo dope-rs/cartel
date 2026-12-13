@@ -1,6 +1,6 @@
 use crate::{
-    port::{Instance, Port, ready, requests},
-    protocol::{Codec, encode},
+    port::{Instance, Port, ready::queue::Entry, requests},
+    protocol::{encode, frame::Codec},
 };
 use cartel_core::frame::Sensitivity;
 use dope::manifold::app::Maintain;
@@ -27,7 +27,7 @@ use dope::{
 };
 use o3::{
     base::{cell::region, time::Positive},
-    buffer::write::Commit,
+    buffer::write::{Commit, SpareExt as _},
     mem::slot,
 };
 use std::{ops::ControlFlow, pin::Pin};
@@ -79,12 +79,12 @@ impl<'port, 'd, I: Instance + 'port, const ID: u8> lending::Root<'d> for Session
 }
 
 impl<'port, 'd, I: Instance, const ID: u8>
-    app::Prepare<'d, State<'port, 'd, I, ID>, requests::Frame<'d>, KeyTag<ID>>
+    app::Prepare<'d, State<'port, 'd, I, ID>, crate::RequestFrame<'d>, KeyTag<ID>>
     for &Session<'port, 'd, I, ID>
 {
     fn prepare(
         self,
-        out: app::Output<'_, 'd, State<'port, 'd, I, ID>, requests::Frame<'d>, KeyTag<ID>>,
+        out: app::Output<'_, 'd, State<'port, 'd, I, ID>, crate::RequestFrame<'d>, KeyTag<ID>>,
     ) {
         if let Err(error) = out
             .state
@@ -105,7 +105,7 @@ where
     type Continuation = resume::Retained;
     type Connect = Full;
     type Failure = Observed;
-    type Send = requests::Frame<'d>;
+    type Send = crate::RequestFrame<'d>;
     type Requests = request::Enabled;
 
     fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send, KeyTag<ID>>> {
@@ -123,7 +123,7 @@ where
     ) -> Option<conn::Transmit> {
         let mut cause = crate::Error::Transmit(failure);
         let mode = cause.startup();
-        ready::raw::Entry::close::<true, true>(&self.port.shared, id, &mut cause, mode);
+        Entry::close::<true, true>(&self.port.shared, id, &mut cause, mode);
         None
     }
 
@@ -233,11 +233,11 @@ where
         let port = self.port;
         let frame = (|| {
             let mut frame = port.requests.control(Sensitivity::Plain)?;
-            let mut out = encode::Writer::new(frame.spare());
+            let mut out = encode::Writer::new(frame.item_mut().spare());
             let result = out.startup(&port.shared.database);
             Commit::commit(out.0);
             result?;
-            requests::Body::Owned(frame).try_complete()
+            egress::NonEmpty::try_new(crate::RequestFrame::Owned(frame)).map_err(crate::Error::from)
         })();
         let id = lifetime.connection();
         let region = driver.region_token();
@@ -259,7 +259,7 @@ where
         _: &mut driver::Local<'d>,
     ) {
         let shared = &self.port.shared;
-        shared.signals.failed(key.id(), cause);
+        shared.signals().failed(key.id(), cause);
         shared.wake_all();
     }
 }
@@ -276,7 +276,7 @@ where
         _: &mut driver::Local<'d>,
     ) {
         let shared = &self.port.shared;
-        shared.signals.exhaust(key.id(), cause);
+        shared.signals().exhaust(key.id(), cause);
         shared.wake_all();
     }
 }

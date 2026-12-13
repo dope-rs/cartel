@@ -1,11 +1,13 @@
-use crate::common::topology;
+use crate::common::{Probe as _, topology};
 use cartel_pg::api::traits::Stream as _;
 use cartel_pg::reply::{self, owned};
 use cartel_pg::schema::TypedQuery as _;
-use common::port::{Empty, Queries, try_plan};
 use common::postgres::{Error, Frame, SettleError, accept, read_empty, startup::Stream as _};
 use common::wire::checked::Database;
-use dope::core::executor::task::PollFn;
+use common::{
+    external::runtime::Operation,
+    port::{Empty, Queries, try_drive, try_plan},
+};
 use dope::{
     core::{
         Backend, Errno,
@@ -13,10 +15,11 @@ use dope::{
     },
     manifold::timing::Throughput,
 };
+use dope_fiber::{session::Drive as _, task::PollFn};
 use dope_test::alloc::Tracker;
 use dope_test::{
-    fibers,
     harness::peer::{AcceptScript, TcpScript},
+    turn,
 };
 use std::time::Duration;
 use std::{os::fd::AsFd as _, task::Poll};
@@ -28,25 +31,32 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn startup_closes_live() -> Result<(), topology::Failure> {
+    use common::{postgres::startup, wire::queries::DIAGNOSTIC};
     TcpScript::with(
-        |socket| socket.reject(),
+        |socket| {
+            startup::read(socket)?;
+            socket.write_all(&Frame::batch([
+                Frame::new(b'E', DIAGNOSTIC),
+                Frame::new(b'R', &[0; 4]),
+                Frame::new(b'Z', b"I"),
+            ]))?;
+            socket.read_closed()
+        },
         |server| {
             let plan = try_plan::<Empty>(Queries::REPLY_CAPACITY).expect("port configuration");
             topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
                 let client = runtime.root_client();
                 let first = runtime
                     .drive((), client.wait_ready())
-                    .expect("startup driver");
-                let Err(first) = first else {
-                    assert!(first.is_err(), "startup rejected");
-                    return;
-                };
+                    .expect("startup driver")
+                    .err()
+                    .expect("startup rejected");
                 let fields = first.as_server().expect("startup server error").primary();
                 assert_eq!(
                     (fields.code.as_str(), fields.message),
                     ("23505", "duplicate key")
                 );
-                let text = format!("{first:?}");
+                let text = format!("{:?}", first.kind());
                 assert!(text.contains("\"23505\"") && text.contains("\"duplicate key\""));
 
                 runtime
@@ -69,7 +79,7 @@ fn startup_closes_live() -> Result<(), topology::Failure> {
                     .expect("startup driver");
                 assert!(
                     matches!(&next, Err(error) if error.as_server().is_some_and(|server| server.primary() == fields)),
-                    "startup must retain the server error: {next:?}"
+                    "startup must retain the server error: {:?}", next.as_ref().map_err(reply::Error::kind)
                 );
             })?;
             server.finish()??;
@@ -93,16 +103,14 @@ fn request_errors() -> Result<(), topology::Failure> {
                 let plan = try_plan::<Empty>(Queries::REPLY_CAPACITY).expect("test configuration");
                 let result =
                     topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                        let client = runtime.root_client();
-                        assert!(
-                            matches!(runtime.drive((), client.wait_ready()), Ok(Ok(()))),
-                            "PostgreSQL connection ready for {expected:?}"
-                        );
+                        let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
                         let response = runtime
                             .drive((), client.command("SELECT 1"))
                             .expect("runtime");
                         Tracker::count(|| {
-                            response.err().expect("query must be rejected")
+                            response
+                                .err()
+                                .expect("query must be rejected")
                                 .try_own()
                                 .map_err(|(_, cause)| cause)
                                 .expect("escape server reply")
@@ -161,21 +169,115 @@ fn request_errors() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn reconnects_with_error() -> Result<(), topology::Failure> {
-    pending_diagnostic(b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0", true, "FATAL", true)
+fn row_failures() -> Result<(), topology::Failure> {
+    use cartel_pg::{Error::ResponseRetention, api::results::Row, reply::Error::Driver};
+    use common::wire::checked::TextQuery;
+    use dope::core::driver::settings::Receive;
+    use o3::buffer::{
+        hold::Error::{Account, Resident},
+        resident::AllocError,
+        storage::provided::account::Cause,
+    };
+    use std::convert::Infallible;
+
+    let small = Database::text(1, &[b'a'; 32]);
+    let copy = Database::text(2, b"copy");
+    let large = Database::text(3, &[b'z'; 4096]);
+    AcceptScript::with(
+        |peer| {
+            for rows in [&[&small, &copy, &copy][..], &[&large], &[&large, &small]] {
+                let socket = peer.accept()?;
+                socket.prepare()?;
+                Database::start(&socket)?;
+                for row in rows {
+                    socket.sync(&Frame::batch([
+                        Frame::new(b'2', &[]),
+                        Frame::new(b'D', row),
+                        Frame::new(b'C', b"SELECT 1\0"),
+                        Frame::new(b'Z', b"I"),
+                    ]))?;
+                }
+                socket.read_closed()?;
+            }
+            Ok::<_, Error>(())
+        },
+        |server| {
+            let mut caps = Database::CAPACITY;
+            caps.inflight = 2;
+            caps.requests.frames = 2;
+            caps.responses.items = 2;
+            caps.responses.bytes = small.len() + large.len();
+            caps.responses.frame_bytes = large.len() + Frame::header(b'D', 0).len();
+            let plan = try_plan::<Database>(caps).expect("two rows");
+            let mut scope = topology::Scope::<_, Infallible>::default();
+            scope.receive = Receive::fixed::<2, 4160>();
+            scope
+                .session::<false, _, _>(plan, server.addr(), (1, 1_000), Throughput, |app, _| {
+                    let mut query = || {
+                        let client = Queries::try_ready(app).expect("ready");
+                        app.drive((), client.run_first::<TextQuery, _, _, Row<'_, '_, _>>(()))
+                            .expect("query driver")
+                    };
+                    let held = query().map_err(Operation::from).expect("last registration");
+                    let (row, count) = Tracker::count(&mut query);
+                    assert_eq!(count, 1);
+                    assert_eq!(
+                        row.map_err(Operation::from)
+                            .expect("fallback")
+                            .decode()
+                            .expect("copied")
+                            .name,
+                        "copy"
+                    );
+                    assert!(matches!(
+                        Tracker::fail_after(0, &mut query),
+                        Err(Driver(ResponseRetention(Resident(AllocError::Exhausted(
+                            _
+                        )))))
+                    ));
+                    assert!(matches!(
+                        query(),
+                        Err(Driver(ResponseRetention(Account(Cause::Exhausted {
+                            count: 1,
+                            limit: 1
+                        }))))
+                    ));
+                    assert_eq!(held.decode().expect("still held").lease, 1);
+                    drop(held);
+                    let big = query().map_err(Operation::from).expect("returned bytes");
+                    let last = query().map_err(Operation::from).expect("returned row");
+                    assert_eq!(big.decode().expect("large").name.len(), 4096);
+                    assert_eq!(last.decode().expect("small").lease, 1);
+                    Ok(())
+                })
+                .map_err(|cause| topology::describe("registration", cause))?;
+            server.finish()??;
+            Ok(())
+        },
+    )
+    .expect("retention peer")
 }
 
 #[test]
 fn keeps_pending_errors() -> Result<(), topology::Failure> {
-    for (detail, buffered, severity) in [
-        (b"Mclosed\0C57P01\0SFATAL\0\0".as_slice(), false, "FATAL"),
+    for (detail, buffered, expected) in [
+        (
+            b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0".as_slice(),
+            true,
+            None,
+        ),
+        (
+            b"Mclosed\0C57P01\0SFATAL\0\0".as_slice(),
+            false,
+            Some(("FATAL", "57P01", true)),
+        ),
         (
             b"Slocal\0Mclosed\0CXX000\0VPANIC\0Doptional\0\0".as_slice(),
             true,
-            "PANIC",
+            Some(("PANIC", "XX000", false)),
         ),
     ] {
-        pending_diagnostic(detail, buffered, severity, false)?;
+        pending_diagnostic(detail, buffered, expected)?;
     }
     Ok(())
 }
@@ -183,8 +285,7 @@ fn keeps_pending_errors() -> Result<(), topology::Failure> {
 fn pending_diagnostic(
     detail: &[u8],
     buffered: bool,
-    severity: &str,
-    detached: bool,
+    expected: Option<(&str, &str, bool)>,
 ) -> Result<(), topology::Failure> {
     use cartel_pg::sql::Cursor as _;
     use common::wire::checked::TextQuery;
@@ -207,12 +308,16 @@ fn pending_diagnostic(
                     .map_err(SettleError::Command)?;
             }
             socket
-                .write_all(&Frame::new(b'E', detail).encode())
+                .write_all(&Frame::batch([
+                    Frame::new(b'E', detail),
+                    Frame::new(b'A', b"\0\0\0\x01late\0payload\0"),
+                    Frame::new(b'Z', b"I"),
+                ]))
                 .map_err(Error::Io)
                 .map_err(SettleError::Command)?;
             socket.read_closed().map_err(SettleError::Close)?;
             drop(socket);
-            if detached {
+            if expected.is_none() {
                 let next = listener
                     .accept_in(Some(Duration::from_secs(1)))
                     .map_err(SettleError::Reconnect)?;
@@ -235,18 +340,16 @@ fn pending_diagnostic(
             let mut caps = Queries::REPLY_CAPACITY;
             caps.inflight = 1;
             caps.responses.items = 1;
+            caps.notifications.bytes = 1;
             let plan = try_plan::<Database>(caps).expect("one retained value");
             topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
                 let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
                 let mut rows = TextQuery::stream::<_, _, _, _, _, (), _, _>(client, ());
                 if buffered {
-                    let row = runtime
-                        .drive((), rows.next())
+                    let row = try_drive(runtime, rows.next())
                         .expect("row driver")
-                        .ok()
-                        .flatten()
                         .expect("retained row");
-                    fibers::TEST
+                    turn::TEST
                         .try_run(
                             runtime,
                             PollFn::new(|context| {
@@ -260,26 +363,22 @@ fn pending_diagnostic(
                         )
                         .expect("fatal removes connection while row holds reply credit");
                     assert_eq!(row.decode().expect("retained payload").name, "retained");
-                    if detached {
+                    if expected.is_none() {
                         drop(rows);
                         drop(row);
-                        fibers::TEST
+                        turn::TEST
                             .try_run(runtime, client.wait_ready())
                             .expect("replacement driver")
-                            .expect("replacement PostgreSQL");
+                            .map_err(Operation::from).expect("replacement PostgreSQL");
                         let mut rows = TextQuery::cursor(client, ());
                         for expected in [(2, "replacement"), (3, "next")] {
-                            let row = runtime
-                                .drive((), rows.next())
-                                .expect("row driver")
+                            let row = try_drive(runtime, rows.next())
                                 .expect("reused reply entry")
                                 .expect("replacement row");
                             assert_eq!((row.lease, row.name), expected);
                         }
-                        runtime
-                            .drive((), rows.finish())
-                            .expect("finish driver")
-                            .expect("ready");
+                        try_drive(runtime, rows.finish()).expect("ready");
+                        assert_eq!(client.dropped(), 0);
                         return;
                     }
                 }
@@ -290,12 +389,12 @@ fn pending_diagnostic(
                 let kind = error.kind();
                 assert!(
                     matches!(kind, reply::Kind::Server(fields)
-                            if (fields.severity, fields.message) == (severity, "closed")
-                                && matches!((fields.code.as_str(), fields.code.is_transient()),
-                                    ("57P01", true) | ("XX000", false))),
+                            if fields.message == "closed"
+                                && Some((fields.severity, fields.code.as_str(), fields.code.is_transient())) == expected),
                     "unexpected fatal diagnostic {kind:?}"
                 );
                 assert!(client.live_count() == 0);
+                assert_eq!(client.dropped(), 0);
             })?;
             server
                 .finish()
@@ -305,4 +404,117 @@ fn pending_diagnostic(
         },
     )
     .expect("fatal peer startup")
+}
+
+#[test]
+fn row_pressure() -> Result<(), topology::Failure> {
+    use cartel_pg::api::ExtractAll;
+    use common::{port::assert_pending, wire::checked::TextQuery};
+    use dope::core::driver::settings::Receive;
+    use std::convert::Infallible;
+    use std::mem::replace;
+
+    let body = Database::text(3, &[b'a'; 110]);
+    let single = Database::text(7, b"pending");
+    let batch = Frame::batch([
+        Frame::new(b'2', &[]),
+        Frame::new(b'D', &body),
+        Frame::new(b'D', &body),
+        Frame::new(b'C', b"SELECT 2\0"),
+        Frame::new(b'Z', b"I"),
+    ]);
+    TcpScript::with(
+        |socket| {
+            Database::start(socket)?;
+            for id in 1..=2 {
+                socket.sync(&batch)?;
+                socket.sync(&Frame::batch([
+                    Frame::new(b'2', &[]),
+                    Frame::new(b'D', &single),
+                    Frame::new(b'C', b"SELECT 1\0"),
+                    Frame::new(b'Z', b"I"),
+                    Frame::new(b'A', &[0, 0, 0, id, b'q', 0, 0]),
+                ]))?;
+            }
+            socket.sync(&batch)?;
+            socket.read_closed()
+        },
+        |server| {
+            let header = Frame::header(b'D', 0).len();
+            let bytes = 2 * body.len();
+            let mut caps = Queries::CAPACITY;
+            caps.responses.bytes = bytes;
+            caps.responses.frame_bytes = bytes + header;
+            let plan = try_plan::<Database>(caps).expect("two values");
+            let mut scope = topology::Scope::<_, Infallible>::default();
+            scope.receive = Receive::fixed::<2, 4160>();
+            scope
+                .session::<false, _, _>(plan, server.addr(), (1, 1_000), Throughput, |app, _| {
+                    let client = Queries::try_ready(app).expect("ready");
+                    let query =
+                        || TextQuery::run::<_, _, _, _, _, ExtractAll<_>, (), _>(client, ());
+                    let trace = Tracker::begin();
+                    for id in 1..=2 {
+                        let (rows, heap) =
+                            Tracker::measure(|| try_drive(app, query()).expect("batch"));
+                        let usage = rows.usage();
+                        assert_eq!((usage.values(), usage.bytes().get()), (2, bytes));
+                        let mut stream = TextQuery::stream::<_, _, _, _, _, (), _, _>(client, ());
+                        let mut wait = Tracker::begin();
+                        assert_pending(app, stream.next());
+                        let copy = turn::TEST
+                            .try_run(
+                                app,
+                                PollFn::new(|cx| {
+                                    let seen = replace(&mut wait, Tracker::begin()).finish();
+                                    if seen.allocations == 0 {
+                                        cx.wake();
+                                        Poll::Pending
+                                    } else {
+                                        Poll::Ready(seen)
+                                    }
+                                }),
+                            )
+                            .expect("retained pending row");
+                        assert_eq!(copy.allocations, 1);
+                        let owner = copy.allocated_bytes - single.len();
+                        assert!(matches!(heap[0], 1 | 2));
+                        assert_eq!(heap[1], bytes + 2 * header + heap[0] * owner);
+                        assert_pending(app, stream.next());
+                        assert_pending(app, client.next());
+                        if id == 1 {
+                            drop(stream);
+                        } else {
+                            drop(rows);
+                            let row = try_drive(app, stream.next()).expect("resume").expect("row");
+                            assert_eq!(row.decode().expect("retained").lease, 7);
+                            drop(row);
+                            assert!(try_drive(app, stream.next()).expect("end").is_none());
+                        }
+                        let notice = turn::TEST
+                            .try_run(app, client.next())
+                            .expect("suffix")
+                            .map_err(Operation::from)
+                            .expect("notice");
+                        assert_eq!(notice.pid(), id);
+                    }
+                    let total = trace.finish();
+                    assert_eq!(total.allocations, total.deallocations);
+                    assert_eq!(total.allocated_bytes, total.deallocated_bytes);
+                    assert_eq!(
+                        try_drive(app, query())
+                            .expect("reused")
+                            .usage()
+                            .bytes()
+                            .get(),
+                        bytes
+                    );
+                    Ok(())
+                })
+                .map_err(|cause| topology::describe("row pressure", cause))?;
+            server.finish()??;
+            Ok(())
+        },
+    )
+    .expect("pressure peer")
 }

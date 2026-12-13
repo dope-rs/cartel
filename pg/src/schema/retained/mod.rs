@@ -25,13 +25,13 @@ impl<'r, 'p, 'd: 'p> Reader<'r, 'p, 'd> {
         source: &'r replies::Row<Bytes<'p, 'd>>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            reader: RowReader::for_row::<T>(source.wire())?,
+            reader: RowReader::for_row::<T>(source.into())?,
             source: source.bytes(),
         })
     }
 
     pub(crate) fn nullable(source: &'r replies::Row<Bytes<'p, 'd>>) -> Result<Option<Self>, Error> {
-        Ok(RowReader::nullable(source.wire())?.map(|reader| Self {
+        Ok(RowReader::nullable(source.into())?.map(|reader| Self {
             reader,
             source: source.bytes(),
         }))
@@ -96,7 +96,7 @@ impl<T: Field<Null = ()>> Store<Option<T>> for Optional {
     }
 }
 
-pub(crate) fn keep_text<'r, 'p, 'd: 'p, T: From<Value<Bytes<'p, 'd>>>>(
+pub(crate) fn keep_text<'r, 'p, 'd: 'p, T: From<Value<cartel_core::Text<'p, 'd>>>>(
     input: Input<'r, 'p, 'd, &'r str>,
 ) -> Result<T, Error> {
     Ok(T::from(Value::project(input)?))

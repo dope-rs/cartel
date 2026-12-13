@@ -1,7 +1,8 @@
 use crate::{
     port::{
-        self, Instance, ready,
-        requests::{self, Body, cancel::Key},
+        self, Instance,
+        ready::queue::Entry,
+        requests::{self, cancel},
         sessions::peers::Status,
     },
     protocol::{
@@ -11,7 +12,7 @@ use crate::{
             state::{self, Progress},
         },
         messages::Be,
-        scram,
+        scram::Scram,
     },
     reply::server,
     schema,
@@ -19,9 +20,15 @@ use crate::{
 use cartel_core::frame::Sensitivity;
 use dope::{
     core::driver::route::KeyTag,
-    manifold::{client::conn, network::conn::egress::metadata},
+    manifold::{
+        client::conn,
+        network::conn::egress::{NonEmpty, metadata},
+    },
 };
-use o3::{base::cell::region, buffer::write::Commit};
+use o3::{
+    base::cell::region,
+    buffer::write::{Commit, SpareExt as _},
+};
 
 enum Expect {
     Parse,
@@ -48,26 +55,26 @@ impl<I: schema::QuerySet> Startup<I> {
         data: Wire<'_>,
     ) -> Result<(), crate::Error> {
         let prepare = match (typ, rest.as_mut()) {
-            (Be::PARAMETER_STATUS, _) => return payloads::parameter(data),
-            (Be::READY_FOR_QUERY, _) => {
+            (Be::PARAM_STATUS, _) => return payloads::parameter(data),
+            (Be::READY, _) => {
                 return Err(crate::Error::Protocol(Reason::ReadyBeforeDescription));
             }
             (_, Some(prepare)) => prepare,
             (_, None) => return Err(crate::Error::UnexpectedEagerPrepareMessage(typ)),
         };
         prepare.expect = match (&prepare.expect, typ) {
-            (Expect::Parse, Be::PARSE_COMPLETE) => {
+            (Expect::Parse, Be::PARSE_DONE) => {
                 payloads::empty(typ, data)?;
                 Expect::Parameters
             }
-            (Expect::Parameters, Be::PARAMETER_DESCRIPTION) => {
+            (Expect::Parameters, Be::PARAM_DESC) => {
                 prepare.cursor.parameters(data.as_slice())?;
                 Expect::Description
             }
-            (Expect::Description, Be::ROW_DESCRIPTION | Be::NO_DATA) => {
+            (Expect::Description, Be::ROW_DESC | Be::NO_DATA) => {
                 if !prepare
                     .cursor
-                    .advance(data.as_slice(), typ == Be::ROW_DESCRIPTION)?
+                    .advance(data.as_slice(), typ == Be::ROW_DESC)?
                 {
                     *rest = None;
                     return Ok(());
@@ -87,7 +94,7 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
     state: &mut State<'p, 'd, I, ID>,
     port: &'p port::Port<'d, I, ID>,
     id: conn::Id<'d, KeyTag<ID>>,
-    sink: metadata::Queue<'_, 'd, requests::Frame<'d>>,
+    sink: metadata::Queue<'_, 'd, crate::RequestFrame<'d>>,
     region: &mut region::Token<region::Identity<'d>>,
     typ: u8,
     data: Wire<'_>,
@@ -97,27 +104,25 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
 
     let phase = &mut state.phase;
     match (typ, &mut *phase) {
-        (Be::NOTICE_RESPONSE, _) => {
+        (Be::NOTICE, _) => {
             server::Fields::try_classify(data).map_err(crate::Error::Protocol)?;
         }
-        (Be::READY_FOR_QUERY, Phase::Preparing { remaining: None }) => {
+        (Be::READY, Phase::Preparing { remaining: None }) => {
             if !matches!(payloads::ready_status(data)?, Status::Idle) {
                 return Err(crate::Error::Protocol(Reason::ReadyUnknown));
             }
-            let Some(entry) = ready::raw::Entry::lookup(&port.shared, id.index().into()) else {
-                return Err(crate::Error::Protocol(Reason::PrepareReplies));
-            };
+            let entry = Entry::lookup(&port.shared, id.index().into())
+                .ok_or(crate::Error::Protocol(Reason::PrepareReplies))?;
             entry
-                .try_ready(id, port.lane(id.lane()), region)
+                .try_ready(id, &port.responses, region)
                 .map_err(crate::Error::Protocol)?;
             *phase = Phase::Ready(entry);
         }
         (_, Phase::Preparing { remaining: rest }) => return Startup::receive(rest, typ, data),
         (_, Phase::Ready(entry)) => {
             let entry = *entry;
-            return state.ready(port, id, region, typ, data, entry);
+            return state.ready(port, region, typ, data, entry);
         }
-        (_, Phase::Retiring(_) | Phase::Failed) => {}
         (Be::AUTH, Phase::Startup | Phase::Sasl { .. }) => {
             match (AuthRequest::decode(data)?, &mut *phase) {
                 (AuthRequest::Ok, phase) => {
@@ -128,31 +133,25 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
                 }
                 (AuthRequest::Sasl { mechanisms: set }, Phase::Startup) => {
                     set.select()?;
-                    let slot = port
-                        .shared
-                        .scram
-                        .try_entry(id)
-                        .map_err(crate::Error::ScramSlot)?;
-                    let nonce = scram::Scram::nonce()?;
+                    let slots = &port.shared.scram;
+                    let grant = slots.try_entry(id).map_err(crate::Error::ScramSlot)?;
+                    let nonce = Scram::<ID>::nonce()?;
                     let mut frame = port.requests.control(Sensitivity::Plain)?;
-                    let mut out = encode::Writer::new(frame.spare());
-                    let result = scram::Scram::write_first(&mut out, &nonce);
+                    let mut out = encode::Writer::new(frame.item_mut().spare());
+                    Scram::<ID>::write_first(&mut out, &nonce)?;
                     Commit::commit(out.0);
-                    result?;
-                    requests::try_insert(&sink, region, Body::Owned(frame).try_complete()?)?;
-                    let scram = scram::Scram::new(slot, nonce);
+                    let message = NonEmpty::try_new(crate::RequestFrame::Owned(frame))?;
+                    requests::try_insert(&sink, region, message)?;
+                    let scram = Scram::new(grant.publish(), nonce);
                     *phase = Phase::Sasl { scram };
                 }
                 (AuthRequest::Other(method), Phase::Startup) => {
                     return Err(crate::Error::UnsupportedAuthMethod(method));
                 }
-                (
-                    AuthRequest::SaslContinue { .. } | AuthRequest::SaslFinal { .. },
-                    Phase::Startup,
-                ) => return Err(crate::Error::Auth(Reason::SaslContinue)),
+                (_, Phase::Startup) => return Err(crate::Error::Auth(Reason::SaslContinue)),
                 (AuthRequest::SaslContinue { data }, Phase::Sasl { scram }) => {
                     scram.begin(port.shared.database.password().as_bytes(), data)?;
-                    port.drive_scram(&sink, region, scram)?;
+                    port::Scram::drive(port, &sink, region, scram)?;
                 }
                 (AuthRequest::SaslFinal { data }, Phase::Sasl { scram }) => {
                     scram.verify_final(data)?
@@ -161,24 +160,24 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
             }
         }
         (_, Phase::Sasl { .. }) => return Err(crate::Error::UnexpectedSaslMessage(typ)),
-        (Be::PARAMETER_STATUS, Phase::AwaitingReady) => payloads::parameter(data)?,
-        (Be::BACKEND_KEY_DATA, Phase::AwaitingReady) => {
-            Key::try_install(&port.shared, id, data).map_err(crate::Error::Protocol)?
+        (Be::PARAM_STATUS, Phase::AwaitingReady) => payloads::parameter(data)?,
+        (Be::BACKEND_KEY, Phase::AwaitingReady) => {
+            cancel::Bound::try_install(&port.shared, id, data).map_err(crate::Error::Protocol)?
         }
-        (Be::BACKEND_KEY_DATA, _) => {
+        (Be::BACKEND_KEY, _) => {
             return Err(crate::Error::Protocol(Reason::BackendKeyBeforeAuth));
         }
-        (Be::READY_FOR_QUERY, Phase::AwaitingReady)
+        (Be::READY, Phase::AwaitingReady)
             if matches!(payloads::ready_status(data)?, Status::Idle) =>
         {
-            let frame =
-                Body::Borrowed(<I::Queries as schema::QuerySet>::PREPARE.wire()).try_complete()?;
+            let prepare = <I::Queries as schema::QuerySet>::PREPARE.wire();
+            let frame = NonEmpty::try_new(crate::RequestFrame::Borrowed(prepare))?;
             requests::try_insert(&sink, region, frame)?;
             *phase = Phase::Preparing {
                 remaining: Startup::first(),
             };
         }
-        (Be::READY_FOR_QUERY, _) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
+        (Be::READY, _) => return Err(crate::Error::Protocol(Reason::ReadyUnknown)),
         _ => return Err(crate::Error::UnexpectedStartupMessage(typ)),
     }
     Ok(())

@@ -1,3 +1,4 @@
+use crate::common::Probe as _;
 use crate::common::external::Db;
 use crate::common::external::runtime::{self, Limits};
 use crate::common::external::user::{Copy, Lookup, LookupById, Write, WriteAddOne};
@@ -11,7 +12,8 @@ use cartel_pg::{
     schema::TypedQuery as _,
     sql::FinishError,
 };
-use dope_test::fibers;
+use dope_fiber::session::Drive as _;
+use dope_test::turn;
 use std::convert::Infallible;
 use std::mem::MaybeUninit;
 
@@ -47,7 +49,10 @@ fn groups_survive_finish() -> Result<(), runtime::Error> {
             (),
             Client::from(&tx).run_group::<WriteAddOne, _, _, _>(group, &mut write),
         )?;
-        let error = rt.drive((), tx.finish(outcome))?.err().expect("group failure");
+        let error = rt
+            .drive((), tx.finish(outcome))?
+            .err()
+            .expect("group failure");
         let failure = match error {
             FinishError::Operation(failure) => failure,
             FinishError::Commit(error)
@@ -61,22 +66,11 @@ fn groups_survive_finish() -> Result<(), runtime::Error> {
             [Outcome::Completed(row), Outcome::Server, Outcome::Skipped]
                 if row.decode().map_err(runtime::Operation::Decode)?.name == "group-first"
         ));
-        assert_eq!(
-            failure
-                .diagnostic(1)
-                .expect("duplicate diagnostic")
-                .code
-                .as_str(),
-            "23505"
-        );
-        assert_eq!(
-            rows[0].decode().map_err(runtime::Operation::Decode)?.name,
-            "alice"
-        );
-        assert_eq!(
-            rows[1].decode().map_err(runtime::Operation::Decode)?.name,
-            "bob"
-        );
+        let fields = failure.diagnostic(1).expect("duplicate diagnostic");
+        assert_eq!(fields.code.as_str(), "23505");
+        for (row, name) in rows.iter().zip(["alice", "bob"]) {
+            assert_eq!(row.decode().map_err(runtime::Operation::Decode)?.name, name);
+        }
         assert!(
             rt.drive(
                 (),
@@ -127,6 +121,17 @@ fn ends() -> Result<(), runtime::Error> {
             Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
 
             let tx = client.begin().await?;
+            Write::rename(&tx, 1, "tx-only".into()).await?;
+            let outside = Write::rename(client, 1, "outside".into()).await;
+            assert!(matches!(&outside, Err(reply::Error::Driver(
+                cartel_pg::Error::Backpressure { .. }
+            ))));
+            tx.rollback().await?;
+            Write::rename(client, 1, "outside".into()).await?;
+            Lookup::assert_name(Lookup::by_id(client, 1).await, "outside")?;
+            drop(outside);
+
+            let tx = client.begin().await?;
             Write::rename(&tx, 1, "tx-saved".into()).await?;
             let ids = [1, 2, 3, 4, 5];
             Copy::bulk(&tx, &ids, &["100", "200", "300", "400", "500"]).await?;
@@ -145,7 +150,9 @@ fn ends() -> Result<(), runtime::Error> {
             Write::rename(&tx, 1, "explicit-saved".into()).await?;
             let saved = Lookup::by_id(&tx, 1).await.try_own()?;
             let name = tx.finish(Ok::<_, Infallible>(saved.name.as_str())).await
-                .expect("successful transaction finish preserves its value");
+                .unwrap_or_else(|FinishError::Commit(error)| {
+                    panic!("successful transaction finish preserves its value: Commit({:?})", error.kind())
+                });
             assert_eq!(name, "explicit-saved");
             Lookup::assert_name(Lookup::by_id(client, 1).await, "explicit-saved")?;
 
@@ -164,72 +171,46 @@ fn ends() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn routes_pin() -> Result<(), runtime::Error> {
-    Limits::default().try_database::<Db>(|rt, client| {
-        rt.drive(
-            (),
-            dope_fiber::fiber!('_ => async move {
-                let tx = client.begin().await?;
-                Write::rename(&tx, 1, "tx-only".into())
-                    .await?;
-                let outside = Write::rename(client, 1, "outside".into()).await;
-                ::core::assert!(outside.as_ref().is_err_and(|error| ::core::matches!(
-                    error,
-                    reply::Error::Driver(cartel_pg::Error::Backpressure { .. })
-                )));
-                tx.rollback()
-                    .await?;
-                Write::rename(client, 1, "outside".into())
-                    .await?;
-                Lookup::assert_name(Lookup::by_id(client, 1).await, "outside")?;
-                Ok(())
-            }),
-        )?
-    })
-}
-
-#[test]
-#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
 fn cancels_tx() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
+        {
+            let mut tx = rt.drive((), client.begin())??;
+            rt.drive((), Write::rename(&tx, 1, "outer".into()))??;
+            let point = rt.drive((), tx.savepoint("drop_me"))??;
+            rt.drive((), Write::rename(&point, 1, "inner".into()))??;
+        }
+        assert_eq!(
+            rt.drive((), Lookup::by_id(client, 1))?.try_own()?.name,
+            "alice"
+        );
         rt.drive(
             (),
             dope_fiber::fiber!('_ => async move {
-                ::core::assert!(
-                    fibers::TEST
-                        .poll_once(client.begin())
-                        .await
-                        .is_none()
-                );
+                assert!(turn::TEST.poll_once(client.begin()).await.is_none());
                 Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
 
-                let tx = client.begin().await?;
-                Write::rename(&tx, 1, "cancelled-finalizer".into())
-                    .await?;
-                drop(tx.finish::<(), Infallible>(Ok(())));
-                Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
-                Ok(())
-            }),
-        )?
-    })
-}
+                for (name, pending) in [("cancel_open", true), ("cancel_close", false)] {
+                    let mut tx = client.begin().await?;
+                    let point = tx.savepoint(name);
+                    if pending {
+                        assert!(turn::TEST.poll_once(point).await.is_none());
+                    } else {
+                        drop(point.await?);
+                    }
+                    Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
+                    drop(tx);
+                }
 
-#[test]
-#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn cancels_open() -> Result<(), runtime::Error> {
-    Limits::default().try_database::<Db>(|rt, client| {
-        rt.drive(
-            (),
-            dope_fiber::fiber!('_ => async move {
-                let mut tx = client.begin().await?;
-                ::core::assert!(
-                    fibers::TEST
-                        .poll_once(tx.savepoint("cancel_open"))
-                        .await
-                        .is_none()
-                );
-                Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
-                drop(tx);
+                for (name, finish) in [("cancelled-finalizer", true), ("drop-rollback", false)] {
+                    {
+                        let tx = client.begin().await?;
+                        Write::rename(&tx, 1, name.into()).await?;
+                        if finish {
+                            drop(tx.finish::<(), Infallible>(Ok(())));
+                        }
+                    }
+                    Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
+                }
                 Ok(())
             }),
         )?

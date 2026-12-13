@@ -3,6 +3,8 @@ use crate::{
     protocol::{Length, Offset, Reason, Text, TextError, Wire, messages, scram},
 };
 
+use o3::buffer::{bytes::bounded, storage::text::Fields};
+
 pub(super) fn ready_status(bytes: Wire<'_>) -> Result<Status, crate::Error> {
     match bytes.as_slice() {
         [b'I'] => Ok(Status::Idle),
@@ -55,7 +57,7 @@ pub(super) fn update(bytes: Wire<'_>) -> Result<bool, crate::Error> {
             Some(found != 0)
         });
     result.ok_or(crate::Error::Protocol(Reason::ControlPayload {
-        tag: messages::Be::COMMAND_COMPLETE,
+        tag: messages::Be::COMMAND_DONE,
         actual: bytes.length(),
     }))
 }
@@ -166,14 +168,14 @@ impl<'a> AuthRequest<'a> {
                 }
                 Ok(Self::Sasl { mechanisms: set })
             }
-            messages::Auth::SASL_CONTINUE => Ok(Self::SaslContinue { data: rest }),
+            messages::Auth::SASL_MORE => Ok(Self::SaslContinue { data: rest }),
             messages::Auth::SASL_FINAL => Ok(Self::SaslFinal { data: rest }),
             other => Ok(Self::Other(other)),
         }
     }
 }
 
-pub(super) fn notification(body: Wire<'_>) -> Result<[&str; 2], crate::Error> {
+pub(super) fn notification(body: Wire<'_>) -> Result<Fields<'_, 2>, crate::Error> {
     let (name, rest) = cstr(body).map_err(|error| error.into_note(0))?;
     let (payload, tail) = cstr(rest).map_err(|error| error.into_note(1))?;
     if !tail.is_empty() {
@@ -181,5 +183,10 @@ pub(super) fn notification(body: Wire<'_>) -> Result<[&str; 2], crate::Error> {
             actual: tail.length(),
         }));
     }
-    Ok([name.as_str(), payload.as_str()])
+    let [Some(name), Some(payload)] =
+        [name.as_str(), payload.as_str()].map(<bounded::Text>::try_str)
+    else {
+        unreachable!("frame")
+    };
+    Ok(Fields::new([name, payload]))
 }

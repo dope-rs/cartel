@@ -1,8 +1,11 @@
 use crate::{
     api::{self, task::lease, traits::Sealed},
     port::{
-        ready,
-        sessions::{Shared, peers::Ready},
+        ready::{self, queue},
+        sessions::{
+            Shared,
+            peers::{Kind, Ready},
+        },
     },
 };
 use cartel_core::reply::order;
@@ -48,7 +51,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy> Candidate<'p, 'd, ID, P>
 
 impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
     type Selected<'p, P: ready::Policy + 'p>
-        = ready::raw::Listed<'p, 'd, ID, P>
+        = queue::Listed<'p, 'd, ID, P>
     where
         'd: 'p;
     type Pinned = conn::Id<'d, KeyTag<ID>>;
@@ -57,7 +60,7 @@ impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
         self,
         core: &'p Shared<'d, ID, P>,
     ) -> Result<Option<Self::Selected<'p, P>>, api::Target<'d, ID>> {
-        Ok(ready::raw::Listed::first(&core.index))
+        Ok(queue::Listed::first(&core.index))
     }
     fn pin(self, selected: Self::Pinned) -> Self::Pinned {
         selected
@@ -66,7 +69,7 @@ impl<'d, const ID: u8> Route<'d, ID> for api::Pooled {
 
 impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
     type Selected<'p, P: ready::Policy + 'p>
-        = ready::raw::Listed<'p, 'd, ID, P>
+        = queue::Listed<'p, 'd, ID, P>
     where
         'd: 'p;
     type Pinned = Self;
@@ -75,7 +78,12 @@ impl<'d, const ID: u8> Route<'d, ID> for conn::Id<'d, KeyTag<ID>> {
         self,
         core: &'p Shared<'d, ID, P>,
     ) -> Result<Option<Self::Selected<'p, P>>, api::Target<'d, ID>> {
-        ready::raw::Listed::pinned(core, self)
+        let error = api::Target::new(self);
+        let entry = queue::Entry::lookup(core, self.index().into()).ok_or(error)?;
+        let Some((Kind::Shared, recv)) = entry.slot().access(self) else {
+            return Err(error);
+        };
+        Ok((!recv).then_some(queue::Listed(entry.0)))
     }
     fn pin(self, _: Self) -> Self {
         self

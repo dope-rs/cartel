@@ -5,6 +5,19 @@ mod writer;
 pub use error::Error;
 pub use writer::Writer;
 
+use o3::buffer::pool::pattern;
+use std::marker::PhantomData;
+
+pub(crate) struct Capacity<I>(PhantomData<fn(I) -> I>);
+
+impl pattern::Bound for Capacity<()> {
+    const MAX: usize = 0;
+}
+
+impl<I: crate::port::Instance> pattern::Bound for Capacity<I> {
+    const MAX: usize = I::MIN_REQUEST_BYTES;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
     Frame,

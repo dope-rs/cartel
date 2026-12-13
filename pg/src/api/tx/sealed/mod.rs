@@ -6,15 +6,13 @@ use crate::{
     reply::Error,
 };
 use cartel_core::deadline::{self, Start as _};
-use dope::core::{
-    driver::schedule::clock::timer,
-    executor::task::{Fiber, context::PollCall, wait},
-};
+use dope::core::driver::schedule::clock::timer;
+use dope_fiber::task::{Fiber, context::PollCall, wait};
 use ending::Ending;
+use o3::base::Either;
 use std::{
-    mem::{self, ManuallyDrop},
+    mem,
     pin::Pin,
-    ptr,
     task::{Poll, ready},
 };
 
@@ -77,8 +75,9 @@ where
 
         if port.deadline.poll(alarm, cx).is_ready() {
             let point = match this.state {
-                Ending::Encoded(_) => deadline::RequestPhase::Admission,
-                Ending::Receiving(_) => deadline::RequestPhase::Response,
+                Ending::Request(storage) => storage
+                    .phase()
+                    .unwrap_or(deadline::RequestPhase::Settlement),
                 _ => deadline::RequestPhase::Settlement,
             };
             let cause = crate::Error::RequestTimeout(deadline::Elapsed::new(point));
@@ -99,24 +98,25 @@ where
                     }
                     *this.state = Ending::encoded(*target, end);
                 }
-                Ending::Encoded(encoded) => {
-                    // SAFETY: this phase owns the frame through every pending registration.
-                    if let Err(error) =
-                        ready!(unsafe { port::raw::register(port, encoded, cx, waiter) })
-                    {
-                        drop(this.state.abort(port, crate::Error::Closed));
-                        break error;
-                    }
-                    // SAFETY: register has consumed the frame and installed the receiver in its place.
-                    *this.state =
-                        Ending::Receiving(unsafe { ManuallyDrop::take(&mut encoded.receiving) });
-                }
-                Ending::Receiving(active) => {
+                Ending::Request(storage) => {
+                    let mut active = match storage.select()? {
+                        Either::Right(active) => active,
+                        Either::Left(mut encoded) => {
+                            let ((target, _, _), ()) = *encoded.0.get_mut();
+                            match ready!(port::Receiving::register(port, encoded, cx, waiter)) {
+                                Ok(active) => active,
+                                Err(error) => {
+                                    target.abort::<true>(port, crate::Error::Closed);
+                                    *this.state = Ending::Done;
+                                    break error;
+                                }
+                            }
+                        }
+                    };
                     let wake = cx.completion();
-                    let outcome = ready!(active.terminal.poll_unit(cx.region_token(), Some(wake)));
-                    let target = active.target;
-                    // SAFETY: each outcome takes this sole terminal out of Receiving before retiring it.
-                    let terminal = unsafe { ptr::read(&active.terminal) };
+                    let outcome =
+                        ready!(active.terminal().poll_unit(cx.region_token(), Some(wake)));
+                    let (target, terminal, ()) = active.take();
                     if let Err(error) = outcome {
                         *this.state = Ending::Settling(target, error.into());
                         terminal.retire();

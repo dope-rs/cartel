@@ -1,8 +1,9 @@
 use std::num::NonZero;
 
-use o3::buffer::bytes::bounded;
+use o3::buffer::{bytes::bounded, storage::Str};
 
-use crate::protocol::{Length, Number, Offset, Reason, Text, TextError, Utf8, frame, sealed};
+use crate::port::replies::Row;
+use crate::protocol::{Length, Number, Offset, Reason, Text, TextError, Utf8, frame};
 
 /// Borrowed wire bytes whose original admission bounds every projection by u32.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +19,12 @@ impl<'a> From<Text<'a>> for Wire<'a> {
 impl<'a, S: ?Sized> From<&frame::Payload<'a, S>> for Wire<'a> {
     fn from(payload: &frame::Payload<'a, S>) -> Self {
         Self(payload.as_slice())
+    }
+}
+
+impl<'a, S: AsRef<[u8]>> From<&'a Row<S>> for Wire<'a> {
+    fn from(row: &'a Row<S>) -> Self {
+        Self(row.as_slice())
     }
 }
 
@@ -70,8 +77,8 @@ impl<'a> Wire<'a> {
         Some((Self(parts.next()?), Self(parts.next()?)))
     }
 
-    pub(crate) fn try_position(self, kind: u8) -> Result<(), Reason> {
-        self.try_positive::<false>(kind, 0)?;
+    pub(crate) fn try_position(value: &'a str, kind: u8) -> Result<(), Reason> {
+        Self(value.as_bytes()).try_positive::<false>(kind, 0)?;
         Ok(())
     }
 
@@ -121,15 +128,12 @@ impl<'a> Wire<'a> {
     }
 
     pub fn try_text(self) -> Result<Text<'a>, TextError> {
-        match sealed::text(self.as_slice()) {
+        match Str::try_utf8(self.0) {
             Ok(text) => Ok(Text(text)),
-            Err(error) => {
-                let valid = Length::from_u32(error.valid_up_to() as u32);
-                Err(TextError {
-                    valid,
-                    error: Utf8::from_error(error),
-                })
-            }
+            Err((valid, error)) => Err(TextError {
+                valid: Length::from_u32(valid as u32),
+                error: Utf8::from_error(error),
+            }),
         }
     }
 }

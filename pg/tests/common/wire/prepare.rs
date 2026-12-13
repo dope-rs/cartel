@@ -2,10 +2,8 @@ use cartel_pg::{schema, schema::result};
 
 pub struct LtreeQuery;
 
-pub struct Group;
-
 cartel_pg::pg_database! {
-    #[catalog(Group,)]
+    #[catalog(LtreeQuery,)]
     pub struct Set;
 }
 
@@ -20,10 +18,8 @@ impl schema::TypedQuery for LtreeQuery {
     const RESULT_FORMAT_CODES: &[u16] = &[0];
 }
 
-pub const LTREE: schema::Prepare<Set> = <Set as schema::QuerySet>::PREPARE;
-
-impl schema::QueryGroup for Group {
-    type Items = (LtreeQuery, ());
+impl schema::QueryGroup for LtreeQuery {
+    type Items = (Self, ());
 }
 
 pub struct Duplicates;

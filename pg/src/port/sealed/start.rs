@@ -4,6 +4,7 @@ use crate::{
         Instance, Port,
         ready::{
             self,
+            queue::Listed,
             targets::{Candidate, Finalizing, Generation, Route, Sequence, Transaction},
         },
         sessions::peers::{Kind, Permit, Ready},
@@ -11,7 +12,6 @@ use crate::{
 };
 use cartel_core::reply::order;
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
-use o3::base::num::bounded;
 use std::convert::Infallible;
 
 type Selected<'p, 'd, const ID: u8, P, R> =
@@ -24,6 +24,7 @@ pub(crate) trait Start<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route
     const BEGIN: bool;
     fn prepare(
         origin: R,
+        id: conn::Id<'d, KeyTag<ID>>,
         ready: &Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
     ) -> Result<Self, Self::Rejected>;
     fn discard<I: Instance<Policy = P>>(
@@ -49,9 +50,10 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>> Start<'p
     const BEGIN: bool = false;
     fn prepare(
         _: R,
-        ready: &Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
+        id: Self,
+        _: &Ready<'p, 'd, ID, Selected<'p, 'd, ID, P, R>>,
     ) -> Result<Self, Infallible> {
-        Ok(ready.connection())
+        Ok(id)
     }
     fn discard<I: Instance<Policy = P>>(
         error: Infallible,
@@ -76,25 +78,25 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p, R: Route<'d, ID>> Start<'p
 impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::Pooled>
     for Transaction<'d, ID>
 {
-    type Rejected = ();
+    type Rejected = conn::Id<'d, KeyTag<ID>>;
     const BEGIN: bool = true;
-    fn prepare(_: api::Pooled, ready: &Ready<'p, 'd, ID, Sequence>) -> Result<Self, ()> {
-        // SAFETY: Listed retains this exact Shared slot until the synchronous commit.
+    fn prepare(
+        _: api::Pooled,
+        conn: conn::Id<'d, KeyTag<ID>>,
+        ready: &Ready<'p, 'd, ID, Sequence>,
+    ) -> Result<Self, Self::Rejected> {
         Ok(Self {
-            generation: unsafe { (*ready.slot.value.get()).sequence }
-                .next()
-                .ok_or(())?,
-            conn: ready.connection(),
+            generation: ready.slot.sequence.get().next().ok_or(conn)?,
+            conn,
         })
     }
     fn discard<I: Instance<Policy = P>>(
-        (): (),
-        selected: ready::raw::Listed<'p, 'd, ID, P>,
+        id: Self::Rejected,
+        selected: Listed<'p, 'd, ID, P>,
         ready: Ready<'p, 'd, ID, Sequence>,
         port: &'p Port<'d, I, ID>,
-        rest: &mut Option<impl Iterator<Item = ready::raw::Listed<'p, 'd, ID, P>>>,
-    ) -> Option<ready::raw::Listed<'p, 'd, ID, P>> {
-        let id = ready.connection();
+        rest: &mut Option<impl Iterator<Item = Listed<'p, 'd, ID, P>>>,
+    ) -> Option<Listed<'p, 'd, ID, P>> {
         ready.slot.set_access(Kind::Draining, false);
         selected.detach();
         if ready.slot.is_settled() {
@@ -102,23 +104,23 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, api::
         }
         match rest {
             Some(cursor) => cursor.next(),
-            None => ready::raw::Listed::first(&port.shared.index),
+            None => Listed::first(&port.shared.index),
         }
     }
     fn commit<I: Instance<Policy = P>>(
         self,
-        selected: ready::raw::Listed<'p, 'd, ID, P>,
+        selected: Listed<'p, 'd, ID, P>,
         permit: Permit<'p, 'd, ID, Sequence>,
         port: &Port<'d, I, ID>,
         _: order::Depth,
     ) {
-        let core = &port.shared;
-        unsafe { (*permit.ready.slot.value.get()).generation = self.generation };
-        permit.ready.slot.set_access(Kind::Reserved, false);
-        selected.detach();
-        let blockers = &core.index.blockers;
-        blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() + 1) });
-        permit.commit(core).wake();
+        permit
+            .ready
+            .slot
+            .sequence
+            .set(Sequence(self.generation.0.get()));
+        selected.reserve(&permit.ready);
+        permit.commit(&port.shared).wake();
     }
 }
 
@@ -129,6 +131,7 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, Trans
     const BEGIN: bool = false;
     fn prepare(
         origin: Transaction<'d, ID>,
+        _: conn::Id<'d, KeyTag<ID>>,
         _: &Ready<'p, 'd, ID, Generation>,
     ) -> Result<Self, Infallible> {
         Ok(Finalizing(origin))
@@ -144,15 +147,13 @@ impl<'p, 'd: 'p, const ID: u8, P: ready::Policy + 'p> Start<'p, 'd, ID, P, Trans
     }
     fn commit<I: Instance<Policy = P>>(
         self,
-        _: Ready<'p, 'd, ID, Generation>,
+        held: Ready<'p, 'd, ID, Generation>,
         permit: Permit<'p, 'd, ID, Generation>,
         port: &Port<'d, I, ID>,
         _: order::Depth,
     ) {
         let core = &port.shared;
-        permit.ready.slot.set_access(Kind::Finalizing, false);
-        let blockers = &core.index.blockers;
-        blockers.set(unsafe { bounded::raw::U32::from_proven(blockers.get().get() - 1) });
+        core.index.finalize(held);
         permit.commit(core).wake();
     }
 }

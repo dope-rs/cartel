@@ -5,11 +5,8 @@ use crate::{
     reply::Error,
 };
 use cartel_core::deadline::Start as _;
-use dope::core::{
-    client::Bound,
-    driver::schedule::clock::timer,
-    executor::task::{Fiber, context::PollCall, wait},
-};
+use dope::core::{client::Bound, driver::schedule::clock::timer};
+use dope_fiber::task::{Fiber, context::PollCall, wait};
 use std::mem;
 use std::task::{Poll, ready};
 

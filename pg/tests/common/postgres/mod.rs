@@ -1,4 +1,4 @@
-use dope::core::executor::task::{Fiber, Task, context::PollCall};
+use dope_fiber::task::{Fiber, Task, context::PollCall};
 use dope_test::harness::peer;
 use hmac::digest;
 use startup::Stream as _;

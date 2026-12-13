@@ -1,202 +1,174 @@
 use crate::{
-    api::{self, task::Phase},
-    port::{
-        self, Instance,
-        ready::targets::Route,
-        replies::{self, ReplyFailure},
-    },
+    api::{self, Registration},
+    port::{self, Instance, ready::targets::Route},
     reply::Error,
 };
-use cartel_core::reply::{self, usage::Counted};
-use dope::core::executor::task::{context::Context, wait};
-use o3::mem::slot;
+use cartel_core::{deadline, reply::store::Receiver};
+use dope::core::driver::schedule::clock::timer;
+use dope_fiber::task::{context::Context, wait};
+use o3::{
+    base::Either,
+    mem::slot::{Arm, Empty, Fork, Leaf, Left, Right, Sum},
+};
 use std::{
-    marker::PhantomData,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem,
     pin::Pin,
     task::{Poll, ready},
 };
 
-type Terminal<'p, 'd, const N: usize> = reply::raw::Receiver<
-    &'p reply::raw::Arena<'d, crate::ReplyRow<'d>, Counted, ReplyFailure<'d>, replies::Tag<'d>>,
-    N,
->;
-type Request<'p, 'd, D, B, M, G, A, const N: usize> =
-    Storage<port::raw::Transfer<'p, 'd, D, B, M, G, N>, A>;
+type Terminal<'p, 'd, const ID: u8> = Receiver<&'p crate::Responses<'d, ID>>;
 
-/// Phase-tagged request storage. Failed owns the error. Encoded and Receiving own the matching
-/// transfer field and the companion `A`. Only this module changes the phase.
-pub(in crate::api::task) struct Storage<T, A = ()> {
-    phase: Phase,
-    value: Values<T>,
-    armed: MaybeUninit<A>,
-}
+type Cases<E, T, A> = Fork<Leaf<crate::Error>, Fork<Leaf<(E, A)>, Leaf<(T, A)>>>;
+type Edit<'s, V, E, T, A> = Arm<'s, Leaf<(V, A)>, u8, &'s mut Sum<Cases<E, T, A>>>;
+type State<'s, E, T, A> = Either<Encoded<'s, E, T, A>, Active<'s, E, T, A>>;
+type Lent<'s, 'd, E, T, A, const ID: u8> =
+    Poll<Result<(Active<'s, E, T, A>, Option<deadline::Elapsed>), Error<'d, ID>>>;
 
-union Values<T> {
-    active: ManuallyDrop<T>,
-    failed: crate::Error,
-}
+pub(crate) struct Storage<E, T, A>(Sum<Cases<E, T, A>>);
+pub(crate) struct Encoded<'s, E, T, A>(pub(crate) Edit<'s, E, E, T, A>);
+pub(crate) struct Active<'s, E, T, A>(Edit<'s, T, E, T, A>);
 
-/// Exclusive loan of a storage observed in its Receiving phase.
-pub(in crate::api::task) struct Active<'s, S>(&'s mut S);
-
-type Lent<'s, 'd, T, const ID: u8> = Poll<Result<(Active<'s, T>, bool), Option<Error<'d, ID>>>>;
-
-impl<T, A> Storage<T, A> {
+impl<E, T, A> Storage<E, T, A> {
     pub(in crate::api::task) fn failed(error: crate::Error) -> Self {
-        Self {
-            phase: Phase::Failed,
-            value: Values { failed: error },
-            armed: MaybeUninit::uninit(),
+        Self(Sum::new::<Left<()>>(error))
+    }
+
+    pub(crate) fn encoded(value: E, mate: A) -> Self {
+        Self(Sum::new::<Right<Left<()>>>((value, mate)))
+    }
+
+    pub(crate) fn phase(&self) -> Option<deadline::RequestPhase> {
+        let Either::Right(request) = self.0.read()?.split() else {
+            return None;
+        };
+        Some(match request.split() {
+            Either::Left(_) => deadline::RequestPhase::Admission,
+            Either::Right(_) => deadline::RequestPhase::Response,
+        })
+    }
+
+    pub(crate) fn select(&mut self) -> Result<State<'_, E, T, A>, crate::Error> {
+        self.entry()?.ok_or(crate::Error::Closed)
+    }
+
+    pub(in crate::api::task) fn entry(
+        &mut self,
+    ) -> Result<Option<State<'_, E, T, A>>, crate::Error> {
+        let Ok(root) = self.0.edit() else {
+            return Ok(None);
+        };
+        match root.split() {
+            Either::Left(error) => Err(error.take().0),
+            Either::Right(request) => Ok(Some(match request.split() {
+                Either::Left(arm) => Either::Left(Encoded(arm)),
+                Either::Right(arm) => Either::Right(Active(arm)),
+            })),
         }
     }
 
-    pub(in crate::api::task) fn phase(&self) -> Phase {
-        self.phase
-    }
-
-    pub(in crate::api::task) fn unavailable(&mut self) -> crate::Error {
-        if matches!(self.phase, Phase::Failed) {
-            self.phase = Phase::Empty;
-            // SAFETY: Failed owns the initialized error field.
-            unsafe { self.value.failed }
-        } else {
-            crate::Error::Closed
+    pub(in crate::api::task) fn received(&mut self) -> Option<Active<'_, E, T, A>> {
+        match self.select().ok()? {
+            Either::Left(_) => None,
+            Either::Right(active) => Some(active),
         }
-    }
-
-    /// # Safety
-    /// The phase is Encoded or Receiving.
-    pub(super) unsafe fn armed(&self) -> &A {
-        unsafe { self.armed.assume_init_ref() }
-    }
-
-    /// # Safety
-    /// The phase is Receiving.
-    pub(super) unsafe fn active(&mut self) -> Active<'_, Self> {
-        Active(self)
-    }
-
-    pub(super) fn received(&mut self) -> Option<Active<'_, Self>> {
-        matches!(self.phase, Phase::Receiving).then(|| Active(self))
     }
 }
 
-impl<'p, 'd, D, B, M: port::raw::Mode<'p, 'd, N>, G: Copy, A, const N: usize>
-    Request<'p, 'd, D, B, M, G, A, N>
-{
-    pub(in crate::api::task) fn encoded(target: D, frame: B, mode: M, armed: A) -> Self {
-        Self {
-            phase: Phase::Encoded,
-            value: Values {
-                active: ManuallyDrop::new(port::raw::Transfer {
-                    encoded: ManuallyDrop::new((target, frame, mode)),
-                }),
-            },
-            armed: MaybeUninit::new(armed),
-        }
-    }
+pub(in crate::api::task) trait Clock<'d> {
+    fn alarm(&self) -> Option<&timer::Alarm<'d>>;
+}
 
-    /// Lends the receiving phase and whether `due` observed it expired. A due encoded request is
-    /// cancelled with no error; a pending admission retains its frame in this slot.
-    pub(in crate::api::task) fn admit<'target, I: Instance, const ID: u8>(
+impl<'d> Clock<'d> for timer::Alarm<'d> {
+    fn alarm(&self) -> Option<&Self> {
+        Some(self)
+    }
+}
+
+impl<'d> Clock<'d> for () {
+    fn alarm(&self) -> Option<&timer::Alarm<'d>> {
+        None
+    }
+}
+
+impl<'p, 'd, R, B, M, G, A, const N: usize, const ID: u8>
+    Storage<(R, B, M), super::Receiver<'p, 'd, M, G, N, ID>, A>
+where
+    M: port::Mode<'p, 'd, N, ID>,
+{
+    pub(in crate::api::task) fn admit<'target, I: Instance, const EXPIRED: bool>(
         &mut self,
         port: &'p port::Port<'d, I, ID>,
         cx: &mut Context<'_, 'd>,
         waiter: Pin<&wait::Waiter<'target, 'd>>,
-        due: impl FnOnce(&A, &mut Context<'_, 'd>) -> bool,
-    ) -> Lent<'_, 'd, Self, ID>
+    ) -> Lent<'_, 'd, (R, B, M), super::Receiver<'p, 'd, M, G, N, ID>, A, ID>
     where
         'p: 'target,
-        D: Route<'d, ID>,
+        A: Clock<'d>,
+        R: Route<'d, ID>,
         B: api::Wire<'d>,
-        G: port::raw::Start<'p, 'd, ID, I::Policy, D>,
+        G: port::Start<'p, 'd, ID, I::Policy, R>,
     {
-        if !matches!(self.phase, Phase::Encoded | Phase::Receiving) {
-            return Poll::Ready(Err(Some(self.unavailable().into())));
-        }
-        // SAFETY: Encoded and Receiving own their initialized companion.
-        let late = due(unsafe { self.armed() }, cx);
-        if matches!(self.phase, Phase::Receiving) {
-            return Poll::Ready(Ok((Active(self), late)));
-        }
-        let failure = if late {
-            waiter.unregister();
-            None
-        } else {
-            // SAFETY: Encoded owns the frame, and no field loan survives registration.
-            let active = unsafe { &mut *self.value.active };
-            match ready!(unsafe { port::raw::register(port, active, cx, waiter) }) {
-                Ok(()) => {
-                    self.phase = Phase::Receiving;
-                    return Poll::Ready(Ok((Active(self), false)));
-                }
-                Err(error) => Some(error),
-            }
+        let mut state = self.select()?;
+        let mate = match &mut state {
+            Either::Left(encoded) => &encoded.0.get_mut().1,
+            Either::Right(active) => &active.0.get_mut().1,
         };
-        self.end();
-        Poll::Ready(Err(failure))
-    }
-
-    /// Leaves any live phase. Receiving transfers its fields, and the terminal stays in place.
-    pub(in crate::api::task) fn end(
-        &mut self,
-    ) -> Option<(G, M::Observer, slot::Occupied<'_, Terminal<'p, 'd, N>>, A)> {
-        match self.phase {
-            Phase::Receiving => Some(Active(self).take()),
-            Phase::Encoded => {
-                self.phase = Phase::Empty;
-                // SAFETY: Encoded owned the frame, mode and companion. Empty relinquishes each once.
-                unsafe {
-                    ManuallyDrop::drop(&mut (*self.value.active).encoded);
-                    self.armed.assume_init_drop();
-                }
-                None
+        let late = EXPIRED
+            || mate
+                .alarm()
+                .is_some_and(|alarm| port.deadline.poll(alarm, cx).is_ready());
+        let active = match state {
+            Either::Right(active) => active,
+            Either::Left(encoded) if late => {
+                waiter.unregister();
+                drop(encoded.0.withdraw());
+                let elapsed = deadline::Elapsed::new(deadline::RequestPhase::Admission);
+                return Poll::Ready(Err(crate::Error::RequestTimeout(elapsed).into()));
             }
-            _ => None,
-        }
+            Either::Left(encoded) => ready!(port::Receiving::register(port, encoded, cx, waiter))?,
+        };
+        let elapsed = late.then_some(deadline::Elapsed::new(deadline::RequestPhase::Response));
+        Poll::Ready(Ok((active, elapsed)))
     }
 }
 
-impl<'s, 'p, 'd, D, B, M: port::raw::Mode<'p, 'd, N>, G: Copy, A, const N: usize>
-    Active<'s, Request<'p, 'd, D, B, M, G, A, N>>
-{
-    pub(in crate::api::task) fn parts(
-        &mut self,
-    ) -> (&mut port::raw::Receiving<'p, 'd, G, M::Observer, N>, &A) {
-        let (value, armed) = (&mut self.0.value, &self.0.armed);
-        // SAFETY: Receiving owns the installed registration and its initialized companion.
-        unsafe { (&mut *(*value.active).receiving, armed.assume_init_ref()) }
+impl<'s, E, T, A> Active<'s, E, T, A> {
+    pub(crate) fn insert(empty: Empty<'s, Cases<E, T, A>>, value: T, mate: A) -> Self {
+        Self(empty.insert::<Right<Right<()>>>((value, mate)))
     }
 
-    /// Ends the phase and transfers every field it owned. The terminal stays in place.
-    pub(in crate::api::task) fn take(
-        self,
-    ) -> (G, M::Observer, slot::Occupied<'s, Terminal<'p, 'd, N>>, A) {
-        self.0.phase = Phase::Empty;
-        // SAFETY: Receiving owned these fields. Empty relinquishes each exactly once.
-        unsafe {
-            let (target, observer, terminal) = (*(*self.0.value.active).receiving).take();
-            (target, observer, terminal, self.0.armed.assume_init_read())
-        }
+    pub(super) fn collected(self) {
+        drop(self.0.withdraw());
     }
 }
 
-impl<'p, 'd, D, B, X: port::raw::Read<'p, 'd>, G, A>
-    Active<'_, Request<'p, 'd, D, B, PhantomData<fn() -> X>, G, A, 0>>
+impl<'p, 'd, E, G, O, A, const N: usize, const ID: u8>
+    Active<'_, E, port::Receiving<'p, 'd, G, N, ID, O>, A>
 {
-    pub(super) fn read<const ID: u8>(
-        self,
-        cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<X::Output, Error<'d, ID>>> {
-        // SAFETY: Receiving registered exactly X's shape and owns the terminal until Ready.
-        // Ready retired it, so the companion leaves with the phase.
-        unsafe {
-            let terminal = &mut (*(*self.0.value.active).receiving).terminal;
-            let result = ready!(X::read(terminal, cx));
-            self.0.phase = Phase::Empty;
-            self.0.armed.assume_init_drop();
-            Poll::Ready(result)
-        }
+    pub(crate) fn terminal(&mut self) -> &mut Registration<'p, 'd, N, ID> {
+        &mut self.0.get_mut().0.terminal
+    }
+
+    pub(super) fn group(&mut self) -> (G, O, &mut Registration<'p, 'd, N, ID>)
+    where
+        G: Copy,
+        O: Default,
+    {
+        let receiver = &mut self.0.get_mut().0;
+        (
+            receiver.target,
+            mem::take(&mut receiver.observer),
+            &mut receiver.terminal,
+        )
+    }
+}
+
+impl<'p, 'd, E, G, O, A, const ID: u8> Active<'_, E, port::Receiving<'p, 'd, G, 0, ID, O>, A> {
+    pub(crate) fn take(self) -> (G, Terminal<'p, 'd, ID>, A) {
+        let ((mut receiver, mate), _) = self.0.take();
+        let Some(terminal) = receiver.terminal.take() else {
+            unreachable!("active")
+        };
+        (receiver.target, terminal, mate)
     }
 }

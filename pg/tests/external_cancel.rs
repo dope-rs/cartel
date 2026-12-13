@@ -1,59 +1,31 @@
-use crate::common::external::user::{Lookup, Write};
+use crate::common::Probe as _;
+use cartel_pg::api::Client;
 use cartel_pg::api::tx::control::error::Kind;
-use cartel_pg::api::{Client, results::owned::Convert as _};
 use cartel_pg::{port, reply};
+use common::env::Env;
 use common::external::observer::Pg;
-use common::external::runtime::{self, Limits};
+use common::external::runtime::{Limits, Operation};
 use common::wire::Counted;
-use common::{env::Env, external::Db};
 use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::drive;
-use dope::core::executor::task::Join;
 use dope::core::executor::session::PROPAGATE;
 use dope::manifold;
 use dope::{
-    core::client::Pair,
     core::driver::{route::Id, settings::claim::Needs},
+    core::topology::lending::Pair,
     manifold::network::wire::{Identity, domain::Local},
     manifold::{app::env::Bundle, service, timing::Throughput},
     net::tcp::Tcp,
 };
-use dope_test::fibers;
-use dope_test::{harness::{Executor, GUARD}, reclaim::Reports};
+use dope_fiber::{session::Drive as _, task::Join};
+use dope_test::turn;
+use dope_test::{
+    harness::{Executor, GUARD},
+    reclaim::Reports,
+};
 use std::{cell::Cell, num::NonZero, time::Duration};
 
 pub mod common;
-
-#[test]
-#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn quarantines_transaction() -> Result<(), runtime::Error> {
-    Limits::default().try_database::<Db>(|rt, client| {
-        let mut tx = rt.drive((), client.begin())?.expect("tx begins");
-        assert!(
-            matches!(rt.drive((), Write::rename(&tx, 1, "outer".into()))?, Ok(())),
-            "outer update succeeds"
-        );
-        {
-            let point = rt.drive((), tx.savepoint("drop_me"))?.expect("save opens");
-            assert!(
-                matches!(
-                    rt.drive((), Write::rename(&point, 1, "inner".into()))?,
-                    Ok(())
-                ),
-                "inner update succeeds"
-            );
-        }
-        drop(tx);
-        ::core::assert_eq!(
-            rt.drive((), Lookup::by_id(client, 1))?
-                .try_own()
-                .expect("successful typed query")
-                .name,
-            "alice"
-        );
-        Ok(())
-    })
-}
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
@@ -100,16 +72,16 @@ fn bounded_cancel_slots() {
             let (routes, route) = seed.split().1.split();
             let other = routes.split().1.rank::<1>();
             let (main, pending) = main
-                .prepare(&mut (), stage.driver())
+                .prepare(&mut (), stage.driver(), route.rank::<0>())
                 .map_err(manifold::BuildError::Factory)?;
             let main = main
-                .bind((pending, db, route.rank::<0>()), stage.driver())
+                .bind((pending, db), stage.driver())
                 .map_err(manifold::BuildError::Create)?;
             let (observer, pending) = observer
-                .open(stage.driver())
+                .open(stage.driver(), other)
                 .map_err(manifold::BuildError::Factory)?;
             let observer = pending
-                .bind_wire(&observer, Local::new(&opens), (), stage.driver(), other, watch)
+                .bind_wire(&observer, Local::new(&opens), (), stage.driver(), watch)
                 .map_err(manifold::BuildError::Create)?;
             Ok::<_, manifold::BuildError<port::Build>>(PROPAGATE.run(
                 stage,
@@ -119,9 +91,11 @@ fn bounded_cancel_slots() {
                     let (client, observer) = runtime.root_client();
                     runtime
                         .drive((), client.wait_ready())?
+                        .map_err(Operation::from)
                         .expect("PostgreSQL ready");
                     runtime
                         .drive((), observer.wait_ready())?
+                        .map_err(Operation::from)
                         .expect("observer ready");
                     const SLEEP: &str = "SELECT pg_catalog.pg_sleep(30) AS cartel_cancel_fixture";
                     let wait = |pid, database| {
@@ -130,19 +104,22 @@ fn bounded_cancel_slots() {
                             Ok::<(), reply::Error<'_, 1>>(())
                         });
                         dope_fiber::fiber!('_ => async move {
-                            fibers::TEST.within(waiting).await
+                            turn::TEST.within(waiting).await
                                 .expect("observer timer")
                                 .expect("observer deadline")
-                                .expect("observer query");
+                                .map_err(Operation::from).expect("observer query");
                         })
                     };
                     for reused in [false, true] {
-                        let tx = runtime.drive((), client.begin())?.expect("tx begins");
+                        let tx = runtime
+                            .drive((), client.begin())?
+                            .map_err(Operation::from)
+                            .expect("tx begins");
                         let token = tx.cancel_token().expect("backend key data");
                         if reused {
                             assert!(
                                 runtime
-                                    .drive((), fibers::TEST.poll_once(token.cancel()))?
+                                    .drive((), turn::TEST.poll_once(token.cancel()))?
                                     .is_none(),
                                 "cancel must first reserve and remain pending"
                             );
@@ -178,10 +155,12 @@ fn bounded_cancel_slots() {
                         cancelled(query);
                         runtime
                             .drive((), tx.rollback())?
+                            .map_err(Operation::from)
                             .expect("native cancel rollback");
                     }
                     let tx = runtime
                         .drive((), observer.begin())?
+                        .map_err(Operation::from)
                         .expect("observer transaction");
                     let pid = tx.backend_pid().expect("configured backend PID");
                     let waiting = wait(pid, other_db);
@@ -191,10 +170,11 @@ fn bounded_cancel_slots() {
                     });
                     let query = Client::from(&tx).command(SLEEP);
                     let (query, signal) = runtime.drive((), Join::new(query, cancel))?;
-                    assert!(signal.expect("signal result"));
+                    assert!(signal.map_err(Operation::from).expect("signal result"));
                     cancelled(query);
                     runtime
                         .drive((), tx.rollback())?
+                        .map_err(Operation::from)
                         .expect("authenticated cancel rollback");
                     Ok::<(), drive::Error>(())
                 },

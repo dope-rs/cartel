@@ -114,7 +114,9 @@ cartel_pg::pg_database! {
         }
 
         pub fn r#ordered_optional() -> Vec<(Optional, i64)> {
-            let lo = Optional::filter(|row| row.id <= 2).cte();
+            let lo = Optional::filter(|row| row.id <= 2)
+                .select(|r| ((r.id, r.o_i32, r.o_i64, r.o_bool), (r.label, r.o_bytes, r.o_uuid)))
+                .cte();
             let hi = Optional::filter(|row| row.id >= 2).cte();
             lo.select(|row| (row, 0_i64 - row.id))
                 .union(hi.select(|row| (row, 0_i64 - row.id)))

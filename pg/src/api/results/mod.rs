@@ -4,7 +4,7 @@ use crate::{
     port::{Instance, Port},
     reply::Error,
 };
-use dope::core::executor::task::{Fiber, context, wait};
+use dope_fiber::task::{Fiber, context, wait};
 use std::{collections::TryReserveError, marker::PhantomData, task::Poll};
 mod cursor;
 pub(crate) use cursor::Cursor;

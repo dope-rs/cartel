@@ -1,6 +1,7 @@
 use crate::common::postgres::{accept::Listener as _, notice, startup::Stream};
-use common::{port::*, topology};
+use common::{external::runtime::Operation, port::*, topology};
 use dope::manifold::timing::Throughput;
+use dope_fiber::session::Drive as _;
 use dope_test::harness::peer::AcceptScript;
 use std::iter;
 
@@ -63,7 +64,7 @@ fn retains_fields_and_pid() -> Result<(), topology::Failure> {
                     let item = client.next().await?;
                     assert_eq!((item.pid(), item.channel(), item.payload()), notice::BUDGET[0]);
                     Ok::<_, cartel_pg::reply::Error<'_>>(())
-                })).expect("notification driver").expect("notification exchange");
+                })).expect("notification driver").map_err(Operation::from).expect("notification exchange");
             })?;
             server.finish()?;
             Ok(())

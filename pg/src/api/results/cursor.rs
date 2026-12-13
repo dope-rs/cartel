@@ -1,18 +1,33 @@
 use crate::api::results::Row;
 use crate::{Fiber, api::traits::Stream, reply::Error, schema, sql};
-use dope_fiber::{dope, fiber};
+use dope_fiber::fiber;
+use o3::mem::{self, slot::Lend};
 
 pub(crate) struct Cursor<S, T, const ID: u8> {
     stream: Option<S>,
-    row: Option<T>,
+    row: mem::raw::Storage<T>,
 }
 
 impl<S, T, const ID: u8> Cursor<S, T, ID> {
     pub(crate) fn new(stream: S) -> Self {
         Self {
             stream: Some(stream),
-            row: None,
+            row: mem::raw::Storage::new(()),
         }
+    }
+}
+
+impl<'p, 'd, S, T: schema::Row, const ID: u8> Lend<Row<'p, 'd, T>>
+    for Cursor<S, Row<'p, 'd, T>, ID>
+{
+    type View<'a>
+        = T::View<'a>
+    where
+        Row<'p, 'd, T>: 'a;
+    type Error = Error<'d, ID>;
+
+    fn try_view<'a>(row: &'a Row<'p, 'd, T>) -> Result<Self::View<'a>, Self::Error> {
+        row.decode().map_err(Error::Decode)
     }
 }
 
@@ -23,12 +38,18 @@ impl<'r, 'p, 'd, T: schema::Row, const ID: u8, S: Stream<'d, ID, Item = Row<'p, 
     type Error = Error<'d, ID>;
     fn next(&'r mut self) -> impl Fiber<'d, Output = Result<Option<Self::Row>, Self::Error>> {
         fiber!('d => async move {
-            self.row = None;
+            self.row = mem::raw::Storage::new(());
             let stream = self.stream.as_mut().ok_or(crate::Error::Closed)?;
-            stream.next().await.and_then(|next| {
-                next.map(|row| super::sealed::lend(&mut self.row, row))
-                    .transpose().map_err(Error::Decode)
-            }).inspect_err(|_error| self.stream = None)
+            let failure = match stream.next().await {
+                Ok(Some(row)) => match Self::try_lend(self.row.insert(row)) {
+                    Ok(view) => return Ok(Some(view)),
+                    Err(error) => error,
+                },
+                Ok(None) => return Ok(None),
+                Err(error) => error,
+            };
+            self.stream = None;
+            Err(failure)
         })
     }
 

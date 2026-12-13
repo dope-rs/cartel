@@ -1,10 +1,10 @@
 use crate::reply::Error;
-use dope::core::executor::task::Fiber;
+use dope_fiber::task::Fiber;
 
 mod sealed;
 pub(crate) use sealed::Sealed;
 mod sync;
-pub(crate) use sync::Sync;
+pub use sync::Sync;
 
 /// A row stream. Each item can outlive the next call.
 pub trait Stream<'d, const ID: u8 = 0>: Sealed {

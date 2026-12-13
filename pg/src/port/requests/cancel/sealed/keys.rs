@@ -11,8 +11,7 @@ use crate::{
     protocol,
 };
 use dope::{core::driver::route::KeyTag, manifold::client::conn};
-use o3::depot;
-use zeroize::Zeroize;
+use o3::depot::capacity;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Bound<'a, 'd, const ID: u8> {
@@ -27,27 +26,24 @@ const _: () = {
     );
 };
 
-pub(crate) struct Key([u8; 8]);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        self.0[4..].zeroize();
-    }
-}
-
 impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
     pub(crate) fn target(self) -> conn::Id<'d, KeyTag<ID>> {
         self.target
     }
 
     pub(crate) fn try_current(self, pool: &Storage) -> Result<Payload, Rejected<'a, 'd, ID>> {
-        let observed = match self.slot.snapshot() {
+        let observed = match self.slot.phase.get() {
             None => Inactive::Vacant,
             Some((bound, Lifecycle::Handshaking)) => Inactive::Handshaking(bound.token),
-            Some((bound, Lifecycle::Closing { disposition: fate })) => Inactive::Closing {
+            Some((
+                bound,
+                Lifecycle::Closing {
+                    disposition: fate,
+                    cause,
+                },
+            )) => Inactive::Closing {
                 target: bound.token,
-                // SAFETY: the same synchronous snapshot proves this failure initialized.
-                cause: Slot::failure(unsafe { depot::raw::Proof::new(self.slot) }),
+                cause,
                 disposition: fate,
             },
             Some((bound, Lifecycle::Ready { .. })) => {
@@ -57,10 +53,7 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
                         observed: bound.token,
                     });
                 }
-                // SAFETY: lookup admitted this key. Only closing removes it, and the ready
-                // epoch still matches. Packet admission cannot reenter or retain this borrow.
-                let key = unsafe { (&*self.slot.key.get()).project() };
-                return match pool.acquire(&key.0) {
+                return match pool.acquire(&self.slot.key) {
                     Some(payload) => Ok(payload),
                     None => Err(Rejected::Capacity {
                         owner: self,
@@ -74,10 +67,8 @@ impl<'a, 'd, const ID: u8> Bound<'a, 'd, ID> {
             observed,
         })
     }
-}
 
-impl Key {
-    pub(crate) fn try_install<'d, const ID: u8, P: ready::Policy>(
+    pub(crate) fn try_install<P: ready::Policy>(
         core: &Shared<'d, ID, P>,
         token: conn::Id<'d, KeyTag<ID>>,
         data: protocol::Wire<'_>,
@@ -90,23 +81,18 @@ impl Key {
         let Some((slot, Lifecycle::Handshaking)) = core.connection(token) else {
             return Err(protocol::Reason::BackendKeyStale);
         };
-        // SAFETY: key access is synchronous on this worker and no borrow escapes.
-        unsafe { &mut *slot.key.get() }
-            .vacant()
-            .ok_or(protocol::Reason::DuplicateBackendKey)?
-            .insert(Key(*bytes));
-        Ok(())
+        slot.key
+            .try_install(bytes)
+            .map_err(|capacity::Full| protocol::Reason::DuplicateBackendKey)
     }
 
-    pub(crate) fn lookup<'a, 'd, const ID: u8, P: ready::Policy>(
+    pub(crate) fn lookup<P: ready::Policy>(
         core: &'a Shared<'d, ID, P>,
         target: conn::Id<'d, KeyTag<ID>>,
-    ) -> Option<(Bound<'a, 'd, ID>, i32)> {
+    ) -> Option<(Self, i32)> {
         let slot = core.slot(target.lane())?;
         slot.access(target)?;
-        // SAFETY: only the copied PID leaves this synchronous lookup.
-        let key = unsafe { &*slot.key.get() }.get()?;
-        let [a, b, c, d, ..] = key.0;
-        Some((Bound { slot, target }, i32::from_be_bytes([a, b, c, d])))
+        let pid = i32::from_be_bytes(slot.key.prefix()?);
+        Some((Self { slot, target }, pid))
     }
 }

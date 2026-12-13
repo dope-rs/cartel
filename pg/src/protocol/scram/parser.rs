@@ -1,7 +1,7 @@
 use crate::protocol::{Length, Offset, Reason, Wire, scram::CLIENT_NONCE_BYTES};
 use crate::scram;
-use o3::{alloc::BoxSliceExt as _, base::cell::region, buffer::bytes::scope};
-use std::{marker::PhantomData, num, ops::Range};
+use o3::buffer::bytes::bounded;
+use std::num;
 
 struct Attribute<'a> {
     name: u8,
@@ -48,14 +48,14 @@ pub(super) fn server_first<'a>(
     let count = attrs.required(b'i')?;
     let count = count.value.try_rounds(count.start)?;
     attrs.extensions()?;
-    if nonce.value.len() <= expected.len() {
+    let end = nonce.start + nonce.value.length().get();
+    let Some(first) = bounded::raw::Field::try_new(input.as_slice(), end, count) else {
         return Err(Reason::NonceLength {
             actual: nonce.value.length(),
             minimum: Length::from_u32(CLIENT_NONCE_BYTES as u32 + 1),
         });
-    }
-    for (relative, (actual, expected)) in (0u32..).zip(nonce.value.as_slice().iter().zip(expected))
-    {
+    };
+    for (relative, (actual, expected)) in (0u32..).zip(first.parts().2.iter().zip(expected)) {
         if actual != expected {
             return Err(Reason::NonceByte {
                 offset: Offset::from_u32(relative),
@@ -65,10 +65,8 @@ pub(super) fn server_first<'a>(
         }
     }
     Ok(ServerFirst {
-        input,
-        nonce_end: nonce.start + nonce.value.length().get(),
+        first,
         salt: salt.value,
-        iterations: count,
     })
 }
 
@@ -81,7 +79,7 @@ pub(super) fn server_final(input: Wire<'_>) -> Result<ServerFinal<'_>, Reason> {
             if let Some((offset, byte)) = first.invalid_byte::<false>() {
                 return Err(Reason::FinalValue { offset, byte });
             }
-            ServerFinal::Error(parse_server_error(value.as_slice()))
+            ServerFinal::Error(server_error(value.as_slice()))
         }
         b'v' => ServerFinal::Verifier(value),
         actual => return Err(Reason::FinalAttribute { actual }),
@@ -198,55 +196,8 @@ impl<'a> Parser<'a> {
 }
 
 pub(super) struct ServerFirst<'a> {
-    input: Wire<'a>,
-    nonce_end: u32,
+    pub(super) first: bounded::raw::Field<&'a [u8], 2, CLIENT_NONCE_BYTES, num::NonZero<u32>>,
     pub(super) salt: Wire<'a>,
-    pub(super) iterations: num::NonZero<u32>,
-}
-
-pub(super) struct Retained {
-    bytes: Box<[u8]>,
-    nonce_end: u32,
-}
-
-impl ServerFirst<'_> {
-    pub(super) fn try_retain(self) -> Result<Retained, crate::Error> {
-        Ok(Retained {
-            bytes: Box::try_copy(self.input.as_slice()).map_err(crate::Error::StorageExhausted)?,
-            nonce_end: self.nonce_end,
-        })
-    }
-}
-
-struct Nonce<'id> {
-    end: u32,
-    brand: PhantomData<fn(&'id mut ()) -> &'id mut ()>,
-}
-
-// SAFETY: parts creates these selections only for its immutable, retained input
-// with its fresh invariant identity. server_first proved that r= starts the input,
-// the nonce ends at nonce_end and its first CLIENT_NONCE_BYTES match the client.
-unsafe impl<'id> scope::raw::Select<'id> for Nonce<'id> {
-    fn bounds(self) -> Range<usize> {
-        2..self.end as usize
-    }
-}
-
-impl Retained {
-    pub(super) fn parts(&self) -> (&[u8], &[u8], &[u8]) {
-        let bytes = self.bytes.as_ref();
-        region::Seed::scope(&mut (), |seed, ()| {
-            let view = scope::Owner::new(bytes, seed).borrow();
-            let [nonce, client] = [self.nonce_end, 2 + CLIENT_NONCE_BYTES as u32].map(|end| {
-                view.get(Nonce {
-                    end,
-                    brand: PhantomData,
-                })
-                .0
-            });
-            (bytes, nonce, client)
-        })
-    }
 }
 
 pub(super) enum ServerFinal<'a> {
@@ -254,7 +205,7 @@ pub(super) enum ServerFinal<'a> {
     Verifier(Wire<'a>),
 }
 
-fn parse_server_error(value: &[u8]) -> scram::Error {
+fn server_error(value: &[u8]) -> scram::Error {
     match value {
         b"invalid-encoding" => scram::Error::InvalidEncoding,
         b"extensions-not-supported" => scram::Error::ExtensionsNotSupported,
@@ -276,5 +227,8 @@ const _: () = {
     assert!(
         size_of::<ServerFirst<'static>>() == 2 * size_of::<Wire<'static>>() + 2 * size_of::<u32>()
     );
-    assert!(size_of::<Retained>() == 3 * size_of::<usize>());
+    assert!(
+        size_of::<bounded::raw::Field<Box<[u8]>, 2, CLIENT_NONCE_BYTES>>()
+            == 3 * size_of::<usize>()
+    );
 };

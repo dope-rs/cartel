@@ -1,15 +1,15 @@
-use crate::common::postgres;
+use crate::common::{Counted, Probe as _, postgres};
 use cartel_pg::port::config;
 use common::{
     port::{Empty, Queries, try_plan},
     postgres::{accept::Listener as _, notice, startup::Stream},
     topology,
 };
-use dope::core::executor::task::{Join, time::sleep::Sleep};
 use dope::manifold::timing::Throughput;
+use dope_fiber::task::{Join, time::sleep::Sleep};
 use dope_test::{
-    fibers::{self, Counted},
     harness::peer::AcceptScript,
+    turn::{self},
 };
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
@@ -35,7 +35,7 @@ fn finishes_each_wake() {
                 plan, server.addr(), (1, 1_000), Throughput,
                 |runtime, timer| {
                             let client = runtime.root_client();
-                            assert!(matches!(fibers::TEST.try_run(runtime, client.wait_ready()), Ok(Ok(()))));
+                            assert!(matches!(turn::TEST.try_run(runtime, client.wait_ready()), Ok(Ok(()))));
                             let polls = [Cell::new(0), Cell::new(0), Cell::new(0)];
                             let first = Counted::new(client.next(), &polls[0]);
                             let second = Counted::new(client.next(), &polls[1]);
@@ -51,7 +51,7 @@ fn finishes_each_wake() {
                                 }
                                 assert!(client.command(notice::COMMAND).await.is_ok());
                             });
-                            let ((first, second), (third, ())) = fibers::TEST.try_run(
+                            let ((first, second), (third, ())) = turn::TEST.try_run(
                                 runtime, Join::new(Join::new(first, second), Join::new(third, notify)),
                             ).expect("subsequent notifications wake remaining waiters");
                             assert!(first.is_ok() && second.is_ok() && third.is_ok());

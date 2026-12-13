@@ -1,22 +1,27 @@
 use crate::{api, port::Disposition, protocol::frame::Payload};
-use cartel_core::reply::{self, layout, recv::attach};
-use dope::core::executor::task::wait;
+use cartel_core::{
+    memory,
+    reply::{layout, recv::attach, store::LaneIndex},
+};
 use dope::{
-    core::driver::route::KeyTag,
+    core::driver::{result::SubmitError, route::KeyTag},
     manifold::client::{attempt, conn, conn::open},
 };
+use dope_fiber::task::wait;
 use o3::{
-    buffer::{resident, storage},
+    buffer::{
+        View, hold, resident,
+        storage::{self, text, text::tagged},
+    },
     depot::capacity,
     mem::{credit::fair, rc},
 };
-use std::{fmt, num::NonZero};
+use std::num::NonZero;
 
 pub use code::Code;
 
 mod code;
 pub mod owned;
-pub(crate) mod raw;
 pub mod server;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -48,46 +53,54 @@ const _: () = {
 };
 
 pub(crate) struct Plan<'input, S: ?Sized> {
-    payload: Payload<'input, S>,
+    payload: tagged::Record<View<'input, S>, b'C', { Code::LEN }>,
 }
 
 impl<'input, S: ?Sized> Plan<'input, S> {
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        self.payload.as_slice()
+    pub(crate) fn message(&self) -> &tagged::Record<View<'input, S>, b'C', { Code::LEN }> {
+        &self.payload
     }
 
     pub(crate) fn parse(
         payload: Payload<'input, S>,
     ) -> Result<(Self, Scope, Disposition), crate::Error> {
-        let (scope, effect) = server::Fields::try_classify(crate::protocol::Wire::from(&payload))
-            .map_err(crate::Error::Protocol)?;
-        Ok((Self { payload }, scope, effect))
+        server::Fields::try_parse(payload.into_inner()).map_err(crate::Error::Protocol)
+    }
+
+    pub(crate) fn try_build<'d>(
+        self,
+        budget: &resident::Budget<'d, S::Payer>,
+    ) -> Result<server::Diagnostic<resident::State<'d>>, crate::Error>
+    where
+        S: hold::raw::Retain<'d>,
+    {
+        let payload = self
+            .payload
+            .try_hold(*budget, memory::RETENTION)
+            .map_err(crate::Error::ResponseRetention)?;
+        Ok(server::Diagnostic { payload })
     }
 }
 
 /// One PostgreSQL notification retained in one exact domain allocation.
-#[repr(C)]
-pub struct Notice<'d> {
-    text: storage::Str<resident::Exact<'d>>,
-    cut: u32,
-    pid: u32,
-}
+#[repr(transparent)]
+pub struct Notice<'d>(pub(crate) text::Fold<storage::Str<resident::Exact<'d>>, u32, u32>);
 
 impl Notice<'_> {
     pub fn pid(&self) -> u32 {
-        self.pid
+        *self.0.data()
     }
 
     pub fn channel(&self) -> &str {
-        raw::notice(self).0
+        self.0.parts().0
     }
 
     pub fn payload(&self) -> &str {
-        raw::notice(self).1
+        self.0.parts().1
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.text.len()
+        self.0.len()
     }
 }
 
@@ -110,7 +123,7 @@ pub enum Pressure {
         capacity: layout::Entries,
     },
     Capacity {
-        lane: reply::raw::LaneIndex,
+        lane: LaneIndex,
         axis: fair::Axis<2>,
         required: usize,
         available: usize,
@@ -156,12 +169,6 @@ pub enum Kind<'a, 'd, const ID: u8 = 0> {
     Open(&'a Open<'d, ID>),
     Pinned(&'a api::Target<'d, ID>),
     Server(server::Fields<'a, 0>),
-}
-
-impl<const ID: u8> fmt::Debug for Error<'_, ID> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind().fmt(f)
-    }
 }
 
 impl<'d, const ID: u8> Error<'d, ID> {
@@ -237,7 +244,13 @@ pub enum Open<'d, const ID: u8> {
 }
 
 const _: () = {
-    assert!(size_of::<Open<'_, 0>>() <= 4 * size_of::<usize>());
+    let size = size_of::<Open<'_, 0>>();
+    if size_of::<SubmitError>() == 1 {
+        assert!(size <= 4 * size_of::<usize>());
+    } else {
+        assert!(size_of::<attempt::ConnectFault>() == 4 * size_of::<usize>());
+        assert!(size <= size_of::<(attempt::Id<'_>, attempt::ConnectFault, u8)>());
+    }
     assert!(align_of::<Open<'_, 0>>() == align_of::<usize>());
 };
 

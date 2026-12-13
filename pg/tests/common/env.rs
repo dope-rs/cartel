@@ -119,13 +119,13 @@ impl Env {
     }
 
     pub fn try_target(mut self) -> Result<(SocketAddr, Config), Error> {
-        let config = Config::new(self.user, mem::take(&mut *self.password), self.database)
+        let config = Config::try_new(self.user, mem::take(&mut *self.password), self.database)
             .map_err(Error::Config)?;
         Ok((self.address, config))
     }
 
     pub fn try_database(&self, database: &str) -> Result<Config, Error> {
-        Config::new(
+        Config::try_new(
             self.user.clone(),
             self.password.as_str().to_owned(),
             database.to_owned(),

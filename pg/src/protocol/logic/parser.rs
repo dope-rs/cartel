@@ -9,7 +9,7 @@ use crate::{
         messages,
     },
 };
-use cartel_core::reply::{self, input::Target, order::Front};
+use cartel_core::reply::{input::Target, order::Front};
 use dope::core::driver::route::Identity;
 use dope::{
     core::driver::{self, route::KeyTag, schedule::app::Work},
@@ -42,17 +42,14 @@ where
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        if self.port.shared.connection(id).is_none() {
+        let Some((slot, _)) = self.port.shared.connection(id) else {
             return egress::Cleared::Done;
-        }
-        self.port
-            .requests
-            .lane(reply::raw::LaneIndex::from_conn(id.lane()))
-            .clear(
-                work,
-                driver.region_token(),
-                &self.port.shared.signals.egress,
-            )
+        };
+        self.port.requests.lane(slot).clear(
+            work,
+            driver.region_token(),
+            &self.port.shared.signals().egress,
+        )
     }
 
     fn quarantine(
@@ -130,7 +127,7 @@ where
                 'row: {
                     let entry = *entry;
                     let batch = state.batch;
-                    let mut queue = replies::Lane::new(port, id, entry, driver.region_token());
+                    let mut queue = replies::Lane::new(port, entry, driver.region_token());
                     let mut current = queue.ordered();
                     let result = match Tag::current(current.tag(), batch) {
                         Err(error) => Err(error),
@@ -172,10 +169,16 @@ where
                     };
                     (selected, result)
                 }
+                (tag, Phase::Retiring(_) | Phase::Failed)
+                    if !matches!(tag, Be::ERROR | Be::NOTICE) =>
+                {
+                    selected.commit();
+                    break 'parse;
+                }
                 (typ, phase) => {
                     let payload = frame::Payload(selected.view());
                     let result = match (typ, phase) {
-                        (Be::READY_FOR_QUERY, Phase::Ready(entry)) => {
+                        (Be::READY, Phase::Ready(entry)) => {
                             let entry = *entry;
                             let status = match state.ready_status(
                                 port,
@@ -196,7 +199,7 @@ where
                             let (_, _, state, pending) = conn.parts();
                             let ready = Some(entry);
                             match drain::try_settle::<true, _, ID>(
-                                port, id, ready, state, driver, status, work,
+                                port, ready, state, driver, status, work,
                             ) {
                                 Ok(true) => {}
                                 Ok(false) => Pending::ready(pending, status),
@@ -206,10 +209,10 @@ where
                             }
                             return Ok(true);
                         }
-                        (Be::ERROR_RESPONSE, _) => {
+                        (Be::ERROR, _) => {
                             state.server_error(port, id, driver, payload, pending, budget)
                         }
-                        (Be::NOTIFICATION_RESPONSE, Phase::Ready(_)) => sealed::notification(
+                        (Be::NOTIFY, Phase::Ready(_)) => sealed::notification(
                             crate::protocol::Wire::from(&payload),
                             &budget.any(),
                             &port.shared.notifications,
@@ -264,7 +267,7 @@ where
             };
             state.fail(&self.port.shared, output.id(), driver.region_token(), error);
         }
-        *conn.clear(&self.codec) = response::raw::Pending::default();
+        *conn.clear(&self.codec) = response::Pending::default();
         Ok(true)
     }
 }

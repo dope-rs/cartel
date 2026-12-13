@@ -1,40 +1,19 @@
+use crate::common::external::Db;
 use crate::common::external::{
     runtime::{self, Limits},
     user::{Aggregate, Lookup, Write},
 };
-use crate::common::{env::Env, external::Db, port::Empty};
 use cartel_pg::api::{
     Client,
     results::owned::Convert as _,
     sql,
     tx::{AccessMode, Isolation, Options},
 };
+use cartel_pg::reply::Error;
+use dope_fiber::session::Drive as _;
 use std::time::Duration;
 
 pub mod common;
-
-#[test]
-#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn drop_rolls_back() -> Result<(), runtime::Error> {
-    Limits::default().try_database::<Db>(|rt, client| {
-        rt.drive(
-            (),
-            dope_fiber::fiber!('_ => async move {
-                let mut tx = client.begin().await?;
-                drop(tx.savepoint("cancel_close").await?);
-                Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
-                drop(tx);
-                {
-                    let tx = client.begin().await?;
-                    Write::rename(&tx, 1, "drop-rollback".into())
-                        .await?;
-                }
-                Lookup::assert_name(Lookup::by_id(client, 1).await, "alice")?;
-                Ok(())
-            }),
-        )?
-    })
-}
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
@@ -81,7 +60,7 @@ fn savepoint_end() -> Result<(), runtime::Error> {
             dope_fiber::fiber!('_ => async move {
                 let mut tx = client.begin().await?;
                 ::core::assert!(matches!(tx.savepoint("a\0b").await,
-                    Err(cartel_pg::reply::Error::Driver(cartel_pg::Error::Identifier(
+                    Err(Error::Driver(cartel_pg::Error::Identifier(
                         cartel_pg::ParseError::Nul { position: 1 })))));
                 Write::rename(&tx, 1, "lvl-0".into())
                     .await?;
@@ -111,33 +90,15 @@ fn savepoint_end() -> Result<(), runtime::Error> {
 
                 tx.commit().await?;
                 Lookup::assert_name(Lookup::by_id(client, 1).await, "lvl-3a")?;
-                Ok(())
-            }),
-        )?
-    })
-}
 
-#[test]
-#[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn releases_server() -> Result<(), runtime::Error> {
-    let target = Env::try_load()?.try_target()?;
-    Limits::default().try_run::<Empty>("PostgreSQL runtime", target, None, |rt, client| {
-        rt.drive(
-            (),
-            dope_fiber::fiber!('_ => async move {
-                client.wait_ready().await?;
                 let mut tx = client.begin().await?;
                 let save = tx.savepoint("released_after_rollback").await?;
                 save.rollback().await?;
 
-                let error = Client::from(&tx)
-                    .command("RELEASE SAVEPOINT \"released_after_rollback\"")
-                    .await;
-                ::core::assert_eq!(
-                    error.as_ref().err().and_then(|error| error.as_server())
-                        .map(|error| error.primary().code.as_str()),
-                    Some("3B001")
-                );
+                let Err(Error::Server(server)) = Client::from(&tx)
+                    .command(r#"RELEASE SAVEPOINT "released_after_rollback""#)
+                    .await else { unreachable!("server") };
+                assert_eq!(server.primary().code.as_str(), "3B001");
                 tx.rollback().await?;
                 Ok(())
             }),

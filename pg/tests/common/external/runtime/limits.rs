@@ -5,6 +5,7 @@ use cartel_pg::{
     schema,
 };
 use dope::manifold::{network::client::topology::plan::Mode, timing::Throughput};
+use dope_fiber::session::Drive as _;
 use std::net::SocketAddr;
 use std::num::NonZero;
 
@@ -16,7 +17,6 @@ use std::convert::Infallible;
 
 pub struct Limits {
     pub connections: NonZero<usize>,
-    pub inflight: Option<NonZero<usize>>,
     pub window: Option<Positive>,
     pub groups: Option<config::Groups>,
 }
@@ -31,7 +31,6 @@ impl Limits {
     pub const fn new(max: NonZero<usize>) -> Self {
         Self {
             connections: max,
-            inflight: None,
             window: None,
             groups: None,
         }
@@ -44,7 +43,7 @@ impl Limits {
             .ok_or(Error::Frames(self.connections))?;
         let caps = config::Capacities {
             connections: self.connections.get(),
-            inflight: self.inflight.unwrap_or(frames).get(),
+            inflight: frames.get(),
             admission_waiters: frames.get(),
             requests: config::Request {
                 frames: frames.get(),
@@ -124,27 +123,31 @@ impl Limits {
         ) -> Result<(), Operation>,
     ) -> Result<(), Error> {
         let settings = self.try_config()?;
-        let (body, cleanup) = topology::Scope::<_, Infallible>::default().session::<false, _, _>(
-            port::Port::<I>::plan(config, settings),
-            address,
-            (500, 512_000),
-            Throughput,
-            move |runtime, _| {
-                let client = runtime.root_client();
-                let body = f(runtime, client);
-                let cleanup = cleanup
-                    .filter(|_| !client.is_failed())
-                    .map_or(Ok(()), |schema| {
-                        runtime.drive(
-                            (),
-                            client.command(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE")),
-                        )??;
-                        Ok(())
-                    });
-                Ok((body, cleanup))
-            },
-        )
-        .map_err(|error| Error::Session(topology::describe(context, error)))?;
+        let (body, cleanup) = topology::Scope::<_, Infallible>::default()
+            .session::<false, _, _>(
+                port::Port::<I>::plan(config, settings),
+                address,
+                (500, 512_000),
+                Throughput,
+                move |runtime, _| {
+                    let client = runtime.root_client();
+                    let body = f(runtime, client);
+                    let cleanup =
+                        cleanup
+                            .filter(|_| !client.is_failed())
+                            .map_or(Ok(()), |schema| {
+                                runtime.drive(
+                                    (),
+                                    client.command(&format!(
+                                        "DROP SCHEMA IF EXISTS {schema} CASCADE"
+                                    )),
+                                )??;
+                                Ok(())
+                            });
+                    Ok((body, cleanup))
+                },
+            )
+            .map_err(|error| Error::Session(topology::describe(context, error)))?;
         match body {
             Err(error) => Err(Error::Body(error, cleanup.err().map(Box::new))),
             Ok(()) => cleanup.map_err(Error::Cleanup),

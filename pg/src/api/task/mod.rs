@@ -18,49 +18,45 @@ use dope::core::{
         route::KeyTag,
         schedule::{
             clock::{self, timer},
-            ready::wake::Waker,
+            ready::wake::Address,
         },
     },
-    executor::task::{Fiber, context::Context, wait},
 };
 use dope::manifold::{client::conn, network::conn::egress::NonEmpty};
-use o3::buffer::pool::Span;
-use sealed::{Active, Phase, Storage};
+use dope_fiber::task::{Fiber, context::Context, wait};
+use o3::{base::Either, buffer::pool::Span};
+use sealed::storage::{Active, Storage};
 use std::{marker::PhantomData, pin::Pin, task::Poll};
 
 mod due;
 pub(crate) mod lease;
-pub(crate) mod sealed;
+pub mod sealed;
 
 pub(crate) use due::Due;
 
-type Reservation<'d> = Result<Option<timer::Alarm<'d>>, timer::Exhausted>;
+type Reservation<'d> = Result<timer::Alarm<'d>, timer::Exhausted>;
 
 struct Wait<'a, 'd>(&'a timer::Alarm<'d>, clock::Deadline<'d>);
 
 impl<'d> Wait<'_, 'd> {
-    fn pending<T>(self, wake: Waker<'d>) -> Poll<T> {
+    fn pending<T>(self, wake: Address<'d>) -> Poll<T> {
         self.0.arm_once(self.1, wake);
         Poll::Pending
     }
 }
 
-type StreamWire<'p, 'd, D, B, const ID: u8, M> =
-    port::raw::Transfer<'p, 'd, D, B, PhantomData<fn() -> M>, conn::Id<'d, KeyTag<ID>>, 0>;
+type Encoded<D, B, M> = (D, B, PhantomData<fn() -> M>);
+type Reply<'p, 'd, const ID: u8> = port::Receiving<'p, 'd, conn::Id<'d, KeyTag<ID>>, 0, ID>;
 
 type Receive<'stream, 'alarm, 'port, 'd, D, B, const ID: u8, M> = Poll<
     Result<
         (
-            Active<'stream, Storage<StreamWire<'port, 'd, D, B, ID, M>>>,
+            Active<'stream, Encoded<D, B, M>, Reply<'port, 'd, ID>, ()>,
             Wait<'alarm, 'd>,
         ),
         Error<'d, ID>,
     >,
 >;
-
-fn is_due(_: &(), _: &mut Context<'_, '_>) -> bool {
-    false
-}
 
 struct Mode<const CLOSE: bool>;
 
@@ -85,7 +81,7 @@ pub(crate) struct Stream<
     B = NonEmpty<Span>,
 > {
     port: &'port port::Port<'d, I, ID>,
-    state: Storage<StreamWire<'port, 'd, D, B, ID, Mode<CLOSE>>>,
+    state: Storage<Encoded<D, B, Mode<CLOSE>>, Reply<'port, 'd, ID>, ()>,
     _bound: Bound<'app, 'd, &'port port::Port<'d, I, ID>>,
     budget: Due<'d>,
     item: PhantomData<fn() -> T>,
@@ -107,7 +103,11 @@ where
     type Item = V;
 
     fn next(&mut self) -> impl Fiber<'d, Output = Result<Option<V>, Error<'d, ID>>> + '_ {
-        Step::new(self.try_alarm(), self)
+        let alarm = self
+            .state
+            .phase()
+            .map(|_phase| self.port.deadline.reserve());
+        Step::new(alarm, self)
     }
 }
 
@@ -128,18 +128,11 @@ where
             port,
             budget: clock.into(),
             state: match frame {
-                Ok(frame) => Storage::encoded(target, frame, PhantomData, ()),
+                Ok(frame) => Storage::encoded((target, frame, PhantomData), ()),
                 Err(error) => Storage::failed(error),
             },
             _bound: bound,
             item: PhantomData,
-        }
-    }
-
-    fn try_alarm(&self) -> Reservation<'d> {
-        match self.state.phase() {
-            Phase::Failed | Phase::Empty => Ok(None),
-            _ => self.port.deadline.reserve().map(Some),
         }
     }
 
@@ -153,7 +146,7 @@ where
     {
         let port = client.port;
         let (frame, clock) = client.input.into_parts(port.deadline);
-        let encoded = api::Frame::typed::<Q, I, CLOSE>(frame, &port.requests, params);
+        let encoded = api::Frame::typed::<Q, I, CLOSE>(frame, &port.requests.frames, params);
         Self::encoded(port, client.bound, client.target, encoded, clock)
     }
 
@@ -168,7 +161,7 @@ where
     {
         let port = self.port;
         let failure = match alarm {
-            Ok(Some(timer)) => 'budget: {
+            Ok(timer) => 'budget: {
                 let now = cx.driver().driver_ref().clock().now();
                 let due = match self.budget {
                     Due::Elapsed => break 'budget None,
@@ -181,11 +174,8 @@ where
                 };
                 if !due.is_due(now) {
                     let wait = Wait(timer, due);
-                    return match self.state.admit(port, cx, waiter, is_due) {
-                        Poll::Ready(Ok((active, _))) => Poll::Ready(Ok((active, wait))),
-                        Poll::Ready(Err(error)) => {
-                            Poll::Ready(Err(error.unwrap_or(crate::Error::Closed.into())))
-                        }
+                    return match self.state.admit::<_, false>(port, cx, waiter) {
+                        Poll::Ready(entry) => Poll::Ready(Ok((entry?.0, wait))),
                         Poll::Pending => wait.pending(cx.completion()),
                     };
                 }
@@ -193,10 +183,15 @@ where
                 None
             }
             Err(error) => Some(crate::Error::Deadline(*error)),
-            Ok(None) => return Poll::Ready(Err(self.state.unavailable().into())),
         };
         waiter.unregister();
-        let entry = self.state.end();
+        let entry = match self.state.select()? {
+            Either::Left(encoded) => {
+                drop(encoded.0.withdraw());
+                None
+            }
+            Either::Right(active) => Some(active.take()),
+        };
         let cause = failure.unwrap_or_else(|| {
             let phase = if entry.is_some() {
                 deadline::RequestPhase::Response
@@ -205,8 +200,8 @@ where
             };
             crate::Error::RequestTimeout(deadline::Elapsed::new(phase))
         });
-        if let Some((target, [], terminal, ())) = entry
-            && terminal.into_inner().retire_order(cx.region_token()) == order::State::Linked
+        if let Some((target, terminal, ())) = entry
+            && terminal.retire_order(cx.region_token()) == order::State::Linked
         {
             port.shared.reconnect::<false>(target, cause);
         }
@@ -218,8 +213,8 @@ impl<I: Instance, D, T, const ID: u8, const CLOSE: bool, B> Drop
     for Stream<'_, '_, '_, I, D, T, ID, CLOSE, B>
 {
     fn drop(&mut self) {
-        if let Some((_, [], terminal, ())) = self.state.end() {
-            terminal.into_inner().retire();
+        if let Some(active) = self.state.received() {
+            active.take().1.retire();
         }
     }
 }

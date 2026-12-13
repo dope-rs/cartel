@@ -1,10 +1,15 @@
 use crate::reply;
 use dope::core::driver;
-use dope::core::executor::task::wait::Capacity;
-use dope::core::executor::task::{context::Context, wait};
+use dope_fiber::{
+    task::wait::Capacity,
+    task::{context::Context, wait},
+};
 use o3::alloc::Error;
 use o3::base::cell::region;
-use o3::buffer::{resident, storage::alloc};
+use o3::buffer::{
+    resident,
+    storage::{alloc, text::Fields},
+};
 use o3::depot::queue::ring;
 use std::{cell, num::NonZero, pin};
 
@@ -51,18 +56,18 @@ impl<'d> Queue<'d> {
 
     pub(crate) fn try_push(
         &self,
-        fields: reply::raw::Fields<'_>,
+        fields: Fields<'_, 2>,
         pid: u32,
         budget: &resident::Budget<'d>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), crate::Error> {
-        let bytes = fields.retained_len();
+        let bytes = fields.len() as usize;
         let buffer = token.borrow_mut(&self.buffer);
         if bytes > buffer.capacity {
             return self.try_drop();
         }
-        let notice = match fields.try_notice(pid, budget) {
-            Ok(notice) => notice,
+        let notice = match fields.try_join(*budget, pid) {
+            Ok(body) => reply::Notice(body),
             Err(error) => {
                 self.try_drop()?;
                 return match error {
@@ -77,9 +82,10 @@ impl<'d> Queue<'d> {
             vacancy
         } else {
             loop {
-                // SAFETY: a byte deficit for an admitted notice proves resident bytes.
-                // Otherwise the nonzero-capacity FIFO was full. In either case it has a front.
-                let (prior, vacancy) = unsafe { ring::raw::Front::new(&mut buffer.items) }.take();
+                let Some(front) = buffer.items.front_entry() else {
+                    unreachable!("notice")
+                };
+                let (prior, vacancy) = front.take();
                 buffer.free += prior.bytes();
                 drop(prior);
                 self.try_drop()?;

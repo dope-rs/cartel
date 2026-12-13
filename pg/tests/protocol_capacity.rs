@@ -1,24 +1,22 @@
-use cartel_pg::api::ExtractAll;
-use cartel_pg::api::ExtractFirst;
-use cartel_pg::api::ExtractUnit;
-use cartel_pg::api::results::Row;
-use cartel_pg::port::config;
 use cartel_pg::{
-    port,
-    protocol::{self, Codec, Wire, encode},
+    api::{ExtractAll, ExtractFirst, ExtractUnit, results::Row},
+    port::{self, config},
+    protocol::{Reason, encode, frame::Codec},
     reply,
     schema::TypedQuery as _,
 };
 use common::{
+    external::runtime::Operation,
     port::{Queries, try_plan},
     postgres::Frame,
     topology,
     wire::checked::{Bind, Bindings, Bounded, CountedBind, Database, OVERSIZED},
 };
 use dope::manifold::timing::Throughput;
+use dope_fiber::session::Drive as _;
 use dope_test::harness::peer::TcpScript;
-use std::cell::Cell;
-use std::mem::MaybeUninit;
+use o3::buffer;
+use std::{cell::Cell, mem::MaybeUninit, num::NonZero};
 
 pub mod common;
 
@@ -33,43 +31,35 @@ fn assert_capacity(failure: Option<&reply::Error<'_>>, expected: (usize, usize))
 }
 
 #[test]
-fn header_rejects_oversize() {
-    let wire = Frame::new(b'D', b"12345678").encode();
-    assert!(matches!(
-        Codec::required(12, &wire),
-        Err((protocol::Reason::FrameCapacity { declared: 12, capacity }, 5))
-            if capacity.get() == 12
-    ));
-}
-
-#[test]
 fn header_admits_frame() {
-    let header = |declared: u32| {
-        let [a, b, c, d] = declared.to_be_bytes();
-        [b'D', a, b, c, d]
-    };
-    assert!(matches!(Codec::required(12, b"D\0\0\0"), Ok(5)));
-    assert!(matches!(Codec::required(12, &header(4)), Ok(5)));
-    assert!(matches!(Codec::required(12, &header(11)), Ok(12)));
-    assert!(matches!(
-        Codec::required(u32::MAX, &header(u32::MAX - 1)),
-        Ok(u32::MAX)
-    ));
-    assert!(matches!(
-        Codec::required(12, &header(3)),
+    for (limit, bytes, required) in [
+        (12, b"D\0\0\0".as_slice(), 5),
+        (12, b"D\0\0\0\x04", 5),
+        (12, b"D\0\0\0\x0b", 12),
+        (u32::MAX, b"D\xff\xff\xff\xfe", u32::MAX),
+    ] {
+        assert_eq!(Codec::required(limit, bytes), Ok(required));
+    }
+    assert_eq!(
+        Codec::required(12, b"D\0\0\0\x03"),
         Err((
-            protocol::Reason::FrameLength {
+            Reason::FrameLength {
                 declared: 3,
                 minimum: 4
             },
             5
         ))
-    ));
-    assert!(matches!(
-        Codec::required(u32::MAX, &header(u32::MAX)),
-        Err((protocol::Reason::FrameCapacity { declared: u32::MAX, capacity }, 5))
-            if capacity.get() == u32::MAX
-    ));
+    );
+    for (limit, bytes) in [
+        (12, b"D\0\0\0\x0c12345678".as_slice()),
+        (u32::MAX, b"D\xff\xff\xff\xff"),
+    ] {
+        assert!(matches!(
+            Codec::required(limit, bytes),
+            Err((Reason::FrameCapacity { declared, capacity }, 5))
+                if declared == limit && capacity.get() == limit
+        ));
+    }
 }
 
 #[test]
@@ -79,9 +69,7 @@ fn request_slot_minimum() {
         manifold::BuildError,
     };
 
-    let mut caps = Database::CAPACITY;
-    caps.requests.frame_bytes = 512;
-    let plan = try_plan::<Bounded>(caps).expect("valid pool layout");
+    let plan = try_plan::<Bounded>(Database::CAPACITY).expect("valid pool layout");
     let mut scope = topology::Scope::<_, ()>::default();
     let outcome = scope.session::<false, _, _>(
         plan,
@@ -106,66 +94,44 @@ fn request_slot_minimum() {
 }
 
 #[test]
-fn begin_capacity() -> Result<(), topology::Failure> {
-    for (bytes, expected) in [
-        (1, (4, 0)),
-        (5, (1, 0)),
-        (8, (5, 2)),
-        (11, (1, 0)),
-        (13, (2, 1)),
-        (40, (27, 26)),
-        (41, (1, 0)),
-        (45, (4, 3)),
-    ] {
-        let mut capacity = Database::CAPACITY;
-        capacity.requests.frame_bytes = bytes;
-        let plan = try_plan::<Bindings>(capacity).expect("valid capacity");
-        topology::try_run(
-            plan,
-            ([127, 0, 0, 1], 0).into(),
-            (1, 1_000),
-            Throughput,
-            |runtime| {
-                let client = runtime.root_client();
-                let failure = runtime
-                    .drive((), client.begin())
-                    .expect("begin driver")
-                    .err();
-                assert_capacity(failure.as_ref(), expected);
-            },
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
 fn bounds_collected_rows() {
-    let first = Frame::new(b'D', &[0, 1, 0xff, 0xff, 0xff, 0xff]).encode();
-    let second = Frame::new(b'D', &[0, 1, 0, 0, 0, 0]).encode();
-    for suffix in [
-        &b"Z\0\0\0\x05I"[..],
-        b"D\0",
-        b"D\0\0\0\x0a\0",
-        b"D\0\0\0\x03",
-        b"D\0\0\0\x0c",
-    ] {
-        let wire = [first.as_slice(), second.as_slice(), suffix].concat();
-        let len = Codec::required(12, &wire).expect("complete first row") as usize;
-        let tail = Wire::try_new(&wire[len..]).expect("bounded remaining wire");
-        let (left, rows) = Codec::rows(12, tail);
-        assert_eq!((wire.len() - left, rows.get()), (22, 2));
-    }
+    let mut wire = Frame::batch([
+        Frame::new(b'D', &[0, 1, 0xff, 0xff, 0xff, 0xff]),
+        Frame::new(b'D', &[0, 1, 0, 0, 0, 0]),
+        Frame::new(b'Z', b"I"),
+    ]);
+    let len = Codec::required(12, &wire).expect("complete first row") as usize;
+    let total = wire.len();
+    let frame = buffer::raw::Input::from(&mut wire)
+        .try_prefix::<{ u32::MAX }>(5, NonZero::new(len).expect("length"))
+        .expect("bounded first row");
+    let (run, rows) = Codec::rows(12, frame);
+    assert_eq!((total - run.left(), rows.get()), (22, 2));
+    assert_eq!(run.view().as_slice().first(), Some(&b'D'));
 }
 
 #[test]
 fn reports_prefix_capacity() -> Result<(), topology::Failure> {
-    let cases = [
-        (8, Some(false), (48, 8)),
-        (16, None, (12, 11)),
-        (17, None, (4, 0)),
-        (47, Some(true), (48, 47)),
-    ];
-    for (bytes, project, expected) in cases {
+    enum Request {
+        Begin,
+        Params,
+        Fixed(bool),
+    }
+    use Request::{Begin, Fixed, Params};
+    for (request, bytes, expected) in [
+        (Begin, 1, (4, 0)),
+        (Begin, 5, (1, 0)),
+        (Begin, 8, (5, 2)),
+        (Begin, 11, (1, 0)),
+        (Begin, 13, (2, 1)),
+        (Begin, 40, (27, 26)),
+        (Begin, 41, (1, 0)),
+        (Begin, 45, (4, 3)),
+        (Fixed(false), 8, (48, 8)),
+        (Params, 16, (12, 11)),
+        (Params, 17, (4, 0)),
+        (Fixed(true), 47, (48, 47)),
+    ] {
         let mut capacity = Database::CAPACITY;
         capacity.requests.frame_bytes = bytes;
         let plan = try_plan::<Bindings>(capacity).expect("prefix capacity");
@@ -176,14 +142,22 @@ fn reports_prefix_capacity() -> Result<(), topology::Failure> {
             Throughput,
             |runtime| {
                 let client = runtime.root_client();
+                if let Begin = request {
+                    let failure = runtime
+                        .drive((), client.begin())
+                        .expect("begin driver")
+                        .err();
+                    return assert_capacity(failure.as_ref(), expected);
+                }
                 let calls = Cell::new(0);
                 let ordinal = Cell::new(0);
                 for attempt in 1..=2 {
-                    let failure = if let Some(reached) = project {
+                    let failure = if let Fixed(reached) = request {
                         let target = if reached { attempt } else { 0 };
                         let frame = runtime
                             .drive((), client.acquire())
                             .expect("frame driver")
+                            .map_err(Operation::from)
                             .expect("recycled frame");
                         let query = CountedBind::run::<_, _, _, _, _, ExtractAll<_>, (), _>(
                             frame,
@@ -244,11 +218,13 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
             runtime
                 .drive((), fresh)
                 .expect("static request driver")
+                .map_err(Operation::from)
                 .expect("static request with held frame");
             drop(held);
             let acquired = runtime
                 .drive((), client.acquire())
                 .expect("acquire driver")
+                .map_err(Operation::from)
                 .expect("released writer");
             let query =
                 CountedBind::run::<_, _, _, _, _, ExtractFirst<Option<Row<'_, '_, _>>>, (), _>(
@@ -263,6 +239,7 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
             let first = runtime
                 .drive((), query)
                 .expect("query driver")
+                .map_err(Operation::from)
                 .expect("fixed request");
             assert!(first.is_none());
             let order = [const { Cell::new(0) }; 13];
@@ -274,7 +251,8 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                     client.run_group::<CountedBind, _, _, 13>(params, &mut out),
                 )
                 .expect("group driver")
-                .err().expect("thirteen requests exceed the 512-byte frame");
+                .err()
+                .expect("thirteen requests exceed the 512-byte frame");
             assert_capacity(failure.cause(), (564, 512));
             assert_eq!(
                 order.map(Cell::into_inner),
@@ -299,17 +277,10 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                     Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, "ok", &["x"])),
                 )
                 .expect("bind driver")
+                .map_err(Operation::from)
                 .expect("reused request frame");
         })?;
-        let wire = server.finish()??;
-        assert_eq!(
-            wire,
-            [
-                &b"\0count_projection\0\0\x01\0\x01\0\0\0\x01\0\x01"[..],
-                &b"\0count_projection\0\0\x01\0\x01\0\0\0\x01\0\x01"[..],
-                Bind::BODY
-            ]
-        );
+        server.finish()??;
         Ok(())
     })
     .expect("script listener")

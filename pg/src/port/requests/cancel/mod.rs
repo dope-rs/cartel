@@ -4,15 +4,18 @@ use dope::{
     manifold::client::{conn, side::registry},
     net::link::egress::data,
 };
-use o3::buffer::{
-    Residency,
-    pool::{self, owners, state},
+use o3::{
+    buffer::{
+        pool::{self, owners, state},
+        write,
+    },
+    mem::Return,
 };
 use std::{mem::size_of, num::NonZero};
 use zeroize::Zeroize;
 
 mod sealed;
-pub(crate) use sealed::keys::{Bound, Key};
+pub(crate) use sealed::keys::Bound;
 
 pub struct Control<'d, const ID: u8> {
     pub(crate) cancel: registry::Table<'d, Payload, KeyTag<ID>>,
@@ -34,33 +37,16 @@ pub(crate) enum Rejected<'a, 'd, const ID: u8> {
     },
 }
 
-#[repr(transparent)]
+type Payload = data::Frame<Wipe>;
+
 #[doc(hidden)]
-pub struct Payload(pool::Span<owners::Plain<pool::Width<16>>, pool::Owned, state::Uninit>);
+pub struct Wipe;
 
-impl AsRef<[u8]> for Payload {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
+impl Return for Wipe {
+    type Item = pool::Span<owners::Plain<pool::Width<16>>>;
 
-impl Residency for Payload {
-    fn resident(&self) -> usize {
-        self.0.capacity().get() as usize
-    }
-}
-
-// SAFETY: The exclusive lease retains one immutable, fully initialized 16-byte
-// prefix until Drop clears it immediately before returning the pool slot.
-unsafe impl<'d> data::raw::Contiguous<'d> for Payload {}
-
-// SAFETY: the lease retains the pool allocation and the exclusive physical slot
-// across owner moves. Only destruction clears and returns that exact slot.
-unsafe impl<'d> data::raw::StableOwner<'d> for Payload {}
-
-impl Drop for Payload {
-    fn drop(&mut self) {
-        self.0.as_mut_slice().zeroize();
+    fn return_item(self, mut item: Self::Item) {
+        item.as_mut_slice().zeroize();
     }
 }
 
@@ -79,8 +65,9 @@ impl Storage {
         Ok(Self { pool, slots })
     }
 
-    fn acquire(&self, key: &[u8; 8]) -> Option<Payload> {
-        const HEADER: [u8; 8] = ((16u64 << 32) | Fe::CANCEL_REQUEST as u64).to_be_bytes();
-        Some(Payload(self.pool.copy(pool::Fragments::new([&HEADER, key]))?))
+    fn acquire(&self, key: &write::raw::Secret<8, 4>) -> Option<Payload> {
+        const HEADER: [u8; 8] = ((16u64 << 32) | Fe::CANCEL as u64).to_be_bytes();
+        let span = key.copy(&self.pool, &HEADER)?;
+        Some(Payload::new(span, Wipe))
     }
 }

@@ -3,7 +3,7 @@ use crate::port::replies::groups;
 use crate::port::{self, Instance, requests::Storage};
 use crate::protocol::encode::{
     self,
-    bind::{BEGIN, UNNAMED_EXECUTE, owned},
+    bind::{BEGIN, EXEC_UNNAMED, owned},
 };
 use crate::schema::TypedQuery;
 use dope::manifold::network::conn::egress::NonEmpty;
@@ -103,7 +103,7 @@ pub(super) struct Request<'a> {
 
 impl<'a> Request<'a> {
     pub(super) fn begin<I: Instance, const DEFAULT: bool>(
-        storage: &Storage<'_, I>,
+        storage: &Storage<I>,
         options: tx::Options,
     ) -> Result<NonEmpty<Span>, crate::Error> {
         let mut span = storage.acquire()?.into_span();
@@ -138,7 +138,7 @@ impl<'a> Request<'a> {
 
     pub(in crate::api) fn encode<I: Instance>(
         self,
-        storage: &Storage<'_, I>,
+        storage: &Storage<I>,
         frame: impl api::Frame,
     ) -> Result<NonEmpty<Span>, crate::Error> {
         self.encode_in(frame.try_acquire(storage)?.into_span())
@@ -158,7 +158,7 @@ impl<'a> Request<'a> {
         let result = self.sql.write(&mut sql);
         let len = sql.parsed(result)?;
         head.commit(len);
-        out.write_slice(UNNAMED_EXECUTE)?;
+        out.write_slice(EXEC_UNNAMED)?;
         out.sync()
     }
 }
@@ -167,12 +167,12 @@ pub(super) fn group<'port, 'd, Q: TypedQuery, I: Instance, const ID: u8, const N
     port: &'port port::Port<'d, I, ID>,
     params: [Q::Params<'_>; N],
     frame: impl api::Frame,
-) -> Result<(NonEmpty<Span>, groups::raw::Writer<'port, 'd>), crate::Error> {
+) -> Result<(NonEmpty<Span>, groups::Writer<'port, 'd, N, ID>), crate::Error> {
     let collect = port
         .diagnostics
         .as_ref()
         .ok_or(crate::Error::GroupDisabled)?
         .prepare()?;
-    let span = frame.try_acquire(&port.requests)?;
+    let span = frame.try_acquire(&port.requests.frames)?;
     Ok((owned::<Q, _, true, N>(span, params)?, collect))
 }

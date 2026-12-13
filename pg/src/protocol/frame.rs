@@ -1,14 +1,20 @@
-use crate::protocol::{self, frame, messages::Be};
+use crate::{
+    port::{config, ready},
+    protocol::{self, messages::Be},
+};
 use cartel_core::memory;
-use o3::buffer::resident;
-
-use crate::port::{config, ready};
-use codec::staging::{Buffered, Policy};
-use dope::manifold::client::session::codec;
+use dope::manifold::client::session::codec::{
+    self,
+    staging::{Buffered, Policy},
+};
+use o3::buffer::{
+    self, resident,
+    write::consume::{Run, Series},
+};
 use std::num;
 
 pub struct Codec {
-    pub(in crate::protocol) max_frame_bytes: u32,
+    pub(super) max_frame_bytes: u32,
 }
 
 impl Codec {
@@ -25,12 +31,12 @@ impl Codec {
         Self::length(limit, header, bytes.len()).map(num::NonZero::get)
     }
 
-    pub(in crate::protocol) fn length(
+    pub(super) fn length(
         limit: u32,
         header: &[u8; 5],
         buffered: usize,
     ) -> Result<num::NonZero<u32>, (protocol::Reason, usize)> {
-        let declared = frame::declared(header);
+        let declared = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
         if declared < 4 {
             return Err((
                 protocol::Reason::FrameLength {
@@ -52,21 +58,8 @@ impl Codec {
         Ok(num::NonZero::<u32>::MIN.saturating_add(declared))
     }
 
-    /// Extends one admitted row; returns remaining bytes and the total row count.
-    pub fn rows(limit: u32, input: protocol::Wire<'_>) -> (usize, num::NonZero<u32>) {
-        let mut tail = input.as_slice();
-        let mut extra = 0u32;
-        while let Some(header @ [Be::DATA_ROW, ..]) = tail.first_chunk::<5>() {
-            let Ok(len) = Self::length(limit, header, tail.len()) else {
-                break;
-            };
-            let Some(next) = tail.get(len.get() as usize..) else {
-                break;
-            };
-            extra += 1;
-            tail = next;
-        }
-        (tail.len(), num::NonZero::<u32>::MIN.saturating_add(extra))
+    pub fn rows<I: Run>(limit: u32, first: I) -> (Series<I>, num::NonZero<u32>) {
+        first.extend_be32(Be::DATA_ROW, limit)
     }
 }
 
@@ -83,3 +76,24 @@ impl codec::Codec for Codec {
         (source, ())
     }
 }
+
+/// The original retained range, selected with endpoints already bounded by u32.
+#[repr(transparent)]
+pub struct Payload<'input, S: ?Sized>(pub(super) buffer::View<'input, S>);
+
+impl<'input, S: ?Sized> Payload<'input, S> {
+    pub fn as_slice(&self) -> &'input [u8] {
+        self.0.as_slice()
+    }
+
+    pub(crate) fn into_inner(self) -> buffer::View<'input, S> {
+        self.0
+    }
+}
+
+const _: () = {
+    assert!(
+        size_of::<Payload<'static, buffer::storage::Shared>>()
+            == size_of::<buffer::View<'static, buffer::storage::Shared>>()
+    );
+};

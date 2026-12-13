@@ -3,12 +3,12 @@ use crate::{
         Build, Connector, Endpoints, Instance, Link, Node, Port, config,
         requests::cancel::{Control, Storage},
     },
-    protocol::{Codec, logic},
+    protocol::{frame::Codec, logic},
 };
 use dope::{
     core::driver::{
         self,
-        route::{Identity, KeyTag, table::conn},
+        route::{KeyTag, table::conn},
         settings::Resource,
     },
     manifold::{
@@ -24,26 +24,24 @@ use dope::{
         },
     },
     net,
-    runtime::random,
 };
-use o3::base::cell::region;
 use std::time;
 
-pub struct Prepared<const ID: u8, E: env::Spec, M = plan::Side> {
+pub struct Prepared<'d, const ID: u8, E: env::Spec, M = plan::Side> {
+    pub(in crate::port) grant: plan::Grant<'d, KeyTag<ID>>,
     pub(in crate::port) protocol: Codec,
     pub(in crate::port) ingress: ingress::Plan<ingress::Local>,
     pub(in crate::port) plan: Link<ID, M>,
     pub(in crate::port) set: Endpoints<<E::Transport as net::Transport>::Addr>,
 }
 
-impl<const ID: u8, E: env::Spec> Prepared<ID, E, plan::Standard> {
-    pub fn bind_wire<'w, 'port, 'd, I, W, F>(
+impl<'d, const ID: u8, E: env::Spec> Prepared<'d, ID, E, plan::Standard> {
+    pub fn bind_wire<'w, 'port, I, W, F>(
         self,
         port: &'port Port<'d, I, ID>,
         wire: W,
         failures: F,
         driver: &mut driver::Local<'d>,
-        seed: region::Seed<'d, <KeyTag<ID> as Identity>::Path>,
         domains: &'d mut <Node<I, ID, E> as Resource>::Domains,
     ) -> Result<
         Connector<'w, 'port, 'd, I, ID, E, side::Disabled, failures::External<F>>,
@@ -61,15 +59,15 @@ impl<const ID: u8, E: env::Spec> Prepared<ID, E, plan::Standard> {
             port,
             codec: self.protocol,
         };
-        let hash = random::HashState::new(driver, health::Domain::for_id(ID));
-        let (origin, leaf) = seed.split();
-        self.plan.bind(wire, hash, origin, leaf, domains).prepare(
-            self.ingress,
-            failures::External(failures),
-            app,
-            self.set,
-            driver,
-        )
+        self.plan
+            .bind_local(wire, driver, self.grant, domains)
+            .prepare(
+                self.ingress,
+                failures::External(failures),
+                app,
+                self.set,
+                driver,
+            )
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::{
     port::{
-        Instance, Port, ready,
+        Instance, Port,
+        ready::queue::Entry,
         replies::{self, Kind, groups},
         sessions::peers::{Readiness, Status},
     },
@@ -9,15 +10,11 @@ use crate::{
         logic::{State, state},
     },
 };
-use dope::{
-    core::driver::{self, route::KeyTag},
-    manifold::client::{conn, session::response::work},
-};
+use dope::{core::driver, manifold::client::session::response::work};
 
 pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, const ID: u8>(
     port: &'life Port<'d, I, ID>,
-    conn: conn::Id<'d, KeyTag<ID>>,
-    entry: Option<ready::raw::Entry<'_, 'd, ID, I::Policy>>,
+    entry: Option<Entry<'_, 'd, ID, I::Policy>>,
     state: &mut State<'_, 'd, I, ID>,
     driver: &mut driver::Local<'d>,
     status: Status,
@@ -28,8 +25,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
     let entry = entry.ok_or(crate::Error::Protocol(protocol::Reason::ReadyUnknown))?;
     let batch = state.batch;
     let regions = driver.regions_mut();
-    let mut lane = replies::Lane::new(port, conn, entry, &mut regions.0);
-    let orders = lane.lane;
+    let mut lane = replies::Lane::new(port, entry, &mut regions.0);
     let depth = match state.progress {
         progress @ (Complete | Missing) => {
             if !ADMITTED && work.admit().is_pending() {
@@ -37,9 +33,9 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
             }
             let selected = lane.ordered();
             if matches!(progress, Complete) {
-                Some(replies::Tag::complete(selected, orders))
+                Some(replies::Tag::complete(selected, port))
             } else {
-                replies::Tag::fail(selected, orders, &crate::Error::NotFound)
+                replies::Tag::fail(selected, port, &crate::Error::NotFound)
             }
         }
         Running => {
@@ -57,7 +53,7 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                 };
                 let fault = if matches!(state.progress, Unknown) {
                     Some(
-                        groups::raw::Collector::diagnostic(tag)
+                        groups::Collector::diagnostic(tag, &selected)
                             .ok_or(crate::Error::Protocol(protocol::Reason::GroupReply))?,
                     )
                 } else {
@@ -72,12 +68,12 @@ pub(super) fn try_settle<'life, 'd: 'life, const ADMITTED: bool, I: Instance, co
                     regions.1.borrow_mut(group).resolve(position)
                 });
                 if matches!(tag.kind(), Kind::Sync(_)) {
-                    break Some(replies::Tag::complete(selected, orders));
+                    break Some(replies::Tag::complete(selected, port));
                 }
                 let depth = if let Some(cause) = server {
-                    replies::Tag::fail(selected, orders, &cause)
+                    replies::Tag::fail(selected, port, &cause)
                 } else {
-                    replies::Tag::fail(selected, orders, &crate::Error::Skipped)
+                    replies::Tag::fail(selected, port, &crate::Error::Skipped)
                 };
                 lane.failed(depth);
             }
