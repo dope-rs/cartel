@@ -11,7 +11,7 @@ use std::num::NonZero;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn listen_cancel() -> Result<(), runtime::Error> {
+fn cancel_wait() -> Result<(), runtime::Error> {
     let target = Env::try_load()?.try_target()?;
     let channel = try_name("cartel_cancel_")?;
     Limits::default().try_run::<Empty>("PostgreSQL runtime", target, None, |rt, client| {
@@ -38,7 +38,7 @@ fn listen_cancel() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn listen_notify_delivery() -> Result<(), runtime::Error> {
+fn gets_notify() -> Result<(), runtime::Error> {
     let target = Env::try_load()?.try_target()?;
     let channel = try_name("cartel_notify_\"")?;
     let notify = format!("NOTIFY \"{}\", 'hello world'", channel.replace('"', "\"\""));

@@ -12,7 +12,7 @@ use std::num::NonZero;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn deferred_commit_fails() -> Result<(), Error> {
+fn fails_commit() -> Result<(), Error> {
     let target = Env::try_load()?.try_target()?;
     Limits::default().try_run::<Empty>("PostgreSQL runtime", target, None, |rt, client| {
         rt.drive((), client.wait_ready())??;
@@ -36,15 +36,12 @@ fn deferred_commit_fails() -> Result<(), Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn failure_stops_retry() -> Result<(), Error> {
-    let (address, config) = Env::try_load()?.try_target()?;
+fn stops_retry() -> Result<(), Error> {
+    let (addr, cfg) = Env::try_load()?.try_target()?;
     let schema = try_name("cartel_pg_missing_")?;
     Limits::new(NonZero::<usize>::MIN.saturating_add(1)).try_run::<Db>(
         "PostgreSQL runtime",
-        (
-            address,
-            config.try_schema(schema).map_err(Error::Identifier)?,
-        ),
+        (addr, cfg.try_schema(schema).map_err(Error::Identifier)?),
         None,
         |rt, client| {
             let ready = turn::TEST
@@ -62,7 +59,7 @@ fn failure_stops_retry() -> Result<(), Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn body_and_cleanup_fail() -> Result<(), Error> {
+fn keeps_errors() -> Result<(), Error> {
     let target = Env::try_load()?.try_target()?;
     let name = try_name("cartel_pg_absent_")?;
     let result = Limits::default().try_run::<Empty>(

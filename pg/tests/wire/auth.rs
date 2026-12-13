@@ -9,18 +9,18 @@ use std::iter;
 use unicode_normalization::UnicodeNormalization as _;
 
 #[test]
-fn authenticates_peers() -> Result<(), topology::Failure> {
+fn verify_proof() -> Result<(), topology::Failure> {
     let marks = format!("A{}{}", "\u{315}".repeat(512), "\u{300}".repeat(512));
     let nfkc = marks.nfkc().collect::<String>();
     let ascii = "p".repeat(127);
     let unicode = auth::PASSWORDS
         .into_iter()
         .chain(iter::once((marks.as_str(), Some(nfkc.as_str()), 21)))
-        .map(|(password, value, salt)| {
-            let bytes = value.unwrap_or(password).as_bytes();
+        .map(|(password, val, salt)| {
+            let bytes = val.unwrap_or(password).as_bytes();
             (password, bytes, salt, auth::ROUNDS, true)
         });
-    let lengths = [
+    let lens = [
         (0, 51, 4_096, true),
         (64, 52, 4_096, true),
         (65, 59, 4_096, true),
@@ -34,8 +34,8 @@ fn authenticates_peers() -> Result<(), topology::Failure> {
         let password = &ascii[..size];
         (password, password.as_bytes(), salt, rounds, valid)
     });
-    for (index, (password, prepared, salt, rounds, valid)) in unicode.chain(lengths).enumerate() {
-        let count = if index == 0 { auth::CONNECTIONS } else { 1 };
+    for (idx, (password, prepared, salt, rounds, valid)) in unicode.chain(lens).enumerate() {
+        let count = if idx == 0 { auth::CONNECTIONS } else { 1 };
         let scram = auth::Scram {
             password: prepared,
             salt: &auth::SALT[..salt],
@@ -45,18 +45,18 @@ fn authenticates_peers() -> Result<(), topology::Failure> {
         peer::AcceptScript::with(
             |listener| scram.serve(listener, count),
             |server| {
-                let mut capacity = Queries::CAPACITY;
-                capacity.connections = count;
-                capacity.inflight = count;
-                capacity.admission_waiters = count;
-                capacity.requests.frames = count;
-                capacity.responses = config::Response {
+                let mut cap = Queries::CAPACITY;
+                cap.connections = count;
+                cap.inflight = count;
+                cap.admission_waiters = count;
+                cap.requests.frames = count;
+                cap.responses = config::Response {
                     items: count,
                     bytes: count * 512,
                     frame_bytes: 512,
                 };
                 let limits: config::Config =
-                    config::Config::new(capacity).expect("valid pg configuration");
+                    config::Config::new(cap).expect("valid pg configuration");
                 let login = cartel_pg::Config::try_new(
                     "user".into(),
                     password.to_owned(),
@@ -65,12 +65,10 @@ fn authenticates_peers() -> Result<(), topology::Failure> {
                 .expect("valid PostgreSQL credentials");
                 {
                     let plan = port::Port::<Empty>::plan(login, limits);
-                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                        let client: api::Client<'_, '_, '_, _> = runtime.root_client();
+                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |rt| {
+                        let client: api::Client<'_, '_, '_, _> = rt.root_client();
 
-                        let result = runtime
-                            .drive((), client.wait_ready())
-                            .expect("SCRAM driver");
+                        let result = rt.drive((), client.wait_ready()).expect("SCRAM driver");
                         assert!(matches!(
                             (valid, result),
                             (true, Ok(())) | (false, Err(Driver(ServerFinal(SignatureMismatch))))

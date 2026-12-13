@@ -95,7 +95,7 @@ impl Work {
 impl Config {
     pub(crate) fn from_parts(
         limits: crate::limits::Limits,
-        memory: crate::Memory,
+        mem: crate::Memory,
         sql: usize,
     ) -> Result<Self, database::Error> {
         let items = limits.parameters.items;
@@ -111,7 +111,7 @@ impl Config {
             return Err(database::Error::RowBytes { actual: rowbytes });
         }
         let row = num::NonZero::new(rowbytes as i32).ok_or(database::Error::RowBytesZero)?;
-        let results = memory.results.rows;
+        let results = mem.results.rows;
         let results = match num::NonZero::new(results) {
             Some(results) if results.get() <= scan.get() => results,
             _ => {
@@ -121,20 +121,19 @@ impl Config {
                 });
             }
         };
-        let bytes = memory.results.bytes;
+        let bytes = mem.results.bytes;
         if bytes < rowbytes {
             return Err(database::Error::CollectBytes {
                 actual: bytes,
                 required: rowbytes,
             });
         }
-        let stmts =
-            Capacity::new(memory.statement_bytes).ok_or(database::Error::StatementBytes {
-                actual: memory.statement_bytes,
-                maximum: isize::MAX as usize,
-            })?;
-        let main_kib = Self::pager_kib(memory.cache.main_bytes, Pager::Main)?;
-        let temp_kib = Self::pager_kib(memory.cache.temporary_bytes, Pager::Temporary)?;
+        let stmts = Capacity::new(mem.statement_bytes).ok_or(database::Error::StatementBytes {
+            actual: mem.statement_bytes,
+            maximum: isize::MAX as usize,
+        })?;
+        let main_kib = Self::pager_kib(mem.cache.main_bytes, Pager::Main)?;
+        let temp_kib = Self::pager_kib(mem.cache.temporary_bytes, Pager::Temporary)?;
         if sql > i32::MAX as usize {
             return Err(runtime::Error::StatementSqlBytes { actual: sql }.into());
         }
@@ -210,20 +209,20 @@ impl Config {
     }
 }
 
-fn budget(source: crate::limits::Budget, op: Operation) -> Result<Budget, database::Error> {
-    if source.busy.interval > source.busy.window {
+fn budget(src: crate::limits::Budget, op: Operation) -> Result<Budget, database::Error> {
+    if src.busy.interval > src.busy.window {
         return Err(database::Error::Contention {
             operation: op,
-            interval: source.busy.interval,
-            window: source.busy.window,
+            interval: src.busy.interval,
+            window: src.busy.window,
         });
     }
     Ok(Budget {
-        progress: source.progress,
+        progress: src.progress,
         contention: Contention {
-            window: source.busy.window,
-            delay: Delay::new(source.busy.interval),
-            retries: source.busy.retries,
+            window: src.busy.window,
+            delay: Delay::new(src.busy.interval),
+            retries: src.busy.retries,
         },
     })
 }

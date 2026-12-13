@@ -61,8 +61,8 @@ where
 {
     type Output = Result<Stage, E>;
 
-    fn poll(self, context: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
-        match self.root.poll(context) {
+    fn poll(self, ctx: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+        match self.root.poll(ctx) {
             boot::Poll::Pending(root) => match self.stage {
                 Stage::Pending => {
                     mem::forget(root);

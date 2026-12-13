@@ -8,7 +8,7 @@ use dope_fiber::session::Drive as _;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn scalar_results() -> Result<(), runtime::Error> {
+fn reads_vals() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
         rt.drive((), dope_fiber::fiber!('_ => async move {
             let params = [(0, 1, 0), (51, 1, 0), (0, 0, 0)];

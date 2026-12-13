@@ -16,7 +16,7 @@ use dope_core::{
 use std::path;
 
 #[test]
-fn validates_lookaside() {
+fn sizes_slots() {
     assert!(Lookaside::try_new(size_of::<usize>() as u16, 1).is_none());
     assert_eq!(Lookaside::try_new(16, 1).map(Lookaside::bytes), Some(16));
     assert!(Lookaside::try_new(65_528, 32_771).is_some());
@@ -25,22 +25,22 @@ fn validates_lookaside() {
 }
 
 #[test]
-fn native_profile() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("database::memory::native_profile").expect("child") {
+fn checks_prof() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("database::memory::checks_prof").expect("child") {
         return Ok(());
     }
     let Some(runtime) = Runtime::profile()? else {
         return Ok(());
     };
-    let (plan, config) =
+    let (plan, cfg) =
         plan::Plan::<Commands>::try_memory(runtime, &[], catalog::LIMITS, catalog::MEMORY)?
             .into_parts();
     let mut place = Place::default();
-    let config = config.set_schedule(Schedule::new(config.schedule().ready(), Slots::ZERO));
-    let driver = ()
-        .try_build(config, &mut place)
+    let cfg = cfg.set_schedule(Schedule::new(cfg.schedule().ready(), Slots::ZERO));
+    let drv = ()
+        .try_build(cfg, &mut place)
         .unwrap_or_else(|error| panic!("SQLite driver: {:?}", error.kind()));
-    let result = driver
+    let result = drv
         .try_run(
             plan,
             (),

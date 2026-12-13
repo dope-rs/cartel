@@ -7,40 +7,39 @@ use dope_test::turn;
 use libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY;
 
 #[test]
-fn foreign_key_contracts() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("database::foreign::foreign_key_contracts").expect("child") {
+fn checks_keys() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("database::foreign::checks_keys").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
-    let database = plan::Plan::try_memory(runtime, RELATIONS_COMMANDS, LIMITS, MEMORY)?;
-    assert_relations(database, false, 0)?;
+    let rt = Runtime::setup(&[])?;
+    let db = plan::Plan::try_memory(rt, RELATIONS_COMMANDS, LIMITS, MEMORY)?;
+    assert_relations(db, false, 0)?;
 
     let dir = common::Shutdown::try_dir("cartel-sqlite-foreign-connections")?;
     let path = dir.path().join("relations.db");
-    let database = plan::Plan::try_file(runtime, &path, RELATIONS_COMMANDS, LIMITS, MEMORY)?;
-    assert_relations(database, true, 1)?;
+    let db = plan::Plan::try_file(rt, &path, RELATIONS_COMMANDS, LIMITS, MEMORY)?;
+    assert_relations(db, true, 1)?;
     assert_relations(
-        plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?,
+        plan::Plan::try_file(rt, &path, &[], LIMITS, MEMORY)?,
         false,
         1,
     )?;
 
     let path = dir.path().join("broken.db");
-    let broken =
-        plan::Plan::<Relations>::try_file(runtime, &path, BROKEN_COMMANDS, LIMITS, MEMORY)?;
+    let broken = plan::Plan::<Relations>::try_file(rt, &path, BROKEN_COMMANDS, LIMITS, MEMORY)?;
     assert_key(broken.try_rejected()?);
-    let reopened = plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?;
+    let reopened = plan::Plan::try_file(rt, &path, &[], LIMITS, MEMORY)?;
     assert_eq!(
         reopened.try_count("autocommit", Relations::COUNT_CHILDREN)?,
         0
     );
 
     let path = dir.path().join("deferred.db");
-    let (limits, memory) = (catalog::LIMITS, catalog::MEMORY);
-    let deferred = plan::Plan::<Deferred>::try_file(runtime, &path, &ADOPTED[..1], limits, memory)?;
+    let (limits, mem) = (catalog::LIMITS, catalog::MEMORY);
+    let deferred = plan::Plan::<Deferred>::try_file(rt, &path, &ADOPTED[..1], limits, mem)?;
     assert_key(deferred.try_rejected()?);
-    for (commands, expected) in [(&[][..], 0), (ADOPTED, 1)] {
-        let plan = plan::Plan::try_file(runtime, &path, commands, limits, memory)?;
+    for (cmds, expected) in [(&[][..], 0), (ADOPTED, 1)] {
+        let plan = plan::Plan::try_file(rt, &path, cmds, limits, mem)?;
         assert_eq!(
             plan.try_count("deferred foreign key", Deferred::COUNT)?,
             expected
@@ -63,9 +62,9 @@ fn assert_relations(
     seed: bool,
     expected: i64,
 ) -> Result<(), plan::Error> {
-    plan.try_run("foreign key scope", |driver, conn| {
+    plan.try_run("foreign key scope", |drv, conn| {
         turn::TEST.try_run(
-            driver,
+            drv,
             fiber!('_ => async move {
                 if seed {
                     Relations::INSERT_PARENT.run::<Command, _>(&conn, (), (7_i64, ())).await?;

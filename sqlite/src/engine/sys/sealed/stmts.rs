@@ -118,11 +118,11 @@ impl<Owner> Statement<Owner> {
 
     pub(crate) fn shape<const P: usize, const N: usize>(
         &self,
-        params: [usize; P],
-        columns: [usize; N],
+        param: [usize; P],
+        cols: [usize; N],
     ) -> Result<(u32, u32), sys::Failure> {
         const { assert!(N <= P && P <= 1) };
-        let Some(&expected) = params.first() else {
+        let Some(&expected) = param.first() else {
             return Ok((0, 0));
         };
         let actual =
@@ -134,7 +134,7 @@ impl<Owner> Statement<Owner> {
             }
             .into());
         }
-        let width = columns
+        let width = cols
             .first()
             .map_or(Ok(0), |&n| check_cols(self.columns(), n))?;
         Ok((actual, width))
@@ -247,8 +247,8 @@ impl<'a> Input<'a> {
     }
 
     /// SQLite may read process-lived bytes until it releases the binding.
-    fn held(value: Static<[u8]>) -> Self {
-        Self(value.0, libsqlite3_sys::SQLITE_STATIC())
+    fn held(val: Static<[u8]>) -> Self {
+        Self(val.0, libsqlite3_sys::SQLITE_STATIC())
     }
 }
 
@@ -259,47 +259,46 @@ pub struct Binder<'statement> {
 }
 
 impl Binder<'_> {
-    pub(crate) fn bind_null(&mut self, index: i32) -> Result<(), crate::Error> {
-        let code = unsafe { libsqlite3_sys::sqlite3_bind_null(self.statement.as_ptr(), index) };
+    pub(crate) fn bind_null(&mut self, idx: i32) -> Result<(), crate::Error> {
+        let code = unsafe { libsqlite3_sys::sqlite3_bind_null(self.statement.as_ptr(), idx) };
         super::result(sys::Action::BindNull, code).map_err(sys::Fault::error)
     }
 
-    pub(crate) fn bind_integer(&mut self, index: i32, value: i64) -> Result<(), crate::Error> {
+    pub(crate) fn bind_integer(&mut self, idx: i32, val: i64) -> Result<(), crate::Error> {
         self.consume(mem::size_of::<i64>())?;
-        let code =
-            unsafe { libsqlite3_sys::sqlite3_bind_int64(self.statement.as_ptr(), index, value) };
+        let code = unsafe { libsqlite3_sys::sqlite3_bind_int64(self.statement.as_ptr(), idx, val) };
         super::result(sys::Action::BindInteger, code).map_err(sys::Fault::error)
     }
 
-    pub(crate) fn bind_real(&mut self, index: i32, value: f64) -> Result<(), crate::Error> {
+    pub(crate) fn bind_real(&mut self, idx: i32, val: f64) -> Result<(), crate::Error> {
         self.consume(mem::size_of::<f64>())?;
         let code =
-            unsafe { libsqlite3_sys::sqlite3_bind_double(self.statement.as_ptr(), index, value) };
+            unsafe { libsqlite3_sys::sqlite3_bind_double(self.statement.as_ptr(), idx, val) };
         super::result(sys::Action::BindReal, code).map_err(sys::Fault::error)
     }
 
     pub(crate) fn bind_bytes<const TEXT: bool>(
         &mut self,
-        index: i32,
-        value: &[u8],
+        idx: i32,
+        val: &[u8],
     ) -> Result<(), crate::Error> {
-        let input = if value.is_empty() {
+        let input = if val.is_empty() {
             Input::held(Static(c"".to_bytes()))
         } else {
-            Input::copied(value)
+            Input::copied(val)
         };
-        self.put::<TEXT>(index, input)
+        self.put::<TEXT>(idx, input)
     }
 
     pub(crate) fn bind_static<const TEXT: bool>(
         &mut self,
-        index: i32,
-        value: Static<[u8]>,
+        idx: i32,
+        val: Static<[u8]>,
     ) -> Result<(), crate::Error> {
-        self.put::<TEXT>(index, Input::held(value))
+        self.put::<TEXT>(idx, Input::held(val))
     }
 
-    fn put<const TEXT: bool>(&mut self, index: i32, input: Input<'_>) -> Result<(), crate::Error> {
+    fn put<const TEXT: bool>(&mut self, idx: i32, input: Input<'_>) -> Result<(), crate::Error> {
         let Input(bytes, release) = input;
         let length = bytes.len();
         self.consume(length)?;
@@ -308,7 +307,7 @@ impl Binder<'_> {
             if TEXT {
                 libsqlite3_sys::sqlite3_bind_text64(
                     self.statement.as_ptr(),
-                    index,
+                    idx,
                     bytes.as_ptr().cast(),
                     length as u64,
                     release,
@@ -317,7 +316,7 @@ impl Binder<'_> {
             } else {
                 libsqlite3_sys::sqlite3_bind_blob64(
                     self.statement.as_ptr(),
-                    index,
+                    idx,
                     bytes.as_ptr().cast(),
                     length as u64,
                     release,

@@ -67,7 +67,7 @@ impl Failure {
                 Err(error.charged(work))
             }
             (Ok(_), Some(sys::Finalized(fault))) => Err(fault.charged(work).into()),
-            (Ok(value), None) => Ok(value),
+            (Ok(val), None) => Ok(val),
         }
     }
 }

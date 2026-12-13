@@ -28,23 +28,23 @@ use std::time::Duration;
 use std::{os::fd::AsFd as _, task::Poll};
 
 #[test]
-fn startup_closes_live() -> Result<(), topology::Failure> {
+fn fails_login() -> Result<(), topology::Failure> {
     use crate::common::{postgres::startup, wire::queries::DIAGNOSTIC};
     TcpScript::with(
-        |socket| {
-            startup::read(socket)?;
-            socket.write_all(&Frame::batch([
+        |sock| {
+            startup::read(sock)?;
+            sock.write_all(&Frame::batch([
                 Frame::new(b'E', DIAGNOSTIC),
                 Frame::new(b'R', &[0; 4]),
                 Frame::new(b'Z', b"I"),
             ]))?;
-            socket.read_closed()
+            sock.read_closed()
         },
         |server| {
             let plan = try_plan::<Empty>(Queries::REPLY_CAPACITY).expect("port configuration");
-            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                let client = runtime.root_client();
-                let Err(first @ reply::Error::Server(_)) = runtime
+            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |rt| {
+                let client = rt.root_client();
+                let Err(first @ reply::Error::Server(_)) = rt
                     .drive((), client.wait_ready())
                     .expect("startup driver")
                 else {
@@ -61,13 +61,13 @@ fn startup_closes_live() -> Result<(), topology::Failure> {
                 let text = format!("{kind:?}");
                 assert!(text.contains("\"23505\"") && text.contains("\"duplicate key\""));
 
-                runtime
-                    .drive((), PollFn::new(|context| {
+                rt
+                    .drive((), PollFn::new(|ctx| {
                         let mut entry = [Entry::readable(server.completion().as_fd())];
                         match Backend::wait::<_, Errno>(&mut entry, 0) {
-                            Ok(events) if events.count() != 0 => Poll::Ready(Ok(())),
+                            Ok(evs) if evs.count() != 0 => Poll::Ready(Ok(())),
                             Ok(_) => {
-                                context.wake();
+                                ctx.wake();
                                 Poll::Pending
                             }
                             Err(error) => Poll::Ready(Err(error)),
@@ -76,7 +76,7 @@ fn startup_closes_live() -> Result<(), topology::Failure> {
                     .expect("close driver")
                     .expect("peer observes EOF before application teardown");
 
-                let next = runtime
+                let next = rt
                     .drive((), client.wait_ready())
                     .expect("startup driver");
                 assert!(
@@ -92,26 +92,23 @@ fn startup_closes_live() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn request_errors() -> Result<(), topology::Failure> {
+fn keeps_fields() -> Result<(), topology::Failure> {
     for (frame, expected) in accept::REPLIES {
         let (reply, alloc) = TcpScript::with(
-            move |socket| {
-                socket.prepare()?;
-                Database::begin(socket)?;
-                socket.write_all(&Frame::batch([frame, Frame::new(b'Z', b"I")]))?;
-                socket.read_closed()
+            move |sock| {
+                sock.prepare()?;
+                Database::begin(sock)?;
+                sock.write_all(&Frame::batch([frame, Frame::new(b'Z', b"I")]))?;
+                sock.read_closed()
             },
             |server| {
                 let plan = try_plan::<Empty>(Queries::REPLY_CAPACITY).expect("test configuration");
                 let result =
-                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                        let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-                        let response = runtime
-                            .drive((), client.command("SELECT 1"))
-                            .expect("runtime");
+                    topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |rt| {
+                        let client = Queries::try_ready(rt).expect("PostgreSQL ready");
+                        let resp = rt.drive((), client.command("SELECT 1")).expect("runtime");
                         Tracker::count(|| {
-                            response
-                                .err()
+                            resp.err()
                                 .expect("query must be rejected")
                                 .try_own()
                                 .map_err(|(_, cause)| cause)
@@ -171,7 +168,7 @@ fn request_errors() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn row_failures() -> Result<(), topology::Failure> {
+fn denies_hold() -> Result<(), topology::Failure> {
     use cartel_pg::{Error::ResponseRetention, api::results::Row, reply::Error::Driver};
     use dope::core::driver::settings::Receive;
     use o3::buffer::{
@@ -187,18 +184,18 @@ fn row_failures() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |peer| {
             for rows in [&[&small, &copy, &copy][..], &[&large], &[&large, &small]] {
-                let socket = peer.accept()?;
-                socket.prepare()?;
-                Database::start(&socket)?;
+                let sock = peer.accept()?;
+                sock.prepare()?;
+                Database::start(&sock)?;
                 for row in rows {
-                    socket.sync(&Frame::batch([
+                    sock.sync(&Frame::batch([
                         Frame::new(b'2', &[]),
                         Frame::new(b'D', row),
                         Frame::new(b'C', b"SELECT 1\0"),
                         Frame::new(b'Z', b"I"),
                     ]))?;
                 }
-                socket.read_closed()?;
+                sock.read_closed()?;
             }
             Ok::<_, Error>(())
         },
@@ -260,7 +257,7 @@ fn row_failures() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn keeps_pending_errors() -> Result<(), topology::Failure> {
+fn keeps_errors() -> Result<(), topology::Failure> {
     for (detail, buffered, expected) in [
         (
             b"SFATAL\0VFATAL\0C57P01\0Mclosed\0\0".as_slice(),
@@ -292,22 +289,22 @@ fn pending_diagnostic(
 
     AcceptScript::with(
         move |listener| {
-            let socket = listener
+            let sock = listener
                 .accept_in(Some(Duration::from_secs(1)))
                 .map_err(SettleError::Connect)?;
-            socket
+            sock
                 .prepare()
                 .map_err(Error::Io)
                 .map_err(SettleError::Startup)?;
-            Database::start(&socket).map_err(SettleError::Startup)?;
-            read_empty(&socket, b'S').map_err(SettleError::Command)?;
+            Database::start(&sock).map_err(SettleError::Startup)?;
+            read_empty(&sock, b'S').map_err(SettleError::Command)?;
             if buffered {
-                socket
+                sock
                     .write_all(&Frame::new(b'D', &Database::text(1, b"retained")).encode())
                     .map_err(Error::Io)
                     .map_err(SettleError::Command)?;
             }
-            socket
+            sock
                 .write_all(&Frame::batch([
                     Frame::new(b'E', detail),
                     Frame::new(b'A', b"\0\0\0\x01late\0payload\0"),
@@ -315,8 +312,8 @@ fn pending_diagnostic(
                 ]))
                 .map_err(Error::Io)
                 .map_err(SettleError::Command)?;
-            socket.read_closed().map_err(SettleError::Close)?;
-            drop(socket);
+            sock.read_closed().map_err(SettleError::Close)?;
+            drop(sock);
             if expected.is_none() {
                 let next = listener
                     .accept_in(Some(Duration::from_secs(1)))
@@ -342,19 +339,19 @@ fn pending_diagnostic(
             caps.responses.items = 1;
             caps.notifications.bytes = 1;
             let plan = try_plan::<Database>(caps).expect("one retained value");
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                let client = Queries::try_ready(rt).expect("PostgreSQL ready");
                 let mut rows = TextQuery::stream::<_, _, _, _, _, (), _, _>(client, ());
                 if buffered {
-                    let row = try_drive(runtime, rows.next())
+                    let row = try_drive(rt, rows.next())
                         .expect("row driver")
                         .expect("retained row");
                     turn::TEST
                         .try_run(
-                            runtime,
-                            PollFn::new(|context| {
+                            rt,
+                            PollFn::new(|ctx| {
                                 if client.live_count() != 0 {
-                                    context.wake();
+                                    ctx.wake();
                                     Poll::Pending
                                 } else {
                                     Poll::Ready(())
@@ -367,22 +364,22 @@ fn pending_diagnostic(
                         drop(rows);
                         drop(row);
                         turn::TEST
-                            .try_run(runtime, client.wait_ready())
+                            .try_run(rt, client.wait_ready())
                             .expect("replacement driver")
                             .map_err(Operation::from).expect("replacement PostgreSQL");
                         let mut rows = TextQuery::cursor(client, ());
                         for expected in [(2, "replacement"), (3, "next")] {
-                            let row = try_drive(runtime, rows.next())
+                            let row = try_drive(rt, rows.next())
                                 .expect("reused reply entry")
                                 .expect("replacement row");
                             assert_eq!((row.lease, row.name), expected);
                         }
-                        try_drive(runtime, rows.finish()).expect("ready");
+                        try_drive(rt, rows.finish()).expect("ready");
                         assert_eq!(client.dropped(), 0);
                         return;
                     }
                 }
-                let error = runtime
+                let error = rt
                     .drive((), rows.next())
                     .expect("failure driver")
                     .err().expect("fatal diagnostic");
@@ -407,7 +404,7 @@ fn pending_diagnostic(
 }
 
 #[test]
-fn row_pressure() -> Result<(), topology::Failure> {
+fn reuses_bytes() -> Result<(), topology::Failure> {
     use cartel_pg::api::ExtractAll;
     use dope::core::driver::settings::Receive;
     use std::convert::Infallible;
@@ -423,11 +420,11 @@ fn row_pressure() -> Result<(), topology::Failure> {
         Frame::new(b'Z', b"I"),
     ]);
     TcpScript::with(
-        |socket| {
-            Database::start(socket)?;
+        |sock| {
+            Database::start(sock)?;
             for id in 1..=2 {
-                socket.sync(&batch)?;
-                socket.sync(&Frame::batch([
+                sock.sync(&batch)?;
+                sock.sync(&Frame::batch([
                     Frame::new(b'2', &[]),
                     Frame::new(b'D', &single),
                     Frame::new(b'C', b"SELECT 1\0"),
@@ -435,8 +432,8 @@ fn row_pressure() -> Result<(), topology::Failure> {
                     Frame::new(b'A', &[0, 0, 0, id, b'q', 0, 0]),
                 ]))?;
             }
-            socket.sync(&batch)?;
-            socket.read_closed()
+            sock.sync(&batch)?;
+            sock.read_closed()
         },
         |server| {
             let header = Frame::header(b'D', 0).len();
@@ -464,10 +461,10 @@ fn row_pressure() -> Result<(), topology::Failure> {
                         let copy = turn::TEST
                             .try_run(
                                 app,
-                                PollFn::new(|cx| {
+                                PollFn::new(|ctx| {
                                     let seen = replace(&mut wait, Tracker::begin()).finish();
                                     if seen.allocations == 0 {
-                                        cx.wake();
+                                        ctx.wake();
                                         Poll::Pending
                                     } else {
                                         Poll::Ready(seen)

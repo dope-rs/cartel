@@ -115,9 +115,9 @@ pub trait Listener<'a> {
 
 impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
     fn prepared(&self, timeout: Option<Duration>) -> Result<peer::Stream<'a>, Error> {
-        let stream = self.accept_in(timeout)?;
-        stream.prepare()?;
-        Ok(stream)
+        let strm = self.accept_in(timeout)?;
+        strm.prepare()?;
+        Ok(strm)
     }
 
     fn try_start(
@@ -125,77 +125,74 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
         timeout: Option<Duration>,
         key: Option<(i32, i32)>,
     ) -> Result<peer::Stream<'a>, Error> {
-        let stream = self.prepared(timeout)?;
-        startup::read(&stream)?;
+        let strm = self.prepared(timeout)?;
+        startup::read(&strm)?;
         if let Some((pid, secret)) = key {
-            stream.write_all(startup::AUTH_OK)?;
+            strm.write_all(startup::AUTH_OK)?;
             let bytes = [pid.to_be_bytes(), secret.to_be_bytes()];
-            stream.write_all(&Frame::new(b'K', bytes.as_flattened()).encode())?;
-            stream.write_all(startup::IDLE)?;
+            strm.write_all(&Frame::new(b'K', bytes.as_flattened()).encode())?;
+            strm.write_all(startup::IDLE)?;
         } else {
-            stream.write_all(startup::AUTHENTICATED)?;
+            strm.write_all(startup::AUTHENTICATED)?;
         }
         let mut sync = [0; 5];
-        stream.read_exact(&mut sync)?;
+        strm.read_exact(&mut sync)?;
         if sync != [b'S', 0, 0, 0, 4] {
             return Err(Error::UnexpectedRequest);
         }
-        stream.write_all(startup::IDLE)?;
-        Ok(stream)
+        strm.write_all(startup::IDLE)?;
+        Ok(strm)
     }
 
     fn session(&self) -> Result<peer::Stream<'a>, Error> {
-        let stream = self.try_start(None, None)?;
-        stream.read_wait(Some(GUARD))?;
-        Ok(stream)
+        let strm = self.try_start(None, None)?;
+        strm.read_wait(Some(GUARD))?;
+        Ok(strm)
     }
 
     fn group_settle(&self) -> Result<(), SettleError> {
-        let stream = self
+        let strm = self
             .accept_in(Some(Duration::from_secs(1)))
             .map_err(SettleError::Connect)?;
-        stream
-            .read_wait(Some(Duration::from_secs(1)))
+        strm.read_wait(Some(Duration::from_secs(1)))
             .map_err(Error::Io)
             .map_err(SettleError::Startup)?;
-        Database::start(&stream).map_err(SettleError::Startup)?;
-        stream.sync(BEGUN).map_err(SettleError::Begin)?;
+        Database::start(&strm).map_err(SettleError::Startup)?;
+        strm.sync(BEGUN).map_err(SettleError::Begin)?;
 
-        read_empty(&stream, b'S').map_err(SettleError::Group)?;
-        stream
-            .write_all(&Frame::batch([
-                Frame::new(b'E', b"SERROR\0VERROR\0C23505\0Mgroup failure\0\0"),
-                Frame::new(b'Z', b"E"),
-            ]))
-            .map_err(Error::Io)
-            .map_err(SettleError::Group)?;
-        stream.read_closed().map_err(SettleError::Close)?;
+        read_empty(&strm, b'S').map_err(SettleError::Group)?;
+        strm.write_all(&Frame::batch([
+            Frame::new(b'E', b"SERROR\0VERROR\0C23505\0Mgroup failure\0\0"),
+            Frame::new(b'Z', b"E"),
+        ]))
+        .map_err(Error::Io)
+        .map_err(SettleError::Group)?;
+        strm.read_closed().map_err(SettleError::Close)?;
 
-        let stream = self
+        let strm = self
             .accept_in(Some(Duration::from_secs(1)))
             .map_err(SettleError::Reconnect)?;
-        stream
-            .read_wait(Some(Duration::from_secs(1)))
+        strm.read_wait(Some(Duration::from_secs(1)))
             .map_err(Error::Io)
             .map_err(SettleError::Restart)?;
-        Database::start(&stream).map_err(SettleError::Restart)?;
-        stream.recover().map_err(SettleError::Command)?;
-        stream.read_closed().map_err(SettleError::Stop)
+        Database::start(&strm).map_err(SettleError::Restart)?;
+        strm.recover().map_err(SettleError::Command)?;
+        strm.read_closed().map_err(SettleError::Stop)
     }
 
     fn finalizer(&self) -> Result<(), Error> {
-        let stream = self.try_start(Some(Duration::from_secs(1)), None)?;
-        stream.sync(BEGUN)?;
-        read_empty(&stream, b'S')?;
-        stream.write_all(&Frame::batch([
+        let strm = self.try_start(Some(Duration::from_secs(1)), None)?;
+        strm.sync(BEGUN)?;
+        read_empty(&strm, b'S')?;
+        strm.write_all(&Frame::batch([
             Frame::new(b'E', b"SERROR\0VERROR\0C23505\0Mfinish rejected\0\0"),
             Frame::new(b'A', b"\0\0\0\x01finalizer\0failed\0"),
         ]))?;
-        stream.read_closed()?;
+        strm.read_closed()?;
 
-        let stream = self.try_start(Some(Duration::from_secs(1)), None)?;
-        stream.recover()?;
-        stream.read_closed()
+        let strm = self.try_start(Some(Duration::from_secs(1)), None)?;
+        strm.recover()?;
+        strm.read_closed()
     }
 
     fn recovery(&self, case: Recovery) -> Result<(), Error> {
@@ -207,9 +204,9 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
             if case != Recovery::Stream {
                 return peer.try_start(timeout, None);
             }
-            let socket = peer.prepared(timeout)?;
-            Database::start(&socket)?;
-            Ok(socket)
+            let sock = peer.prepared(timeout)?;
+            Database::start(&sock)?;
+            Ok(sock)
         }
         let first = start(self, case)?;
         if case == Recovery::Idle {
@@ -247,13 +244,13 @@ impl<'a> Listener<'a> for peer::TcpAcceptor<'a> {
             first.write_all(&SELECT_ONE_IDLE)?;
         }
 
-        let sockets = [first, second];
-        read_empty(&sockets[selected], b'S')?;
-        for (index, tail) in [(1 - selected, 0), (selected, 1)] {
-            for _ in 0..[initial - done, 1][index] + tail {
-                sockets[index].write_all(&SELECT_ONE_IDLE)?;
+        let socks = [first, second];
+        read_empty(&socks[selected], b'S')?;
+        for (idx, tail) in [(1 - selected, 0), (selected, 1)] {
+            for _ in 0..[initial - done, 1][idx] + tail {
+                socks[idx].write_all(&SELECT_ONE_IDLE)?;
             }
         }
-        sockets.iter().try_for_each(startup::Stream::read_closed)
+        socks.iter().try_for_each(startup::Stream::read_closed)
     }
 }

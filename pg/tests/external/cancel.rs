@@ -27,15 +27,15 @@ use std::{cell::Cell, num::NonZero, time::Duration};
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn bounded_cancel_slots() {
+fn bounds_slots() {
     let (input, observer) = Env::try_fields::<true>().expect("PostgreSQL test configuration");
     let main_db = input.database();
     let other_db = observer.as_deref().unwrap_or(main_db);
-    let address = input.address();
-    let snapshot = || {
+    let addr = input.address();
+    let snap = || {
         service::Snapshot::from_one(
             service::Revision::new(1),
-            service::Endpoint::new(address, address),
+            service::Endpoint::new(addr, addr),
         )
     };
     let main = port::Port::<Pg>::plan(
@@ -43,7 +43,7 @@ fn bounded_cancel_slots() {
         Limits::default().try_config().expect("PostgreSQL limits"),
     )
     .assemble::<Bundle<Tcp, Identity, Throughput>>(
-        snapshot(),
+        snap(),
         Duration::from_millis(500),
         Duration::from_secs(512),
     )
@@ -55,7 +55,7 @@ fn bounded_cancel_slots() {
             .expect("PostgreSQL limits"),
     )
     .assemble::<Bundle<Tcp, Counted, Throughput>>(
-        snapshot(),
+        snap(),
         Duration::from_millis(500),
         Duration::from_secs(512),
     )
@@ -109,11 +109,11 @@ fn bounded_cancel_slots() {
                         })
                     };
                     for reused in [false, true] {
-                        let tx = runtime
+                        let txn = runtime
                             .drive((), client.begin())?
                             .map_err(Operation::from)
                             .expect("tx begins");
-                        let token = tx.cancel_token().expect("backend key data");
+                        let token = txn.cancel_token().expect("backend key data");
                         if reused {
                             assert!(
                                 runtime
@@ -124,7 +124,7 @@ fn bounded_cancel_slots() {
                         } else {
                             assert!(token.pid() != 0);
                         }
-                        let query = Client::from(&tx).command(SLEEP);
+                        let query = Client::from(&txn).command(SLEEP);
                         let pid = token.pid();
                         let request = &token;
                         let waiting = wait(pid, main_db);
@@ -152,26 +152,26 @@ fn bounded_cancel_slots() {
                         let (query, ()) = runtime.drive((), Join::new(query, cancel))?;
                         cancelled(query);
                         runtime
-                            .drive((), tx.rollback())?
+                            .drive((), txn.rollback())?
                             .map_err(Operation::from)
                             .expect("native cancel rollback");
                     }
-                    let tx = runtime
+                    let txn = runtime
                         .drive((), observer.begin())?
                         .map_err(Operation::from)
                         .expect("observer transaction");
-                    let pid = tx.backend_pid().expect("configured backend PID");
+                    let pid = txn.backend_pid().expect("configured backend PID");
                     let waiting = wait(pid, other_db);
                     let cancel = dope_fiber::fiber!('_ => async move {
                         waiting.await;
                         Pg::cancel_backend(observer, pid).await
                     });
-                    let query = Client::from(&tx).command(SLEEP);
+                    let query = Client::from(&txn).command(SLEEP);
                     let (query, signal) = runtime.drive((), Join::new(query, cancel))?;
                     assert!(signal.map_err(Operation::from).expect("signal result"));
                     cancelled(query);
                     runtime
-                        .drive((), tx.rollback())?
+                        .drive((), txn.rollback())?
                         .map_err(Operation::from)
                         .expect("authenticated cancel rollback");
                     Ok::<(), drive::Error>(())

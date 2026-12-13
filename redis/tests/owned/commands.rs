@@ -14,9 +14,9 @@ use cartel_redis::{
 use dope_test::alloc::{Activity, Tracker};
 
 #[test]
-fn preserves_wire_and_geo() {
-    Prepared::replies(2, SCRIPT, |runtime, redis| {
-        runtime.drive((), dope_fiber::fiber!('_ => async move {
+fn keeps_wire() {
+    Prepared::replies(2, SCRIPT, |rt, redis| {
+        rt.drive((), dope_fiber::fiber!('_ => async move {
             let values = [b"a".as_slice(), b"b".as_slice()];
             let members = values.map(|value| [value]);
             let ttl = NonZero::new(1250u64).expect("positive TTL");
@@ -148,7 +148,7 @@ fn preserves_wire_and_geo() {
 }
 
 #[test]
-fn eval_owned() {
+fn owns_eval() {
     use crate::common::command::scripts::*;
     use cartel_redis::{
         Bytes, Error, Value,
@@ -164,8 +164,8 @@ fn eval_owned() {
     use std::cell::Cell;
 
     let mut escaped = None;
-    Prepared::replies(2, EVAL_OWNED, |runtime, redis| {
-        let result = runtime.drive((), dope_fiber::fiber!('_ => async move {
+    Prepared::replies(2, EVAL_OWNED, |rt, redis| {
+        let result = rt.drive((), dope_fiber::fiber!('_ => async move {
             let keys = vec![b"event:42".to_vec(), vec![0, 1, 2]];
             let args = vec![b"first".to_vec(), b"second".to_vec()];
             let call = (RETURN_17, &keys, &args);
@@ -219,13 +219,13 @@ fn eval_owned() {
     .expect("EVAL peer");
     let (value, info) = escaped.expect("results");
     assert_eq!(info.as_ref(), b"6.2");
-    let values = value.decode::<Vec<Value>>().expect("root array");
+    let vals = value.decode::<Vec<Value>>().expect("root array");
     let [
         binary,
-        Value::Array(array),
+        Value::Array(arr),
         Value::Integer(17),
         Value::Array(empty),
-    ]: [Value; 4] = values.try_into().expect("four children")
+    ]: [Value; 4] = vals.try_into().expect("four children")
     else {
         panic!("root fields")
     };
@@ -233,7 +233,7 @@ fn eval_owned() {
     assert_eq!(binary.as_ref(), b"\0\xff");
     assert!(empty.is_empty());
     let [error, status @ Value::Status(_), nil @ Value::Nil]: [Value; 3] =
-        array.try_into().expect("three children")
+        arr.try_into().expect("three children")
     else {
         panic!("nested fields")
     };

@@ -19,9 +19,11 @@ pub(crate) async fn hold_write<'a, 'd>(
     conn: &'a mut Connection<'_, '_, 'd, Db>,
     id: i64,
 ) -> Result<Transaction<'a, 'd, Db>, Error> {
-    let tx = conn.transaction().await?;
-    Db::INSERT_ITEM.run::<Command, _>(&tx, (), (id, ())).await?;
-    Ok(tx)
+    let txn = conn.transaction().await?;
+    Db::INSERT_ITEM
+        .run::<Command, _>(&txn, (), (id, ()))
+        .await?;
+    Ok(txn)
 }
 
 pub const LIMITS: Limits = Limits {

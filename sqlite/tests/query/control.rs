@@ -9,17 +9,17 @@ use dope_test::turn;
 use std::num::NonZero;
 
 #[test]
-fn control_budget_keeps_tx() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("query::control::control_budget_keeps_tx").expect("child") {
+fn keeps_txn() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("query::control::keeps_txn").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
+    let rt = Runtime::setup(&[])?;
     let mut limits = common::LIMITS;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
-    plan::Plan::<Stable>::try_memory(runtime, STABLE_COMMANDS, limits, common::MEMORY)?.try_run(
+    plan::Plan::<Stable>::try_memory(rt, STABLE_COMMANDS, limits, common::MEMORY)?.try_run(
         "transaction control installation",
-        |driver, mut conn| {
-            turn::TEST.try_run(driver, fiber!('_ => async move {
+        |drv, mut conn| {
+            turn::TEST.try_run(drv, fiber!('_ => async move {
                 let mut attempts = 0;
                 let mut committed = 0;
                 for id in 1..=3_000_i64 {

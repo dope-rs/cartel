@@ -31,8 +31,8 @@ pub struct Env {
 }
 
 impl Env {
-    fn password(value: std::ffi::OsString) -> Result<Zeroizing<String>, Utf8Error> {
-        String::from_utf8(value.into_encoded_bytes())
+    fn password(val: std::ffi::OsString) -> Result<Zeroizing<String>, Utf8Error> {
+        String::from_utf8(val.into_encoded_bytes())
             .map(Zeroizing::new)
             .map_err(|error| {
                 let cause = error.utf8_error();
@@ -54,7 +54,7 @@ impl Env {
         if !gate.contains_id("enabled") {
             return Err(Error::Disabled);
         }
-        let mut command = Command::new("cartel-pg-test").args([
+        let mut cmd = Command::new("cartel-pg-test").args([
             arg!(--host <HOST>)
                 .env("PG_HOST")
                 .default_value("127.0.0.1"),
@@ -74,9 +74,9 @@ impl Env {
                 .default_value("bench"),
         ]);
         if OBSERVER {
-            command = command.arg(arg!(--observer <OBSERVER>).env("PG_OBSERVER_DATABASE"));
+            cmd = cmd.arg(arg!(--observer <OBSERVER>).env("PG_OBSERVER_DATABASE"));
         }
-        let mut args = command.try_get_matches_from(TEST).map_err(Error::Input)?;
+        let mut args = cmd.try_get_matches_from(TEST).map_err(Error::Input)?;
         let (Some(host), Some(port), Some(user), Some(password), Some(database)) = (
             args.remove_one::<String>("host"),
             args.remove_one::<u16>("port"),
@@ -119,16 +119,16 @@ impl Env {
     }
 
     pub fn try_target(mut self) -> Result<(SocketAddr, Config), Error> {
-        let config = Config::try_new(self.user, mem::take(&mut *self.password), self.database)
+        let cfg = Config::try_new(self.user, mem::take(&mut *self.password), self.database)
             .map_err(Error::Config)?;
-        Ok((self.address, config))
+        Ok((self.address, cfg))
     }
 
-    pub fn try_database(&self, database: &str) -> Result<Config, Error> {
+    pub fn try_database(&self, db: &str) -> Result<Config, Error> {
         Config::try_new(
             self.user.clone(),
             self.password.as_str().to_owned(),
-            database.to_owned(),
+            db.to_owned(),
         )
         .map_err(Error::Config)
     }

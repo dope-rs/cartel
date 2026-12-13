@@ -91,30 +91,30 @@ where
     C: Program<I>,
     O: Output,
 {
-    pub(crate) fn new(sql: Sql<'s, 'd, I, N>, program: C, params: P, input: O::Input) -> Self {
+    pub(crate) fn new(sql: Sql<'s, 'd, I, N>, prog: C, param: P, input: O::Input) -> Self {
         Self {
-            source: (sql, program),
-            phase: Phase::Input(params, input),
+            source: (sql, prog),
+            phase: Phase::Input(param, input),
         }
     }
 
     /// A lending poll is issued only by next's exclusive, one-shot borrow of this phase.
     fn drive<'r, M: Rows<'r, O>>(
-        (sql, program): &'r (Sql<'s, 'd, I, N>, C),
+        (sql, prog): &'r (Sql<'s, 'd, I, N>, C),
         phase: &mut Phase<'s, 'd, I, P, O>,
-        cx: &mut Context<'_, 'd>,
+        ctx: &mut Context<'_, 'd>,
     ) -> Poll<Step<O::Result, M::Item>> {
-        let source = sql.source;
-        let work = &source.work;
-        let config: &'r Config = &source.config;
-        let retry = &source.retry;
+        let src = sql.source;
+        let work = &src.work;
+        let config: &'r Config = &src.config;
+        let retry = &src.retry;
         let mut checked = Ok(());
         let mut rewound = false;
         let (mut claim, input) = match mem::replace(phase, Phase::Done) {
-            Phase::Input(params, input) => (sql.admit::<C>()?, Left((params, input))),
+            Phase::Input(param, input) => (sql.admit::<C>()?, Left((param, input))),
             Phase::Active(state, resume, claim) => {
                 if matches!(resume, Resume::Retry) {
-                    let (now, wake) = active::sample(cx);
+                    let (now, wake) = active::sample(ctx);
                     let Poll::Ready(result) = retry.poll(now, wake) else {
                         *phase = Phase::Active(state, resume, claim);
                         return Poll::Pending;
@@ -126,21 +126,21 @@ where
             }
             Phase::Finished => {
                 *phase = Phase::Finished;
-                return O::EOF.map(|value| Ok(Break(value)));
+                return O::EOF.map(|val| Ok(Break(val)));
             }
             Phase::Done if O::EOF.is_ready() => return Poll::Ready(Err(Error::CursorClosed)),
             Phase::Done => return Poll::Pending,
         };
         let mut slots = claim.ready();
-        let stmt = slots.select(program);
+        let stmt = slots.select(prog);
         let (mut state, mut resume) = match input {
             Right(ready) => ready,
-            Left((params, output)) => {
-                let bound = stmt.bind::<I, C, _>(params.bindings(), config);
-                drop(params);
+            Left((param, out)) => {
+                let bound = stmt.bind::<I, C, _>(param.bindings(), config);
+                drop(param);
                 let started = bound.and_then(|()| {
                     stmt.check_cols::<false>(O::Scan::COLUMNS, C::COLUMNS)
-                        .and_then(|()| O::start(output, config))
+                        .and_then(|()| O::start(out, config))
                         .inspect_err(|_error| stmt.clear_for::<I, C>())
                 });
                 let state = match started {
@@ -168,7 +168,7 @@ where
                 && work.has_budget()
             {
                 rewound = true;
-                let (now, wake) = active::sample(cx);
+                let (now, wake) = active::sample(ctx);
                 retry.defer(&config.work.call.contention, now, fault, wake)?;
                 return Ok(Break(Poll::Pending));
             }
@@ -189,11 +189,11 @@ where
                     stmt: stmt.as_non_null(),
                     config,
                 };
-                let value = state.1.read::<false>(row)?;
-                if let Break(row) = M::push(&mut state.0, value, config)? {
+                let val = state.1.read::<false>(row)?;
+                if let Break(row) = M::push(&mut state.0, val, config)? {
                     return Ok(Break(Poll::Ready(Continue(row))));
                 }
-                let Permit(_) = cx.try_continue() else {
+                let Permit(_) = ctx.try_continue() else {
                     return Ok(Break(Poll::Pending));
                 };
                 native = stmt.step::<I, C, N>(sql.tx, work);
@@ -210,18 +210,18 @@ where
             Ok(Continue(step)) => Ok(step),
             Err(error) => Err(error),
         };
-        let (mut output, mut scan) = state;
+        let (mut out, mut scan) = state;
         let result = 'settle: {
             let result = match end {
-                Ok(sys::Step::Done) => output.finish(stmt),
+                Ok(sys::Step::Done) => out.finish(stmt),
                 Ok(sys::Step::Row) => {
                     let row = Current {
                         stmt: stmt.as_non_null(),
                         config,
                     };
                     scan.read::<true>(row)
-                        .and_then(|v| output.push(v, config))
-                        .and_then(|()| output.finish(stmt))
+                        .and_then(|v| out.push(v, config))
+                        .and_then(|()| out.finish(stmt))
                 }
                 Err(error) if rewound => {
                     stmt.clear_for::<I, C>();
@@ -258,11 +258,11 @@ impl<'d, I: catalogs::Catalog, P: api::Query<C, O::Row>, C: Program<I>, O: Outpu
     type Output = Result<O::Result, Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, cx) = call.into_parts();
+        let (this, ctx) = call.into_parts();
         let this = this.get_mut();
-        let event = Self::drive::<()>(&this.source, &mut this.phase, cx);
+        let event = Self::drive::<()>(&this.source, &mut this.phase, ctx);
         event.map_ok(|event| match event {
-            Break(value) => value,
+            Break(val) => val,
             Continue(row) => match row {},
         })
     }
@@ -310,14 +310,14 @@ where
         else {
             return;
         };
-        let (sql, program) = &self.source;
+        let (sql, prog) = &self.source;
         let work = &sql.source.work;
-        let tx = sql.tx;
+        let txn = sql.tx;
         if matches!(resume, Resume::Retry) {
             if C::PARAMETERS != 0 {
-                claim.ready().select(program).clear_for::<I, C>();
+                claim.ready().select(prog).clear_for::<I, C>();
             }
-        } else if let Err(fault) = claim.ready().select(program).reset::<I, C, N>(tx, work) {
+        } else if let Err(fault) = claim.ready().select(prog).reset::<I, C, N>(txn, work) {
             work.health.defer(fault.charged(work).error());
         }
         claim.finish();

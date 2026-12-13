@@ -145,20 +145,19 @@ impl ArrayQuery {
         Ok(reason)
     }
 
-    pub fn wire(values: &[&[u8]], trailing: &[u8]) -> Vec<u8> {
-        let length =
-            20 + values.iter().map(|value| 4 + value.len()).sum::<usize>() + trailing.len();
+    pub fn wire(vals: &[&[u8]], trailing: &[u8]) -> Vec<u8> {
+        let length = 20 + vals.iter().map(|val| 4 + val.len()).sum::<usize>() + trailing.len();
         let mut bytes = Vec::with_capacity(6 + length);
         bytes.extend_from_slice(&1u16.to_be_bytes());
         bytes.extend_from_slice(&(length as i32).to_be_bytes());
         bytes.extend_from_slice(&1i32.to_be_bytes());
         bytes.extend_from_slice(&0i32.to_be_bytes());
         bytes.extend_from_slice(&25u32.to_be_bytes());
-        bytes.extend_from_slice(&(values.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(&(vals.len() as i32).to_be_bytes());
         bytes.extend_from_slice(&1i32.to_be_bytes());
-        for value in values {
-            bytes.extend_from_slice(&(value.len() as i32).to_be_bytes());
-            bytes.extend_from_slice(value);
+        for val in vals {
+            bytes.extend_from_slice(&(val.len() as i32).to_be_bytes());
+            bytes.extend_from_slice(val);
         }
         bytes.extend_from_slice(trailing);
         bytes
@@ -223,8 +222,8 @@ impl<'p> Parameters<Bind> for (i32, &'p str, &'p [&'p str]) {
     where
         Self: 'a;
 
-    fn bind(params: &Self) -> Self::Values<'_> {
-        (&params.0, (params.1, (params.2, ())))
+    fn bind(param: &Self) -> Self::Values<'_> {
+        (&param.0, (param.1, (param.2, ())))
     }
 }
 
@@ -238,24 +237,24 @@ impl Bind {
         \0\0\0\x19\0\0\0\x01\0\0\0\0\0\0\0\x19\
         \0\0\0\x01\0\0\0\x01\0\0\0\x01x\0\x01\0\x01";
 
-    pub fn serve(socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
-        Database::start(socket)?;
+    pub fn serve(sock: &mut &peer::Stream<'_>) -> Result<(), Error> {
+        Database::start(sock)?;
         let select = (
             b"\0count_projection\0\0\x01\0\x01\0\0\0\x01\0\x01".as_slice(),
             b"SELECT 0\0".as_slice(),
         );
-        for (expected, command) in [select, select, (Self::BODY, b"INSERT 0 1\0")] {
-            if socket.tagged(b'B')? != expected {
+        for (expected, cmd) in [select, select, (Self::BODY, b"INSERT 0 1\0")] {
+            if sock.tagged(b'B')? != expected {
                 return Err(Error::UnexpectedRequest);
             }
-            Database::execute(socket)?;
-            socket.write_all(&Frame::batch([
+            Database::execute(sock)?;
+            sock.write_all(&Frame::batch([
                 Frame::new(b'2', &[]),
-                Frame::new(b'C', command),
+                Frame::new(b'C', cmd),
                 Frame::new(b'Z', b"I"),
             ]))?;
         }
-        match socket.read(&mut [0])? {
+        match sock.read(&mut [0])? {
             0 => Ok(()),
             _ => Err(Error::UnexpectedRequest),
         }
@@ -274,13 +273,13 @@ pub enum RowError {
 }
 
 impl Database {
-    pub fn begin(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        Self::start(socket)?;
-        postgres::read_empty(socket, b'S')
+    pub fn begin(sock: &peer::Stream<'_>) -> Result<(), Error> {
+        Self::start(sock)?;
+        postgres::read_empty(sock, b'S')
     }
 
-    pub fn complete(socket: &peer::Stream<'_>, id: i64, name: &[u8]) -> Result<(), peer::Error> {
-        socket.write_all(&Frame::batch([
+    pub fn complete(sock: &peer::Stream<'_>, id: i64, name: &[u8]) -> Result<(), peer::Error> {
+        sock.write_all(&Frame::batch([
             Frame::new(b'2', &[]),
             Frame::new(b'D', &Self::text(id, name)),
             Frame::new(b'C', b"SELECT 1\0"),
@@ -291,109 +290,109 @@ impl Database {
         Self::fields([&lease.to_be_bytes(), name])
     }
 
-    pub fn mixed(low: i64, middle: i32, active: u8, tags: &[u8], high: i64) -> Vec<u8> {
+    pub fn mixed(lo: i64, middle: i32, active: u8, tags: &[u8], hi: i64) -> Vec<u8> {
         Self::fields([
-            &low.to_be_bytes(),
+            &lo.to_be_bytes(),
             &middle.to_be_bytes(),
             &[active],
             tags,
-            &high.to_be_bytes(),
+            &hi.to_be_bytes(),
         ])
     }
 
     fn fields<const N: usize>(fields: [&[u8]; N]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&(N as i16).to_be_bytes());
-        for value in fields {
-            bytes.extend_from_slice(&(value.len() as i32).to_be_bytes());
-            bytes.extend_from_slice(value);
+        for val in fields {
+            bytes.extend_from_slice(&(val.len() as i32).to_be_bytes());
+            bytes.extend_from_slice(val);
         }
         bytes
     }
 
-    pub fn serve_timers(socket: &peer::Stream<'_>, row: &[u8]) -> Result<(), Error> {
-        Self::start(socket)?;
+    pub fn serve_timers(sock: &peer::Stream<'_>, row: &[u8]) -> Result<(), Error> {
+        Self::start(sock)?;
         let row = Frame::new(b'D', row).encode();
         let rows = |count, complete: &[u8]| {
             for _ in 0..count {
-                socket.write_all(&row)?;
+                sock.write_all(&row)?;
             }
-            socket.write_all(complete)
+            sock.write_all(complete)
         };
         let one = Frame::new(b'C', b"SELECT 1\0").encode();
         let nine = Frame::new(b'C', b"SELECT 9\0").encode();
         for (count, complete) in [(1, &one), (9, &nine), (9, &nine)] {
-            Self::accept(socket)?;
+            Self::accept(sock)?;
             rows(count, complete)?;
-            socket.write_all(startup::IDLE)?;
+            sock.write_all(startup::IDLE)?;
         }
-        Self::accept(socket)?;
-        socket.write_all(&Frame::new(b'A', b"\0\0\0\x01next\0ready\0").encode())?;
+        Self::accept(sock)?;
+        sock.write_all(&Frame::new(b'A', b"\0\0\0\x01next\0ready\0").encode())?;
         rows(1, &one)?;
-        socket.write_all(startup::IDLE)?;
+        sock.write_all(startup::IDLE)?;
         for _ in 0..2 {
-            postgres::read_empty(socket, b'S')?;
-            socket.write_all(&Frame::header(b'2', 0))?;
+            postgres::read_empty(sock, b'S')?;
+            sock.write_all(&Frame::header(b'2', 0))?;
             rows(9, &nine)?;
-            socket.write_all(&Frame::new(b'E', group::COMMAND_ERROR).encode())?;
-            socket.write_all(startup::IDLE)?;
+            sock.write_all(&Frame::new(b'E', group::COMMAND_ERROR).encode())?;
+            sock.write_all(startup::IDLE)?;
         }
         Ok(())
     }
 
-    pub(crate) fn start(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        startup::read(socket)?;
-        socket.write_all(startup::AUTHENTICATED)?;
-        let [parsed, empty, text, _, _, mixed, _, _, array, ..] = group::CATALOG;
+    pub(crate) fn start(sock: &peer::Stream<'_>) -> Result<(), Error> {
+        startup::read(sock)?;
+        sock.write_all(startup::AUTHENTICATED)?;
+        let [parsed, empty, text, _, _, mixed, _, _, arr, ..] = group::CATALOG;
         loop {
-            let (tag, body) = socket.frame()?;
+            let (tag, body) = sock.frame()?;
             match tag {
-                b'P' => socket.write_all(parsed)?,
+                b'P' => sock.write_all(parsed)?,
                 b'D' => {
-                    let (params, row): (&[u8], &[u8]) = match body.get(1..) {
+                    let (param, row): (&[u8], &[u8]) = match body.get(1..) {
                         Some(b"bind\0") => (
                             b"t\0\0\0\x12\0\x03\0\0\0\x17\0\0\0\x19\0\0\x03\xf1",
                             b"n\0\0\0\x04",
                         ),
                         Some(b"text\0" | b"recover\0") => (empty, text),
-                        Some(b"namearray\0" | b"scalararray\0") => (empty, array),
+                        Some(b"namearray\0" | b"scalararray\0") => (empty, arr),
                         Some(b"RangeQuery.bounds\0") => (
                             b"t\0\0\0\x0e\0\x02\0\0\0\x19\0\0\x0f\x56",
                             const { &group::scalar(3926) },
                         ),
                         _ => (empty, mixed),
                     };
-                    socket.write_all(params)?;
-                    socket.write_all(row)?;
+                    sock.write_all(param)?;
+                    sock.write_all(row)?;
                 }
                 b'S' => break,
                 _ => return Err(Error::UnexpectedRequest),
             }
         }
-        socket.write_all(startup::IDLE)?;
+        sock.write_all(startup::IDLE)?;
         Ok(())
     }
 
     pub fn serve(
-        socket: &peer::Stream<'_>,
+        sock: &peer::Stream<'_>,
         queries: impl IntoIterator<Item = impl IntoIterator<Item = impl AsRef<[u8]>>>,
     ) -> Result<(), Error> {
-        Self::start(socket)?;
+        Self::start(sock)?;
         for rows in queries {
-            Self::accept(socket)?;
+            Self::accept(sock)?;
             let mut count = 0;
             for bytes in rows {
-                socket.write_all(&Frame::new(b'D', bytes.as_ref()).encode())?;
+                sock.write_all(&Frame::new(b'D', bytes.as_ref()).encode())?;
                 count += 1;
             }
-            socket.write_all(&Frame::new(b'C', format!("SELECT {count}\0").as_bytes()).encode())?;
-            socket.write_all(startup::IDLE)?;
+            sock.write_all(&Frame::new(b'C', format!("SELECT {count}\0").as_bytes()).encode())?;
+            sock.write_all(startup::IDLE)?;
         }
         Ok(())
     }
 
-    fn accept(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        let body = socket.tagged(b'B')?;
+    fn accept(sock: &peer::Stream<'_>) -> Result<(), Error> {
+        let body = sock.tagged(b'B')?;
         let id = body.strip_suffix(b"\0\0\x01\0\x01\0\0\0\x01\0\x01");
         let valid = matches!(
             id,
@@ -403,12 +402,12 @@ impl Database {
         if !valid {
             return Err(Error::UnexpectedRequest);
         }
-        Self::execute(socket)?;
-        socket.write_all(&Frame::header(b'2', 0)).map_err(Error::Io)
+        Self::execute(sock)?;
+        sock.write_all(&Frame::header(b'2', 0)).map_err(Error::Io)
     }
 
-    fn execute(socket: &peer::Stream<'_>) -> Result<(), Error> {
-        if socket.tagged(b'E')? != [0; 5] || !socket.tagged(b'S')?.is_empty() {
+    fn execute(sock: &peer::Stream<'_>) -> Result<(), Error> {
+        if sock.tagged(b'E')? != [0; 5] || !sock.tagged(b'S')?.is_empty() {
             return Err(Error::UnexpectedRequest);
         }
         Ok(())
@@ -450,7 +449,7 @@ impl Database {
         for<'p> Q::Params<'p>: Default,
     {
         peer::TcpScript::with(
-            |socket| Self::serve(socket, [bytes]),
+            |sock| Self::serve(sock, [bytes]),
             |server| {
                 let plan = try_plan::<Self>(Self::CAPACITY).map_err(RowError::Plan)?;
                 let (checked, counts) = topology::Scope::default().session::<true, _, _>(
@@ -479,7 +478,7 @@ impl Database {
                                 Ok::<_, reply::Error<'_>>(observed)
                             })),
                         });
-                        Ok::<_, drive::Error>(result?.map(|value| (value, counts)).map_err(|error| format!("{:?}", Reply::from(&error))))
+                        Ok::<_, drive::Error>(result?.map(|val| (val, counts)).map_err(|error| format!("{:?}", Reply::from(&error))))
                     },
                 )
                 .map_err(|failure| {
@@ -505,12 +504,12 @@ impl Database {
 
     /// BEGIN must follow the stream's Sync without waiting for its response.
     pub fn streamed(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
-        let socket = listener.accept()?;
-        socket.prepare()?;
-        Self::start(&socket)?;
-        socket.read_wait(Some(GUARD))?;
+        let sock = listener.accept()?;
+        sock.prepare()?;
+        Self::start(&sock)?;
+        sock.read_wait(Some(GUARD))?;
         for expected in *b"BESPBES" {
-            let (tag, body) = socket.frame()?;
+            let (tag, body) = sock.frame()?;
             if tag != expected {
                 return Err(Error::UnexpectedRequest);
             }
@@ -518,47 +517,47 @@ impl Database {
                 return Err(Error::NonemptyFrame);
             }
         }
-        socket.write_all(&Frame::batch([
+        sock.write_all(&Frame::batch([
             Frame::new(b'E', group::COMMAND_ERROR),
             Frame::new(b'Z', b"I"),
             Frame::new(b'C', b"BEGIN\0"),
             Frame::new(b'Z', b"T"),
         ]))?;
-        postgres::read_empty(&socket, b'S')?;
-        socket.write_all(retire::ROLLED_BACK)?;
-        socket.read_closed()
+        postgres::read_empty(&sock, b'S')?;
+        sock.write_all(retire::ROLLED_BACK)?;
+        sock.read_closed()
     }
 
     pub fn throttled(listener: &mut peer::TcpAcceptor<'_>) -> Result<(), Error> {
-        let socket = listener.session()?;
-        for response in [
+        let sock = listener.session()?;
+        for resp in [
             &postgres::SELECT_ONE_IDLE,
             retire::BEGUN,
             retire::COMMITTED,
             &postgres::SELECT_ONE_IDLE,
         ] {
-            socket.sync(response)?;
+            sock.sync(resp)?;
         }
-        socket.read_closed()
+        sock.read_closed()
     }
 
     pub fn unfinished(listener: &mut peer::TcpAcceptor<'_>, rejected: bool) -> Result<(), Error> {
-        let socket = listener.session()?;
-        socket.sync(retire::BEGUN)?;
-        postgres::read_empty(&socket, b'S')?;
-        let response = if rejected {
+        let sock = listener.session()?;
+        sock.sync(retire::BEGUN)?;
+        postgres::read_empty(&sock, b'S')?;
+        let resp = if rejected {
             Frame::new(b'E', group::COMMAND_ERROR)
         } else {
             Frame::new(b'C', b"COMMIT\0")
         };
-        socket.write_all(&Frame::batch([
-            response,
+        sock.write_all(&Frame::batch([
+            resp,
             Frame::new(b'Z', if rejected { b"E" } else { b"T" }),
         ]))?;
-        socket.read_closed()?;
-        let socket = listener.session()?;
-        socket.recover()?;
-        socket.read_closed()
+        sock.read_closed()?;
+        let sock = listener.session()?;
+        sock.recover()?;
+        sock.read_closed()
     }
 
     pub fn ended(
@@ -566,23 +565,23 @@ impl Database {
         invalid: bool,
         external: bool,
     ) -> Result<(), Error> {
-        let socket = listener.session()?;
-        postgres::read_empty(&socket, b'S')?;
-        postgres::read_empty(&socket, b'S')?;
-        socket.write_all(&Frame::batch([
+        let sock = listener.session()?;
+        postgres::read_empty(&sock, b'S')?;
+        postgres::read_empty(&sock, b'S')?;
+        sock.write_all(&Frame::batch([
             Frame::new(b'C', if external { b"BEGIN\0" } else { b"SELECT 1\0" }),
             Frame::new(b'Z', if external { b"T" } else { b"I" }),
             Frame::new(b'C', b"BEGIN\0"),
             Frame::new(b'Z', if invalid { b"I" } else { b"T" }),
         ]))?;
         if !invalid && !external {
-            socket.sync(retire::ROLLED_BACK)?;
+            sock.sync(retire::ROLLED_BACK)?;
         }
-        socket.read_closed()?;
-        let socket = listener.session()?;
+        sock.read_closed()?;
+        let sock = listener.session()?;
         for _ in 0..2 {
-            socket.recover()?;
+            sock.recover()?;
         }
-        socket.read_closed()
+        sock.read_closed()
     }
 }

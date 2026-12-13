@@ -24,8 +24,8 @@ pub trait Output: Sized {
     fn finish(self, stmt: &Prepared) -> Result<Self::Result, Error>;
 }
 
-fn scan<O>(output: O, config: &Config) -> (O, usize) {
-    (output, config.scan_rows())
+fn scan<O>(out: O, cfg: &Config) -> (O, usize) {
+    (out, cfg.scan_rows())
 }
 
 pub trait Scan<R> {
@@ -166,11 +166,11 @@ where
     type Input = row::Arena<'r>;
     type Result = <Required<REQUIRED> as Cardinality<R::Borrowed<'r>>>::Result;
     fn start(arena: Self::Input, config: &Config) -> Result<(Self, Self::Scan), Error> {
-        let output = Self {
+        let out = Self {
             arena: Some(arena),
             value: None,
         };
-        Ok(scan(output, config))
+        Ok(scan(out, config))
     }
     fn push(&mut self, value: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
         if let Some(arena) = self.arena.take() {
@@ -192,8 +192,8 @@ where
     type Input = row::Arena<'r>;
     type Result = &'r [R::Borrowed<'r>];
     fn start(arena: Self::Input, config: &Config) -> Result<(Self, Self::Scan), Error> {
-        let output = Self(row::Retainer::new(arena, config.result_rows())?);
-        Ok(scan(output, config))
+        let out = Self(row::Retainer::new(arena, config.result_rows())?);
+        Ok(scan(out, config))
     }
     fn push(&mut self, value: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
         let value = R::retain(value, &mut self.0)?;
@@ -210,11 +210,11 @@ impl<R: row::Owned> Output for exec::All<R> {
     type Input = ();
     type Result = Vec<R>;
     fn start(_: (), config: &Config) -> Result<(Self, Self::Scan), Error> {
-        let output = Self {
+        let out = Self {
             values: Vec::new(),
             bytes: config.result_bytes(),
         };
-        Ok(scan(output, config))
+        Ok(scan(out, config))
     }
     fn push(&mut self, value: R::Borrowed<'_>, config: &Config) -> Result<(), Error> {
         let len = self.values.len();

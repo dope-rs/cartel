@@ -30,10 +30,10 @@ use o3::base::time::Positive;
 use std::{iter, time::Duration};
 
 #[test]
-fn receives_large_frame() -> Result<(), ReplyError> {
+fn read_big_msg() -> Result<(), ReplyError> {
     const BODY: usize = settings::MAX_FRAME_CAPACITY + 1;
     const LIMIT: usize = BODY + 32;
-    let config = Builder::new(settings::Capacities {
+    let cfg = Builder::new(settings::Capacities {
         response_bytes: LIMIT,
         response_frame_bytes: LIMIT,
         ..session::CAPACITIES
@@ -43,21 +43,21 @@ fn receives_large_frame() -> Result<(), ReplyError> {
     .map_err(ReplyError::Config)?;
     AcceptScript::with(
         |peer| {
-            let socket = peer.accept()?;
+            let sock = peer.accept()?;
             let mut input = [0; PING.len()];
             let head = format!("${BODY}\r\n");
-            socket.exchange(&mut input, PING, head.as_bytes())?;
+            sock.exchange(&mut input, PING, head.as_bytes())?;
             let block = [b'x'; 16 * 1024];
             for _ in 0..BODY / block.len() {
-                socket.write_all(&block)?;
+                sock.write_all(&block)?;
             }
-            socket.write_all(b"z\r\n")?;
-            socket.wait_closed()
+            sock.write_all(b"z\r\n")?;
+            sock.wait_closed()
         },
         |server| {
-            Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(cfg, server, |rt, redis, _| {
                 let ping = redis.command::<cartel_redis::Bytes<'_, '_>, _>(&[b"PING"]);
-                let reply = Prepared::ok(runtime.drive((), ping).expect("drive"));
+                let reply = Prepared::ok(rt.drive((), ping).expect("drive"));
                 assert_eq!(
                     (reply.len(), reply.first(), reply.last()),
                     (BODY, Some(&b'x'), Some(&b'z'))
@@ -69,9 +69,9 @@ fn receives_large_frame() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn exclusive_session() -> Result<(), ReplyError<held::Error>> {
+fn holds_lease() -> Result<(), ReplyError<held::Error>> {
     use cartel_redis::value::Event;
-    let config = Prepared::config(Prepared::commands(4))?;
+    let cfg = Prepared::config(Prepared::commands(4))?;
     AcceptScript::with(
         |peer| {
             for &script in SESSIONS {
@@ -84,7 +84,7 @@ fn exclusive_session() -> Result<(), ReplyError<held::Error>> {
             socket.wait_closed()?;
             peer.accept_in(Some(GUARD))?.pong()
         },
-        |server| Prepared::session(config, server, |rt, redis, _|
+        |server| Prepared::session(cfg, server, |rt, redis, _|
             rt.drive((), dope_fiber::fiber!('_ => async move {
                 let mut conn = redis.connection().await
                     .unwrap_or_else(|e| panic!("lease: {:?}", e.diagnostic()));
@@ -158,7 +158,7 @@ fn exclusive_session() -> Result<(), ReplyError<held::Error>> {
 }
 
 #[test]
-fn resp3_before_commands() -> Result<(), ReplyError> {
+fn starts_resp3() -> Result<(), ReplyError> {
     use cartel_redis::Value;
 
     let plan = Plan::new()
@@ -208,7 +208,7 @@ fn resp3_before_commands() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn reconnect_replays_init() -> Result<(), ReplyError> {
+fn replays_init() -> Result<(), ReplyError> {
     AcceptScript::with(
         move |peer| {
             {
@@ -301,7 +301,7 @@ fn reconnect_replays_init() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn rejection_stops_init() -> Result<(), ReplyError> {
+fn stops_init() -> Result<(), ReplyError> {
     let cases = &[
         (Step::Authenticate, REJECTED, Some(init::Kind::Rejected)),
         (Step::Hello, REJECTED, Some(init::Kind::Rejected)),
@@ -317,7 +317,7 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
         (Step::Eval, b"+OK\r\n", Some(init::Kind::Unexpected)),
         (Step::Eval, b":8\r\n", None),
     ];
-    let config = Builder::new(settings::Capacities {
+    let cfg = Builder::new(settings::Capacities {
         inflight: 3,
         response_values: 3,
         response_frame_values: 3,
@@ -331,17 +331,17 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
             let mut bytes = [0; session::CAPACITIES.request_frame_bytes];
             for &(expected, response, _) in cases {
                 let socket = peer.accept()?;
-                let mut requests = REQUESTS.iter();
+                let mut reqs = REQUESTS.iter();
                 let rejected = if expected == Step::Hello {
                     AUTH3
                 } else {
                     loop {
-                        let &(step, request, reply) =
-                            requests.next().expect("rejected stage was not reached");
+                        let &(step, req, reply) =
+                            reqs.next().expect("rejected stage was not reached");
                         if step == expected {
-                            break request;
+                            break req;
                         }
-                        socket.exchange(&mut bytes, request, reply)?;
+                        socket.exchange(&mut bytes, req, reply)?;
                     }
                 };
                 socket.exchange(&mut bytes, rejected, response)?;
@@ -365,15 +365,15 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
                 } else {
                     init
                 };
-                Prepared(config, address, init)
-                    .try_run(|runtime, redis, _| {
-                        let first = runtime.drive((), redis.command::<(), _>(&[b"PING"]))
+                Prepared(cfg, address, init)
+                    .try_run(|rt, redis, _| {
+                        let first = rt.drive((), redis.command::<(), _>(&[b"PING"]))
                             .expect("drive queued command before initialization");
-                        runtime.drive((), dope_fiber::fiber!('_ => async move {
+                        rt.drive((), dope_fiber::fiber!('_ => async move {
                             Yield::new().await;
                             Yield::new().await;
                         })).expect("yield rejected connection");
-                        let second = runtime.drive((), redis.wait_active())
+                        let second = rt.drive((), redis.wait_active())
                             .expect("drive repeated failure")
                             .map_err(reply::Failure::Control);
                         for result in [first, second] {
@@ -395,7 +395,7 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn lane_failure_survives() {
+fn keeps_denial() {
     use dope::{
         core::{driver::route::table::conn::Capacity, io::socket},
         manifold::network::listener,
@@ -421,7 +421,7 @@ fn lane_failure_survives() {
     .window(Positive::from_millis::<25>())
     .build()
     .expect("two lanes");
-    for (config, cap, invalid) in [
+    for (cfg, cap, invalid) in [
         (one, Capacity::fixed::<1>(), None),
         (two, Capacity::fixed::<2>(), Some(false)),
         (two, Capacity::fixed::<2>(), Some(true)),
@@ -429,7 +429,7 @@ fn lane_failure_survives() {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let addr = bound.local_addr();
         let init = Plan::new().password("secret").expect("AUTH plan");
-        let node = Prepared(config, addr, init)
+        let node = Prepared(cfg, addr, init)
             .try_node::<1>()
             .expect("Redis plan");
         let connect::Peer(layout, peer, mut reports) =

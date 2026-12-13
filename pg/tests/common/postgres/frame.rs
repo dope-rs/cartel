@@ -8,8 +8,8 @@ impl<'a> Frame<'a> {
         Self { tag, body }
     }
 
-    pub(crate) fn header(tag: u8, length: usize) -> [u8; 5] {
-        let [a, b, c, d] = ((length + 4) as u32).to_be_bytes();
+    pub(crate) fn header(tag: u8, len: usize) -> [u8; 5] {
+        let [a, b, c, d] = ((len + 4) as u32).to_be_bytes();
         [tag, a, b, c, d]
     }
 

@@ -15,28 +15,28 @@ impl<'arena, T: Copy> Retainer<'arena, T> {
             })
     }
 
-    pub(crate) fn text(&mut self, value: &str) -> Result<&'arena str, Error> {
+    pub(crate) fn text(&mut self, val: &str) -> Result<&'arena str, Error> {
         self.0
-            .try_copy_str(value)
+            .try_copy_str(val)
             .map_err(|left| Error::CollectValueBytes {
-                required: value.len(),
+                required: val.len(),
                 available: left,
             })
     }
 
-    pub(crate) fn bytes(&mut self, value: &[u8]) -> Result<&'arena [u8], Error> {
+    pub(crate) fn bytes(&mut self, val: &[u8]) -> Result<&'arena [u8], Error> {
         self.0
-            .try_copy(value)
+            .try_copy(val)
             .map_err(|left| Error::CollectValueBytes {
-                required: value.len(),
+                required: val.len(),
                 available: left,
             })
     }
 
-    pub(crate) fn push(&mut self, value: T) -> Result<(), Error> {
+    pub(crate) fn push(&mut self, val: T) -> Result<(), Error> {
         use array::raw::Full;
 
-        self.0.try_push(value).map_err(|failure| match failure {
+        self.0.try_push(val).map_err(|failure| match failure {
             Full::Items(left) => Error::CollectRows {
                 required: left + 1,
                 available: left,

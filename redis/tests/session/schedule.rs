@@ -39,25 +39,25 @@ fn assert_committed_close<T, B>(result: Result<T, reply::Failure<cartel_redis::E
 }
 
 #[test]
-fn rejects_unsolicited_tail() -> Result<(), topology::ReplyError> {
-    let config = topology::Prepared::config(BASE)?;
+fn reject_tail() -> Result<(), topology::ReplyError> {
+    let cfg = topology::Prepared::config(BASE)?;
     AcceptScript::with(
         |peer| {
-            let socket = peer.accept()?;
-            socket.read_wait(Some(GUARD))?;
+            let sock = peer.accept()?;
+            sock.read_wait(Some(GUARD))?;
             let mut request = [0; PING.len()];
-            socket.exchange(&mut request, PING, b"+PONG\r\n+PO")?;
-            match socket.read(&mut request[..1])? {
+            sock.exchange(&mut request, PING, b"+PONG\r\n+PO")?;
+            match sock.read(&mut request[..1])? {
                 0 => Ok::<_, peer::Error>(()),
                 _ => {
-                    socket.read_exact(&mut request[1..])?;
+                    sock.read_exact(&mut request[1..])?;
                     assert_eq!(request, PING);
-                    socket.write_all(b"NG\r\n")
+                    sock.write_all(b"NG\r\n")
                 }
             }
         },
         |server| {
-            topology::Prepared::session(config, server, |rt, redis, _| {
+            topology::Prepared::session(cfg, server, |rt, redis, _| {
                 let mut conn = turn::TEST
                     .try_run(rt, redis.connection())
                     .expect("acquire connection")
@@ -79,11 +79,11 @@ fn rejects_unsolicited_tail() -> Result<(), topology::ReplyError> {
             })
         },
     )?
-    .map(|events| events.assert_empty())
+    .map(|evs| evs.assert_empty())
 }
 
 #[test]
-fn keeps_next_request() -> Result<(), ReplyError> {
+fn keeps_req() -> Result<(), ReplyError> {
     use dope_fiber::task::time::sleep::Sleep;
     const CLIENT_ID: &[u8] = b"*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n";
     const FRAMES: [[(&[u8], &[u8]); 2]; 5] = [
@@ -93,10 +93,10 @@ fn keeps_next_request() -> Result<(), ReplyError> {
         [(PING, b"$-00"), (CLIENT_ID, b"001\r\n:7\r\n")],
         [(PING, b"$12\r"), (CLIENT_ID, b"\nabcdefghijkl\r\n:7\r\n")],
     ];
-    let config = Prepared::config(BASE)?;
+    let cfg = Prepared::config(BASE)?;
     AcceptScript::with(
         |peer| peer.accept_in(Some(GUARD))?.replies(GUARD, FRAMES.as_flattened()),
-        |server| Prepared::session(config, server, |rt, redis, timer| {
+        |server| Prepared::session(cfg, server, |rt, redis, timer| {
             turn::TEST.try_run(rt, dope_fiber::fiber!('_ => async move {
                 let mut conn = redis.connection().await
                     .unwrap_or_else(|e| panic!("lease connection: {:?}", e.diagnostic()));
@@ -107,11 +107,11 @@ fn keeps_next_request() -> Result<(), ReplyError> {
                 }
             })).expect("drive partial replies");
         }),
-    )?.map(|events| events.assert_empty())
+    )?.map(|evs| evs.assert_empty())
 }
 
 #[test]
-fn keeps_truncated_reply() -> Result<(), ReplyError> {
+fn notes_cutoff() -> Result<(), ReplyError> {
     Prepared::isolated::<true>(
         BASE,
         &[
@@ -152,12 +152,12 @@ fn keeps_truncated_reply() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn mixed_close_drains() -> Result<(), topology::ReplyError<Error>> {
+fn drains_close() -> Result<(), topology::ReplyError<Error>> {
     const ARGUMENT_BYTES: usize = 300 * 1024;
-    const BULK_LENGTH: &[u8] = b"307200\r\n";
-    const WIRE_BYTES: usize = BULK_EVAL_PREFIX.len() + BULK_LENGTH.len() + ARGUMENT_BYTES + 2;
+    const BULK_LEN: &[u8] = b"307200\r\n";
+    const WIRE_BYTES: usize = BULK_EVAL_PREFIX.len() + BULK_LEN.len() + ARGUMENT_BYTES + 2;
 
-    let config = topology::Prepared::config(BASE.bulk(Bulk::new(1, WIRE_BYTES)))?;
+    let cfg = topology::Prepared::config(BASE.bulk(Bulk::new(1, WIRE_BYTES)))?;
     AcceptScript::with(
         |peer| {
             let failed = peer.accept()?;
@@ -168,16 +168,16 @@ fn mixed_close_drains() -> Result<(), topology::ReplyError<Error>> {
                 .strip_prefix(PING)
                 .or_else(|| buf.strip_suffix(PING))
                 .and_then(|wire| wire.strip_prefix(BULK_EVAL_PREFIX))
-                .and_then(|wire| wire.strip_prefix(BULK_LENGTH))
+                .and_then(|wire| wire.strip_prefix(BULK_LEN))
                 .and_then(|wire| wire.strip_suffix(b"\r\n"))
                 .expect("pipelined PING and bulk EVAL framing");
             assert!(argument.iter().all(|&byte| byte == b'x'));
             failed.shutdown(Shutdown::Both)?;
-            let socket = peer.accept()?;
-            socket.pong()
+            let sock = peer.accept()?;
+            sock.pong()
         },
         |server| {
-            topology::Prepared::session(config, server, |rt, redis, _| {
+            topology::Prepared::session(cfg, server, |rt, redis, _| {
                 assert!(matches!(rt.drive((), redis.wait_active()), Ok(Ok(()))));
                 let keys: [Vec<u8>; 0] = [];
                 let args = [vec![b'x'; ARGUMENT_BYTES]];
@@ -203,9 +203,9 @@ fn mixed_close_drains() -> Result<(), topology::ReplyError<Error>> {
 }
 
 #[test]
-fn parser_waits_for_replies() -> Result<(), topology::ReplyError<Error>> {
+fn await_reply() -> Result<(), topology::ReplyError<Error>> {
     use crate::common::command::list::MEMBERS;
-    let config = Builder::new(settings::Capacities {
+    let cfg = Builder::new(settings::Capacities {
         connections: 2,
         inflight: 3,
         response_values: 3,
@@ -215,7 +215,7 @@ fn parser_waits_for_replies() -> Result<(), topology::ReplyError<Error>> {
     })
     .parser_lanes(1)
     .window(Positive::from_secs::<2>());
-    let config = topology::Prepared::config(config)?;
+    let cfg = topology::Prepared::config(cfg)?;
     AcceptScript::with(
         |peer| {
             let left = peer.accept()?;
@@ -224,11 +224,11 @@ fn parser_waits_for_replies() -> Result<(), topology::ReplyError<Error>> {
                 connect::Request(MEMBERS).first([&left, &right], &mut [0; MEMBERS.len()])?;
             b.read_wait(Some(GUARD))?;
             a.write_all(b"*2\r\n$3\r\none\r\n$3\r\nuno\r\n")?;
-            for (socket, reply) in [
+            for (sock, reply) in [
                 (b, b"*2\r\n$3\r\ntwo\r\n$3\r\ndos\r\n".as_slice()),
                 (a, b"*2\r\n$3\r\ntri\r\n$4\r\ntres\r\n".as_slice()),
             ] {
-                socket.exchange(&mut [0; MEMBERS.len()], MEMBERS, reply)?;
+                sock.exchange(&mut [0; MEMBERS.len()], MEMBERS, reply)?;
             }
             b.pong()?;
             a.pong()?;
@@ -240,7 +240,7 @@ fn parser_waits_for_replies() -> Result<(), topology::ReplyError<Error>> {
             Ok(())
         },
         |server| {
-            topology::Prepared::session(config, server, |rt, redis, _| {
+            topology::Prepared::session(cfg, server, |rt, redis, _| {
                 {
                     let (a, b) = turn::TEST
                         .try_run(rt, Join::new(redis.connection(), redis.connection()))

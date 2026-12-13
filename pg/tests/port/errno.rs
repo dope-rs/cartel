@@ -10,7 +10,7 @@ use dope_test::harness::peer;
 use std::{net::SocketAddr, net::TcpListener, time::Duration};
 
 #[test]
-fn rejects_startup() {
+fn reject_login() {
     use cartel_pg::{
         Error,
         protocol::{Reason, encode::Error::Capacity},
@@ -18,16 +18,16 @@ fn rejects_startup() {
 
     for width in [Some(7), Some(8), None] {
         peer::TcpScript::with(
-            move |socket| {
+            move |sock| {
                 if let Some(width) = width {
-                    socket.prepare()?;
-                    startup::read(socket)?;
-                    socket.write_all(startup::AUTH_OK)?;
-                    for length in [8, width] {
-                        socket.write_all(&Frame::new(b'K', &[0; 8][..length]).encode())?;
+                    sock.prepare()?;
+                    startup::read(sock)?;
+                    sock.write_all(startup::AUTH_OK)?;
+                    for len in [8, width] {
+                        sock.write_all(&Frame::new(b'K', &[0; 8][..len]).encode())?;
                     }
                 }
-                socket.read_closed()
+                sock.read_closed()
             },
             |server| {
                 let mut capacity = Queries::CAPACITY;
@@ -59,7 +59,7 @@ fn rejects_startup() {
 }
 
 #[test]
-fn cancel_errno() -> Result<(), topology::Failure> {
+fn keeps_errno() -> Result<(), topology::Failure> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let addr = listener.local_addr().expect("listener address");
     let (result, ()) = thread::Join::scope(

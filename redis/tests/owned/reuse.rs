@@ -4,7 +4,7 @@ use dope_fiber::session::Drive as _;
 use dope_test::alloc::Tracker;
 
 #[test]
-fn pair_survives_reuse() {
+fn keeps_pair() {
     assert_eq!(REPLIES[0].len(), REPLIES[1].len());
     Prepared::replies(
         2,

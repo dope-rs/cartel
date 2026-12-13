@@ -3,8 +3,8 @@ use cartel_sqlite::runtime::{self, Error, Runtime};
 use libsqlite3_sys::{SQLITE_OK, sqlite3_config};
 use std::{path, ptr};
 
-fn has_option(option: &std::ffi::CStr) -> bool {
-    unsafe { libsqlite3_sys::sqlite3_compileoption_used(option.as_ptr()) != 0 }
+fn has_opt(opt: &std::ffi::CStr) -> bool {
+    unsafe { libsqlite3_sys::sqlite3_compileoption_used(opt.as_ptr()) != 0 }
 }
 
 extern "C" fn reject(_: *mut std::ffi::c_void) -> std::ffi::c_int {
@@ -23,8 +23,8 @@ fn initialize(
         SQLITE_OK
     );
     let mut result = Ok(());
-    for command in before.iter().chain(STABLE_COMMANDS).chain(after) {
-        let text = match std::ffi::CString::new(*command) {
+    for cmd in before.iter().chain(STABLE_COMMANDS).chain(after) {
+        let text = match std::ffi::CString::new(*cmd) {
             Ok(text) => text,
             Err(error) => {
                 result = Err(error);
@@ -66,15 +66,15 @@ impl Sealed for Runtime {
     }
 
     fn profile() -> Result<Option<Self>, Error> {
-        let expected = if has_option(c"ENABLE_MEMORY_MANAGEMENT") {
+        let expected = if has_opt(c"ENABLE_MEMORY_MANAGEMENT") {
             Some(Error::GlobalCache)
-        } else if !has_option(c"DISABLE_PAGECACHE_OVERFLOW_STATS") {
+        } else if !has_opt(c"DISABLE_PAGECACHE_OVERFLOW_STATS") {
             Some(Error::CacheStats)
-        } else if has_option(c"ENABLE_STMTVTAB") {
+        } else if has_opt(c"ENABLE_STMTVTAB") {
             Some(Error::StatementVtab)
-        } else if has_option(c"OMIT_WSD") {
+        } else if has_opt(c"OMIT_WSD") {
             Some(Error::WritableStatic)
-        } else if has_option(c"ENABLE_SQLLOG") {
+        } else if has_opt(c"ENABLE_SQLLOG") {
             Some(Error::StatementLog)
         } else {
             None
@@ -128,8 +128,8 @@ impl Sealed for Runtime {
             );
             return Ok(None);
         }
-        let runtime = result?;
+        let rt = result?;
         assert_eq!(pages[0], u64::MAX);
-        Ok(Some(runtime))
+        Ok(Some(rt))
     }
 }

@@ -10,7 +10,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn type_roundtrips_full() -> Result<(), runtime::Error> {
+fn checks_tys() -> Result<(), runtime::Error> {
     fn numbers(row: &Numbers, ints: (i16, i32, i64), floats: (f32, f64), flag: bool, text: &str) {
         assert_eq!((row.v_i16, row.v_i32, row.v_i64), ints);
         assert!((row.v_f32 - floats.0).abs() < 1e-6);

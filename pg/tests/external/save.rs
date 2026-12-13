@@ -15,7 +15,7 @@ use std::time::Duration;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn transaction_options() -> Result<(), runtime::Error> {
+fn sets_opts() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
         rt.drive((), dope_fiber::fiber!('_ => async move {
             for isolation in [
@@ -51,7 +51,7 @@ fn transaction_options() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn savepoint_end() -> Result<(), runtime::Error> {
+fn undo_nested() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
         rt.drive(
             (),

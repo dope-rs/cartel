@@ -29,12 +29,12 @@ use dope_test::{
 use o3::base::time::Positive;
 
 #[test]
-fn waits_expire() -> Result<(), ReplyError> {
+fn expire_waits() -> Result<(), ReplyError> {
     use cartel_redis::protocol::parser::frame::Plan;
     use dope::core::driver::schedule::clock::timer::Exhausted;
 
-    let config = Prepared::config(BASE.window(Positive::from_millis::<5>()))?;
-    Prepared(config, SocketAddr::from(([127, 0, 0, 1], 0)), Plan::new())
+    let cfg = Prepared::config(BASE.window(Positive::from_millis::<5>()))?;
+    Prepared(cfg, SocketAddr::from(([127, 0, 0, 1], 0)), Plan::new())
         .try_run(|runtime, redis, timer| {
             assert!(matches!(
                 runtime.drive((), redis.set_ttl::<()>(b"k", b"v", b"EX", NonZero::<u64>::MIN)),
@@ -98,14 +98,14 @@ fn waits_expire() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn ping_timeout() -> Result<(), ReplyError> {
+fn expire_ping() -> Result<(), ReplyError> {
     enum Ping {
         Detached,
         Pooled,
         Leased,
     }
 
-    let config = Prepared::config(BASE.window(Positive::from_millis::<10>()))?;
+    let cfg = Prepared::config(BASE.window(Positive::from_millis::<10>()))?;
     for mode in [Ping::Detached, Ping::Pooled, Ping::Leased] {
         let detached = matches!(mode, Ping::Detached);
         AcceptScript::with(
@@ -125,7 +125,7 @@ fn ping_timeout() -> Result<(), ReplyError> {
                 next.write_all(b"+PONG\r\n")
             },
             |server| {
-                Prepared::session(config, server, |runtime, redis, _| {
+                Prepared::session(cfg, server, |runtime, redis, _| {
                     assert!(matches!(runtime.drive((), redis.wait_active()), Ok(Ok(()))));
                     let mut old = match mode {
                         Ping::Detached => {
@@ -176,17 +176,17 @@ fn ping_timeout() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn timeout_keeps_new_lease() -> Result<(), ReplyError<held::Error>> {
-    let config = Prepared::config(BASE.window(Positive::from_millis::<100>()))?;
+fn spares_lease() -> Result<(), ReplyError<held::Error>> {
+    let cfg = Prepared::config(BASE.window(Positive::from_millis::<100>()))?;
     AcceptScript::with(
         |peer| {
-            let socket = peer.accept_in(Some(Duration::from_secs(1)))?;
-            socket.read_wait(Some(GUARD))?;
-            socket.exchange(&mut [0; PING.len()], PING, b"-ERR completed\r\n")?;
-            socket.pong()
+            let sock = peer.accept_in(Some(Duration::from_secs(1)))?;
+            sock.read_wait(Some(GUARD))?;
+            sock.exchange(&mut [0; PING.len()], PING, b"-ERR completed\r\n")?;
+            sock.pong()
         },
         |server| {
-            Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(cfg, server, |runtime, redis, _| {
                 assert!(matches!(runtime.drive((), redis.wait_active()), Ok(Ok(()))));
                 let mut old = pin!(Task::new(redis.command::<(), _>(&[b"PING"])));
                 assert!(matches!(
@@ -224,28 +224,28 @@ fn timeout_keeps_new_lease() -> Result<(), ReplyError<held::Error>> {
 }
 
 #[test]
-fn release_wakes_waiters() -> Result<(), ReplyError> {
-    let config = Prepared::config(Builder::new(PAIR).window(Positive::from_secs::<1>()))?;
+fn wake_waiters() -> Result<(), ReplyError> {
+    let cfg = Prepared::config(Builder::new(PAIR).window(Positive::from_secs::<1>()))?;
     AcceptScript::with(
         |peer| {
             let timeout = Some(Duration::from_secs(1));
-            let sockets = [peer.accept_in(timeout)?, peer.accept_in(timeout)?];
-            let [first, _] = Request(PING).first(sockets.each_ref(), &mut [0; PING.len()])?;
+            let socks = [peer.accept_in(timeout)?, peer.accept_in(timeout)?];
+            let [first, _] = Request(PING).first(socks.each_ref(), &mut [0; PING.len()])?;
             first.write_all(b"+PONG\r\n")?;
-            for socket in &sockets {
-                socket.read_wait(Some(Duration::from_millis(500)))?;
-                socket.wait_closed()?;
+            for sock in &socks {
+                sock.read_wait(Some(Duration::from_millis(500)))?;
+                sock.wait_closed()?;
             }
             Ok::<_, peer::Error>(())
         },
         |server| {
-            Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(cfg, server, |rt, redis, _| {
                 let held = (
-                    Prepared::lease(runtime, redis).expect("first lease"),
-                    Prepared::lease(runtime, redis).expect("second lease"),
+                    Prepared::lease(rt, redis).expect("first lease"),
+                    Prepared::lease(rt, redis).expect("second lease"),
                 );
                 let joined = Join::new(redis.command::<(), _>(&[b"PING"]), redis.connection());
-                let result = runtime.drive((), Release::new(joined, held));
+                let result = rt.drive((), Release::new(joined, held));
                 let (ping, lease) = result.expect("drive released waiters");
                 assert!(ping.is_ok(), "released request must complete");
                 assert!(lease.is_ok(), "released lease must wake its waiter");
@@ -256,19 +256,19 @@ fn release_wakes_waiters() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn idle_lease_remains() -> Result<(), ReplyError> {
-    let config = Builder::new(settings::Capacities {
+fn keeps_idle() -> Result<(), ReplyError> {
+    let cfg = Builder::new(settings::Capacities {
         admission_waiters: 1,
         ..PAIR
     })
     .window(Positive::from_secs::<1>());
-    let config = Prepared::config(config)?;
+    let cfg = Prepared::config(cfg)?;
     AcceptScript::with(
         |peer| {
             let timeout = Some(Duration::from_secs(1));
-            let sockets = [peer.accept_in(timeout)?, peer.accept_in(timeout)?];
+            let socks = [peer.accept_in(timeout)?, peer.accept_in(timeout)?];
             let mut buf = [0; PING.len()];
-            let [idle, busy] = Request(PING).first(sockets.each_ref(), &mut buf)?;
+            let [idle, busy] = Request(PING).first(socks.each_ref(), &mut buf)?;
             let pong = b"+PONG\r\n".as_slice();
             idle.write_all(pong)?;
             busy.read_wait(timeout)?;
@@ -279,7 +279,7 @@ fn idle_lease_remains() -> Result<(), ReplyError> {
             busy.replies(GUARD, &[(PING, pong)])
         },
         |server| {
-            Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(cfg, server, |runtime, redis, _| {
                 let mut blocked = Prepared::lease(runtime, redis).expect("blocked lease");
                 let mut idle = Prepared::lease(runtime, redis).expect("idle lease");
                 assert!(matches!(runtime.drive((), idle.ping()), Ok(Ok(()))));

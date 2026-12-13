@@ -2,7 +2,7 @@ use cartel_redis::client::settings::{Builder, Bulk, Capacities, Error, Field, MA
 use dope_fiber::task::wait;
 use o3::buffer::pool::LayoutError;
 
-const MINIMUM: Capacities = Capacities {
+const MIN: Capacities = Capacities {
     connections: 1,
     admission_waiters: 1,
     inflight: 1,
@@ -31,17 +31,17 @@ const TAPE: Builder = Builder::new(Capacities {
     response_values: 9,
     response_frame_bytes: 8,
     response_frame_values: 7,
-    ..MINIMUM
+    ..MIN
 });
 const LARGE: usize = MAX_FRAME_CAPACITY + 1;
 const WIDE: Builder = Builder::new(Capacities {
     response_bytes: LARGE,
     response_frame_bytes: LARGE,
-    ..MINIMUM
+    ..MIN
 });
 
 #[test]
-fn capacities_match() {
+fn matches_caps() {
     let config = DIRECT.build().expect("direct pool");
     assert_eq!(config.connections(), 2);
     assert_eq!(config.request_pool().slots(), 4);
@@ -58,7 +58,7 @@ fn capacities_match() {
         response_bytes: 32_768,
         response_values: 5,
         response_frame_bytes: 32_768,
-        ..MINIMUM
+        ..MIN
     })
     .build()
     .expect("warm pool");
@@ -70,7 +70,7 @@ fn capacities_match() {
 }
 
 #[test]
-fn invalid_capacity_fails() {
+fn reject_cap() {
     use Error::{Above, BulkPool, NotGreater, Zero};
 
     let maximum = u32::MAX as usize;
@@ -83,23 +83,23 @@ fn invalid_capacity_fails() {
         response_values: 257,
         response_frame_bytes: 1024,
         response_frame_values: 257,
-        ..MINIMUM
+        ..MIN
     });
     let parser = Builder::new(Capacities {
         connections: lanes,
         inflight: lanes,
         response_values: maximum,
         response_frame_values: maximum,
-        ..MINIMUM
+        ..MIN
     })
     .parser_lanes(lanes);
     let queue = Builder::new(Capacities {
         admission_waiters: waiters + 1,
-        ..MINIMUM
+        ..MIN
     });
     let empty = Builder::new(Capacities {
         connections: 0,
-        ..MINIMUM
+        ..MIN
     });
     for (builder, field, actual, maximum) in [
         (

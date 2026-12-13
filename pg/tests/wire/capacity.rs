@@ -29,7 +29,7 @@ fn assert_capacity(failure: Option<&reply::Error<'_>>, expected: (usize, usize))
 }
 
 #[test]
-fn header_admits_frame() {
+fn admits_frame() {
     for (limit, bytes, required) in [
         (12, b"D\0\0\0".as_slice(), 5),
         (12, b"D\0\0\0\x04", 5),
@@ -61,7 +61,7 @@ fn header_admits_frame() {
 }
 
 #[test]
-fn request_slot_minimum() {
+fn sizes_slot() {
     use dope::{
         core::client::provider::{Cause, Diagnostic},
         manifold::BuildError,
@@ -92,7 +92,7 @@ fn request_slot_minimum() {
 }
 
 #[test]
-fn bounds_collected_rows() {
+fn bounds_rows() {
     let mut wire = Frame::batch([
         Frame::new(b'D', &[0, 1, 0xff, 0xff, 0xff, 0xff]),
         Frame::new(b'D', &[0, 1, 0, 0, 0, 0]),
@@ -109,14 +109,14 @@ fn bounds_collected_rows() {
 }
 
 #[test]
-fn reports_prefix_capacity() -> Result<(), topology::Failure> {
+fn sizes_prefix() -> Result<(), topology::Failure> {
     enum Request {
         Begin,
         Params,
         Fixed(bool),
     }
     use Request::{Begin, Fixed, Params};
-    for (request, bytes, expected) in [
+    for (req, bytes, expected) in [
         (Begin, 1, (4, 0)),
         (Begin, 5, (1, 0)),
         (Begin, 8, (5, 2)),
@@ -130,29 +130,26 @@ fn reports_prefix_capacity() -> Result<(), topology::Failure> {
         (Params, 17, (4, 0)),
         (Fixed(true), 47, (48, 47)),
     ] {
-        let mut capacity = Database::CAPACITY;
-        capacity.requests.frame_bytes = bytes;
-        let plan = try_plan::<Bindings>(capacity).expect("prefix capacity");
+        let mut cap = Database::CAPACITY;
+        cap.requests.frame_bytes = bytes;
+        let plan = try_plan::<Bindings>(cap).expect("prefix capacity");
         topology::try_run(
             plan,
             ([127, 0, 0, 1], 0).into(),
             (1, 1_000),
             Throughput,
-            |runtime| {
-                let client = runtime.root_client();
-                if let Begin = request {
-                    let failure = runtime
-                        .drive((), client.begin())
-                        .expect("begin driver")
-                        .err();
+            |rt| {
+                let client = rt.root_client();
+                if let Begin = req {
+                    let failure = rt.drive((), client.begin()).expect("begin driver").err();
                     return assert_capacity(failure.as_ref(), expected);
                 }
                 let calls = Cell::new(0);
                 let ordinal = Cell::new(0);
                 for attempt in 1..=2 {
-                    let failure = if let Fixed(reached) = request {
+                    let failure = if let Fixed(reached) = req {
                         let target = if reached { attempt } else { 0 };
-                        let frame = runtime
+                        let frame = rt
                             .drive((), client.acquire())
                             .expect("frame driver")
                             .map_err(Operation::from)
@@ -162,18 +159,17 @@ fn reports_prefix_capacity() -> Result<(), topology::Failure> {
                             (&calls, &ordinal),
                         );
                         assert_eq!(ordinal.get(), target);
-                        runtime.drive((), query).expect("collection driver").err()
+                        rt.drive((), query).expect("collection driver").err()
                     } else {
-                        runtime
-                            .drive(
-                                (),
-                                Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(
-                                    client,
-                                    (7, "ok", &["x"]),
-                                ),
-                            )
-                            .expect("prefix driver")
-                            .err()
+                        rt.drive(
+                            (),
+                            Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(
+                                client,
+                                (7, "ok", &["x"]),
+                            ),
+                        )
+                        .expect("prefix driver")
+                        .err()
                     };
                     assert_capacity(failure.as_ref(), expected);
                 }
@@ -184,15 +180,13 @@ fn reports_prefix_capacity() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn bind_failures_recover() -> Result<(), topology::Failure> {
+fn retry_bind() -> Result<(), topology::Failure> {
     TcpScript::with(Bind::serve, |server| {
-        let config = <config::Config>::new(Database::CAPACITY)
-            .and_then(|config| config.with_groups(Queries::MIN_GROUPS))
+        let cfg = <config::Config>::new(Database::CAPACITY)
+            .and_then(|cfg| cfg.with_groups(Queries::MIN_GROUPS))
             .expect("one request frame and group");
-        let plan = port::Port::<Bindings>::plan(
-            Queries::try_config().expect("database credentials"),
-            config,
-        );
+        let plan =
+            port::Port::<Bindings>::plan(Queries::try_config().expect("database credentials"), cfg);
         topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
             let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
             let calls = Cell::new(0);
@@ -241,12 +235,12 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                 .expect("fixed request");
             assert!(first.is_none());
             let order = [const { Cell::new(0) }; 13];
-            let params = order.each_ref().map(|ordinal| (&calls, ordinal));
+            let param = order.each_ref().map(|ordinal| (&calls, ordinal));
             let mut out = MaybeUninit::uninit();
             let failure = runtime
                 .drive(
                     (),
-                    client.run_group::<CountedBind, _, _, 13>(params, &mut out),
+                    client.run_group::<CountedBind, _, _, 13>(param, &mut out),
                 )
                 .expect("group driver")
                 .err()
@@ -256,7 +250,7 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                 order.map(Cell::into_inner),
                 [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]
             );
-            for (text, array, expected) in [
+            for (text, arr, expected) in [
                 (OVERSIZED, &["x"][..], (512, 483)),
                 ("ok", &["kept", OVERSIZED][..], (512, 445)),
                 (&OVERSIZED[..456], &[][..], (4, 3)),
@@ -264,7 +258,7 @@ fn bind_failures_recover() -> Result<(), topology::Failure> {
                 let result = runtime
                     .drive(
                         (),
-                        Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, text, array)),
+                        Bind::run::<_, _, _, _, _, ExtractUnit, (), _>(client, (7, text, arr)),
                     )
                     .expect("bind driver");
                 assert_capacity(result.as_ref().err(), expected);

@@ -17,25 +17,25 @@ use std::mem::MaybeUninit;
 use std::{net::SocketAddr, pin::pin, task::Poll};
 
 #[test]
-fn timer_capacity_is_exact() {
+fn fits_exactly() {
     use cartel_pg::Error::{Deadline, GroupDisabled, Request, RequestCapacity};
     use reply::Error::Driver;
 
-    let capacity = config::Capacities {
+    let cap = config::Capacities {
         admission_waiters: 1,
         ..Queries::ONE_INFLIGHT
     };
     topology::Scope::<_, Operation>::default().session::<false, _, _>(
-        try_plan::<Database>(capacity).expect("database config"),
+        try_plan::<Database>(cap).expect("database config"),
         SocketAddr::from(([127, 0, 0, 1], 0)),
         (1, 1_024),
         Throughput,
-        |runtime, timer| {
-            let client = runtime.root_client();
+        |rt, timer| {
+            let client = rt.root_client();
             let mut alarms = Queries::alarms(timer);
             let invalid = client.command("SELECT\0");
             let alarms = &mut alarms;
-            let exchange = dope_fiber::fiber!('_ => async move {
+            let xchg = dope_fiber::fiber!('_ => async move {
                 let invalid = invalid.await;
                 let pending = client.command("SELECT 1");
                 let begin = client.begin();
@@ -67,7 +67,7 @@ fn timer_capacity_is_exact() {
                 assert!(matches!(failed.await, Err(Driver(Request(StatementSqlNul { position: 6 })))));
                 alarm
             });
-            let _alarm = runtime.drive((), exchange)?;
+            let _alarm = rt.drive((), xchg)?;
             Ok(())
         },
     )
@@ -76,10 +76,10 @@ fn timer_capacity_is_exact() {
 }
 
 #[test]
-fn typed_queries_free_timer() {
+fn frees_timer() {
     let bytes = Database::text(7, b"retained");
     TcpScript::with(
-        |socket| Database::serve_timers(socket, &bytes),
+        |sock| Database::serve_timers(sock, &bytes),
         |server| {
             topology::Scope::<_, Operation>::default().session::<false, _, _>(
                 try_plan::<Database>(Database::CAPACITY).expect("database config"),

@@ -38,19 +38,19 @@ impl ops::Deref for Lease<'_> {
 
 impl Database {
     pub(crate) fn initialize(_: runtime::raw::Permit) -> Result<(), Error> {
-        if has_option(c"ENABLE_MEMORY_MANAGEMENT") {
+        if has_opt(c"ENABLE_MEMORY_MANAGEMENT") {
             return Err(Error::GlobalCache);
         }
-        if !has_option(c"DISABLE_PAGECACHE_OVERFLOW_STATS") {
+        if !has_opt(c"DISABLE_PAGECACHE_OVERFLOW_STATS") {
             return Err(Error::CacheStats);
         }
-        if has_option(c"ENABLE_STMTVTAB") {
+        if has_opt(c"ENABLE_STMTVTAB") {
             return Err(Error::StatementVtab);
         }
-        if has_option(c"OMIT_WSD") {
+        if has_opt(c"OMIT_WSD") {
             return Err(Error::WritableStatic);
         }
-        if has_option(c"ENABLE_SQLLOG") {
+        if has_opt(c"ENABLE_SQLLOG") {
             return Err(Error::StatementLog);
         }
         let code =
@@ -174,8 +174,8 @@ impl Connection {
         }
     }
 
-    pub(crate) fn limit(&self, id: i32, value: i32) -> i32 {
-        unsafe { libsqlite3_sys::sqlite3_limit(self.raw.as_ptr(), id, value) }
+    pub(crate) fn limit(&self, id: i32, val: i32) -> i32 {
+        unsafe { libsqlite3_sys::sqlite3_limit(self.raw.as_ptr(), id, val) }
     }
 
     pub(crate) fn checkpoint(&self, pages: u32) -> Result<(), crate::Error> {
@@ -189,19 +189,19 @@ impl Connection {
 
     pub(crate) fn lookaside<I: crate::catalogs::Catalog>(
         &self,
-        source: &array::raw::Partition<local::Fields<'_, I>, app::Retired>,
+        src: &array::raw::Partition<local::Fields<'_, I>, app::Retired>,
     ) -> Result<(), Failure> {
-        let (width, slots) = source.lookaside.sqlite_parts();
-        let memory = if slots == 0 {
+        let (width, slots) = src.lookaside.sqlite_parts();
+        let mem = if slots == 0 {
             ptr::null_mut()
         } else {
-            source.tail_ptr()
+            src.tail_ptr()
         };
         let code = unsafe {
             libsqlite3_sys::sqlite3_db_config(
                 self.raw.as_ptr(),
                 libsqlite3_sys::SQLITE_DBCONFIG_LOOKASIDE,
-                memory.cast::<std::ffi::c_void>(),
+                mem.cast::<std::ffi::c_void>(),
                 width,
                 slots,
             )
@@ -228,9 +228,9 @@ impl Connection {
     }
 }
 
-fn has_option(option: &std::ffi::CStr) -> bool {
+fn has_opt(opt: &std::ffi::CStr) -> bool {
     // SAFETY: in any phase, SQLite only compares this live NUL-terminated name with its static option table.
-    unsafe { libsqlite3_sys::sqlite3_compileoption_used(option.as_ptr()) != 0 }
+    unsafe { libsqlite3_sys::sqlite3_compileoption_used(opt.as_ptr()) != 0 }
 }
 
 impl Connection {
@@ -258,10 +258,10 @@ impl Connection {
         &self,
         work: &work::Work,
         name: &std::ffi::CStr,
-        value: i64,
+        val: i64,
     ) -> Result<(), Failure> {
-        let mut buffer = [mem::MaybeUninit::uninit(); _];
-        self.exec(work, Sql::pragma(work, &mut buffer, name, value)?)
+        let mut buf = [mem::MaybeUninit::uninit(); _];
+        self.exec(work, Sql::pragma(work, &mut buf, name, val)?)
     }
 
     pub(crate) fn exec(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
@@ -282,8 +282,8 @@ impl Connection {
         op: sys::Control,
     ) -> Result<(), Failure> {
         let _grant = work.grant(work::Permission::Control);
-        let mut buffer = [0; _];
-        let mut stmt = self.transient::<true>(work, op.sql(&mut buffer))?;
+        let mut buf = [0; _];
+        let mut stmt = self.transient::<true>(work, op.sql(&mut buf))?;
         let result = Step::try_from(stmt.step()).map(drop).map_err(Into::into);
         Failure::settle(work, result, stmt.finalize())
     }
@@ -294,8 +294,8 @@ impl Connection {
 
     pub(crate) fn integer(&self, work: &work::Work, sql: Sql<'_>) -> Result<i64, Failure> {
         let mut stmt = self.transient::<false>(work, sql)?;
-        let value = stmt.integer();
-        sys::complete::<true, _>(work, stmt, value)
+        let val = stmt.integer();
+        sys::complete::<true, _>(work, stmt, val)
     }
 
     pub(crate) fn journal(
@@ -304,8 +304,8 @@ impl Connection {
         sql: Sql<'_>,
     ) -> Result<journal::Mode, Failure> {
         let mut stmt = self.transient::<false>(work, sql)?;
-        let value = stmt.journal();
-        sys::complete::<true, _>(work, stmt, value)
+        let val = stmt.journal();
+        sys::complete::<true, _>(work, stmt, val)
     }
 }
 

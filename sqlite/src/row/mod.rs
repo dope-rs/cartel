@@ -207,8 +207,8 @@ impl<'rows> Arena<'rows> {
 
     pub(crate) fn retain<R: Decode>(
         self,
-        value: R::Borrowed<'_>,
+        val: R::Borrowed<'_>,
     ) -> Result<R::Borrowed<'rows>, crate::Error> {
-        R::retain(value, &mut Retainer::<()>::new(self, 1)?)
+        R::retain(val, &mut Retainer::<()>::new(self, 1)?)
     }
 }

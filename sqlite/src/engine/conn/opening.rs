@@ -38,16 +38,16 @@ impl Opening {
     pub(super) fn configure<I: catalogs::Catalog>(
         &mut self,
         db: &sys::Connection,
-        source: &conn::Storage<'_, I>,
+        src: &conn::Storage<'_, I>,
         budget: root::Budget<'_, '_>,
     ) -> Result<Poll<()>, sys::Failure> {
-        let work = &source.work;
-        let config = source.config.native();
+        let work = &src.work;
+        let cfg = src.config.native();
         loop {
             self.phase = match self.phase {
                 Step::Limits => {
-                    db.lookaside(source)?;
-                    let sql = config.sql_bytes;
+                    db.lookaside(src)?;
+                    let sql = cfg.sql_bytes;
                     let max = db.limit(libsqlite3_sys::SQLITE_LIMIT_SQL_LENGTH, -1);
                     if sql > max {
                         return Err(crate::Error::StatementSqlLimit {
@@ -58,10 +58,7 @@ impl Opening {
                     }
                     db.limit(libsqlite3_sys::SQLITE_LIMIT_ATTACHED, 0);
                     db.limit(libsqlite3_sys::SQLITE_LIMIT_WORKER_THREADS, 0);
-                    db.limit(
-                        libsqlite3_sys::SQLITE_LIMIT_VDBE_OP,
-                        config.program_ops.get(),
-                    );
+                    db.limit(libsqlite3_sys::SQLITE_LIMIT_VDBE_OP, cfg.program_ops.get());
                     Step::TemporaryStore
                 }
                 Step::TemporaryStore => {
@@ -69,11 +66,11 @@ impl Opening {
                     Step::MainCache
                 }
                 Step::MainCache => {
-                    db.pragma(work, c"cache_size", i64::from(config.main_kib.get()))?;
+                    db.pragma(work, c"cache_size", i64::from(cfg.main_kib.get()))?;
                     Step::TemporaryCache
                 }
                 Step::TemporaryCache => {
-                    db.pragma(work, c"temp.cache_size", i64::from(config.temp_kib.get()))?;
+                    db.pragma(work, c"temp.cache_size", i64::from(cfg.temp_kib.get()))?;
                     match self.storage {
                         database::Kind::File => Step::Journal,
                         database::Kind::Memory => Step::Mapped,
@@ -115,7 +112,7 @@ impl Opening {
                     Step::VerifyMainCache
                 }
                 Step::VerifyMainCache => {
-                    let expected = i64::from(config.main_kib.get());
+                    let expected = i64::from(cfg.main_kib.get());
                     let actual = db.integer(work, Sql::MAIN_CACHE)?;
                     if actual != expected {
                         return Err(crate::Error::MainCache { expected, actual }.into());
@@ -123,7 +120,7 @@ impl Opening {
                     Step::VerifyTemporaryCache
                 }
                 Step::VerifyTemporaryCache => {
-                    let expected = i64::from(config.temp_kib.get());
+                    let expected = i64::from(cfg.temp_kib.get());
                     let actual = db.integer(work, Sql::TEMP_CACHE)?;
                     if actual != expected {
                         return Err(crate::Error::TemporaryCache { expected, actual }.into());
@@ -143,8 +140,8 @@ impl Opening {
         }
         let value = self.options.mapped_bytes;
         let bytes = i64::try_from(value).map_err(|_range| crate::Error::MappedBytes { value })?;
-        let mut buffer = [mem::MaybeUninit::uninit(); _];
-        let sql = Sql::pragma(work, &mut buffer, c"mmap_size", bytes)?;
+        let mut buf = [mem::MaybeUninit::uninit(); _];
+        let sql = Sql::pragma(work, &mut buf, c"mmap_size", bytes)?;
         let mut stmt = db.transient::<false>(work, sql)?;
         match stmt.integer() {
             Err(Failure::Final(crate::Error::QueryReturnedNoRows)) => {

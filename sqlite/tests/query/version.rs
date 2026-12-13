@@ -16,8 +16,8 @@ use std::{num::NonZero, time::Duration};
 type Failing = BrokenVault<{ LIMIT * 3 / 4 }>;
 
 #[test]
-fn versioned_install() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("query::version::versioned_install").expect("child") {
+fn installs_ver() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("query::version::installs_ver").expect("child") {
         return Ok(());
     }
     assert_eq!((Item::TABLE, Item::PRIMARY_KEY), ("item", "id"));
@@ -101,15 +101,15 @@ fn versioned_install() -> Result<(), plan::Error> {
     };
     bounded.work.open.progress = Progress::new(NonZero::<u64>::MIN.saturating_add(4095));
     bounded.work.cleanup = Progress::new(NonZero::<u64>::MIN);
-    let mut memory = MEMORY;
-    memory.statement_bytes = 1 << 20;
+    let mut mem = MEMORY;
+    mem.statement_bytes = 1 << 20;
     let peer = plan::Plan::<Stable>::try_file(runtime, &broken, STABLE_COMMANDS, limits, MEMORY)?;
-    let plan = plan::Plan::<Failing>::try_file(runtime, &broken, &[], bounded, memory)?;
+    let plan = plan::Plan::<Failing>::try_file(runtime, &broken, &[], bounded, mem)?;
     let mut report = open::Completion::new();
     plan.stored(|storage, core| {
-        peer.try_run("seed items", |driver, mut conn| {
+        peer.try_run("seed items", |drv, mut conn| {
             let tx = turn::TEST
-                .try_run(driver, TransactionBehavior::Immediate.begin(&mut conn))?
+                .try_run(drv, TransactionBehavior::Immediate.begin(&mut conn))?
                 .expect("hold writer");
             let install = storage.pinned().install(&mut report);
             let install = core
@@ -117,7 +117,7 @@ fn versioned_install() -> Result<(), plan::Error> {
                 .expect("startup")
                 .expect("busy yield");
             turn::TEST
-                .try_run(driver, tx.rollback())?
+                .try_run(drv, tx.rollback())?
                 .expect("release writer");
             assert!(
                 core.drive(plan::Pending(install))
@@ -132,7 +132,7 @@ fn versioned_install() -> Result<(), plan::Error> {
         cleanup: Some((Error::WorkExhausted, None)),
     }) if code.get() == libsqlite3_sys::SQLITE_ERROR));
     report.take().expect("errors observed once");
-    plan::Plan::<Failing>::try_file(runtime, &broken, &[], bounded, memory)?
+    plan::Plan::<Failing>::try_file(runtime, &broken, &[], bounded, mem)?
         .stored(|storage, core| {
             let result = core.drive(Forgotten {
                 root: storage.pinned().install(&mut report),
@@ -146,7 +146,7 @@ fn versioned_install() -> Result<(), plan::Error> {
         cleanup: None,
     }) if code.get() == libsqlite3_sys::SQLITE_ERROR));
     report.take().expect("primary observed once");
-    let result = plan::Plan::<Failing>::try_file(runtime, &broken, &[], bounded, memory)?
+    let result = plan::Plan::<Failing>::try_file(runtime, &broken, &[], bounded, mem)?
         .stored(|storage, core| {
             core.drive(storage.pinned().install(&mut report))
                 .expect("finish")

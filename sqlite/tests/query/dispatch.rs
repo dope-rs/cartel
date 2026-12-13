@@ -15,8 +15,8 @@ use dope_test::turn;
 use std::mem;
 
 #[test]
-fn query_dispatch() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("query::dispatch::query_dispatch").expect("child") {
+fn runs_queries() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("query::dispatch::runs_queries").expect("child") {
         return Ok(());
     }
     let entry = UserQueryPeerIds::ENTRY;

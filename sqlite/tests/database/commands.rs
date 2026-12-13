@@ -6,8 +6,8 @@ use dope_test::{reclaim::Events, turn};
 use std::path::Path;
 
 #[test]
-fn commands() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("database::commands::commands").expect("child") {
+fn orders_sql() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("database::commands::orders_sql").expect("child") {
         return Ok(());
     }
     let runtime = Runtime::setup(&[])?;
@@ -29,9 +29,9 @@ fn commands() -> Result<(), plan::Error> {
     let path = dir.path().join("ordered.db");
     let plan = plan::Plan::<Staged>::try_file(runtime, &path, &commands, LIMITS, MEMORY)?;
     assert!(!path.exists());
-    let totals = plan.try_run("ordered commands", |driver, conn| {
+    let totals = plan.try_run("ordered commands", |drv, conn| {
         turn::TEST.try_run(
-            driver,
+            drv,
             Staged::TOTALS.run::<Value<(i64, i64)>, _>(&conn, (), ()),
         )
     })?;

@@ -28,7 +28,7 @@ use dope_test::turn;
 use std::pin::pin;
 
 #[test]
-fn collects_multiple_rows() -> Result<(), topology::Failure> {
+fn collect_rows() -> Result<(), topology::Failure> {
     let first = Database::mixed(3, 4, 0, b"\x01[]", 5);
     let second = Database::mixed(7, 8, 1, b"\x01{}", 9);
     let total = first.len() + second.len();
@@ -40,9 +40,9 @@ fn collects_multiple_rows() -> Result<(), topology::Failure> {
     trailing.push(9);
     let body = Wire::try_new(&[]).expect("empty body");
     TcpScript::with(
-        |socket| {
+        |sock| {
             Database::serve(
-                socket,
+                sock,
                 [
                     &[mixed[0], &second[..second.len() - 1], mixed[1]][..],
                     &[mixed[0], &second[..second.len() - 1]][..],
@@ -202,12 +202,12 @@ fn collects_multiple_rows() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn owned_batch_failure() -> Result<(), topology::Failure> {
+fn drops_batch() -> Result<(), topology::Failure> {
     let first = Database::text(3, b"first");
     let mut second = Database::text(7, b"second");
     second.push(9);
     TcpScript::with(
-        |socket| Database::serve(socket, [[first.as_slice(), second.as_slice()]]),
+        |sock| Database::serve(sock, [[first.as_slice(), second.as_slice()]]),
         |server| {
             let header = Frame::header(b'D', 0).len();
             let mut caps = Database::CAPACITY;
@@ -246,7 +246,7 @@ fn owned_batch_failure() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn rejects_malformed_ranges() -> Result<(), topology::Failure> {
+fn deny_ranges() -> Result<(), topology::Failure> {
     use std::ops::Bound::{Excluded, Included};
 
     let rows: &[&[u8]] = &[
@@ -255,7 +255,7 @@ fn rejects_malformed_ranges() -> Result<(), topology::Failure> {
         b"\0\x01\0\0\0\x03\x01xx",
         b"\0\x01\0\0\0\x06\x12\0\0\0\x08x",
     ];
-    TcpScript::with(|socket| Database::serve(socket, [rows.iter().copied()]), |server| {
+    TcpScript::with(|sock| Database::serve(sock, [rows.iter().copied()]), |server| {
         let caps = Database::CAPACITY;
         let label = "x".repeat(caps.requests.frame_bytes - Bind::<RangeQueryBounds>::size() - 9);
         let plan = try_plan::<RangeQuery>(caps).expect("range catalog");
@@ -281,7 +281,7 @@ fn rejects_malformed_ranges() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn rejects_malformed_text() -> Result<(), RowError> {
+fn reject_text() -> Result<(), RowError> {
     let mut width = Database::text(3, b"name");
     width[2..6].copy_from_slice(&7i32.to_be_bytes());
     let mut null = Database::text(3, b"");
@@ -348,7 +348,7 @@ fn rejects_malformed_text() -> Result<(), RowError> {
 }
 
 #[test]
-fn manual_error_recovers() -> Result<(), RowError> {
+fn resumes_read() -> Result<(), RowError> {
     let bytes = b"\0\x02\0\0\0\x01x\0\0\0\x02ok";
     Database::rows::<RecoverQuery, _, _, 1>([bytes], |_, row| {
         assert_eq!(row.decode().expect("row"), (true, "ok"));
@@ -358,7 +358,7 @@ fn manual_error_recovers() -> Result<(), RowError> {
 }
 
 #[test]
-fn retains_mixed_widths() -> Result<(), RowError> {
+fn mixes_widths() -> Result<(), RowError> {
     let valid = Database::mixed(i64::MIN, i32::MIN, 1, "\x01[\"여름\"]".as_bytes(), i64::MAX);
     let mixed = |mode, tags: &[u8]| Database::mixed(3, 4, mode, tags, 5);
     let mut width = mixed(1, b"\x01[]");
@@ -413,7 +413,7 @@ fn retains_mixed_widths() -> Result<(), RowError> {
 }
 
 #[test]
-fn json_ownership() -> Result<(), RowError> {
+fn owns_json() -> Result<(), RowError> {
     let bytes = Database::mixed(3, 4, 1, b"\x01[]", 5);
     for (input, allowed) in [
         (bytes.as_slice(), Some(0)),
@@ -463,7 +463,7 @@ fn json_ownership() -> Result<(), RowError> {
 }
 
 #[test]
-fn array_progress() -> Result<(), RowError> {
+fn advances_arr() -> Result<(), RowError> {
     let mut bytes = Wire::try_new(&[
         0, 0, 0, 4, 255, 255, 255, 255, 0, 0, 0, 8, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0xe2,
         0x82, 0xac, 9,
@@ -506,7 +506,7 @@ fn array_progress() -> Result<(), RowError> {
 }
 
 #[test]
-fn array_collect() -> Result<(), RowError> {
+fn collect_arr() -> Result<(), RowError> {
     use o3::alloc::Error::Exhausted;
 
     let values = ["", "", "first", "second"];
@@ -534,10 +534,10 @@ fn array_collect() -> Result<(), RowError> {
     ] {
         let bytes = ArrayQuery::wire(items, suffix);
         Database::rows::<ArrayQuery, _, _, 1>([&bytes], |_, row| {
-            let array = Tracker::no_alloc(|| row.decode()).expect("array row");
+            let arr = Tracker::no_alloc(|| row.decode()).expect("array row");
             for &(allowed, size) in budgets {
                 let (result, counts) =
-                    Tracker::measure(|| Tracker::fail_after(allowed, || array.try_collect()));
+                    Tracker::measure(|| Tracker::fail_after(allowed, || arr.try_collect()));
                 match expected {
                     Ok(values) => {
                         let owned = result.expect("owned array");

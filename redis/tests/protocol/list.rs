@@ -15,7 +15,7 @@ use dope_fiber::session::Drive as _;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 #[test]
-fn owned_rows() {
+fn owns_rows() {
     use crate::common::command::{restored, scored};
     use cartel_redis::client::GeoCoord;
 
@@ -57,7 +57,7 @@ fn owned_rows() {
                 })
             ));
             let actual = match values.try_array::<4>() {
-                Ok(array) => array,
+                Ok(arr) => arr,
                 Err(error) => panic!("optional array: {:?}", error.as_ref()),
             };
             assert_eq!(actual, expected);
@@ -149,7 +149,7 @@ fn owned_rows() {
 }
 
 #[test]
-fn array() {
+fn reads_arr() {
     let replies: [(&[u8], &[u8]); _] = [
         (MEMBERS, ARRAY),
         (
@@ -162,8 +162,8 @@ fn array() {
         (ENTRIES, REPLIES[0]),
         (ENTRIES, b"*3\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n"),
     ];
-    Prepared::replies(1, &replies, |runtime, redis| {
-        let mut members = || runtime.drive((), redis.smembers(b"set")).expect("driver");
+    Prepared::replies(1, &replies, |rt, redis| {
+        let mut members = || rt.drive((), redis.smembers(b"set")).expect("driver");
         {
             let values = Prepared::ok(members());
             assert_eq!(values.len(), 3);
@@ -205,8 +205,8 @@ fn array() {
             assert_eq!(row.values(), [b"one".as_slice(), b"two", b"three"]);
             let row = row.advance().continue_value().expect("second row");
             assert_eq!(row.values(), [b"four".as_slice(), b"five", b"six"]);
-            let index = row.index();
-            let error = row.fail::<_, Infallible>(bulks::Select::at::<1>(index));
+            let idx = row.index();
+            let error = row.fail::<_, Infallible>(bulks::Select::at::<1>(idx));
             assert!(matches!(error, pair::VisitError::Value { value, error: 1 }
                                     if value.as_ref() == b"five"));
         }
@@ -235,7 +235,7 @@ fn array() {
             next = row.advance();
         }
         drop(next);
-        let mut pairs = || runtime.drive((), redis.hgetall(b"hash")).expect("driver");
+        let mut pairs = || rt.drive((), redis.hgetall(b"hash")).expect("driver");
         Prepared::ok(pairs());
         assert!(matches!(
             pairs(),
@@ -249,7 +249,7 @@ fn array() {
 }
 
 #[test]
-fn integer_array() -> Result<(), ReplyError> {
+fn reads_ints() -> Result<(), ReplyError> {
     use crate::common::session::held::Socket as _;
     use dope_test::harness::{GUARD, peer};
     const IDS: &[u8] = b"*1\r\n$3\r\nIDS\r\n";
@@ -262,7 +262,7 @@ fn integer_array() -> Result<(), ReplyError> {
         (b"*2\r\n:2\r\n$1\r\n1\r\n", Err(Kind::Decode)),
         (b"*2\r\n:2\r\n-ERR nested\r\n", Err(Kind::Server)),
     ];
-    let config = Prepared::config(Prepared::commands(1))?;
+    let cfg = Prepared::config(Prepared::commands(1))?;
     peer::AcceptScript::with(
         |listener| {
             let mut request = [0; IDS.len()];
@@ -274,8 +274,8 @@ fn integer_array() -> Result<(), ReplyError> {
             Ok::<_, peer::Error>(())
         },
         |server| {
-            Prepared::session(config, server, |runtime, redis, _| {
-                runtime
+            Prepared::session(cfg, server, |rt, redis, _| {
+                rt
             .drive((), dope_fiber::fiber!('_ => async move {
                 redis.wait_active().await
                     .unwrap_or_else(|e| panic!("Redis ready: {:?}", e.diagnostic()));

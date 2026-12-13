@@ -21,7 +21,7 @@ use dope_test::harness::{GUARD, peer::AcceptScript};
 type CommandError<'app, 'd> = reply::Failure<Error<'d>, Bytes<'app, 'd>>;
 
 #[test]
-fn request_failure_recycles() -> Result<(), topology::ReplyError> {
+fn reuses_slot() -> Result<(), topology::ReplyError> {
     use std::io::Write as _;
     let unread = || iter::from_fn(|| panic!("length iterator advanced after rejection"));
     for (keys, args, expected) in PREFIX_ERRORS {
@@ -36,11 +36,11 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
             Err(expected)
         );
     }
-    let config = Prepared::config(SINGLE)?;
+    let cfg = Prepared::config(SINGLE)?;
     AcceptScript::with(
         |peer| {
-            let socket = peer.accept()?;
-            socket.replies(GUARD, RECYCLED)?;
+            let sock = peer.accept()?;
+            sock.replies(GUARD, RECYCLED)?;
             let mut got = [0; LIMITS.request_frame_bytes];
             let mut expected = Vec::with_capacity(LIMITS.request_frame_bytes);
             for (count, header) in KEY_COUNTS {
@@ -60,7 +60,7 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                     ),
                     Ok(expected.len())
                 );
-                socket.exchange(&mut got, &expected, b":17\r\n")?;
+                sock.exchange(&mut got, &expected, b":17\r\n")?;
             }
             for (len, count) in ARG_LENGTHS.into_iter().zip(iter::repeat(1)).chain([(0, 7)]) {
                 expected.clear();
@@ -85,12 +85,12 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
                     ),
                     Ok(expected.len())
                 );
-                socket.exchange(&mut got, &expected, b":17\r\n")?;
+                sock.exchange(&mut got, &expected, b":17\r\n")?;
             }
             Ok(())
         },
-        |server| Prepared::session(config, server, |runtime, redis, _| {
-            runtime.drive((), dope_fiber::fiber!('_ => async move {
+        |server| Prepared::session(cfg, server, |rt, redis, _| {
+            rt.drive((), dope_fiber::fiber!('_ => async move {
                 redis.wait_active().await
                     .unwrap_or_else(|e| panic!("Redis ready: {:?}", e.diagnostic()));
                 let invalid = [Segmented { len: 1, chunks: [b"xx".as_slice()] }];
@@ -190,16 +190,16 @@ fn request_failure_recycles() -> Result<(), topology::ReplyError> {
 }
 
 #[test]
-fn bulk_boundary() -> Result<(), topology::ReplyError> {
+fn bounds_bulk() -> Result<(), topology::ReplyError> {
     const ARGUMENT_BYTES: usize = 300 * 1024;
-    const HEADER: &[u8] = b"*4\r\n$4\r\nEVAL\r\n$9\r\nreturn 17\r\n$1\r\n0\r\n$307200\r\n";
+    const HDR: &[u8] = b"*4\r\n$4\r\nEVAL\r\n$9\r\nreturn 17\r\n$1\r\n0\r\n$307200\r\n";
     let args = [vec![b'x'; ARGUMENT_BYTES]];
     let call = (RETURN_17, NO_KEYS, &args);
     let need = call.wire_len().expect("test operation must succeed");
     assert!(need > 256 * 1024);
 
     for capacity in [need, need - 1] {
-        let config = Prepared::config(BULK.bulk(Bulk::new(1, capacity)))?;
+        let cfg = Prepared::config(BULK.bulk(Bulk::new(1, capacity)))?;
         AcceptScript::with(
             move |peer| {
                 let socket = peer.accept()?;
@@ -208,7 +208,7 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
                     for _ in 0..2 {
                         socket.read_exact(&mut got)?;
                         let arg = got
-                            .strip_prefix(HEADER)
+                            .strip_prefix(HDR)
                             .and_then(|rest| rest.strip_suffix(b"\r\n"))
                             .expect("bulk EVAL framing");
                         assert_eq!(arg.len(), ARGUMENT_BYTES);
@@ -223,7 +223,7 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
                 }
             },
             |server| {
-                Prepared::session(config, server, |runtime, redis, _| {
+                Prepared::session(cfg, server, |runtime, redis, _| {
                     assert!(matches!(runtime.drive((), redis.wait_active()), Ok(Ok(()))));
                     let mut request = redis.eval::<i64>(&call);
                     if capacity == need {
@@ -261,7 +261,7 @@ fn bulk_boundary() -> Result<(), topology::ReplyError> {
 }
 
 #[test]
-fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
+fn holds_reply() -> Result<(), topology::ReplyError> {
     use dope_fiber::task::{Race, Task, time::sleep::Sleep};
     use o3::base::Either;
     use reply::{Actual, Decode, Expectation};
@@ -269,7 +269,7 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
 
     const BODY: usize = 16 * 1024 * 1024 - 64;
     let need = Length::wire_len(RETURN_17, 0, iter::empty(), 1, iter::once(BODY)).expect("EVAL");
-    let config = Prepared::config(RETAINED.bulk(Bulk::new(1, need)))?;
+    let cfg = Prepared::config(RETAINED.bulk(Bulk::new(1, need)))?;
     for (complete, first, second) in [
         (true, b"$-1\r\n".as_slice(), b"$0\r\n\r\n".as_slice()),
         (false, b":17\r\n", b"-ERR \xff\r\n"),
@@ -300,9 +300,9 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
                 peer.wait_closed()
             },
             |server| {
-                Prepared::session(config, server, |runtime, redis, timer| {
+                Prepared::session(cfg, server, |rt, redis, timer| {
                     let get = || redis.command::<Option<Shared>, _>(&[b"GET", b"next"]);
-                    let held = runtime.drive((), dope_fiber::fiber!('_ => async move {
+                    let held = rt.drive((), dope_fiber::fiber!('_ => async move {
                         if complete {
                             assert!(Prepared::ok(get().await).is_none());
                             assert!(Prepared::ok(get().await).is_some_and(|b| b.as_ref().is_empty()));
@@ -322,7 +322,7 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
                     drop(alias);
                     let mut read = pin!(Task::new(get()));
                     let pending = read.as_mut();
-                    runtime.drive((), dope_fiber::fiber!('_ => async move {
+                    rt.drive((), dope_fiber::fiber!('_ => async move {
                         assert!(turn::TEST.poll_once(pending).await.is_none());
                         Sleep::new(timer, Duration::from_millis(20)).expect("retain blocked reply").await;
                     })).expect("publish GET");
@@ -332,7 +332,7 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
                     let mut reserve = pin!(Task::new(
                         redis.encode::<Result<i64, CommandError<'_, '_>>>(call.prepare())
                     ));
-                    runtime.drive((), dope_fiber::fiber!('_ => async move {
+                    rt.drive((), dope_fiber::fiber!('_ => async move {
                         assert!(turn::TEST.poll_once(reserve.as_mut()).await.is_none());
                         let first = Race::new(read.as_mut(), Race::new(send.as_mut(), reserve.as_mut()));
                         let Either::Right(Either::Right(reserved)) = first.await else { panic!("early reply") };
@@ -362,27 +362,23 @@ fn bulk_retains_reply() -> Result<(), topology::ReplyError> {
 }
 
 #[test]
-fn keeps_published_cohort() -> Result<(), topology::ReplyError> {
+fn keeps_cohort() -> Result<(), topology::ReplyError> {
     use dope_fiber::task::Task;
     use std::pin::pin;
 
-    const REQUEST: &[u8] = b"*2\r\n$4\r\nINCR\r\n$3\r\nkey\r\n";
-    let config = Prepared::config(Prepared::commands(3))?;
+    const REQ: &[u8] = b"*2\r\n$4\r\nINCR\r\n$3\r\nkey\r\n";
+    let cfg = Prepared::config(Prepared::commands(3))?;
     AcceptScript::with(
         |listener| {
             let peer = listener.accept()?;
             peer.replies(
                 GUARD,
-                &[
-                    (REQUEST, b""),
-                    (REQUEST, b":1\r\n:2"),
-                    (REQUEST, b"\r\n:3\r\n:4\r\n"),
-                ],
+                &[(REQ, b""), (REQ, b":1\r\n:2"), (REQ, b"\r\n:3\r\n:4\r\n")],
             )?;
             peer.wait_closed()
         },
         |server| {
-            Prepared::session(config, server, |runtime, redis, _| {
+            Prepared::session(cfg, server, |runtime, redis, _| {
                 assert!(matches!(runtime.drive((), redis.wait_active()), Ok(Ok(()))));
                 let call = || redis.command::<i64, _>(&[b"INCR", b"key"]);
                 let mut first = pin!(Task::new(call()));

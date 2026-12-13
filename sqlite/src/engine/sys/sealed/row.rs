@@ -11,9 +11,9 @@ pub(crate) struct Row<'row> {
 }
 
 impl<'row> Row<'row> {
-    pub(in crate::engine) fn admitted(current: task::Current<'row>) -> Self {
+    pub(in crate::engine) fn admitted(cur: task::Current<'row>) -> Self {
         Self {
-            stmt: current.into_stmt(),
+            stmt: cur.into_stmt(),
             loan: PhantomData,
         }
     }
@@ -42,8 +42,8 @@ impl<'row> Row<'row> {
         Ok(row)
     }
 
-    pub(crate) fn kind(&self, column: i32) -> Kind {
-        match unsafe { libsqlite3_sys::sqlite3_column_type(self.stmt.as_ptr(), column) } {
+    pub(crate) fn kind(&self, col: i32) -> Kind {
+        match unsafe { libsqlite3_sys::sqlite3_column_type(self.stmt.as_ptr(), col) } {
             libsqlite3_sys::SQLITE_INTEGER => Kind::Integer,
             libsqlite3_sys::SQLITE_FLOAT => Kind::Real,
             libsqlite3_sys::SQLITE_TEXT => Kind::Text,
@@ -53,24 +53,24 @@ impl<'row> Row<'row> {
         }
     }
 
-    pub(crate) fn integer(&self, column: i32) -> i64 {
-        unsafe { libsqlite3_sys::sqlite3_column_int64(self.stmt.as_ptr(), column) }
+    pub(crate) fn integer(&self, col: i32) -> i64 {
+        unsafe { libsqlite3_sys::sqlite3_column_int64(self.stmt.as_ptr(), col) }
     }
 
-    pub(crate) fn real(&self, column: i32) -> f64 {
-        unsafe { libsqlite3_sys::sqlite3_column_double(self.stmt.as_ptr(), column) }
+    pub(crate) fn real(&self, col: i32) -> f64 {
+        unsafe { libsqlite3_sys::sqlite3_column_double(self.stmt.as_ptr(), col) }
     }
 
-    pub(crate) fn bytes<const TEXT: bool>(&self, column: i32) -> Result<&'row [u8], crate::Error> {
+    pub(crate) fn bytes<const TEXT: bool>(&self, col: i32) -> Result<&'row [u8], crate::Error> {
         let stmt = self.stmt.as_ptr();
-        let pointer = unsafe {
+        let ptr = unsafe {
             if TEXT {
-                libsqlite3_sys::sqlite3_column_text(stmt, column)
+                libsqlite3_sys::sqlite3_column_text(stmt, col)
             } else {
-                libsqlite3_sys::sqlite3_column_blob(stmt, column).cast()
+                libsqlite3_sys::sqlite3_column_blob(stmt, col).cast()
             }
         };
-        if pointer.is_null() {
+        if ptr.is_null() {
             let code = sys::Code::new(unsafe {
                 libsqlite3_sys::sqlite3_extended_errcode(libsqlite3_sys::sqlite3_db_handle(stmt))
             });
@@ -85,8 +85,8 @@ impl<'row> Row<'row> {
             return Err(crate::Error::Sqlite { action, code });
         }
         Ok(unsafe {
-            let len = libsqlite3_sys::sqlite3_column_bytes(stmt, column);
-            slice::from_raw_parts(pointer, len as usize)
+            let len = libsqlite3_sys::sqlite3_column_bytes(stmt, col);
+            slice::from_raw_parts(ptr, len as usize)
         })
     }
 }

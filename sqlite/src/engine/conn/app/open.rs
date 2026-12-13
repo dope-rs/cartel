@@ -65,14 +65,14 @@ impl<'local, 'd, I: catalogs::Catalog> Failing<'local, 'd, I> {
 pub(super) fn retry<'d, I: catalogs::Catalog>(
     error: sys::Failure,
     safe: bool,
-    source: &conn::Storage<'d, I>,
+    src: &conn::Storage<'d, I>,
     budget: root::Budget<'_, 'd>,
     now: clock::Moment<'d>,
 ) -> Result<(), crate::Error> {
     match error {
-        sys::Failure::Native(fault) if safe && fault.is_busy() && source.work.has_budget() => {
-            source.retry.defer(
-                &source.config.work.open.contention,
+        sys::Failure::Native(fault) if safe && fault.is_busy() && src.work.has_budget() => {
+            src.retry.defer(
+                &src.config.work.open.contention,
                 now,
                 fault,
                 budget.target().into(),
@@ -126,10 +126,10 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
             }
             Self::Failing(failing) => return failing.retire(budget),
         };
-        let source = install.owner.source;
-        let work = &source.work;
-        let config = &source.config;
-        let native = match super::db(source) {
+        let src = install.owner.source;
+        let work = &src.work;
+        let cfg = &src.config;
+        let native = match super::db(src) {
             Ok(native) => native,
             Err(error) => return boot::Poll::Ready(Err(error.into())),
         };
@@ -149,9 +149,7 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                     let _grant = work.grant(Permission::Schema);
                     match native.integer(work, Schema::READ) {
                         Ok(0) if DECLARED => Ok(Phase::Migrate(schema, schema.ddl)),
-                        Ok(value) if value == i64::from(schema.version.get()) => {
-                            Ok(Phase::Commands)
-                        }
+                        Ok(val) if val == i64::from(schema.version.get()) => Ok(Phase::Commands),
                         Ok(actual) => {
                             return boot::Poll::Ready(Err(
                                 crate::open::Error::UnsupportedVersion { actual },
@@ -169,7 +167,7 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                         if rest.is_empty() {
                             native.limit(
                                 libsqlite3_sys::SQLITE_LIMIT_VARIABLE_NUMBER,
-                                config.param_limit(),
+                                cfg.param_limit(),
                             );
                             Phase::Prepare(0)
                         } else {
@@ -179,7 +177,7 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                     })
                 }
                 Phase::Prepare(mut used) => {
-                    match slots.prepare(CatalogDb(&native), work, config, &mut used) {
+                    match slots.prepare(CatalogDb(&native), work, cfg, &mut used) {
                         Ok(true) if !atomic => break,
                         Ok(true) => Ok(Phase::Commit),
                         Ok(false) => Ok(Phase::Prepare(used)),
@@ -201,7 +199,7 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                     drop(slots);
                     let safe = !atomic
                         || matches!(phase, Phase::Version(_) | Phase::Prepare(_) | Phase::Commit);
-                    match retry(error, safe, source, budget, now) {
+                    match retry(error, safe, src, budget, now) {
                         Ok(()) => return boot::Poll::Pending(Self::Active(install, phase)),
                         Err(error) => return Failing::new(install, error).retire(budget),
                     }

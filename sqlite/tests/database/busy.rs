@@ -15,11 +15,11 @@ use std::{
 };
 
 #[test]
-fn contention() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("database::busy::contention").expect("child") {
+fn retries_lock() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("database::busy::retries_lock").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
+    let rt = Runtime::setup(&[])?;
     let mut budget = LIMITS.work.call;
     budget.busy.interval = Duration::ZERO;
     let yielding = Work::uniform(budget);
@@ -34,12 +34,12 @@ fn contention() -> Result<(), plan::Error> {
         ),
     ] {
         let limits = Limits { work, ..LIMITS };
-        let ready = plan::Plan::<Db>::try_with(runtime.memory(), limits, MEMORY, Slots::ZERO)?;
+        let ready = plan::Plan::<Db>::try_with(rt.memory(), limits, MEMORY, Slots::ZERO)?;
         assert_eq!(ready.layout().schedule().timers(), timers);
     }
-    busy_failure_is_causal(runtime)?;
+    busy_failure_is_causal(rt)?;
     zero_delay_yields(
-        runtime,
+        rt,
         Limits {
             work: yielding,
             ..LIMITS
@@ -47,11 +47,11 @@ fn contention() -> Result<(), plan::Error> {
     )
 }
 
-fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
+fn busy_failure_is_causal(rt: Runtime) -> Result<(), plan::Error> {
     let dir = common::Shutdown::try_dir("cartel-sqlite-contention")?;
-    let [peer, main] = plan::Plan::try_pair(runtime, dir.path(), LIMITS, Slots::fixed::<2>())?;
+    let [peer, main] = plan::Plan::try_pair(rt, dir.path(), LIMITS, Slots::fixed::<2>())?;
     peer.try_run("peer installation", |peerloop, mut peer| {
-        main.try_run("contending installation", |driver, mut conn| {
+        main.try_run("contending installation", |drv, mut conn| {
             let client = &mut peer;
             let reader = turn::TEST
                 .try_run(
@@ -65,7 +65,7 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                 )?
                 .expect("seed and acquire read lock");
             let client = &mut conn;
-            let writer = turn::TEST.try_run(driver, fiber!('_ => async move {
+            let writer = turn::TEST.try_run(drv, fiber!('_ => async move {
                 let mut write = Db::INSERT_RETURNING.cursor::<i64, _>(client, (2_i64, ()));
                 assert_eq!(write.next().await?, Some(2));
                 let write = write.finish().await;
@@ -86,12 +86,12 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
                 }
                 reader.rollback().await
             }))?.expect("failed reader upgrade rollback");
-            turn::TEST.try_run(driver, fiber!('_ => async move {
+            turn::TEST.try_run(drv, fiber!('_ => async move {
                 Db::INSERT_ITEM.run::<Command, _>(&writer, (), (3_i64, ())).await?;
                 writer.commit().await
             }))?.expect("reserved writer commit");
             let client = &conn;
-            let count = turn::TEST.try_run(driver, fiber!('_ => async move {
+            let count = turn::TEST.try_run(drv, fiber!('_ => async move {
                 Db::INSERT_ITEM.run::<Command, _>(client, (), (2_i64, ())).await?;
                 assert_eq!(Db::INSERT_RETURNING.run::<Value<i64>, _>(client, (), (5_i64, ())).await?, 5);
                 Db::COUNT_ITEMS.run::<Value<i64>, _>(client, (), ()).await
@@ -104,9 +104,9 @@ fn busy_failure_is_causal(runtime: Runtime) -> Result<(), plan::Error> {
     })
 }
 
-fn zero_delay_yields(runtime: Runtime, limits: Limits) -> Result<(), plan::Error> {
+fn zero_delay_yields(rt: Runtime, limits: Limits) -> Result<(), plan::Error> {
     let dir = common::Shutdown::try_dir("cartel-sqlite-contention")?;
-    let [peer, main] = plan::Plan::try_pair(runtime, dir.path(), limits, Slots::fixed::<1>())?;
+    let [peer, main] = plan::Plan::try_pair(rt, dir.path(), limits, Slots::fixed::<1>())?;
     peer.try_run("peer installation", |peerloop, mut peer| {
         main.try_run("contending installation", |driver, mut conn| {
             turn::TEST

@@ -15,21 +15,21 @@ use dope_test::turn;
 use std::{cell, mem};
 
 #[test]
-fn transactions() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("query::tx::transactions").expect("child") {
+fn drains_tail() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("query::tx::drains_tail").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
-    cleanup_stays_failed(runtime)?;
-    tail_transaction_drains(runtime)
+    let rt = Runtime::setup(&[])?;
+    cleanup_stays_failed(rt)?;
+    tail_transaction_drains(rt)
 }
 
-fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
+fn cleanup_stays_failed(rt: Runtime) -> Result<(), plan::Error> {
     for forget in [false, true] {
-        let (result, cleanup) = plan::Plan::try_schema(runtime)?.observe(
-            |driver| {
-                let mut conn = driver.root_client()?;
-                turn::TEST.try_run(driver, fiber!('_ => async move {
+        let (result, cleanup) = plan::Plan::try_schema(rt)?.observe(
+            |drv| {
+                let mut conn = drv.root_client()?;
+                turn::TEST.try_run(drv, fiber!('_ => async move {
                         let mut tx = conn.transaction().await?;
                         late::leak_scan(&mut tx).await;
                         drop(tx);
@@ -70,16 +70,16 @@ fn cleanup_stays_failed(runtime: Runtime) -> Result<(), plan::Error> {
     Ok(())
 }
 
-fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
+fn tail_transaction_drains(rt: Runtime) -> Result<(), plan::Error> {
     let entered = &cell::Cell::new(false);
-    plan::Plan::try_schema(runtime)?
+    plan::Plan::try_schema(rt)?
         .stored(|storage, core| {
             let mut cleanup = open::Completion::new();
             let live = core
                 .drive(storage.pinned().install(&mut cleanup))
                 .expect("tail driver")
                 .expect("tail database installation");
-            let (output, ()) = PROPAGATE.lend(core, live, |core, head| {
+            let (out, ()) = PROPAGATE.lend(core, live, |core, head| {
                 let mut conn = match head.root_client() {
                     Ok(conn) => conn,
                     Err(error) => return (Completed::reject(core, head, error), ()),
@@ -114,8 +114,7 @@ fn tail_transaction_drains(runtime: Runtime) -> Result<(), plan::Error> {
                 };
                 (done, ())
             });
-            output
-                .expect("tail application scope")
+            out.expect("tail application scope")
                 .expect("tail reaches its active transaction");
             assert!(entered.get());
             assert!(matches!(

@@ -79,20 +79,20 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
         database: database::Input<'sql>,
         open_sql: usize,
         limits: crate::Limits,
-        memory: crate::Memory,
+        mem: crate::Memory,
     ) -> Result<Self, database::Error> {
         use runtime::Error::CapacityOverflow;
 
         let shape = catalogs::Shape::try_of::<I>().map_err(database::Error::Catalog)?;
         let sql = shape.max_sql_bytes.max(control::MAX_SQL_LEN).max(open_sql);
-        let config = config::Config::from_parts(limits, memory, sql)?;
-        let backing = array::raw::Layout::new(config.result_bytes(), memory.lookaside.bytes())
+        let config = config::Config::from_parts(limits, mem, sql)?;
+        let backing = array::raw::Layout::new(config.result_bytes(), mem.lookaside.bytes())
             .ok_or(CapacityOverflow)?;
         Ok(Self {
             config,
             database,
             backing,
-            lookaside: memory.lookaside,
+            lookaside: mem.lookaside,
         })
     }
 }

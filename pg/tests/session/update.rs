@@ -25,7 +25,7 @@ use crate::common::{
 };
 
 #[test]
-fn required_update() -> Result<(), topology::Failure> {
+fn requires_row() -> Result<(), topology::Failure> {
     assert_eq!(ItemRename::N_RESULT_COLS, 0);
     assert_eq!(
         ItemRename::SQL,
@@ -43,7 +43,7 @@ fn required_update() -> Result<(), topology::Failure> {
         Reject(b'T'),
         Reject(b't'),
     ] {
-        TcpScript::with(move |socket| case.serve(socket), |server| {
+        TcpScript::with(move |sock| case.serve(sock), |server| {
             let plan = try_plan::<Database>(Queries::CAPACITY).expect("capacity");
             topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
                 match (case, Queries::try_ready(rt)) {

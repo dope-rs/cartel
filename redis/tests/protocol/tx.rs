@@ -14,8 +14,8 @@ use dope_test::harness::{GUARD, peer::AcceptScript};
 use std::{net::Shutdown, num::NonZero, time::Duration};
 
 #[test]
-fn pipelined_transaction() -> Result<(), ReplyError> {
-    let config = Builder::new(Capacities {
+fn queues_txn() -> Result<(), ReplyError> {
+    let cfg = Builder::new(Capacities {
         inflight: 5,
         response_values: 8,
         response_frame_values: 8,
@@ -23,10 +23,10 @@ fn pipelined_transaction() -> Result<(), ReplyError> {
         ..CAPACITIES
     })
     .bulk(Bulk::new(1, TRANSACTION[1].0.len()));
-    let config = Prepared::config(config)?;
+    let cfg = Prepared::config(cfg)?;
     AcceptScript::with(
         |peer| peer.accept()?.replies(Duration::from_secs(2), TRANSACTION),
-        |server| Prepared::session(config, server, |rt, redis, _| rt.drive((), dope_fiber::fiber!('_ => async move {
+        |server| Prepared::session(cfg, server, |rt, redis, _| rt.drive((), dope_fiber::fiber!('_ => async move {
             assert!(matches!(
                 redis.transaction(session::five_pings()).await,
                 Err(tx::Error::Exec(reply::Failure::Control(cartel_redis::Error::Reply(
@@ -63,8 +63,8 @@ fn pipelined_transaction() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn closes_dirty_leases() -> Result<(), ReplyError> {
-    let config = Prepared::config(Prepared::commands(6))?;
+fn drops_dirty() -> Result<(), ReplyError> {
+    let cfg = Prepared::config(Prepared::commands(6))?;
     AcceptScript::with(
         |peer| {
             let mixed = TRANSACTION[1].0;
@@ -85,7 +85,7 @@ fn closes_dirty_leases() -> Result<(), ReplyError> {
             assert_eq!(socket.read(&mut [0])?, 0);
             Ok(())
         },
-        |server| Prepared::session(config, server, |rt, redis, _| rt.drive((), dope_fiber::fiber!('_ => async move {
+        |server| Prepared::session(cfg, server, |rt, redis, _| rt.drive((), dope_fiber::fiber!('_ => async move {
             let conn = redis.connection().await.unwrap_or_else(|e| panic!("lease: {:?}", e.diagnostic()));
             drop(Prepared::ok(conn.multi().await));
             {
@@ -116,7 +116,7 @@ fn closes_dirty_leases() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn resumes_queued() -> Result<(), ReplyError> {
+fn resume_queue() -> Result<(), ReplyError> {
     use crate::common::{
         Probe as _,
         command::list::{ARRAY, MEMBERS},
@@ -125,7 +125,7 @@ fn resumes_queued() -> Result<(), ReplyError> {
     use dope_test::turn;
     use std::pin::pin;
 
-    let config = Prepared::config(Builder::new(Capacities {
+    let cfg = Prepared::config(Builder::new(Capacities {
         inflight: 3,
         response_bytes: ARRAY.len() + MULTI.1.len(),
         response_frame_bytes: ARRAY.len(),
@@ -140,7 +140,7 @@ fn resumes_queued() -> Result<(), ReplyError> {
                 .replies(GUARD, &[list, MULTI, TRANSACTION[3], list])
         },
         |server| {
-            Prepared::session(config, server, |rt, redis, _| {
+            Prepared::session(cfg, server, |rt, redis, _| {
                 let held = Prepared::ok(
                     turn::TEST
                         .try_run(rt, redis.smembers(b"set"))
@@ -172,21 +172,21 @@ fn resumes_queued() -> Result<(), ReplyError> {
             })
         },
     )?
-    .map(|events| events.assert_empty())
+    .map(|evs| evs.assert_empty())
 }
 
 #[test]
-fn variadic_transactions() -> Result<(), ReplyError> {
-    let config = Prepared::config(Prepared::commands(5))?;
+fn queues_many() -> Result<(), ReplyError> {
+    let cfg = Prepared::config(Prepared::commands(5))?;
     AcceptScript::with(
         |peer| {
-            let socket = peer.accept()?;
-            socket.replies(GUARD, session::VARIADIC)?;
-            socket.write_all(session::VARIADIC_ROWS)?;
-            socket.write_all(b":1\r\n")
+            let sock = peer.accept()?;
+            sock.replies(GUARD, session::VARIADIC)?;
+            sock.write_all(session::VARIADIC_ROWS)?;
+            sock.write_all(b":1\r\n")
         },
         |server| {
-            Prepared::session(config, server, |rt, redis, _| {
+            Prepared::session(cfg, server, |rt, redis, _| {
                 rt.drive((), dope_fiber::fiber!('_ => async move {
                     let keys = [b"a".as_slice(), b"b".as_slice()];
                     let pairs = [(keys[0], b"x".as_slice()), (keys[1], b"y".as_slice())];
@@ -221,9 +221,9 @@ fn variadic_transactions() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn rich_program() -> Result<(), ReplyError> {
+fn mixes_cmds() -> Result<(), ReplyError> {
     use cartel_redis::{protocol::Line, value::Event};
-    let config = Builder::new(Capacities {
+    let cfg = Builder::new(Capacities {
         inflight: 10,
         request_frame_bytes: 1024,
         response_frame_bytes: 1024,
@@ -232,23 +232,23 @@ fn rich_program() -> Result<(), ReplyError> {
         response_frame_values: 64,
         ..CAPACITIES
     });
-    let config = Prepared::config(config)?;
+    let cfg = Prepared::config(cfg)?;
     AcceptScript::with(
         |peer| {
-            let socket = peer.accept()?;
-            socket.read_wait(Some(GUARD))?;
-            let mut buffer = [0; 1024];
-            socket.exchange(&mut buffer, MULTI.0, MULTI.1)?;
+            let sock = peer.accept()?;
+            sock.read_wait(Some(GUARD))?;
+            let mut buf = [0; 1024];
+            sock.exchange(&mut buf, MULTI.0, MULTI.1)?;
             let mut received = 0;
-            while !buffer[..received].ends_with(b"$4\r\nEXEC\r\n") {
-                let n = socket.read(&mut buffer[received..])?;
+            while !buf[..received].ends_with(b"$4\r\nEXEC\r\n") {
+                let n = sock.read(&mut buf[received..])?;
                 assert!(n > 0);
                 received += n;
             }
             for _ in 0..9 {
-                socket.write_all(b"+QUEUED\r\n")?;
+                sock.write_all(b"+QUEUED\r\n")?;
             }
-            socket.write_all(
+            sock.write_all(
                 concat!(
                     "*9\r\n",
                     "+hash\r\n",
@@ -265,7 +265,7 @@ fn rich_program() -> Result<(), ReplyError> {
             )
         },
         |server| {
-            Prepared::session(config, server, |rt, redis, _| {
+            Prepared::session(cfg, server, |rt, redis, _| {
                 let members = [b"a".as_slice(), b"b".as_slice()];
                 let rows = rt
                     .drive(
@@ -286,12 +286,12 @@ fn rich_program() -> Result<(), ReplyError> {
                     .expect("driver")
                     .unwrap_or_else(|e| panic!("transaction: {:?}", e.diagnostic()))
                     .expect("EXEC");
-                let (kind, ping, scored, coords, bad, wrong, scan, empty, raw) = rows.decode();
+                let (kind, ping, scored, coord, bad, wrong, scan, empty, raw) = rows.decode();
                 assert!(matches!(ping, Err(reply::Failure::Server(b"ERR first"))));
                 for scores in [scored.expect("scores"); 2] {
                     assert!(scores.eq([(b"x".as_slice(), 1.25)]));
                 }
-                for position in [coords.expect("positions"); 2] {
+                for position in [coord.expect("positions"); 2] {
                     assert!(
                         position
                             .map(|point| point.map(|p| (p.longitude, p.latitude)))

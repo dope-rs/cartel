@@ -79,8 +79,8 @@ pub(in crate::engine) fn complete<const ROW: bool, T>(
     mut stmt: Statement<&Connection>,
     result: Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let result = result.and_then(|value| match Step::try_from(stmt.step())? {
-        Step::Done => Ok(value),
+    let result = result.and_then(|val| match Step::try_from(stmt.step())? {
+        Step::Done => Ok(val),
         Step::Row => {
             let expected = usize::from(ROW);
             Err(crate::Error::UnexpectedRows {

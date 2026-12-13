@@ -9,14 +9,14 @@ use std::{
 };
 
 #[test]
-fn reuses_string_storage() {
+fn reuses_str() {
     const SOURCE: &str = "잎한글e\u{301}";
     let mut sources: [String; 3] = array::from_fn(|_| {
         let mut source = String::with_capacity(1024);
         source.push_str(SOURCE);
         source
     });
-    let pointers = sources.each_ref().map(|source| source.as_ptr());
+    let ptrs = sources.each_ref().map(|source| source.as_ptr());
     let bytes = sources.iter().map(String::capacity).sum::<usize>();
     let [name, text, json] = &mut sources;
     let ((name, text, json), counts) = Tracker::measure(|| {
@@ -28,7 +28,7 @@ fn reuses_string_storage() {
     });
     assert_eq!(counts, [0; 4]);
     let views: [&str; 3] = [&name, &text, &json];
-    for (view, pointer) in views.into_iter().zip(pointers) {
+    for (view, pointer) in views.into_iter().zip(ptrs) {
         assert_eq!(view, SOURCE);
         assert_eq!(view.as_ptr(), pointer);
     }
@@ -63,7 +63,7 @@ fn clones_ltree() {
 }
 
 #[test]
-fn shares_text_storage() {
+fn shares_text() {
     let value = Jsonb::from(String::from("{}"));
     let pointer = value.as_ptr();
     let (value, alloc::Exhausted) = Tracker::fail_after(0, || value.try_share())

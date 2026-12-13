@@ -17,7 +17,7 @@ use std::{
 };
 
 #[test]
-fn least_inflight_selects() -> Result<(), topology::Failure> {
+fn picks_light() -> Result<(), topology::Failure> {
     for initial in [2, 3] {
         select::<LeastLoad>(initial, 1, |_, _| {})?;
     }
@@ -37,13 +37,13 @@ fn select<P: Policy + 'static>(
     AcceptScript::with(
         move |listener| listener.least_loaded(initial, selected),
         |server| {
-            let mut capacity = Queries::slots(2, 4);
-            capacity.responses.bytes = 512;
-            let plan = try_plan::<(Empty, P)>(capacity).expect("valid pg configuration");
-            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                let client = runtime.root_client();
+            let mut cap = Queries::slots(2, 4);
+            cap.responses.bytes = 512;
+            let plan = try_plan::<(Empty, P)>(cap).expect("valid pg configuration");
+            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |rt| {
+                let client = rt.root_client();
                 let mut pending = pin!(None);
-                runtime.drive((), dope_fiber::fiber!('_ => async move {
+                rt.drive((), dope_fiber::fiber!('_ => async move {
                     let deadline = Instant::now() + Duration::from_secs(1);
                     while client.live_count() == 0 {
                         assert!(Instant::now() < deadline, "first connection ready");

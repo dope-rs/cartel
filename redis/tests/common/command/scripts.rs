@@ -98,7 +98,7 @@ pub const KEY_BULK: &[u8] = b"$1\r\nk\r\n";
 pub const SPLIT_BULK: &[u8] = b"$12\r\nfirst\0second\r\n";
 pub const ARG_LENGTHS: [usize; 5] = [0, 9, 10, 99, 100];
 
-const MAX_LENGTH: usize = i64::MAX as usize;
+const MAX_LEN: usize = i64::MAX as usize;
 pub const PREFIX_ERRORS: [(usize, usize, request::Error); 3] = [
     (
         usize::MAX,
@@ -117,11 +117,11 @@ pub const PREFIX_ERRORS: [(usize, usize, request::Error); 3] = [
         },
     ),
     (
-        MAX_LENGTH,
+        MAX_LEN,
         0,
         request::Error::Length {
-            actual: MAX_LENGTH + 3,
-            maximum: MAX_LENGTH,
+            actual: MAX_LEN + 3,
+            maximum: MAX_LEN,
         },
     ),
 ];
@@ -147,15 +147,15 @@ pub const KEY_LENGTH_ERRORS: [(usize, &[usize], request::Error); 4] = [
         &[usize::MAX],
         request::Error::Length {
             actual: usize::MAX,
-            maximum: MAX_LENGTH,
+            maximum: MAX_LEN,
         },
     ),
     (
         2,
-        &[MAX_LENGTH, MAX_LENGTH],
+        &[MAX_LEN, MAX_LEN],
         request::Error::Add {
-            left: MAX_LENGTH + 75,
-            right: MAX_LENGTH,
+            left: MAX_LEN + 75,
+            right: MAX_LEN,
         },
     ),
 ];

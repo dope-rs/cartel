@@ -23,9 +23,9 @@ cartel_sqlite::sqlite_database! {
 }
 
 #[fiber_fn('d)]
-pub(crate) async fn leak_scan<'d>(tx: &mut cartel_sqlite::Transaction<'_, 'd, Db>) {
+pub(crate) async fn leak_scan<'d>(txn: &mut cartel_sqlite::Transaction<'_, 'd, Db>) {
     Yield::new().await;
-    let scan = Db::ROWS_OVER_LIMIT.run::<cartel_sqlite::Value<i64>, _>(tx, (), ());
+    let scan = Db::ROWS_OVER_LIMIT.run::<cartel_sqlite::Value<i64>, _>(txn, (), ());
     let mut task = Task::new(scan);
     assert!(
         turn::TEST

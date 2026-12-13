@@ -31,13 +31,13 @@ use dope_test::turn;
 use o3::base::time::Positive;
 
 #[test]
-fn isolates_open_stream() -> Result<(), topology::Failure> {
+fn isolate_strm() -> Result<(), topology::Failure> {
     fn run<P: Policy>() -> Result<(), topology::Failure> {
         peer::AcceptScript::with(Database::streamed, |server| {
             let plan = try_plan::<(Database, P)>(Queries::CAPACITY).expect("two in-flight replies");
-            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|runtime| {
-                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-                runtime
+            topology::try_run(plan,server.addr(),(1, 1_000),Throughput,|rt| {
+                let client = Queries::try_ready(rt).expect("PostgreSQL ready");
+                rt
                     .drive((), dope_fiber::fiber!('_ => async move {
                         let mut stream = TextQuery::stream::<_, _, _, _, _, (), _, _>(client, ());
                         ::core::assert!(
@@ -63,18 +63,18 @@ fn isolates_open_stream() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn isolates_throttled_query() -> Result<(), topology::Failure> {
+fn isolate_slow() -> Result<(), topology::Failure> {
     peer::AcceptScript::with(Database::throttled, |server| {
         let mut capacity = Queries::CAPACITY;
         capacity.inflight = 1;
         capacity.requests.frames = 3;
         capacity.admission_waiters = 1;
         let plan = try_plan::<Empty>(capacity).expect("single reply");
-        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-            let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+        topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+            let client = Queries::try_ready(rt).expect("PostgreSQL ready");
             let mut first = pin!(Task::new(client.command("SELECT 1")));
             let mut waiting = pin!(Task::new(client.command("SELECT 2")));
-            runtime
+            rt
                 .drive(
                     (),
                     dope_fiber::fiber!('_ => async move {
@@ -100,42 +100,40 @@ fn isolates_throttled_query() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn pinned_queries_wait() -> Result<(), topology::Failure> {
+fn wait_for_pin() -> Result<(), topology::Failure> {
     use dope::core::dope_sys::io::poll::{Entry, Poll as _};
     use std::os::fd::AsFd as _;
 
     peer::AcceptScript::with(
         |listener| {
-            let sockets = [(); 2].map(|()| listener.try_start(None, None).expect("startup"));
-            let mut entries = sockets
-                .each_ref()
-                .map(|socket| Entry::readable(socket.as_fd()));
-            let events =
+            let socks = [(); 2].map(|()| listener.try_start(None, None).expect("startup"));
+            let mut entries = socks.each_ref().map(|sock| Entry::readable(sock.as_fd()));
+            let evs =
                 Backend::wait::<_, Errno>(&mut entries, 1_000).expect("transaction readiness");
-            let lane = events
+            let lane = evs
                 .entries()
                 .iter()
                 .position(|entry| entry.is_readable())
                 .expect("transaction request");
-            let socket = &sockets[lane];
-            for response in [
+            let sock = &socks[lane];
+            for resp in [
                 retire::BEGUN,
                 retire::TRANSACTION_SELECT,
                 retire::TRANSACTION_SELECT,
                 retire::COMMITTED,
             ] {
-                socket.sync(response)?;
+                sock.sync(resp)?;
             }
-            for socket in &sockets {
-                socket.read_closed()?;
+            for sock in &socks {
+                sock.read_closed()?;
             }
             Ok::<_, Error>(())
         },
         |server| {
             let plan = try_plan::<Empty>(Queries::slots(2, 2)).expect("one request slot per lane");
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-                let exchange = dope_fiber::fiber!('_ => async move {
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                let client = Queries::try_ready(rt).expect("PostgreSQL ready");
+                let xchg = dope_fiber::fiber!('_ => async move {
                     let tx = client.begin().await.map_err(Operation::from).expect("transaction");
                     let pinned = Client::from(&tx);
                     let (first, second) =
@@ -143,9 +141,7 @@ fn pinned_queries_wait() -> Result<(), topology::Failure> {
                     assert!(first.is_ok() && second.is_ok());
                     assert!(tx.commit().await.is_ok());
                 });
-                runtime
-                    .drive((), exchange)
-                    .expect("pipelined transaction driver");
+                rt.drive((), xchg).expect("pipelined transaction driver");
             })?;
             server.finish()??;
             Ok(())
@@ -155,15 +151,15 @@ fn pinned_queries_wait() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn rejects_stale_guard() -> Result<(), topology::Failure> {
+fn deny_stale() -> Result<(), topology::Failure> {
     for (invalid, external) in [(false, false), (true, false), (false, true)] {
         peer::AcceptScript::with(
             move |listener| Database::ended(listener, invalid, external),
             |server| {
                 let plan = try_plan::<Empty>(Queries::CAPACITY).expect("two in-flight replies");
-                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-                    let exchange = dope_fiber::fiber!('_ => async move {
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                    let client = Queries::try_ready(rt).expect("PostgreSQL ready");
+                    let xchg = dope_fiber::fiber!('_ => async move {
                         let sql = if external { "BEGIN" } else { "SELECT 1" };
                         assert!(turn::TEST.poll_once(client.command(sql)).await.is_none());
                         let started = client.begin().await;
@@ -186,7 +182,7 @@ fn rejects_stale_guard() -> Result<(), topology::Failure> {
                         drop(stale);
                         client.command("SELECT 1").await.map_err(Operation::from).expect("command after releasing guard");
                     });
-                    runtime.drive((), exchange).expect("stale guard driver");
+                    rt.drive((), xchg).expect("stale guard driver");
                 })?;
                 server.finish()?.map_err(topology::Failure::from)
             },
@@ -197,7 +193,7 @@ fn rejects_stale_guard() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn keeps_finalizer_error() -> Result<(), topology::Failure> {
+fn keeps_error() -> Result<(), topology::Failure> {
     for (pending, reject) in [(false, false), (false, true), (true, false), (true, true)] {
         peer::AcceptScript::with(
             move |listener| match pending {
@@ -206,16 +202,16 @@ fn keeps_finalizer_error() -> Result<(), topology::Failure> {
             },
             |server| {
                 let plan = if pending {
-                    let mut capacity = Queries::CAPACITY;
-                    capacity.inflight = 1;
-                    try_window::<Empty>(capacity, Positive::from_millis::<100>())
+                    let mut cap = Queries::CAPACITY;
+                    cap.inflight = 1;
+                    try_window::<Empty>(cap, Positive::from_millis::<100>())
                 } else {
                     try_plan::<Empty>(Queries::CAPACITY)
                 }.expect("transaction capacity");
-                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = runtime.root_client();
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                    let client = rt.root_client();
                     if !pending {
-                        let exchange = dope_fiber::fiber!('_ => async move {
+                        let xchg = dope_fiber::fiber!('_ => async move {
                             let tx = client.begin().await.map_err(Operation::from).expect("transaction");
                             let result = tx.commit().await;
                             match (reject, &result) {
@@ -230,15 +226,15 @@ fn keeps_finalizer_error() -> Result<(), topology::Failure> {
                             }
                             client.command("SELECT 1").await.map_err(Operation::from).expect("command after failed commit");
                         });
-                        return runtime.drive((), exchange).expect("failed commit driver");
+                        return rt.drive((), xchg).expect("failed commit driver");
                     }
-                    try_drive(runtime, client.wait_ready()).expect("PostgreSQL ready");
-                    let tx = try_drive(runtime, client.begin()).expect("transaction");
+                    try_drive(rt, client.wait_ready()).expect("PostgreSQL ready");
+                    let tx = try_drive(rt, client.begin()).expect("transaction");
                     let cause = String::from("operation rejected");
                     let cause = cause.as_str();
                     let outcome = if reject { Err(cause) } else { Ok(()) };
                     let mut finish = pin!(Task::new(tx.finish(outcome)));
-                    let exchange = dope_fiber::fiber!('_ => async move {
+                    let xchg = dope_fiber::fiber!('_ => async move {
                         assert!(turn::TEST.poll_once(finish.as_mut()).await.is_none());
                         let marker = client.next().await.map_err(Operation::from).expect("finalizer error marker");
                         assert_eq!(marker.channel(), "finalizer");
@@ -258,7 +254,7 @@ fn keeps_finalizer_error() -> Result<(), topology::Failure> {
                         client.command("SELECT 1").await.map_err(Operation::from).expect("command after failed finalizer");
                         assert_eq!((fields.code.as_str(), fields.message), expected);
                     });
-                    runtime.drive((), exchange).expect("finalizer driver");
+                    rt.drive((), xchg).expect("finalizer driver");
                 })?;
                 server.finish()?.map_err(topology::Failure::from)
             },
@@ -269,24 +265,24 @@ fn keeps_finalizer_error() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn keeps_next_transaction() -> Result<(), topology::Failure> {
+fn keeps_next() -> Result<(), topology::Failure> {
     for commit in [false, true] {
         peer::AcceptScript::with(
             move |listener| {
                 if !commit {
                     return Database::throttled(listener);
                 }
-                let socket = listener.try_start(Some(Duration::from_secs(1)), None)?;
-                for response in [
+                let sock = listener.try_start(Some(Duration::from_secs(1)), None)?;
+                for resp in [
                     retire::BEGUN,
                     retire::COMMITTED,
                     retire::BEGUN,
                     retire::TRANSACTION_SELECT,
                     retire::COMMITTED,
                 ] {
-                    socket.sync(response)?;
+                    sock.sync(resp)?;
                 }
-                socket.read_closed()
+                sock.read_closed()
             },
             |server| {
                 let plan = if commit {
@@ -335,7 +331,7 @@ fn keeps_next_transaction() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn transaction_frees_slot() -> Result<(), topology::Failure> {
+fn frees_slot() -> Result<(), topology::Failure> {
     use crate::common::postgres::startup::{self, Request};
     use dope::core::driver::route::table::conn::Capacity;
 
@@ -373,13 +369,13 @@ fn transaction_frees_slot() -> Result<(), topology::Failure> {
                 .expect("detached request");
             let mut waiting = pin!(Task::new(client.command("SELECT 2")));
             assert_pending(runtime, waiting.as_mut());
-            let exchange = dope_fiber::fiber!('_ => async move {
+            let xchg = dope_fiber::fiber!('_ => async move {
                 let mut second = Request::try_accept(peer, startup::IDLE).await.ok().expect("second handshake");
                 assert!(Request::Sync.try_reply(&mut second, Database::DETACHED_RESPONSES[0]).await.is_ok());
                 second
             });
             let (result, mut second) = turn::TEST
-                .try_run(runtime, Join::new(waiting.as_mut(), exchange))
+                .try_run(runtime, Join::new(waiting.as_mut(), xchg))
                 .expect("new peer admission driver");
             result.map_err(Operation::from).expect("new peer must wake and admit the waiting query");
             let mut held = pin!(Task::new(client.command("SELECT 3")));
@@ -389,12 +385,12 @@ fn transaction_frees_slot() -> Result<(), topology::Failure> {
                 .expect("retained request driver")
                 .expect("retained request");
             let fence = b"A\0\0\0\x0c\0\0\0\x01a\0f\0";
-            for (peer, response) in [
+            for (peer, resp) in [
                 (&mut io, Database::DETACHED_RESPONSES[usize::from(failed)]),
                 (&mut second, Database::DETACHED_RESPONSES[0]),
             ] {
-                for packet in [response, fence] {
-                    let sent = turn::TEST.try_run(runtime, peer.write_all(packet));
+                for pkt in [resp, fence] {
+                    let sent = turn::TEST.try_run(runtime, peer.write_all(pkt));
                     assert!(
                         matches!(sent, Ok(Ok(()))),
                         "server response or notification"
@@ -402,8 +398,8 @@ fn transaction_frees_slot() -> Result<(), topology::Failure> {
                 }
                 assert!(matches!(runtime.drive((), client.next()), Ok(Ok(_))));
             }
-            let tx = Request::try_exchange(runtime, &mut io, client.begin(), retire::BEGUN).expect("skip the retained completed response");
-            Request::try_exchange(runtime, &mut io, tx.commit(), retire::COMMITTED).expect("least-inflight commit");
+            let txn = Request::try_exchange(runtime, &mut io, client.begin(), retire::BEGUN).expect("skip the retained completed response");
+            Request::try_exchange(runtime, &mut io, txn.commit(), retire::COMMITTED).expect("least-inflight commit");
             let select = client.command("SELECT 1");
             Request::try_exchange(runtime, &mut io, select, Database::DETACHED_RESPONSES[0]).expect("same connection generation remained reusable");
         })?;

@@ -69,18 +69,15 @@ impl Health {
         self.cleanup.set(Some(error));
     }
 
-    pub(crate) fn complete(
-        &self,
-        output: &cell::Cell<Option<(crate::Error, Option<crate::Error>)>>,
-    ) {
+    pub(crate) fn complete(&self, out: &cell::Cell<Option<(crate::Error, Option<crate::Error>)>>) {
         let (first, second) = match self.mode.replace(Mode::NativeFirst) {
             Mode::Healthy => return,
             Mode::Recoverable | Mode::NativeFirst => (&self.native, &self.cleanup),
             Mode::CleanupFirst => (&self.cleanup, &self.native),
         };
         match (first.take(), second.take()) {
-            (Some(error), next) => output.set(Some((error, next))),
-            (None, Some(error)) => output.set(Some((error, None))),
+            (Some(error), next) => out.set(Some((error, next))),
+            (None, Some(error)) => out.set(Some((error, None))),
             (None, None) => {}
         }
     }

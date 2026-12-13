@@ -7,33 +7,33 @@ use dope_test::harness::peer::AcceptScript;
 use std::iter;
 
 #[test]
-fn retains_fields_and_pid() -> Result<(), topology::Failure> {
+fn keeps_pid() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |peer| {
-            let socket = peer.try_start(None, None).expect("peer handshake");
-            socket.notify(&notice::SEED).expect("notification frames");
+            let sock = peer.try_start(None, None).expect("peer handshake");
+            sock.notify(&notice::SEED).expect("notification frames");
             for (cases, ..) in notice::BATCHES {
-                socket.notify_batch(cases).expect("notification fence");
+                sock.notify_batch(cases).expect("notification fence");
             }
-            while socket.peek(&mut [0]).expect("notification round") != 0 {
-                socket.notify_batch(&notice::BUDGET).expect("budget fence");
+            while sock.peek(&mut [0]).expect("notification round") != 0 {
+                sock.notify_batch(&notice::BUDGET).expect("budget fence");
             }
         },
         |server| {
-            let mut capacity = Queries::ONE_INFLIGHT;
-            capacity.admission_waiters = 1;
-            capacity.requests.frame_bytes = 512;
-            capacity.responses.bytes = 512;
-            capacity.notifications.items = 3;
-            capacity.notifications.bytes = 10;
-            let config = Config::new(capacity).expect("notification configuration");
+            let mut cap = Queries::ONE_INFLIGHT;
+            cap.admission_waiters = 1;
+            cap.requests.frame_bytes = 512;
+            cap.responses.bytes = 512;
+            cap.notifications.items = 3;
+            cap.notifications.bytes = 10;
+            let cfg = Config::new(cap).expect("notification configuration");
             let (_, channel, payload) = notice::BUDGET[0];
-            let retained = config.memory_bound().ingress.retained.bytes();
+            let retained = cfg.memory_bound().ingress.retained.bytes();
             let attempts = retained / (channel.len() + payload.len()) + 1;
-            let plan = Port::<Empty>::plan(Queries::try_config().expect("credentials"), config);
-            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                let client = runtime.root_client();
-                runtime.drive((), dope_fiber::fiber!('_ => async move {
+            let plan = Port::<Empty>::plan(Queries::try_config().expect("credentials"), cfg);
+            topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |rt| {
+                let client = rt.root_client();
+                rt.drive((), dope_fiber::fiber!('_ => async move {
                     client.wait_ready().await?;
                     for (cases, range, dropped) in
                         iter::once((&notice::SEED[..], 0..notice::SEED.len(), 0))

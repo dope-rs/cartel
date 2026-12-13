@@ -9,8 +9,8 @@ use dope_test::{
 use std::{cell::Cell, time::Duration};
 
 #[test]
-fn wakes_waiters() -> Result<(), topology::ReplyError<held::Error>> {
-    let config = topology::Prepared::config(session::BASE)?;
+fn wake_waiters() -> Result<(), topology::ReplyError<held::Error>> {
+    let cfg = topology::Prepared::config(session::BASE)?;
     AcceptScript::with(
         |peer| {
             let socket = peer.accept()?;
@@ -19,9 +19,9 @@ fn wakes_waiters() -> Result<(), topology::ReplyError<held::Error>> {
             Ok::<_, held::Error>(())
         },
         |server| {
-            topology::Prepared::session(config, server, |runtime, redis, timer| {
+            topology::Prepared::session(cfg, server, |rt, redis, timer| {
                 let mut held = turn::TEST
-                    .try_run(runtime, redis.connection())
+                    .try_run(rt, redis.connection())
                     .expect("acquire runtime")
                     .unwrap_or_else(|e| panic!("held connection: {:?}", e.diagnostic()));
                 let polls = [Cell::new(0), Cell::new(0)];
@@ -46,10 +46,10 @@ fn wakes_waiters() -> Result<(), topology::ReplyError<held::Error>> {
                     drop(held);
                 });
                 turn::TEST
-                    .try_run(runtime, Join::new(Join::new(first, second), release))
+                    .try_run(rt, Join::new(Join::new(first, second), release))
                     .expect("wake after connection release");
             })
         },
     )?
-    .map(|events| events.assert_empty())
+    .map(|evs| evs.assert_empty())
 }

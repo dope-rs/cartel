@@ -37,8 +37,8 @@ pub struct Prepared {
 impl Prepared {
     pub(crate) fn bind<I: catalogs::Catalog, C: Program<I>, P: api::Bind>(
         &mut self,
-        params: P,
-        config: &Config,
+        param: P,
+        cfg: &Config,
     ) -> result::Result<(), crate::Error> {
         let expected = if C::PARAMETERS == usize::MAX {
             self.parameters as usize
@@ -46,9 +46,9 @@ impl Prepared {
             C::PARAMETERS
         };
         if P::COUNT != expected {
-            return Err(Error::arity(P::COUNT, expected, config.params()));
+            return Err(Error::arity(P::COUNT, expected, cfg.params()));
         }
-        let result = params.bind(&mut self.statement.binder(config.param_bytes()), 1);
+        let result = param.bind(&mut self.statement.binder(cfg.param_bytes()), 1);
         if result.is_err() {
             self.clear_for::<I, C>();
         }
@@ -90,19 +90,19 @@ impl Prepared {
         db: app::CatalogDb<'_>,
         work: &work::Work,
         sql: sys::Sql<'_>,
-        params: [usize; P],
+        param: [usize; P],
         columns: [usize; N],
     ) -> result::Result<Self, sys::Failure> {
         let compiled = sys::Statement::catalog(db, work, sql, PERSIST);
         let work = work.charge::<1>();
         let stmt = compiled.map_err(|error| sys::Failure::from(error).charged(work))?;
         match stmt
-            .shape(params, columns)
+            .shape(param, columns)
             .and_then(|shape| work.output(shape))
         {
-            Ok((params, columns)) => Ok(Self {
+            Ok((param, columns)) => Ok(Self {
                 statement: stmt,
-                parameters: params,
+                parameters: param,
                 columns,
             }),
             Err(error) => {
@@ -144,7 +144,7 @@ impl Prepared {
 
 fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
     stmt: &mut sys::Statement,
-    tx: exec::Tx<'_, N>,
+    txn: exec::Tx<'_, N>,
     work: &work::Work,
 ) -> Result<sys::Step, sys::Fault> {
     let _grant = (C::CONTROL && C::SLOT == 0).then(|| work.grant(work::Permission::Control));
@@ -153,7 +153,7 @@ fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
     } else {
         stmt.step()
     };
-    sys::Step::try_from(code).map_err(|fault| tx.failure::<I, C, true>(stmt, work, fault))
+    sys::Step::try_from(code).map_err(|fault| txn.failure::<I, C, true>(stmt, work, fault))
 }
 
 pub(crate) struct Slots<'slot, 'd, I: catalogs::Catalog, const READY: bool = false>(
@@ -167,18 +167,18 @@ impl<I: catalogs::Catalog> Slots<'_, '_, I> {
         &mut self,
         db: app::CatalogDb<'_>,
         work: &work::Work,
-        config: &config::Config,
+        cfg: &config::Config,
         used: &mut usize,
     ) -> Result<bool, sys::Failure> {
-        let Some(position) = self.0.next_slot() else {
+        let Some(pos) = self.0.next_slot() else {
             return Ok(true);
         };
-        let index = position.index();
-        let stmt = if let Some(sql) = control::SQL.get(index) {
+        let idx = pos.index();
+        let stmt = if let Some(sql) = control::SQL.get(idx) {
             let _grant = work.grant(work::Permission::Control);
             Prepared::new(db, work, *sql, [], [])?
         } else {
-            let slot = index - control::SQL.len();
+            let slot = idx - control::SQL.len();
             let Some(meta) = I::STATEMENTS.get(slot) else {
                 return Ok(true);
             };
@@ -196,7 +196,7 @@ impl<I: catalogs::Catalog> Slots<'_, '_, I> {
             stmt
         };
         let required = *used + stmt.statement.bytes();
-        let limit = config.native().stmt_bytes.get();
+        let limit = cfg.native().stmt_bytes.get();
         if required > limit {
             stmt.statement.retire(work);
             return Err(crate::Error::StatementBytes {
@@ -205,9 +205,9 @@ impl<I: catalogs::Catalog> Slots<'_, '_, I> {
             }
             .into());
         }
-        position.insert(stmt);
+        pos.insert(stmt);
         *used = required;
-        Ok(index + 1 == control::SQL.len() + I::STATEMENTS.len())
+        Ok(idx + 1 == control::SQL.len() + I::STATEMENTS.len())
     }
 
     pub(in crate::engine) fn control<const SLOT: usize>(
@@ -242,17 +242,17 @@ impl<I: catalogs::Catalog> Slots<'_, '_, I> {
 
 impl Last<'_> {
     pub(crate) fn retire(self, work: &work::Work) -> usize {
-        let (stmt, index) = self.0.pop();
+        let (stmt, idx) = self.0.pop();
         stmt.statement.retire(work);
-        index
+        idx
     }
 }
 
 impl<'slot, 'd, I: catalogs::Catalog, const READY: bool> Slots<'slot, 'd, I, READY> {
     pub(crate) fn new(
-        source: &'slot array::raw::Partition<local::Fields<'d, I>, app::Retired>,
+        src: &'slot array::raw::Partition<local::Fields<'d, I>, app::Retired>,
     ) -> Self {
-        let Some(slots) = source.try_slots() else {
+        let Some(slots) = src.try_slots() else {
             unreachable!("catalog")
         };
         Self(slots)

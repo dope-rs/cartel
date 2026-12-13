@@ -50,20 +50,20 @@ pub struct Queries;
 
 type PlanError = BranchError<cartel_pg::ConfigError, config::Error>;
 
-pub(crate) fn try_plan<I: Instance>(capacity: config::Capacities) -> Result<Plan<I>, PlanError> {
-    try_window(capacity, config::DEFAULT_OPERATION_WINDOW)
+pub(crate) fn try_plan<I: Instance>(cap: config::Capacities) -> Result<Plan<I>, PlanError> {
+    try_window(cap, config::DEFAULT_OPERATION_WINDOW)
 }
 
 pub(crate) fn try_window<I: Instance>(
-    capacity: config::Capacities,
-    window: Positive,
+    cap: config::Capacities,
+    win: Positive,
 ) -> Result<Plan<I>, PlanError> {
-    plan(config::Config::with_window(capacity, window))
+    plan(config::Config::with_window(cap, win))
 }
 
 #[track_caller]
-pub(crate) fn assert_pending<'d>(runtime: &mut impl Drive<'d>, query: impl Fiber<'d>) {
-    let poll = runtime.drive((), turn::TEST.poll_once(query));
+pub(crate) fn assert_pending<'d>(rt: &mut impl Drive<'d>, query: impl Fiber<'d>) {
+    let poll = rt.drive((), turn::TEST.poll_once(query));
     assert!(
         matches!(poll, Ok(None)),
         "one poll: {:?}",
@@ -72,19 +72,19 @@ pub(crate) fn assert_pending<'d>(runtime: &mut impl Drive<'d>, query: impl Fiber
 }
 
 pub(crate) fn try_drive<'d, T>(
-    runtime: &mut impl Drive<'d>,
+    rt: &mut impl Drive<'d>,
     query: impl Fiber<'d, Output = Result<T, reply::Error<'d>>>,
 ) -> Result<T, Operation> {
-    Ok(runtime.drive((), query)??)
+    Ok(rt.drive((), query)??)
 }
 
 fn plan<I: Instance>(
-    config: Result<config::Config<I::Policy, I::Installation>, config::Error>,
+    cfg: Result<config::Config<I::Policy, I::Installation>, config::Error>,
 ) -> Result<Plan<I>, PlanError> {
-    let config = config.map_err(BranchError::Second)?;
+    let cfg = cfg.map_err(BranchError::Second)?;
     Ok(port::Port::<I>::plan(
         Queries::try_config().map_err(BranchError::First)?,
-        config,
+        cfg,
     ))
 }
 
@@ -161,9 +161,9 @@ impl Queries {
 
     pub fn try_groups<I: Instance<Queries = Database>>(
         limits: config::Groups,
-        window: Positive,
+        win: Positive,
     ) -> Result<Plan<I>, PlanError> {
-        let config = config::Config::with_window(
+        let cfg = config::Config::with_window(
             config::Capacities {
                 inflight: 8,
                 requests: config::Request {
@@ -177,9 +177,9 @@ impl Queries {
                 },
                 ..Self::CAPACITY
             },
-            window,
+            win,
         );
-        plan(config.and_then(|config| config.with_groups(limits)))
+        plan(cfg.and_then(|cfg| cfg.with_groups(limits)))
     }
 
     pub fn startup<Q: QuerySet>(
@@ -187,18 +187,18 @@ impl Queries {
         plan: Plan<Q>,
     ) -> Result<Result<(), Operation>, topology::Failure> {
         let address = server.addr();
-        let result = topology::try_run(plan, address, (1, 1_000), timing::Throughput, |runtime| {
-            Self::try_ready(runtime).map(drop)
+        let result = topology::try_run(plan, address, (1, 1_000), timing::Throughput, |rt| {
+            Self::try_ready(rt).map(drop)
         })?;
         server.finish()??;
         Ok(result)
     }
 
     pub fn try_ready<'app, 'port: 'app, 'd: 'port, I: port::Instance + 'port, P: timing::Policy>(
-        runtime: &mut Runtime<'app, '_, 'port, 'd, I, P>,
+        rt: &mut Runtime<'app, '_, 'port, 'd, I, P>,
     ) -> Result<Client<'app, 'port, 'd, I>, Operation> {
-        let client = runtime.root_client();
-        try_drive(runtime, client.wait_ready())?;
+        let client = rt.root_client();
+        try_drive(rt, client.wait_ready())?;
         Ok(client)
     }
 }

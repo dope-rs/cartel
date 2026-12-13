@@ -46,7 +46,7 @@ use dope_test::{
 };
 
 type Env = env::Bundle<Tcp, Identity, Throughput>;
-type Session<'port, 'parser, 'd, I = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0> =
+type Sess<'port, 'parser, 'd, I = Infallible, const EXPECTED: i64 = 0, const COUNT: usize = 0> =
     frame::Plan<I, EXPECTED, COUNT, &'port cartel_redis::Port<'parser, 'd>>;
 type Pool<'d> = service::Pool<
     'd,
@@ -57,7 +57,7 @@ type Pool<'d> = service::Pool<
     16,
     discover::Silent<{ u32::MAX as usize }>,
 >;
-type Runtime<'app, 'env, 'port, 'd, S> = session::App<
+type Rt<'app, 'env, 'port, 'd, S> = session::App<
     'app,
     'env,
     'd,
@@ -73,11 +73,11 @@ impl<I: scripts::Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
     pub fn try_node<const N: usize>(
         self,
     ) -> Result<client::Node<0, Env, frame::Plan<I, EXPECTED, COUNT>, N>, plan::Error> {
-        let Self(config, address, init) = self;
-        let endpoint = service::Endpoint::new(address, address);
+        let Self(cfg, addr, init) = self;
+        let ep = service::Endpoint::new(addr, addr);
         client::Node::new(
-            config,
-            service::Snapshot::from_one(service::Revision::new(1), endpoint),
+            cfg,
+            service::Snapshot::from_one(service::Revision::new(1), ep),
             DEFAULT_BACKOFF,
             DEFAULT_BACKOFF_MAXIMUM,
             init,
@@ -88,8 +88,8 @@ impl<I: scripts::Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
         self,
         test: impl 'env
         + for<'app, 'port, 'parser, 'd> FnOnce(
-            &mut Runtime<'app, 'env, 'port, 'd, Session<'port, 'parser, 'd, I, EXPECTED, COUNT>>,
-            client::Redis<'app, 'parser, 'd, Session<'port, 'parser, 'd, I, EXPECTED, COUNT>>,
+            &mut Rt<'app, 'env, 'port, 'd, Sess<'port, 'parser, 'd, I, EXPECTED, COUNT>>,
+            client::Redis<'app, 'parser, 'd, Sess<'port, 'parser, 'd, I, EXPECTED, COUNT>>,
             Timer<'d>,
         ),
     ) -> Result<Events, ReplyError<E>>
@@ -165,24 +165,24 @@ type FailureCase<'a> = (&'a [&'a [u8]], &'a [u8], &'a [u8]);
 
 impl Prepared {
     pub fn lease<'app, 's: 'app, 'd: 's, B>(
-        runtime: &mut impl Drive<'d>,
+        rt: &mut impl Drive<'d>,
         redis: client::Redis<'app, 's, 'd, B>,
     ) -> Result<Connection<'app, 's, 'd, B, 0>, drive::Error> {
-        let lease = runtime.drive((), redis.connection())?;
+        let lease = rt.drive((), redis.connection())?;
         Ok(Self::ok(lease.map_err(Failure::Control)))
     }
 
     pub fn saturated<'d, F: Fiber<'d>>(
-        runtime: &mut impl Drive<'d>,
+        rt: &mut impl Drive<'d>,
         mut task: Pin<&mut Task<F>>,
         alarms: &mut Vec<Alarm<'d>>,
     ) -> Result<F::Output, drive::Error> {
-        runtime.drive(
+        rt.drive(
             (),
-            PollFn::new(|context| {
-                let timer = context.driver().driver_ref().timer();
+            PollFn::new(|ctx| {
+                let timer = ctx.driver().driver_ref().timer();
                 alarms.extend(iter::from_fn(|| timer.try_alarm().ok()));
-                let poll = context.poll(task.as_mut());
+                let poll = ctx.poll(task.as_mut());
                 if poll.is_ready() {
                     let alarm = timer.try_alarm();
                     assert!(alarm.is_ok(), "completion releases timer");
@@ -200,10 +200,10 @@ impl Prepared {
             "Redis reply {:?}",
             result.as_ref().err().map(Failure::diagnostic)
         );
-        let Ok(value) = result else {
+        let Ok(val) = result else {
             unreachable!("reply")
         };
-        value
+        val
     }
 
     #[track_caller]
@@ -211,8 +211,8 @@ impl Prepared {
     where
         I::Item: Debug + PartialEq,
     {
-        for (index, member) in expected.into_iter().enumerate() {
-            let left = N - index;
+        for (idx, member) in expected.into_iter().enumerate() {
+            let left = N - idx;
             assert_eq!(iter.len(), left);
             assert_eq!(iter.size_hint(), (left, Some(left)));
             assert_eq!(iter.next(), Some(member));
@@ -225,11 +225,11 @@ impl Prepared {
     }
 
     pub fn isolated<'a, const HALF_CLOSE: bool>(
-        config: Builder,
+        cfg: Builder,
         cases: &[FailureCase<'a>],
         mut test: impl FnMut(FailureCase<'a>, Self) -> Result<Events, ReplyError>,
     ) -> Result<(), ReplyError> {
-        let config = Self::config(config)?;
+        let cfg = Self::config(cfg)?;
         peer::AcceptScript::with(
             |peer| {
                 for &(_, wire, bytes) in cases {
@@ -245,7 +245,7 @@ impl Prepared {
             |server| {
                 let address = server.addr();
                 for &case in cases {
-                    test(case, Self(config, address, frame::Plan::new()))?.assert_empty();
+                    test(case, Self(cfg, address, frame::Plan::new()))?.assert_empty();
                 }
                 ReplyError::finish(server)
             },
@@ -257,33 +257,33 @@ impl Prepared {
     }
 
     pub fn session<E>(
-        config: Config,
+        cfg: Config,
         server: peer::AcceptScript<'_, Result<(), E>>,
         test: impl for<'app, 'env, 'port, 'parser, 'd> FnOnce(
-            &mut Runtime<'app, 'env, 'port, 'd, Session<'port, 'parser, 'd>>,
-            client::Redis<'app, 'parser, 'd, Session<'port, 'parser, 'd>>,
+            &mut Rt<'app, 'env, 'port, 'd, Sess<'port, 'parser, 'd>>,
+            client::Redis<'app, 'parser, 'd, Sess<'port, 'parser, 'd>>,
             Timer<'d>,
         ),
     ) -> Result<Events, ReplyError<E>> {
-        let events = Self(config, server.addr(), frame::Plan::new()).try_run(test)?;
+        let evs = Self(cfg, server.addr(), frame::Plan::new()).try_run(test)?;
         ReplyError::finish(server)?;
-        Ok(events)
+        Ok(evs)
     }
 
     pub fn replies(
         inflight: usize,
         script: &[(&[u8], &[u8])],
         run: impl for<'app, 'env, 'port, 'parser, 'd> FnOnce(
-            &mut Runtime<'app, 'env, 'port, 'd, Session<'port, 'parser, 'd>>,
-            client::Redis<'app, 'parser, 'd, Session<'port, 'parser, 'd>>,
+            &mut Rt<'app, 'env, 'port, 'd, Sess<'port, 'parser, 'd>>,
+            client::Redis<'app, 'parser, 'd, Sess<'port, 'parser, 'd>>,
         ),
     ) -> Result<(), ReplyError> {
-        let config = Self::config(Self::commands(inflight))?;
+        let cfg = Self::config(Self::commands(inflight))?;
         peer::AcceptScript::with(
             |peer| peer.accept()?.replies(Duration::from_secs(1), script),
             |server| {
-                Self::session(config, server, |runtime, redis, _| {
-                    let ready = runtime.drive((), redis.wait_active());
+                Self::session(cfg, server, |rt, redis, _| {
+                    let ready = rt.drive((), redis.wait_active());
                     assert!(
                         matches!(ready, Ok(Ok(()))),
                         "Redis readiness {:?}",
@@ -291,7 +291,7 @@ impl Prepared {
                             .as_ref()
                             .map(|reply| reply.as_ref().map_err(|e| e.diagnostic()))
                     );
-                    run(runtime, redis);
+                    run(rt, redis);
                 })
             },
         )?

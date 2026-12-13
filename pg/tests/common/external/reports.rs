@@ -12,8 +12,8 @@ impl Reject {
 impl desc::Validate for Reject {
     const FORMAT: u16 = 0;
 
-    fn validate(types: &mut desc::Types<'_>) -> Result<(), cartel_pg::Error> {
-        <i64 as desc::Validate>::validate(types)
+    fn validate(tys: &mut desc::Types<'_>) -> Result<(), cartel_pg::Error> {
+        <i64 as desc::Validate>::validate(tys)
     }
 
     fn values(_: &mut RowReader<'_>) -> Result<(), cartel_pg::Error> {

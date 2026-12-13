@@ -3,9 +3,9 @@ use dope_test::alloc::Tracker;
 use o3::alloc;
 
 #[test]
-fn preparation() {
+fn counts_alloc() {
     let chars = 256 * size_of::<char>();
-    for (value, repeats, costs) in [
+    for (val, repeats, costs) in [
         ("\u{c0}", 128, &[0, chars][..]),
         ("\u{2168}", 128, &[0, chars, chars + 256]),
         ("\u{ad}", 1, &[0]),
@@ -15,11 +15,11 @@ fn preparation() {
     ] {
         for (allows, &bytes) in costs.iter().enumerate() {
             let user = "user".to_owned();
-            let password = value.repeat(repeats);
-            let database = "database".to_owned();
+            let password = val.repeat(repeats);
+            let db = "database".to_owned();
             let (error, [allocs, size, drops, _]) = Tracker::measure(|| {
                 let _limit = (costs.len() > 1).then(|| Tracker::refuse(allows));
-                Config::try_new(user, password, database).err()
+                Config::try_new(user, password, db).err()
             });
             let expected = (allows + 1 < costs.len())
                 .then_some(ConfigError::Allocation(alloc::Error::Exhausted));
@@ -28,14 +28,14 @@ fn preparation() {
         }
     }
 
-    for (value, field) in [
+    for (val, field) in [
         ("\u{c0}", ConfigField::Database),
         ("\u{c0}\0", ConfigField::Password),
     ] {
         let user = "user".to_owned();
-        let password = value.to_owned();
-        let database = "db\0".to_owned();
-        let error = Tracker::fail_after(0, || Config::try_new(user, password, database)).err();
+        let password = val.to_owned();
+        let db = "db\0".to_owned();
+        let error = Tracker::fail_after(0, || Config::try_new(user, password, db)).err();
         assert_eq!(error, Some(ConfigError::Nul { field, position: 2 }));
     }
 }

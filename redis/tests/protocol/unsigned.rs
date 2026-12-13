@@ -4,10 +4,11 @@ use cartel_redis::value::reply::{Decode, Failure, Invalid, Number};
 use dope_fiber::session::Drive as _;
 
 #[test]
-fn unsigned_domain() {
-    Prepared::replies(1, &unsigned::SCRIPT, |runtime, redis| {
-        runtime
-            .drive((), dope_fiber::fiber!('_ => async move {
+fn checks_u64() {
+    Prepared::replies(1, &unsigned::SCRIPT, |rt, redis| {
+        rt.drive(
+            (),
+            dope_fiber::fiber!('_ => async move {
                 let eval = &(b"0", &[] as &[&[u8]], &[] as &[&[u8]]);
                 assert!(matches!(redis.scan_keys(0, None, None).await,
                     Ok(scan) if scan.cursor() == u64::MAX && scan.keys().is_empty()));
@@ -36,8 +37,9 @@ fn unsigned_domain() {
                 ] {
                     assert_eq!(Prepared::ok(redis.incr_by_float(b"k", by).await), 0.0);
                 }
-            }))
-            .expect("numeric commands");
+            }),
+        )
+        .expect("numeric commands");
     })
     .expect("Redis peer");
 }

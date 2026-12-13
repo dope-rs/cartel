@@ -9,7 +9,7 @@ use std::num::NonZero;
 use crate::common::port::Queries;
 
 #[test]
-fn validates_capacities() {
+fn checks_caps() {
     let build = <config::Config>::new;
     let plain = config::Config::<RoundRobin, Standard>::new;
     let valid = config::Capacities {
@@ -132,22 +132,22 @@ fn validates_capacities() {
         ..valid
     };
     assert!(build(boundary).is_ok());
-    for (base, request, response) in [(valid, 0, 4), (boundary, maximum + 1, maximum + 1)] {
+    for (base, req, resp) in [(valid, 0, 4), (boundary, maximum + 1, maximum + 1)] {
         let mut caps = base;
-        caps.requests.frame_bytes = request;
+        caps.requests.frame_bytes = req;
         rejects(
             caps,
             config::Error::RequestFrameBytes {
-                actual: request,
+                actual: req,
                 maximum,
             },
         );
         let mut caps = base;
-        caps.responses.frame_bytes = response;
+        caps.responses.frame_bytes = resp;
         rejects(
             caps,
             config::Error::ResponseFrameBytes {
-                actual: response,
+                actual: resp,
                 minimum: 5,
                 maximum,
             },

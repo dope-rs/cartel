@@ -32,7 +32,7 @@ use o3::{base::time::Positive, mem::slot::Vacant};
 const RECOVERY_ERROR: &[u8] = b"SERROR\0VERROR\0CXX000\0Mrecovery\0\0";
 
 #[test]
-fn group_errors() -> Result<(), topology::Failure> {
+fn keeps_causes() -> Result<(), topology::Failure> {
     use End::{Deadline, Rollback};
     use Outcome::{Completed, Server, Skipped, Unobserved};
 
@@ -42,53 +42,53 @@ fn group_errors() -> Result<(), topology::Failure> {
     }
 
     for end in [Deadline(true), Deadline(false), Rollback] {
-        let (settled, window) = match end {
+        let (settled, win) = match end {
             Deadline(idle) => (idle, Positive::from_millis::<50>()),
             Rollback => (true, DEFAULT_OPERATION_WINDOW),
         };
         TcpScript::with(
-            |socket| {
-                Database::begin(socket)?;
+            |sock| {
+                Database::begin(sock)?;
                 if let Rollback = end {
-                    socket.write_all(retire::BEGUN)?;
-                    read_empty(socket, b'S')?;
+                    sock.write_all(retire::BEGUN)?;
+                    read_empty(sock, b'S')?;
                 }
-                Database::complete(socket, 3, b"retained")?;
-                socket.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
+                Database::complete(sock, 3, b"retained")?;
+                sock.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
                 if let Deadline(idle) = end {
                     if idle {
-                        socket.write_all(startup::IDLE)?;
+                        sock.write_all(startup::IDLE)?;
                     }
-                    socket.notify(&[(1, "group", "settled")])?;
+                    sock.notify(&[(1, "group", "settled")])?;
                 } else {
-                    socket.write_all(&Frame::new(b'E', RECOVERY_ERROR).encode())?;
-                    socket.write_all(&Frame::new(b'Z', b"E").encode())?;
-                    socket.sync(retire::ROLLED_BACK)?;
-                    socket.sync(group::NEXT_ROW)?;
+                    sock.write_all(&Frame::new(b'E', RECOVERY_ERROR).encode())?;
+                    sock.write_all(&Frame::new(b'Z', b"E").encode())?;
+                    sock.sync(retire::ROLLED_BACK)?;
+                    sock.sync(group::NEXT_ROW)?;
                 }
-                socket.read_closed()
+                sock.read_closed()
             },
             |server| -> Result<(), topology::Failure> {
-                let plan = Queries::try_groups::<Database>(Queries::GROUPS, window)
+                let plan = Queries::try_groups::<Database>(Queries::GROUPS, win)
                     .expect("bounded group config");
-                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                    let client = Queries::try_ready(rt).expect("PostgreSQL ready");
                     let out = &mut MaybeUninit::uninit();
                     let failure = if let Deadline(_) = end {
                         let run = client.run_group::<TextQuery, _, _, 3>([(); 3], out);
                         let mut group = pin!(Task::new(run));
-                        assert_pending(runtime, group.as_mut());
-                        let marker = try_drive(runtime, client.next()).expect("Sync marker");
+                        assert_pending(rt, group.as_mut());
+                        let marker = try_drive(rt, client.next()).expect("Sync marker");
                         assert_eq!(marker.payload(), "settled");
-                        turn::TEST.try_pause(runtime, Duration::from_millis(50)).expect("deadline");
-                        runtime.drive((), group.as_mut()).expect("group driver").err().expect("expired group")
+                        turn::TEST.try_pause(rt, Duration::from_millis(50)).expect("deadline");
+                        rt.drive((), group.as_mut()).expect("group driver").err().expect("expired group")
                     } else {
                         let run = dope_fiber::fiber!('_ => async move {
                             let tx = client.begin().await.map_err(Operation::from).expect("transaction");
                             let outcome = Client::from(&tx).run_group::<TextQuery, _, _, 3>([(); 3], out).await;
                             tx.finish(outcome).await
                         });
-                        match runtime.drive((), run).expect("transaction driver").err().expect("group failure") {
+                        match rt.drive((), run).expect("transaction driver").err().expect("group failure") {
                             FinishError::Operation(failure) => failure,
                             FinishError::Commit(error) | FinishError::Rollback { rollback: error, .. } =>
                                 panic!("group rollback: {:?}", Reply::from(&error)),
@@ -114,12 +114,12 @@ fn group_errors() -> Result<(), topology::Failure> {
                         entry.position, entry.fields.code.as_str(), entry.fields.message
                     )).eq([(Position::Command(1), "23505", "duplicate"), (Position::Recovery, "XX000", "recovery")]));
                     let later = &mut MaybeUninit::uninit();
-                    let blocked = runtime.drive((), client.run_group::<TextQuery, _, _, 1>([()], later))
+                    let blocked = rt.drive((), client.run_group::<TextQuery, _, _, 1>([()], later))
                         .expect("group driver").err().expect("retained diagnostics");
                     assert!(matches!(blocked.cause(), Some(reply::Error::Driver(cartel_pg::Error::GroupRecordCapacity))));
                     drop(blocked);
                     drop(failure);
-                    let next = runtime.drive((), client.run_group::<TextQuery, _, _, 1>([()], later))
+                    let next = rt.drive((), client.run_group::<TextQuery, _, _, 1>([()], later))
                         .expect("group driver").ok().expect("released diagnostics");
                     assert_eq!(next[0].decode().expect("next row").lease, 11);
                 })?;
@@ -133,7 +133,7 @@ fn group_errors() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn rows_outlive_group() -> Result<(), topology::Failure> {
+fn retains_rows() -> Result<(), topology::Failure> {
     use crate::common::postgres::startup::Request;
     use dope::core::driver::route::table::conn::Capacity;
     use dope_fiber::task::Join;
@@ -142,12 +142,12 @@ fn rows_outlive_group() -> Result<(), topology::Failure> {
         Queries::try_groups::<Configured<Database>>(Queries::GROUPS, DEFAULT_OPERATION_WINDOW)
             .expect("bounded group config");
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    peer.try_run(plan, Duration::from_secs(1), |runtime| {
-        let peer = runtime.inspect().listener().handle();
-        let client = runtime.client(topology::App::connector);
+    peer.try_run(plan, Duration::from_secs(1), |rt| {
+        let peer = rt.inspect().listener().handle();
+        let client = rt.client(topology::App::connector);
         let mut io = turn::TEST
             .try_run(
-                runtime,
+                rt,
                 dope_fiber::fiber!('_ => async move {
                     let io = Request::try_accept(peer, group::CATALOG_READY).await.ok().expect("peer handshake");
                     client.wait_ready().await.map_err(Operation::from).expect("ready PostgreSQL");
@@ -162,7 +162,7 @@ fn rows_outlive_group() -> Result<(), topology::Failure> {
         ));
         let (rows, mut io) = turn::TEST
             .try_run(
-                runtime,
+                rt,
                 dope_fiber::fiber!('_ => async move {
                     assert!(turn::TEST.poll_once(stream.next()).await.is_none());
                     assert!(turn::TEST.poll_once(group.as_mut()).await.is_none());
@@ -179,14 +179,14 @@ fn rows_outlive_group() -> Result<(), topology::Failure> {
                 }),
             )
             .expect("group driver");
-        let exchange = Request::Sync.try_reply(&mut io, group::NEXT_ROW);
+        let xchg = Request::Sync.try_reply(&mut io, group::NEXT_ROW);
         let mut later = MaybeUninit::uninit();
         let (next, sent) = turn::TEST
             .try_run(
-                runtime,
+                rt,
                 Join::new(
                     client.run_group::<TextQuery, _, _, 1>([()], &mut later),
-                    exchange,
+                    xchg,
                 ),
             )
             .expect("next group driver");
@@ -199,30 +199,30 @@ fn rows_outlive_group() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn missing_keeps_rows() -> Result<(), topology::Failure> {
+fn allows_gap() -> Result<(), topology::Failure> {
     TcpScript::with(
-        |socket| {
-            Database::begin(socket)?;
-            Database::complete(socket, 3, b"first")?;
-            socket.write_all(&Frame::new(b'2', &[]).encode())?;
-            socket.write_all(&Frame::new(b'C', b"SELECT 0\0").encode())?;
-            Database::complete(socket, 7, b"last")?;
-            socket.write_all(startup::IDLE)?;
-            read_empty(socket, b'S')?;
-            Database::complete(socket, 11, b"next")?;
-            socket.write_all(startup::IDLE)?;
-            socket.read_closed()
+        |sock| {
+            Database::begin(sock)?;
+            Database::complete(sock, 3, b"first")?;
+            sock.write_all(&Frame::new(b'2', &[]).encode())?;
+            sock.write_all(&Frame::new(b'C', b"SELECT 0\0").encode())?;
+            Database::complete(sock, 7, b"last")?;
+            sock.write_all(startup::IDLE)?;
+            read_empty(sock, b'S')?;
+            Database::complete(sock, 11, b"next")?;
+            sock.write_all(startup::IDLE)?;
+            sock.read_closed()
         },
         |server| {
             let plan = Queries::try_groups::<Database>(Queries::MIN_GROUPS, DEFAULT_OPERATION_WINDOW)
                 .expect("group config");
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                let client = Queries::try_ready(rt).expect("PostgreSQL ready");
                 let single = &mut MaybeUninit::uninit();
                 let denied = &mut MaybeUninit::uninit();
                 let out = &mut MaybeUninit::uninit();
                 let moved = &mut MaybeUninit::uninit();
-                runtime.drive((), dope_fiber::fiber!('_ => async move {
+                rt.drive((), dope_fiber::fiber!('_ => async move {
                     let pending = client.run_group::<TextQuery, _, _, 1>([()], single);
                     let refused = client.run_group::<TextQuery, _, _, 1>([()], denied).await;
                     assert!(matches!(refused, Err(group) if
@@ -257,7 +257,7 @@ fn missing_keeps_rows() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn group_diagnostics() -> Result<(), topology::Failure> {
+fn caps_errors() -> Result<(), topology::Failure> {
     use Outcome::{Completed, Interrupted, Server, Skipped};
     use cartel_pg::Error::{GroupDiagnosticBytes, GroupDiagnosticRecords};
     enum Case {
@@ -270,17 +270,17 @@ fn group_diagnostics() -> Result<(), topology::Failure> {
     let scopes = group::SCOPES.map(|(fields, ready, position)| Scope(fields, ready, position));
     for case in [Sync, Records, Bytes].into_iter().chain(scopes) {
         TcpScript::with(
-            |socket| {
-                Database::begin(socket)?;
+            |sock| {
+                Database::begin(sock)?;
                 if let Sync = case {
                     for (id, name) in [(3, b"first".as_slice()), (7, b"second".as_slice())] {
-                        socket.write_all(&Frame::new(b'2', &[]).encode())?;
-                        socket.write_all(&Frame::new(b'D', &Database::text(id, name)).encode())?;
+                        sock.write_all(&Frame::new(b'2', &[]).encode())?;
+                        sock.write_all(&Frame::new(b'D', &Database::text(id, name)).encode())?;
                         for tail in 0..16 {
                             let row = Database::text(id * 100 + tail, b"tail");
-                            socket.write_all(&Frame::new(b'D', &row).encode())?;
+                            sock.write_all(&Frame::new(b'D', &row).encode())?;
                         }
-                        socket.write_all(&Frame::new(b'C', b"SELECT 17\0").encode())?;
+                        sock.write_all(&Frame::new(b'C', b"SELECT 17\0").encode())?;
                     }
                 }
                 let fields = if let Scope(fields, ..) = case {
@@ -288,17 +288,17 @@ fn group_diagnostics() -> Result<(), topology::Failure> {
                 } else {
                     COMMAND_ERROR
                 };
-                socket.write_all(&Frame::new(b'E', fields).encode())?;
+                sock.write_all(&Frame::new(b'E', fields).encode())?;
                 match case {
-                    Sync | Scope(_, true, _) => socket.write_all(startup::IDLE)?,
+                    Sync | Scope(_, true, _) => sock.write_all(startup::IDLE)?,
                     Scope(_, false, _) => {
-                        return socket.shutdown(Shutdown::Both).map_err(Error::Io);
+                        return sock.shutdown(Shutdown::Both).map_err(Error::Io);
                     }
                     Records | Bytes => {
-                        socket.write_all(&Frame::new(b'E', RECOVERY_ERROR).encode())?
+                        sock.write_all(&Frame::new(b'E', RECOVERY_ERROR).encode())?
                     }
                 }
-                socket.read_closed()
+                sock.read_closed()
             },
             |server| {
                 let mut limits = Queries::GROUPS;
@@ -309,11 +309,11 @@ fn group_diagnostics() -> Result<(), topology::Failure> {
                 }
                 let plan = Queries::try_groups::<Database>(limits, DEFAULT_OPERATION_WINDOW)
                     .expect("bounded group config");
-                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
-                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+                topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
+                    let client = Queries::try_ready(rt).expect("PostgreSQL ready");
                     let mut out = MaybeUninit::uninit();
                     let group = client.run_group::<TextQuery, _, _, 2>([(); 2], &mut out);
-                    let failure = runtime
+                    let failure = rt
                         .drive((), group)
                         .expect("group driver")
                         .err()

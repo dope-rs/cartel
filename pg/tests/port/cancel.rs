@@ -36,11 +36,11 @@ const KEY_READY: &[u8] = b"K\0\0\0\x0c\x10\x20\x30\x40\x50\x60\x70\x80Z\0\0\0\x0
 const CANCELLED: &[u8] = b"E\0\0\0\x25SERROR\0VERROR\0C57014\0Mcancelled\0\0Z\0\0\0\x05E";
 
 #[test]
-fn cancel_reuses_slot() -> Result<(), topology::Failure> {
+fn reuses_slot() -> Result<(), topology::Failure> {
     let root = Directory::try_new("pg", |result| result.expect("socket cleanup"))
         .expect("socket directory");
-    let address = socket::Unix::from_path(&root.path().join("s")).expect("Unix address");
-    let bound = address.listen().expect("Unix listener");
+    let addr = socket::Unix::from_path(&root.path().join("s")).expect("Unix address");
+    let bound = addr.listen().expect("Unix listener");
     let peer = topology::Peer::new(bound, Capacity::fixed::<3>());
     let plan = try_plan::<Database>(Queries::REPLY_CAPACITY).expect("cancel config");
     peer.pair::<Unix, Identity, _>(
@@ -54,7 +54,7 @@ fn cancel_reuses_slot() -> Result<(), topology::Failure> {
             OBSERVE
                 .run(stage, topology::App::new(host, listener), GUARD, |runtime| {
                     let client = runtime.client(topology::App::connector);
-                    let exchange = dope_fiber::fiber!('_ => async move {
+                    let xchg = dope_fiber::fiber!('_ => async move {
                         let mut io = peer.accept().await.ok().expect("primary");
                         assert!(Request::Startup.try_reply(&mut io, AUTH_OK).await.is_ok());
                         assert!(io.write_all(KEY_READY).await.is_ok());
@@ -65,7 +65,7 @@ fn cancel_reuses_slot() -> Result<(), topology::Failure> {
                         assert!(sent.is_ok());
                         (tx.map_err(Operation::from).expect("transaction"), io)
                     });
-                    let (tx, mut io) = turn::TEST.try_run(runtime, exchange).expect("startup");
+                    let (tx, mut io) = turn::TEST.try_run(runtime, xchg).expect("startup");
                     let token = tx.cancel_token().expect("backend key data");
                     let cancel = dope_fiber::fiber!('_ => async move {
                         Request::Sync.try_read(&mut io).await.expect("pending SELECT");

@@ -1,8 +1,8 @@
 const SCAN: &[u8] = b"*2\r\n$4\r\nSCAN\r\n$1\r\n0\r\n";
 const EVAL: &[u8] = b"*3\r\n$4\r\nEVAL\r\n$1\r\n0\r\n$1\r\n0\r\n";
 
-const fn zero_reply(request: &[u8]) -> (&[u8], &[u8]) {
-    (request, b"$1\r\n0\r\n")
+const fn zero_reply(req: &[u8]) -> (&[u8], &[u8]) {
+    (req, b"$1\r\n0\r\n")
 }
 
 pub const SCRIPT: [(&[u8], &[u8]); 18] = [

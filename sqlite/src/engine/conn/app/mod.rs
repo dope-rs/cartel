@@ -78,10 +78,9 @@ impl<'local, 'd, I: catalogs::Catalog> client::Provider<'d> for Installed<'local
 }
 
 pub(in crate::engine) fn db<'s, I: catalogs::Catalog>(
-    source: &'s Storage<'_, I>,
+    src: &'s Storage<'_, I>,
 ) -> Result<sys::Lease<'s>, crate::Error> {
-    source
-        .connection
+    src.connection
         .get()
         .ok_or(crate::Error::LocalConnectionClosed)
 }
@@ -99,15 +98,15 @@ impl<'s> Close<'s> {
 }
 
 pub(in crate::engine) fn cleanup<I: catalogs::Catalog>(
-    source: &Storage<'_, I>,
+    src: &Storage<'_, I>,
     point: Option<num::NonZeroU32>,
 ) -> Result<(), crate::Error> {
-    let work = &source.work;
-    let quota = source.config.work.cleanup;
-    let result = work::Claim::admit(source, quota).and_then(|mut claim| {
+    let work = &src.work;
+    let quota = src.config.work.cleanup;
+    let result = work::Claim::admit(src, quota).and_then(|mut claim| {
         let result = match point {
             None => work.native(claim.slots().control::<2>(work)),
-            Some(depth) => db(source).and_then(|db| {
+            Some(depth) => db(src).and_then(|db| {
                 db.control(work, sys::Control::Rewind(depth))
                     .and_then(|()| db.control(work, sys::Control::Release(depth)))
                     .map_err(sys::Failure::finish)
@@ -237,10 +236,10 @@ impl<'d, I: catalogs::Catalog> executor::Observer<'d> for Installed<'_, 'd, I> {
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = Reported>>,
     ) {
         if finish.is_forced() {
-            let source = app.source;
-            source.retire(Retired::Retiring);
-            let mut claim = work::Claim::seize::<true>(Retirement(source, ()));
-            claim.slots().retire_all::<false>(&source.work);
+            let src = app.source;
+            src.retire(Retired::Retiring);
+            let mut claim = work::Claim::seize::<true>(Retirement(src, ()));
+            claim.slots().retire_all::<false>(&src.work);
         }
     }
 
@@ -251,11 +250,11 @@ impl<'d, I: catalogs::Catalog> executor::Observer<'d> for Installed<'_, 'd, I> {
     ) -> ControlFlow<()> {
         use array::raw::Access;
 
-        let source = app.source;
-        match source.access() {
+        let src = app.source;
+        match src.access() {
             Access::Retired(Retired::Released) if STOP => ControlFlow::Break(()),
             Access::Retired(Retired::Retiring) if STOP => {
-                if source.is_empty() {
+                if src.is_empty() {
                     ControlFlow::Continue(())
                 } else {
                     ControlFlow::Break(())
@@ -264,7 +263,7 @@ impl<'d, I: catalogs::Catalog> executor::Observer<'d> for Installed<'_, 'd, I> {
             Access::Borrowed | Access::Closing | Access::Retired(Retired::Retiring) => {
                 ControlFlow::Continue(())
             }
-            _ if source.work.has_rollback() => ControlFlow::Break(()),
+            _ if src.work.has_rollback() => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
     }
@@ -279,9 +278,9 @@ impl<'d, I: catalogs::Catalog> executor::Observer<'d> for Installed<'_, 'd, I> {
     {
         use array::raw::Access;
 
-        let source = app.source;
-        let work = &source.work;
-        match source.access() {
+        let src = app.source;
+        let work = &src.work;
+        match src.access() {
             Access::Borrowed | Access::Closing => return,
             Access::Retired(Retired::Retiring) => {}
             state => {
@@ -289,17 +288,17 @@ impl<'d, I: catalogs::Catalog> executor::Observer<'d> for Installed<'_, 'd, I> {
                     if turn.next_step(driver.context()).is_none() {
                         return;
                     }
-                    if let Err(error) = cleanup(source, point) {
+                    if let Err(error) = cleanup(src, point) {
                         work.health.cleanup(error);
                     }
                 }
                 if state != Access::Retired(Retired::Released) {
                     return;
                 }
-                source.retire(Retired::Retiring);
+                src.retire(Retired::Retiring);
             }
         }
-        let mut claim = work::Claim::seize::<false>(Retirement(source, ()));
+        let mut claim = work::Claim::seize::<false>(Retirement(src, ()));
         let mut slots = claim.slots();
         while let Some(last) = slots.last() {
             if turn.next_step(driver.context()).is_none() || last.retire(work) == 0 {

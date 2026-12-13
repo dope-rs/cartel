@@ -28,24 +28,24 @@ struct Lease<'s, 'd, I: Catalog>(Option<work::Claim<'s, 'd, I>>);
 
 impl<'s, 'd, I: Catalog, const N: usize> Sql<'s, 'd, I, N> {
     pub(in crate::engine) fn admit<C: Program<I>>(&self) -> Result<work::Claim<'s, 'd, I>, Error> {
-        let source = self.source;
-        let work = &source.work;
+        let src = self.source;
+        let work = &src.work;
         if let Debt::Owed(point) = work.debt.get() {
-            app::cleanup(source, point)?;
+            app::cleanup(src, point)?;
         }
         if !C::CONTROL {
             self.tx.check()?;
         }
         work.health.check()?;
-        work::Claim::admit(source, source.config.work.call.progress)
+        work::Claim::admit(src, src.config.work.call.progress)
     }
 
     pub(in crate::engine) fn command(&self, op: sys::Control) -> Result<(), Error> {
         self.tx.check()?;
         let claim = self.admit::<Control<0>>()?;
-        let source = self.source;
-        let work = &source.work;
-        let result = app::db(source).and_then(|db| {
+        let src = self.source;
+        let work = &src.work;
+        let result = app::db(src).and_then(|db| {
             db.control(work, op).map_err(|error| {
                 if let sys::Failure::Native(fault) = &error {
                     let active = db.is_active();
@@ -85,17 +85,17 @@ impl<'s, 'd, I: Catalog, const N: usize> Sql<'s, 'd, I, N> {
 
     /// Each busy attempt finalizes its VM, so a suspended start retains no native statement.
     fn submit(
-        source: &local::Fields<'d, I>,
+        src: &local::Fields<'d, I>,
         db: &sys::Connection,
         sql: sys::Sql<'_>,
         prepaid: &mut bool,
-        context: &mut Context<'_, 'd>,
+        ctx: &mut Context<'_, 'd>,
     ) -> task::Poll<Result<(), Error>> {
-        let work = &source.work;
-        let retry = &source.retry;
+        let work = &src.work;
+        let retry = &src.retry;
         if retry.is_pending() {
             work.health.check()?;
-            let (now, wake) = active::sample(context);
+            let (now, wake) = active::sample(ctx);
             task::ready!(retry.poll(now, wake))?;
         }
         let attempt = (|| {
@@ -130,8 +130,8 @@ impl<'s, 'd, I: Catalog, const N: usize> Sql<'s, 'd, I, N> {
         })();
         match attempt {
             Err(sys::Failure::Native(fault)) if fault.is_busy() && work.has_budget() => {
-                let (now, wake) = active::sample(context);
-                retry.defer(&source.config.work.call.contention, now, fault, wake)?;
+                let (now, wake) = active::sample(ctx);
+                retry.defer(&src.config.work.call.contention, now, fault, wake)?;
                 task::Poll::Pending
             }
             result => task::Poll::Ready(result.map_err(|error| error.charged(work).finish())),

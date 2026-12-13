@@ -31,9 +31,9 @@ pub enum Case {
 }
 
 impl Case {
-    pub fn serve(self, socket: &mut &peer::Stream<'_>) -> Result<(), Error> {
-        startup::read(socket)?;
-        socket.write_all(startup::AUTHENTICATED)?;
+    pub fn serve(self, sock: &mut &peer::Stream<'_>) -> Result<(), Error> {
+        startup::read(sock)?;
+        sock.write_all(startup::AUTHENTICATED)?;
         let oids = b"\0\x02\0\0\0\x17\0\0\0\x19";
         let arity = match self {
             Self::Arity(n) => n.to_be_bytes(),
@@ -44,14 +44,14 @@ impl Case {
             Self::Arity(_) => &arity,
             _ => oids,
         };
-        socket.sync(&Frame::batch([
+        sock.sync(&Frame::batch([
             Frame::new(b'1', b""),
             Frame::new(b't', body),
             Frame::new(b'n', b""),
             Frame::new(b'Z', b"I"),
         ]))?;
         match self {
-            Self::Prefix(_) | Self::Arity(_) => return socket.read_closed(),
+            Self::Prefix(_) | Self::Arity(_) => return sock.read_closed(),
             Self::Settle => {
                 let empty = Frame::new(b'C', b"UPDATE 0\0").encode();
                 let pending = Frame::new(b'A', b"\0\0\0\x01required\0pending\0").encode();
@@ -62,19 +62,19 @@ impl Case {
                     Frame::new(b'Z', b"I"),
                 ]);
                 for (end, update) in [(IDLE, &one), (late.as_slice(), &max), (IDLE, &one)] {
-                    socket.sync(&empty)?;
-                    socket.write_all(&pending)?;
-                    socket.sync(end)?;
-                    socket.write_all(update)?;
-                    socket.write_all(IDLE)?;
+                    sock.sync(&empty)?;
+                    sock.write_all(&pending)?;
+                    sock.sync(end)?;
+                    sock.write_all(update)?;
+                    sock.write_all(IDLE)?;
                 }
-                socket.sync(&empty)?;
-                socket.write_all(IDLE)?;
+                sock.sync(&empty)?;
+                sock.write_all(IDLE)?;
             }
-            Self::BadTag => socket.sync(&Frame::new(b'C', b"UPDATE 0x\0").encode())?,
-            Self::Reject(b'G') => socket.sync(&Frame::new(b'G', b"\0\0\0").encode())?,
-            Self::Reject(tag) => socket.sync(&Frame::header(tag, 0))?,
+            Self::BadTag => sock.sync(&Frame::new(b'C', b"UPDATE 0x\0").encode())?,
+            Self::Reject(b'G') => sock.sync(&Frame::new(b'G', b"\0\0\0").encode())?,
+            Self::Reject(tag) => sock.sync(&Frame::header(tag, 0))?,
         }
-        socket.read_closed()
+        sock.read_closed()
     }
 }

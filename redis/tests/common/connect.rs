@@ -48,9 +48,9 @@ impl Peer {
         cap: Capacity,
     ) -> Result<Self, Claim> {
         let peer = Layout::<KeyTag<1>, Delivery<Retained, false, false>>::new(cap);
-        let config = Needs::from_tree(&(client, peer))?.resolve::<P>()?;
-        let reports = Reports::new(config, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        Ok(Self(config, server::Plan::new(cap), reports))
+        let cfg = Needs::from_tree(&(client, peer))?.resolve::<P>()?;
+        let reports = Reports::new(cfg, [Id::fixed::<0>(), Id::fixed::<1>()]);
+        Ok(Self(cfg, server::Plan::new(cap), reports))
     }
 }
 
@@ -81,7 +81,7 @@ impl<'d, C> App<'d, C, ()> {
         port: &'scope server::ListenerPort<'w, 'd, Identity, KeyTag<1>>,
         bound: socket::Listener<P>,
         watch: &'scope listener::Watch<'d>,
-        driver: &mut driver::Local<'d>,
+        drv: &mut driver::Local<'d>,
         grant: (
             region::Seed<'d, <KeyTag<1> as route::Identity>::Path>,
             &'d mut (),
@@ -103,9 +103,9 @@ impl<'d, C> App<'d, C, ()> {
                 wire: Identity,
             },
             open::Error::eliminate,
-            HashState::new(driver, listener::Domain::DEFAULT),
+            HashState::new(drv, listener::Domain::DEFAULT),
             watch,
-            driver,
+            drv,
             grant,
         )?;
         Ok(App {
@@ -149,23 +149,23 @@ impl<'a> Request<'a> {
 
     pub fn first<'s, 'p>(
         self,
-        sockets: [&'s Stream<'p>; 2],
+        socks: [&'s Stream<'p>; 2],
         received: &mut [u8],
     ) -> Result<[&'s Stream<'p>; 2], peer::Error> {
-        for socket in sockets {
-            socket.read_wait(Some(Duration::from_millis(1)))?;
+        for sock in socks {
+            sock.read_wait(Some(Duration::from_millis(1)))?;
         }
-        let [left, right] = sockets;
+        let [left, right] = socks;
         let started = Instant::now();
         loop {
-            for (socket, other) in [(left, right), (right, left)] {
-                match socket.read(&mut received[..1]) {
+            for (sock, other) in [(left, right), (right, left)] {
+                match sock.read(&mut received[..1]) {
                     Ok(0) => return Err(peer::Error::UnexpectedEof),
                     Ok(_) => {
-                        socket.read_wait(Some(GUARD))?;
-                        socket.read_exact(&mut received[1..])?;
+                        sock.read_wait(Some(GUARD))?;
+                        sock.read_exact(&mut received[1..])?;
                         assert_eq!(received, self.0);
-                        return Ok([socket, other]);
+                        return Ok([sock, other]);
                     }
                     Err(peer::Error::TimedOut) => {}
                     Err(error) => return Err(error),

@@ -64,8 +64,8 @@ pub struct Aligned(pub i64);
 
 impl row::Scalar for Aligned {
     type Fields = i64;
-    fn from_fields(value: i64) -> Result<Self, cartel_sqlite::Error> {
-        Ok(Self(value))
+    fn from_fields(val: i64) -> Result<Self, cartel_sqlite::Error> {
+        Ok(Self(val))
     }
 }
 

@@ -69,14 +69,14 @@ impl Work {
     pub(crate) fn native<T>(&self, result: Result<T, sys::Fault>) -> Result<T, crate::Error> {
         match result {
             Ok(_) if !self.has_budget() => Err(crate::Error::WorkExhausted),
-            Ok(value) => Ok(value),
+            Ok(val) => Ok(val),
             Err(fault) => Err(fault.charged(self).error()),
         }
     }
 
-    pub(crate) fn output<T>(&self, value: T) -> Result<T, sys::Failure> {
+    pub(crate) fn output<T>(&self, val: T) -> Result<T, sys::Failure> {
         if self.has_budget() {
-            Ok(value)
+            Ok(val)
         } else {
             Err(crate::Error::WorkExhausted.into())
         }

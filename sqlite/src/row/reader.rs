@@ -18,9 +18,9 @@ impl<'row> Reader<'row> {
 
     pub(crate) fn read<R: super::Decode>(
         row: sys::Row<'row>,
-        capacity: num::NonZero<u32>,
+        cap: num::NonZero<u32>,
     ) -> result::Result<R::Borrowed<'row>, crate::Error> {
-        let left = super::remaining(capacity.get() as usize, size_of::<R::Borrowed<'row>>())?;
+        let left = super::remaining(cap.get() as usize, size_of::<R::Borrowed<'row>>())?;
         R::borrow(&mut Self {
             row,
             left,
@@ -34,8 +34,8 @@ impl<'row> Reader<'row> {
     /// Rows admits Decode's span against the native u16 result count.
     /// A retained NULL kind carries its prefix to the next non-NULL column.
     /// An endpoint before the span end proves presence; ending at it promotes its kind.
-    pub(super) fn present(&mut self, columns: usize) -> Option<&mut Self> {
-        if columns == 0 {
+    pub(super) fn present(&mut self, cols: usize) -> Option<&mut Self> {
+        if cols == 0 {
             return None;
         }
         let cached = self.kind;
@@ -45,7 +45,7 @@ impl<'row> Reader<'row> {
         if self.kind != Some(row::Kind::Null) {
             return Some(self);
         }
-        let end = self.column + columns as i32;
+        let end = self.column + cols as i32;
         if cached.is_some()
             && let Some(known) = self.known
         {
@@ -60,11 +60,11 @@ impl<'row> Reader<'row> {
             }
             return None;
         }
-        for column in self.column + 1..end {
-            let kind = self.row.kind(column);
+        for col in self.column + 1..end {
+            let kind = self.row.kind(col);
             if kind != row::Kind::Null {
                 self.future = kind;
-                self.known = num::NonZero::new(column as u16);
+                self.known = num::NonZero::new(col as u16);
                 return Some(self);
             }
         }
@@ -78,8 +78,8 @@ impl<'row> Reader<'row> {
             return self.reject(mismatch);
         }
         let column = self.column;
-        let value = self.bytes::<true>()?;
-        str::from_utf8(value).map_err(|error| crate::Error::ColumnUtf8 { column, error })
+        let val = self.bytes::<true>()?;
+        str::from_utf8(val).map_err(|error| crate::Error::ColumnUtf8 { column, error })
     }
 
     pub(super) fn blob(&mut self) -> Result<&'row [u8], crate::Error> {
@@ -90,9 +90,9 @@ impl<'row> Reader<'row> {
     }
 
     fn bytes<const TEXT: bool>(&mut self) -> Result<&'row [u8], crate::Error> {
-        let value = self.row.bytes::<TEXT>(self.column)?;
-        self.advance(value.len())?;
-        Ok(value)
+        let val = self.row.bytes::<TEXT>(self.column)?;
+        self.advance(val.len())?;
+        Ok(val)
     }
 
     fn require(&mut self, expected: row::Class) -> Result<row::Kind, (row::Class, row::Kind)> {
@@ -128,9 +128,9 @@ impl<'row> Reader<'row> {
 
     fn advance(&mut self, bytes: usize) -> result::Result<i32, crate::Error> {
         self.left = super::remaining(self.left, bytes)?;
-        let column = self.column;
+        let col = self.column;
         self.column += 1;
-        Ok(column)
+        Ok(col)
     }
 
     pub(super) fn integer<I: TryFrom<i64>, const SIGNED: bool>(
@@ -142,7 +142,7 @@ impl<'row> Reader<'row> {
         let column = self.advance(mem::size_of::<i64>())?;
         let value = self.row.integer(column);
         match I::try_from(value) {
-            Ok(integer) => Ok(integer),
+            Ok(int) => Ok(int),
             Err(_) => Err(crate::Error::ColumnInteger {
                 column,
                 value,
@@ -156,8 +156,8 @@ impl<'row> Reader<'row> {
         if let Err(mismatch) = self.require(row::Class::Number) {
             return self.reject(mismatch);
         }
-        let column = self.advance(mem::size_of::<f64>())?;
-        Ok(self.row.real(column))
+        let col = self.advance(mem::size_of::<f64>())?;
+        Ok(self.row.real(col))
     }
 
     pub(super) fn real32(&mut self) -> result::Result<f32, crate::Error> {
@@ -165,11 +165,11 @@ impl<'row> Reader<'row> {
             Ok(kind) => kind,
             Err(mismatch) => return self.reject(mismatch),
         };
-        let column = self.advance(mem::size_of::<f64>())?;
+        let col = self.advance(mem::size_of::<f64>())?;
         Ok(if kind == row::Kind::Integer {
-            self.row.integer(column) as f32
+            self.row.integer(col) as f32
         } else {
-            self.row.real(column) as f32
+            self.row.real(col) as f32
         })
     }
 }

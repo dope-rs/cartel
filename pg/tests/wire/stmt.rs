@@ -17,7 +17,7 @@ use std::time::Duration;
 const PROBE: &[u8] = &group::scalar(42);
 
 #[test]
-fn parameter_casts() {
+fn casts_param() {
     use cartel_pg::sql::Table as _;
     use schema::TypedQuery as _;
     assert_eq!((Paths::TABLE, Paths::PRIMARY_KEY), ("$1", r#""$10",id"#));
@@ -40,7 +40,7 @@ fn parameter_casts() {
 }
 
 #[test]
-fn probe_precedes_query() -> Result<(), topology::Failure> {
+fn probes_first() -> Result<(), topology::Failure> {
     assert_eq!(Empty::PREPARE.wire(), b"S\0\0\0\x04");
     assert_eq!(
         Set::PREPARE.wire(),
@@ -49,16 +49,16 @@ fn probe_precedes_query() -> Result<(), topology::Failure> {
           P\0\0\0\x14test\0SELECT 1\0\0\0D\0\0\0\nStest\0S\0\0\0\x04"
     );
     TcpScript::with(
-        |socket| {
-            socket.prepare()?;
-            startup::read(socket)?;
-            socket.write_all(startup::AUTHENTICATED)?;
+        |sock| {
+            sock.prepare()?;
+            startup::read(sock)?;
+            sock.write_all(startup::AUTHENTICATED)?;
             let [parsed, empty, ..] = group::CATALOG;
-            socket.sync(parsed)?;
-            socket.write_all(empty)?;
-            socket.write_all(PROBE)?;
-            socket.write_all(startup::IDLE)?;
-            socket.read_closed()
+            sock.sync(parsed)?;
+            sock.write_all(empty)?;
+            sock.write_all(PROBE)?;
+            sock.write_all(startup::IDLE)?;
+            sock.read_closed()
         },
         |server| {
             let plan = try_plan::<Set>(Queries::REPLY_CAPACITY).expect("startup plan");
@@ -75,7 +75,7 @@ fn probe_precedes_query() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn ltree_absent() {
+fn needs_ltree() {
     use cartel_pg::Error::{ColumnCount, Protocol, QueryMetadata};
     use desc::Count::{Mismatch, Negative, Truncated};
 
@@ -104,7 +104,7 @@ fn ltree_absent() {
 }
 
 #[test]
-fn duplicate_name_rejects() {
+fn deny_dup() {
     use protocol::encode::{Error::DuplicateStatement, Position};
     for (layout, group, query) in [
         (<(Duplicates, ()) as List>::LAYOUT, 0, 1),
@@ -125,7 +125,7 @@ fn duplicate_name_rejects() {
 }
 
 #[test]
-fn startup_timeout() {
+fn sets_timeout() {
     use cartel_pg::port::{Port, config::Config};
 
     let limits = <Config>::new(Queries::CAPACITY).expect("port capacity");
@@ -140,21 +140,21 @@ fn startup_timeout() {
         (Some(None), b""),
     ] {
         TcpScript::with(
-            |socket| {
-                socket.prepare()?;
-                let packet = startup::read(socket)?;
-                let actual = packet
+            |sock| {
+                sock.prepare()?;
+                let pkt = startup::read(sock)?;
+                let actual = pkt
                     .strip_prefix(prefix.as_slice())
                     .and_then(|tail| tail.strip_suffix(schema.as_slice()));
                 assert_eq!(actual, Some(setting));
-                socket.write_all(startup::AUTHENTICATED)?;
-                socket.sync(startup::IDLE)?;
-                socket.read_closed()
+                sock.write_all(startup::AUTHENTICATED)?;
+                sock.sync(startup::IDLE)?;
+                sock.read_closed()
             },
             |server| {
                 let mut login = Queries::try_config().expect("credentials");
-                if let Some(value) = timeout {
-                    login = login.stmt_timeout(value);
+                if let Some(val) = timeout {
+                    login = login.stmt_timeout(val);
                 }
                 let login = login.try_schema(String::from("a\"b")).expect("schema");
                 let plan = Port::<Empty>::plan(login, limits.clone());
@@ -168,7 +168,7 @@ fn startup_timeout() {
 }
 
 #[test]
-fn validates_timeout() {
+fn bounds_time() {
     let short = Duration::from_micros(999);
     assert_eq!(Timeout::new(short).err(), Some(Error::Short(short)));
     for ms in [0, 1, i32::MAX as u32] {
@@ -180,7 +180,7 @@ fn validates_timeout() {
 }
 
 #[test]
-fn rejects_identifiers() {
+fn reject_ident() {
     use cartel_pg::{Identifier, ParseError};
 
     for (text, error) in [

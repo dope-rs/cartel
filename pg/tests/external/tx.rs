@@ -22,7 +22,7 @@ use std::mem::MaybeUninit;
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn groups_survive_finish() -> Result<(), runtime::Error> {
+fn keeps_groups() -> Result<(), runtime::Error> {
     use std::num::NonZero;
 
     Limits {
@@ -42,16 +42,16 @@ fn groups_survive_finish() -> Result<(), runtime::Error> {
             )?
             .ok()
             .expect("group rows");
-        let tx = rt.drive((), client.begin())??;
+        let txn = rt.drive((), client.begin())??;
         let mut write = MaybeUninit::uninit();
         let group = [(101, "group-first"), (1, "duplicate"), (102, "skipped")]
             .map(|(id, name)| (id, name.to_owned(), 30, 1.0, true));
         let outcome = rt.drive(
             (),
-            Client::from(&tx).run_group::<WriteAddOne, _, _, _>(group, &mut write),
+            Client::from(&txn).run_group::<WriteAddOne, _, _, _>(group, &mut write),
         )?;
         let error = rt
-            .drive((), tx.finish(outcome))?
+            .drive((), txn.finish(outcome))?
             .err()
             .expect("group failure");
         let failure = match error {
@@ -89,7 +89,7 @@ fn groups_survive_finish() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn commit_reports_rollback() -> Result<(), runtime::Error> {
+fn see_rollback() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
         rt.drive((), dope_fiber::fiber!('_ => async move {
             let tx = client.begin().await?;
@@ -114,7 +114,7 @@ fn commit_reports_rollback() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn ends() -> Result<(), runtime::Error> {
+fn finishes_txn() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
         rt.drive((), dope_fiber::fiber!('_ => async move {
             let tx = client.begin().await?;
@@ -174,7 +174,7 @@ fn ends() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn cancels_tx() -> Result<(), runtime::Error> {
+fn cancels_txn() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Db>(|rt, client| {
         {
             let mut tx = rt.drive((), client.begin())??;

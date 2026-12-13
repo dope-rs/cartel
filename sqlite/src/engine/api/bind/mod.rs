@@ -24,8 +24,8 @@ impl<V: ToSql, const N: usize> Bind for [V; N] {
     const COUNT: usize = N;
 
     fn bind(&self, binder: &mut Binder<'_>, index: i32) -> Result<(), crate::Error> {
-        for (offset, value) in self.iter().enumerate() {
-            value.bind(binder, index + offset as i32)?;
+        for (offset, val) in self.iter().enumerate() {
+            val.bind(binder, index + offset as i32)?;
         }
         Ok(())
     }

@@ -107,15 +107,15 @@ impl<'local, 'd, I: catalogs::Catalog> Start<'local, 'd, I> {
                 (install, opening)
             }
         };
-        let source = install.owner.source;
-        let work = &source.work;
-        let native = match super::db(source) {
+        let src = install.owner.source;
+        let work = &src.work;
+        let native = match super::db(src) {
             Ok(native) => native,
             Err(error) => return boot::Poll::Ready(Err(error.into())),
         };
         let error = 'attempt: {
             if let Some(setup) = &mut opening {
-                match setup.configure(&native, source, budget) {
+                match setup.configure(&native, src, budget) {
                     Ok(task::Poll::Pending) => {
                         return boot::Poll::Pending(Self::Active(install, opening));
                     }
@@ -136,7 +136,7 @@ impl<'local, 'd, I: catalogs::Catalog> Start<'local, 'd, I> {
             }
             return boot::Poll::Ready(Ok(install));
         };
-        match open::retry(error, true, source, budget, now) {
+        match open::retry(error, true, src, budget, now) {
             Ok(()) => boot::Poll::Pending(Self::Active(install, opening)),
             Err(error) => boot::Poll::Ready(Err(error.into())),
         }

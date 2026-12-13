@@ -17,18 +17,18 @@ pub(crate) enum Control {
 }
 
 impl Control {
-    pub(super) fn sql(self, buffer: &mut [u8; 24]) -> Sql<'_> {
+    pub(super) fn sql(self, buf: &mut [u8; 24]) -> Sql<'_> {
         let (text, mut depth) = match self {
             Self::Save(n) => (b"  SAVEPOINT p0000000000\0", n.get()),
             Self::Rewind(n) => (b"ROLLBACK TO p0000000000\0", n.get()),
             Self::Release(n) => (b"    RELEASE p0000000000\0", n.get()),
         };
-        *buffer = *text;
-        for digit in buffer.iter_mut().rev().skip(1).take(10) {
+        *buf = *text;
+        for digit in buf.iter_mut().rev().skip(1).take(10) {
             *digit = b'0' + (depth % 10) as u8;
             depth /= 10;
         }
-        Sql { bytes: buffer }
+        Sql { bytes: buf }
     }
 }
 
@@ -128,26 +128,25 @@ impl<'a> Sql<'a> {
 
     pub(in crate::engine) fn pragma(
         work: &work::Work,
-        buffer: &'a mut [MaybeUninit<u8>; 96],
+        buf: &'a mut [MaybeUninit<u8>; 96],
         name: &std::ffi::CStr,
-        value: i64,
+        val: i64,
     ) -> Result<Self, sys::Failure> {
-        let capacity = buffer.len();
-        let mut output = write::raw::Slice::uninit(buffer);
+        let cap = buf.len();
+        let mut out = write::raw::Slice::uninit(buf);
         let mut digits = fmt::NumBuffer::new();
-        let number = value.format_into(&mut digits);
-        output
-            .write_slices([b"PRAGMA ", name.to_bytes(), b"=", number.as_bytes(), b"\0"])
+        let num = val.format_into(&mut digits);
+        out.write_slices([b"PRAGMA ", name.to_bytes(), b"=", num.as_bytes(), b"\0"])
             .map_err(|error: consume::Error| {
                 let (added, free) = error.into_parts();
                 work.charge::<2>();
                 crate::Error::PragmaBytes {
-                    start: capacity - free,
+                    start: cap - free,
                     added: added.get(),
                 }
             })?;
         Ok(Self {
-            bytes: output.into_mut(),
+            bytes: out.into_mut(),
         })
     }
 }

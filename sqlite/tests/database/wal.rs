@@ -13,16 +13,16 @@ use dope_test::turn;
 use std::num::NonZero;
 
 #[test]
-fn wal_contracts() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("database::wal::wal_contracts").expect("child") {
+fn sees_commit() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("database::wal::sees_commit").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
-    checkpoint_range(runtime)?;
-    reader_sees_wal_commit(runtime)
+    let rt = Runtime::setup(&[])?;
+    checkpoint_range(rt)?;
+    reader_sees_wal_commit(rt)
 }
 
-fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
+fn checkpoint_range(rt: Runtime) -> Result<(), plan::Error> {
     let dir = common::Shutdown::try_dir("cartel-sqlite-checkpoint-pages")?;
     let path = dir.path().join("database.db");
     let maximum = i32::MAX as u32;
@@ -34,14 +34,14 @@ fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
         (maximum + 1, clamp),
         (maximum + 1, u64::MAX),
     ] {
-        let mut options = OpenOptions::new();
-        options.mapped_bytes(bytes);
+        let mut opts = OpenOptions::new();
+        opts.mapped_bytes(bytes);
         let target = if let Some(pages) = NonZero::new(pages) {
             let mut wal = Wal::new();
             wal.checkpoint(Checkpoint::Pages(pages));
-            options.journal(Journal::Wal(wal)).open(runtime, &path)?
+            opts.journal(Journal::Wal(wal)).open(rt, &path)?
         } else {
-            options.open_memory(runtime)?
+            opts.open_memory(rt)?
         };
         match plan::Plan::<Commands>::try_new(target, LIMITS, MEMORY)?.try_install()? {
             Ok(()) => assert!(pages == 0 || bytes == 0),
@@ -62,20 +62,19 @@ fn checkpoint_range(runtime: Runtime) -> Result<(), plan::Error> {
     Ok(())
 }
 
-fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
+fn reader_sees_wal_commit(rt: Runtime) -> Result<(), plan::Error> {
     let dir = common::Shutdown::try_dir("cartel-sqlite-wal")?;
     let path = dir.path().join("database.db");
     let mut wal = cartel_sqlite::Wal::new();
     wal.checkpoint(cartel_sqlite::Checkpoint::Manual)
         .retain(Some(1 << 20));
-    let mut options = cartel_sqlite::OpenOptions::new();
-    options
-        .journal(cartel_sqlite::Journal::Wal(wal))
+    let mut opts = cartel_sqlite::OpenOptions::new();
+    opts.journal(cartel_sqlite::Journal::Wal(wal))
         .synchronous(cartel_sqlite::Synchronous::Normal)
         .mapped_bytes(1 << 20);
-    let read_db = options.open(runtime, &path)?.commands(WAL_COMMANDS)?;
-    let readpeer = options.open(runtime, &path)?;
-    let write_db = options.open(runtime, &path)?;
+    let read_db = opts.open(rt, &path)?.commands(WAL_COMMANDS)?;
+    let readpeer = opts.open(rt, &path)?;
+    let write_db = opts.open(rt, &path)?;
     plan::Plan::<Stable>::try_new(read_db, LIMITS, MEMORY)?.try_run(
         "WAL reader scope",
         |driver, mut reader| {

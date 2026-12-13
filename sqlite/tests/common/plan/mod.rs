@@ -68,8 +68,8 @@ pub struct Pending<R>(pub R);
 impl<'d, R: boot::Root<'d>> boot::Root<'d> for Pending<R> {
     type Output = Option<R>;
 
-    fn poll(self, context: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
-        boot::Poll::Ready(match self.0.poll(context) {
+    fn poll(self, ctx: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+        boot::Poll::Ready(match self.0.poll(ctx) {
             boot::Poll::Pending(root) => Some(root),
             boot::Poll::Ready(_) => None,
         })
@@ -79,36 +79,34 @@ impl<'d, R: boot::Root<'d>> boot::Root<'d> for Pending<R> {
 impl<'d, R: boot::Root<'d>> boot::Root<'d> for Polls<'_, R> {
     type Output = R::Output;
 
-    fn poll(self, context: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+    fn poll(self, ctx: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         *self.count += 1;
-        match self.root.poll(context) {
+        match self.root.poll(ctx) {
             boot::Poll::Pending(root) => boot::Poll::Pending(Self {
                 root,
                 count: self.count,
             }),
-            boot::Poll::Ready(output) => boot::Poll::Ready(output),
+            boot::Poll::Ready(out) => boot::Poll::Ready(out),
         }
     }
 }
 
 impl<I: Catalog> Plan<'_, I> {
-    pub fn try_schema(runtime: runtime::Runtime) -> Result<Self, Error> {
-        Self::try_memory(runtime, COMMANDS, schema::LIMITS, schema::MEMORY)
+    pub fn try_schema(rt: runtime::Runtime) -> Result<Self, Error> {
+        Self::try_memory(rt, COMMANDS, schema::LIMITS, schema::MEMORY)
     }
 }
 
 impl Plan<'_, contend::Db> {
     pub fn try_pair(
-        runtime: runtime::Runtime,
+        rt: runtime::Runtime,
         dir: &path::Path,
         limits: Limits,
         slots: slots::Slots,
     ) -> Result<[Self; 2], Error> {
         let path = dir.join("database.db");
-        let plan = |commands| {
-            let target = OpenOptions::new()
-                .open(runtime, &path)?
-                .commands(commands)?;
+        let plan = |cmds| {
+            let target = OpenOptions::new().open(rt, &path)?.commands(cmds)?;
             Self::try_with(target, limits, MEMORY, slots)
         };
         Ok([plan(&[ITEMS_TABLE])?, plan(&[])?])
@@ -117,24 +115,24 @@ impl Plan<'_, contend::Db> {
 
 impl<'sql, I: Catalog> Plan<'sql, I> {
     pub fn try_file(
-        runtime: runtime::Runtime,
+        rt: runtime::Runtime,
         path: &path::Path,
-        commands: &'sql [&'sql str],
+        cmds: &'sql [&'sql str],
         limits: Limits,
-        memory: Memory,
+        mem: Memory,
     ) -> Result<Self, Error> {
-        let db = OpenOptions::new().open(runtime, path)?.commands(commands)?;
-        Self::try_new(db, limits, memory)
+        let db = OpenOptions::new().open(rt, path)?.commands(cmds)?;
+        Self::try_new(db, limits, mem)
     }
 
     pub fn try_memory(
-        runtime: runtime::Runtime,
-        commands: &'sql [&'sql str],
+        rt: runtime::Runtime,
+        cmds: &'sql [&'sql str],
         limits: Limits,
-        memory: Memory,
+        mem: Memory,
     ) -> Result<Self, Error> {
-        let db = runtime.memory().commands(commands)?;
-        Self::try_new(db, limits, memory)
+        let db = rt.memory().commands(cmds)?;
+        Self::try_new(db, limits, mem)
     }
 
     pub fn into_parts(self) -> (runtime::Layout<'sql, I>, settings::Config) {
@@ -142,24 +140,20 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         (self.storage, layout)
     }
 
-    pub fn try_new(
-        db: database::Target<'sql>,
-        limits: Limits,
-        memory: Memory,
-    ) -> Result<Self, Error> {
+    pub fn try_new(db: database::Target<'sql>, limits: Limits, mem: Memory) -> Result<Self, Error> {
         let layout = settings::Config::for_profile::<Throughput>();
-        Self::prepare(db, limits, memory, layout)
+        Self::prepare(db, limits, mem, layout)
     }
 
     pub fn try_with(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: Memory,
+        mem: Memory,
         cap: slots::Slots,
     ) -> Result<Self, Error> {
         let base = settings::Config::for_profile::<Throughput>();
         let layout = base.set_schedule(settings::Schedule::new(base.schedule().ready(), cap));
-        Self::prepare(db, limits, memory, layout)
+        Self::prepare(db, limits, mem, layout)
     }
 
     pub const fn layout(&self) -> settings::Config {
@@ -174,17 +168,16 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         ) -> R,
     ) -> Result<R, Error> {
         let mut place = domain::Place::default();
-        let driver = ()
+        let drv = ()
             .try_build(self.layout(), &mut place)
             .map_err(|error| Error::Create(format!("{:?}", error.kind())))?;
-        driver
-            .try_run(
-                self.storage,
-                op,
-                |op, loan, core, _: &mut (), _| op(loan, core),
-                &mut Shutdown,
-            )
-            .map_err(|error| Error::Domain(error.cause().map_storage(|op| op.cause), Ok(())))
+        drv.try_run(
+            self.storage,
+            op,
+            |op, loan, core, _: &mut (), _| op(loan, core),
+            &mut Shutdown,
+        )
+        .map_err(|error| Error::Domain(error.cause().map_storage(|op| op.cause), Ok(())))
     }
 
     #[track_caller]
@@ -220,9 +213,9 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     where
         F: for<'app, 'owner, 'local, 'd> FnOnce(&mut App<'app, 'owner, 'local, 'd, I, Report>) -> R,
     {
-        let (output, cleanup) = self.observe(op, report)?;
+        let (out, cleanup) = self.observe(op, report)?;
         cleanup.map_err(Error::Completion)?;
-        Ok(output)
+        Ok(out)
     }
 
     pub fn observe<F, R, Report: event::Report<Event = super::Reported>>(
@@ -239,7 +232,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             .run(self.base, &mut place, report, op)
             .map_err(|error| Error::Create(format!("{:?}", error.kind())))?;
         match result {
-            Ok(output) => Ok((output, cleanup)),
+            Ok(out) => Ok((out, cleanup)),
             Err(error) => Err(Error::Domain(
                 error.cause().map_storage(|cause| *cause),
                 cleanup.map_err(Box::new),
@@ -264,18 +257,18 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         reason: &str,
         stmt: Statement<I, SLOT>,
     ) -> Result<i64, Error> {
-        self.try_run(reason, move |driver, conn| {
-            turn::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&conn, (), ()))
+        self.try_run(reason, move |drv, conn| {
+            turn::TEST.try_run(drv, stmt.run::<Value<i64>, _>(&conn, (), ()))
         })
     }
 
     fn prepare(
         db: database::Target<'sql>,
         limits: Limits,
-        memory: Memory,
+        mem: Memory,
         base: settings::Config,
     ) -> Result<Self, Error> {
-        let storage = db.plan::<I>(limits, memory).map_err(Error::Plan)?;
+        let storage = db.plan::<I>(limits, mem).map_err(Error::Plan)?;
         Ok(Self { storage, base })
     }
 }

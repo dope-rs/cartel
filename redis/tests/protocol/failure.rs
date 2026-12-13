@@ -8,15 +8,15 @@ use dope_test::turn;
 use protocol::{Line, Number};
 
 #[test]
-fn retains_invalid_facts() -> Result<(), ReplyError> {
+fn keeps_facts() -> Result<(), ReplyError> {
     use cartel_redis::Error::{ResponseFrameCapacity, ResponseValueCapacity};
     let mut line = [b'x'; 128];
     line[0] = b'+';
     let mut array = line;
     array[..10].copy_from_slice(b"*2\r\n$116\r\n");
     array[126..].copy_from_slice(b"\r\n");
-    let mut stream = array;
-    stream[..10].copy_from_slice(b"$?\r\n;116\r\n");
+    let mut strm = array;
+    strm[..10].copy_from_slice(b"$?\r\n;116\r\n");
     Prepared::isolated::<false>(
         Prepared::commands(1),
         &[
@@ -42,7 +42,7 @@ fn retains_invalid_facts() -> Result<(), ReplyError> {
             (&[b"PING"], PING, b"*1\r\n.\r\n"),
             (&[b"PING"], PING, &line),
             (&[b"PING"], PING, &array),
-            (&[b"PING"], PING, &stream),
+            (&[b"PING"], PING, &strm),
             (
                 &[b"PING", b"x"],
                 b"*2\r\n$4\r\nPING\r\n$1\r\nx\r\n",
@@ -50,8 +50,8 @@ fn retains_invalid_facts() -> Result<(), ReplyError> {
             ),
         ],
         |(args, _, bytes), node| {
-            node.try_run(|runtime, redis, _| {
-            let result = turn::TEST.try_run(runtime, redis.slices::<(), false, _>(&[], args));
+            node.try_run(|rt, redis, _| {
+            let result = turn::TEST.try_run(rt, redis.slices::<(), false, _>(&[], args));
             assert!(
                 matches!(&result, Ok(Err(reply::Failure::Control(cause))) if match cause {
                     Protocol(protocol::Error::Number { line, cause }) =>
@@ -99,7 +99,7 @@ fn retains_invalid_facts() -> Result<(), ReplyError> {
 }
 
 #[test]
-fn resumes_lines_after_push() -> Result<(), ReplyError> {
+fn resume_lines() -> Result<(), ReplyError> {
     use cartel_redis::client::settings::{Builder, Capacities};
     use cartel_redis::value::Text;
     use reply::Failure::Control;
@@ -126,9 +126,9 @@ fn resumes_lines_after_push() -> Result<(), ReplyError> {
             (&[b"PING"], PING, &partial),
         ],
         |(args, _, bytes), node| {
-            node.try_run(|runtime, redis, _| {
+            node.try_run(|rt, redis, _| {
                 let result = turn::TEST
-                    .try_run(runtime, redis.slices::<Text<true>, false, _>(&[], args))
+                    .try_run(rt, redis.slices::<Text<true>, false, _>(&[], args))
                     .expect("drive");
                 assert!(match (bytes[PUSH + LINE - 1], result) {
                     (b'\n', Ok(text)) => text.as_ref() == &bytes[PUSH + 1..PUSH + LINE - 2],

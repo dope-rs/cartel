@@ -9,9 +9,9 @@ use o3::alloc::array;
 use std::{cell, marker, pin};
 
 /// Pinned SQLite resources owned by one generative driver domain.
-pub struct State<'d, I: catalogs::Catalog + 'd>(pub(crate) Source<'d, I>);
+pub struct State<'d, I: catalogs::Catalog + 'd>(pub(crate) Src<'d, I>);
 
-type Source<'d, I> = array::raw::Partition<Fields<'d, I>, app::Retired>;
+type Src<'d, I> = array::raw::Partition<Fields<'d, I>, app::Retired>;
 pub(crate) struct Fields<'d, I: catalogs::Catalog> {
     pub(crate) config: config::Config,
     pub(crate) work: Work,
@@ -29,7 +29,7 @@ impl<I: catalogs::Catalog> array::raw::Plane for Fields<'_, I> {
 
 impl<'d, I: catalogs::Catalog> State<'d, I> {
     pub(in crate::runtime) fn new<'sql: 'd>(
-        context: storage::Context<'_, 'd>,
+        ctx: storage::Context<'_, 'd>,
         layout: runtime::Layout<'sql, I>,
     ) -> Result<Self, runtime::Error> {
         let storage = layout
@@ -38,8 +38,7 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
             .map_err(runtime::Error::Allocation)?;
         let retry = if layout.config.work.is_timed() {
             retry::Retry::timed(
-                context
-                    .timer()
+                ctx.timer()
                     .try_alarm()
                     .map_err(runtime::Error::TimerCapacity)?,
             )

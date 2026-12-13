@@ -48,13 +48,13 @@ use o3::base::time::Positive;
 use o3::buffer::storage::{AllocError, alloc::Error::Allocation};
 
 #[test]
-fn keeps_first_refusal() {
+fn keeps_errno() {
     let root = Directory::try_new("r", |result| result.expect("fixture directory cleanup"))
         .expect("socket directory");
     let addr = socket::Unix::from_path(&root.path().join("a")).expect("Unix address");
-    let config = session::BASE.build().expect("Redis config");
-    let plan = connect::Plan::<0>::new(config, frame::Plan::new()).expect("TCP");
-    let other = connect::Plan::<1>::new(config, frame::Plan::new()).expect("Unix");
+    let cfg = session::BASE.build().expect("Redis config");
+    let plan = connect::Plan::<0>::new(cfg, frame::Plan::new()).expect("TCP");
+    let other = connect::Plan::<1>::new(cfg, frame::Plan::new()).expect("Unix");
     let layout = claim::Needs::from_tree(&(&plan, &other))
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("topology");
@@ -86,11 +86,11 @@ fn keeps_first_refusal() {
                 )
                 .expect("Unix connector");
             PROPAGATE
-                .run(core, Pair::new(first, second), GUARD, |runtime| {
-                    let (tcp, unix) = runtime.root_client();
+                .run(core, Pair::new(first, second), GUARD, |rt| {
+                    let (tcp, unix) = rt.root_client();
                     let target = StreamTarget::new(&([127, 0, 0, 1], 0).into(), Set::EMPTY);
                     let result = turn::TEST
-                        .try_run(runtime, tcp.connect(target))
+                        .try_run(rt, tcp.connect(target))
                         .expect("TCP attempt");
                     let Err(connect::Error::Attempt {
                         key,
@@ -120,7 +120,7 @@ fn keeps_first_refusal() {
 
                     let target = StreamTarget::new(&addr, Set::EMPTY);
                     let result = turn::TEST
-                        .try_run(runtime, unix.connect(target))
+                        .try_run(rt, unix.connect(target))
                         .expect("Unix attempt");
                     let Err(connect::Error::Attempt {
                         key,
@@ -141,7 +141,7 @@ const BYTES: &[u8] = &[0xff; 12 * 1024];
 const OK: &[u8] = b"+OK\r\n";
 
 #[test]
-fn initialization_lifetime() {
+fn holds_init() {
     let root = Directory::try_new("r", |result| result.expect("fixture directory cleanup"))
         .expect("socket directory");
     let path = root.path().join("s");
@@ -157,7 +157,7 @@ fn initialization_lifetime() {
     drop(root);
 
     let wire = [b"$12288\r\n".as_slice(), BYTES, b"\r\n"].concat();
-    let config = settings::Builder::new(settings::Capacities {
+    let cfg = settings::Builder::new(settings::Capacities {
         response_frame_bytes: wire.len(),
         response_bytes: wire.len(),
         ..session::CAPACITIES
@@ -174,12 +174,12 @@ fn initialization_lifetime() {
     ] {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let target = StreamTarget::<Tcp>::new(&bound.local_addr(), Set::EMPTY);
-        exchange(config, target, bound, auth, Some(&wire));
+        exchange(cfg, target, bound, auth, Some(&wire));
     }
 }
 
 fn exchange<T, P>(
-    config: settings::Config,
+    cfg: settings::Config,
     target: StreamTarget<T>,
     bound: socket::Listener<P>,
     auth: Option<&[u8]>,
@@ -193,7 +193,7 @@ fn exchange<T, P>(
         .user(b"user", b"secret")
         .expect("ACL auth")
         .select(3);
-    let plan = connect::Plan::<0>::new(config, init).expect("one connection");
+    let plan = connect::Plan::<0>::new(cfg, init).expect("one connection");
     let Peer(layout, peer, mut reports) =
         Peer::try_new::<Balanced>(&plan, plan.layout.connections()).expect("topology");
     Executor((), layout)
@@ -201,10 +201,10 @@ fn exchange<T, P>(
             let (routes, route) = seed.split().1.split();
             let grant = (routes.split().1.rank::<1>(), net);
             let mut parser = Storage::default();
-            let (endpoint, key) =
+            let (ep, key) =
                 Endpoint::<0, T>::try_new(&plan.config, &mut parser, core.driver(), route.rank::<0>())
                     .expect("endpoint");
-            let host = endpoint
+            let host = ep
                 .try_bind(&plan.config, plan.init, plan.layout, core.driver(), key, db)
                 .expect("connector");
             let port = peer.try_build(core.driver().storage()).expect("peer storage");
@@ -212,8 +212,8 @@ fn exchange<T, P>(
             let app = App::try_listen::<T, _>(host, &port, bound, &watch, core.driver(), grant)
                 .expect("install peer");
             let peer = app.listener.handle();
-            PROPAGATE.run(core, app, GUARD, |runtime| {
-                let contact = runtime.client(App::connector);
+            PROPAGATE.run(core, app, GUARD, |rt| {
+                let contact = rt.client(App::connector);
                 let client = dope_fiber::fiber!('_ => async move {
                     let result = contact.connect(target).await;
                     match auth {
@@ -278,7 +278,7 @@ fn exchange<T, P>(
                     }
                     assert!(matches!(io.read().await, Ok(None)), "client must close owned attempt");
                 });
-                turn::TEST.try_run(runtime, Join::new(client, server)).expect("one-shot exchange");
+                turn::TEST.try_run(rt, Join::new(client, server)).expect("one-shot exchange");
             }).expect("peer exchange");
         })
         .expect("executor completion");

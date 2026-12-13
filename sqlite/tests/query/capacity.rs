@@ -8,28 +8,28 @@ use dope_test::turn;
 use std::{mem, num::NonZero};
 
 #[test]
-fn capacity_contracts() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("query::capacity::capacity_contracts").expect("child") {
+fn checks_sizes() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("query::capacity::checks_sizes").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
-    row_limits(runtime)?;
-    parameter_limits(runtime)?;
-    row_layout_and_payload(runtime)?;
-    validate_shape_once(runtime)?;
-    prepare_failure_retires(runtime)
+    let rt = Runtime::setup(&[])?;
+    row_limits(rt)?;
+    param_limits(rt)?;
+    row_layout_and_payload(rt)?;
+    validate_shape_once(rt)?;
+    prepare_failure_retires(rt)
 }
 
-fn row_limits(runtime: Runtime) -> Result<(), plan::Error> {
+fn row_limits(rt: Runtime) -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.scan.row_bytes = 1_023;
-    let mut memory = MEMORY;
-    memory.results.bytes = 1_023;
+    let mut mem = MEMORY;
+    mem.results.bytes = 1_023;
     for rows in [2, 3] {
         limits.scan.rows = rows;
-        plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
-            .try_run("SQLite row limit", |driver, mut conn| {
-                turn::TEST.try_run(driver, fiber!('_ => async move {
+        plan::Plan::<Db>::try_memory(rt, COMMANDS, limits, mem)?
+            .try_run("SQLite row limit", |drv, mut conn| {
+                turn::TEST.try_run(drv, fiber!('_ => async move {
                     let (mut native, mut arena) = conn.split();
                     let width = if rows == 3 { 600 } else { 1 };
                     for (id, name) in ["a".repeat(width), "b".repeat(width)].iter().enumerate() {
@@ -76,13 +76,13 @@ fn row_limits(runtime: Runtime) -> Result<(), plan::Error> {
     Ok(())
 }
 
-fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
+fn param_limits(rt: Runtime) -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.parameters.items = 2;
     limits.parameters.bytes = 64;
-    plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, MEMORY)?
-        .try_run("SQLite parameters", |driver, conn| {
-            turn::TEST.try_run(driver, fiber!('_ => async move {
+    plan::Plan::<Db>::try_memory(rt, COMMANDS, limits, MEMORY)?
+        .try_run("SQLite parameters", |drv, conn| {
+            turn::TEST.try_run(drv, fiber!('_ => async move {
                 Db::INSERT_ENTRY.run::<Command, _>(&conn, (), (0_i64, (Static("small"), ()))).await?;
                 assert!(matches!(
                     Db::INSERT_ENTRY.run::<Command, _>(&conn, (), (0_i64, ())).await,
@@ -110,11 +110,11 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
         },
     )?;
     limits.parameters.bytes = MEMORY.statement_bytes;
-    plan::Plan::<Native>::try_memory(runtime, &[], limits, MEMORY)?
+    plan::Plan::<Native>::try_memory(rt, &[], limits, MEMORY)?
         .try_run(
             "SQLite native parameters",
-            |driver, mut conn| {
-                turn::TEST.try_run(driver, fiber!('_ => async move {
+            |drv, mut conn| {
+                turn::TEST.try_run(drv, fiber!('_ => async move {
                 let (native, mut arena) = conn.split();
                 assert!(matches!(
                     Native::VALUE.run::<Value<i64>, _>(&native, (), ()).await,
@@ -150,7 +150,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
         )
 }
 
-fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
+fn row_layout_and_payload(rt: Runtime) -> Result<(), plan::Error> {
     let exact = mem::size_of::<(u8, &str)>() + mem::size_of::<i64>() + "abc".len();
     let mut limits = LIMITS;
     limits.scan.rows = 1;
@@ -158,10 +158,10 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
     memory.results.rows = 1;
     for bytes in [exact, exact - 1] {
         limits.scan.row_bytes = bytes;
-        plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_run(
+        plan::Plan::<Db>::try_memory(rt, COMMANDS, limits, memory)?.try_run(
             "SQLite row bytes",
-            |driver, mut conn| {
-                turn::TEST.try_run(driver, fiber!('_ => async move {
+            |drv, mut conn| {
+                turn::TEST.try_run(drv, fiber!('_ => async move {
                     let (native, mut arena) = conn.split();
                     let row = Db::EXACT_ROW.run::<First<(u8, String)>, _>(
                         &native, arena.reborrow(), (),
@@ -179,18 +179,18 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
     Ok(())
 }
 
-fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
+fn validate_shape_once(rt: Runtime) -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.scan.rows = 1;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
     limits.work.cleanup = limits.work.call.progress;
-    let mut memory = MEMORY;
-    memory.results.rows = 1;
-    plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_run(
+    let mut mem = MEMORY;
+    mem.results.rows = 1;
+    plan::Plan::<Db>::try_memory(rt, COMMANDS, limits, mem)?.try_run(
         "SQLite column shape",
-        |driver, mut conn| {
+        |drv, mut conn| {
             turn::TEST.try_run(
-                driver,
+                drv,
                 fiber!('_ => async move {
                     let (native, mut arena) = conn.split();
                     assert!(matches!(
@@ -216,17 +216,17 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
     )
 }
 
-fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
+fn prepare_failure_retires(rt: Runtime) -> Result<(), plan::Error> {
     let mut limits = LIMITS;
     limits.parameters.bytes = 128;
     limits.scan.rows = 4;
     limits.scan.row_bytes = 256;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN.saturating_add(9));
     limits.work.cleanup = limits.work.call.progress;
-    let mut memory = MEMORY;
-    memory.results.bytes = 512;
-    memory.statement_bytes = 4 << 10;
-    let error = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_rejected()?;
+    let mut mem = MEMORY;
+    mem.results.bytes = 512;
+    mem.statement_bytes = 4 << 10;
+    let error = plan::Plan::<Db>::try_memory(rt, COMMANDS, limits, mem)?.try_rejected()?;
     assert!(
         matches!(error, Error::StatementBytes { required, available }
         if required > available && available == 4 << 10)

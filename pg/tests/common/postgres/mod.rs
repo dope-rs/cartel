@@ -37,19 +37,19 @@ impl<'d, F: Fiber<'d>> Fiber<'d> for PendingGroup<F> {
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<()> {
         let (this, mut admit) = call.into_admit();
         let this = this.project();
-        let context = if *this.admitted {
-            let context = admit.context();
-            if context.work().remaining() == 0 {
+        let ctx = if *this.admitted {
+            let ctx = admit.context();
+            if ctx.work().remaining() == 0 {
                 return Poll::Ready(());
             }
-            context
+            ctx
         } else {
-            let (result, context) = admit.poll(this.task);
+            let (result, ctx) = admit.poll(this.task);
             assert!(result.is_pending(), "group pending at cancellation");
             *this.admitted = true;
-            context
+            ctx
         };
-        context.wake();
+        ctx.wake();
         Poll::Pending
     }
 }
@@ -84,9 +84,9 @@ pub enum SettleError {
     Stop(Error),
 }
 
-pub(crate) fn read_empty(stream: &peer::Stream<'_>, expected: u8) -> Result<(), Error> {
+pub(crate) fn read_empty(strm: &peer::Stream<'_>, expected: u8) -> Result<(), Error> {
     loop {
-        let (tag, body) = stream.frame()?;
+        let (tag, body) = strm.frame()?;
         if tag == expected {
             if !body.is_empty() {
                 return Err(Error::NonemptyFrame);

@@ -8,7 +8,7 @@ use crate::common::external::user::{Basic, Copy, Lookup, LookupById};
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn dispatch_kinds() -> Result<(), runtime::Error> {
+fn runs_queries() -> Result<(), runtime::Error> {
     Limits::default().try_database::<Basic>(|rt, client| {
         rt.drive((), dope_fiber::fiber!('_ => async move {
             {
@@ -109,7 +109,7 @@ fn dispatch_kinds() -> Result<(), runtime::Error> {
 
 #[test]
 #[ignore = "requires CARTEL_PG_TEST and PostgreSQL"]
-fn row_stream_deadline() -> Result<(), runtime::Error> {
+fn expires_strm() -> Result<(), runtime::Error> {
     use crate::common::external::Db;
     use o3::base::time::Positive;
     use std::{thread, time::Duration};

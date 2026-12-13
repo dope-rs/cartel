@@ -6,7 +6,7 @@ use cartel_redis::value::reply::{
 use dope_fiber::session::Drive as _;
 
 #[test]
-fn scored_reply_contracts() {
+fn reads_scores() {
     use Scored::*;
     Prepared::replies(
         1,
@@ -17,13 +17,13 @@ fn scored_reply_contracts() {
                     .drive((), redis.zrev_range_with_scores(b"board", 0, -1))
                     .expect("ZREVRANGE");
                 match (case, result) {
-                    (Valid, Ok(values)) => {
+                    (Valid, Ok(vals)) => {
                         let expected = [("alice", 42.5), ("bob", -7.0)];
                         Prepared::members(
-                            values.iter(),
+                            vals.iter(),
                             expected.map(|(name, score)| (name.as_bytes(), score)),
                         );
-                        let text = values
+                        let text = vals
                             .try_text()
                             .map_err(|e| e.into_parts().1)
                             .expect("valid member text");
@@ -87,15 +87,15 @@ fn scored_reply_contracts() {
                     ) => {
                         assert_eq!(value.as_ref(), b"+\xff");
                     }
-                    (Text, Ok(values)) => {
-                        let before = values.iter().nth(1).expect("second member").0.as_ptr();
-                        let (values, (index, error)) = values
+                    (Text, Ok(vals)) => {
+                        let before = vals.iter().nth(1).expect("second member").0.as_ptr();
+                        let (vals, (index, error)) = vals
                             .try_text()
                             .err()
                             .expect("invalid member text")
                             .into_parts();
                         assert_eq!((index, error.valid_up_to()), (1, 0));
-                        let mut iter = values.iter();
+                        let mut iter = vals.iter();
                         assert_eq!(iter.next(), Some((b"alice".as_slice(), 42.5)));
                         let (member, score) = iter.next().expect("unchanged invalid member");
                         assert_eq!(

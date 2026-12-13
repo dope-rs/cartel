@@ -60,7 +60,7 @@ impl Limits {
             },
         };
         let settings = match self.window {
-            Some(window) => config::Config::with_window(caps, window),
+            Some(win) => config::Config::with_window(caps, win),
             None => config::Config::new(caps),
         }
         .map_err(Error::Config)?;
@@ -79,15 +79,15 @@ impl Limits {
     ) -> Result<(), Error> {
         let input = env::Env::try_load()?;
         let name: &str = &try_name("cartel_pg_test_")?;
-        let config = input
+        let cfg = input
             .try_database(input.database())?
             .try_schema(name)
             .map_err(Error::Identifier)?;
-        let (address, boot) = input.try_target()?;
+        let (addr, boot) = input.try_target()?;
         let boot = boot.try_schema(name).map_err(Error::Identifier)?;
         Self::default().try_run::<Empty>(
             "PostgreSQL fixture",
-            (address, boot),
+            (addr, boot),
             None,
             |rt, client| {
                 rt.drive(
@@ -103,7 +103,7 @@ impl Limits {
         )?;
         self.try_run::<I>(
             "PostgreSQL fixture",
-            (address, config),
+            (addr, cfg),
             Some(name),
             |rt, client| {
                 rt.drive((), client.wait_ready())??;
@@ -114,8 +114,8 @@ impl Limits {
 
     pub fn try_run<I: schema::QuerySet>(
         self,
-        context: &str,
-        (address, config): (SocketAddr, cartel_pg::Config),
+        ctx: &str,
+        (addr, cfg): (SocketAddr, cartel_pg::Config),
         cleanup: Option<&str>,
         f: impl for<'app, 'life, 'port, 'd> FnOnce(
             &mut Runtime<'app, 'life, 'port, 'd, I>,
@@ -125,18 +125,18 @@ impl Limits {
         let settings = self.try_config()?;
         let (body, cleanup) = topology::Scope::<_, Infallible>::default()
             .session::<false, _, _>(
-                port::Port::<I>::plan(config, settings),
-                address,
+                port::Port::<I>::plan(cfg, settings),
+                addr,
                 (500, 512_000),
                 Throughput,
-                move |runtime, _| {
-                    let client = runtime.root_client();
-                    let body = f(runtime, client);
+                move |rt, _| {
+                    let client = rt.root_client();
+                    let body = f(rt, client);
                     let cleanup =
                         cleanup
                             .filter(|_| !client.is_failed())
                             .map_or(Ok(()), |schema| {
-                                runtime.drive(
+                                rt.drive(
                                     (),
                                     client.command(&format!(
                                         "DROP SCHEMA IF EXISTS {schema} CASCADE"
@@ -147,7 +147,7 @@ impl Limits {
                     Ok((body, cleanup))
                 },
             )
-            .map_err(|error| Error::Session(topology::describe(context, error)))?;
+            .map_err(|error| Error::Session(topology::describe(ctx, error)))?;
         match body {
             Err(error) => Err(Error::Body(error, cleanup.err().map(Box::new))),
             Ok(()) => cleanup.map_err(Error::Cleanup),

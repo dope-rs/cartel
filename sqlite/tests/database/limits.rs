@@ -11,8 +11,8 @@ use dope_test::turn;
 use std::{num::NonZero, path::Path, time};
 
 #[test]
-fn work_limit_releases() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("database::limits::work_limit_releases").expect("child") {
+fn bounds_open() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("database::limits::bounds_open").expect("child") {
         return Ok(());
     }
     let dir = Shutdown::try_dir("cartel-sqlite-open-limits")?;
@@ -25,7 +25,7 @@ fn work_limit_releases() -> Result<(), plan::Error> {
             VALUES(1) UNION ALL SELECT n + 1 FROM copies WHERE n < 1024
         ) INSERT INTO sqlite_stat1 SELECT 'items', NULL, '1' FROM copies",
     ];
-    let runtime = Runtime::setup(&[
+    let rt = Runtime::setup(&[
         (&stats, &[], &analyze, "statistics fixture"),
         (
             &utf16,
@@ -34,27 +34,27 @@ fn work_limit_releases() -> Result<(), plan::Error> {
             "UTF-16 fixture",
         ),
     ])?;
-    path_is_admitted(runtime);
-    open_work_is_aggregate(runtime, dir.path())?;
-    plan::Plan::<Commands>::try_memory(runtime, &SHORT_WORK_COMMANDS[..2], LIMITS, MEMORY)?
+    path_is_admitted(rt);
+    open_work_is_aggregate(rt, dir.path())?;
+    plan::Plan::<Commands>::try_memory(rt, &SHORT_WORK_COMMANDS[..2], LIMITS, MEMORY)?
         .try_install()?
         .expect("short command prefix fits the open work budget");
     let mut limits = LIMITS;
     limits.work.open.progress = Progress::new(NonZero::<u64>::MIN);
     for error in [
-        plan::Plan::<Commands>::try_memory(runtime, SHORT_WORK_COMMANDS, LIMITS, MEMORY)?
+        plan::Plan::<Commands>::try_memory(rt, SHORT_WORK_COMMANDS, LIMITS, MEMORY)?
             .try_rejected()?,
-        plan::Plan::<Stable>::try_file(runtime, &stats, &[], limits, MEMORY)?.try_rejected()?,
+        plan::Plan::<Stable>::try_file(rt, &stats, &[], limits, MEMORY)?.try_rejected()?,
     ] {
         assert!(matches!(error, Error::WorkExhausted), "{error:?}");
     }
-    startup_timeout_releases(runtime, &busy)?;
+    startup_timeout_releases(rt, &busy)?;
     for (path, access) in [
         (&busy, Access::Read),
         (&stats, Access::Create),
         (&utf16, Access::Create),
     ] {
-        let db = OpenOptions::new().access(access).open(runtime, path)?;
+        let db = OpenOptions::new().access(access).open(rt, path)?;
         let count = plan::Plan::try_new(db, LIMITS, MEMORY)?.try_count("reopen", Stable::COUNT)?;
         assert_eq!(count, 1, "{path:?}");
     }
@@ -83,13 +83,13 @@ fn path_is_admitted(runtime: Runtime) {
 fn open_work_is_aggregate(runtime: Runtime, dir: &Path) -> Result<(), plan::Error> {
     let mut bounded = LIMITS;
     bounded.work.open.progress = Progress::new(NonZero::<u64>::MIN.saturating_add(69));
-    for (name, commands, limits, rows) in [
+    for (name, cmds, limits, rows) in [
         ("bounded.db", EXPENSIVE_COMMANDS, LIMITS, Some(0)),
         ("single.db", SINGLE_WORK_COMMANDS, bounded, None),
         ("aggregate.db", AGGREGATE_WORK_COMMANDS, bounded, Some(1001)),
     ] {
         let path = dir.join(name);
-        let install = plan::Plan::<Commands>::try_file(runtime, &path, commands, limits, MEMORY)?;
+        let install = plan::Plan::<Commands>::try_file(runtime, &path, cmds, limits, MEMORY)?;
         if let Some(rows) = rows {
             assert!(matches!(install.try_rejected()?,
                 Error::WorkLimit { action: Action::Step, code }
@@ -109,12 +109,12 @@ fn open_work_is_aggregate(runtime: Runtime, dir: &Path) -> Result<(), plan::Erro
     Ok(())
 }
 
-fn busy_polls<I: Catalog>(runtime: Runtime, path: &Path, retries: NonZero<u32>) -> usize {
+fn busy_polls<I: Catalog>(rt: Runtime, path: &Path, retries: NonZero<u32>) -> usize {
     let mut limits = LIMITS;
     limits.work.open.busy.window = time::Duration::MAX;
     limits.work.open.busy.interval = time::Duration::ZERO;
     limits.work.open.busy.retries = retries;
-    plan::Plan::<I>::try_file(runtime, path, CONTENDED_COMMANDS, limits, MEMORY)
+    plan::Plan::<I>::try_file(rt, path, CONTENDED_COMMANDS, limits, MEMORY)
         .expect("yielding contention plan")
         .stored(|stage, core| {
             let mut cleanup = open::Completion::new();
@@ -139,8 +139,8 @@ fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::E
         .open(runtime, path)?
         .commands(CONTENDED_COMMANDS)?;
     holder
-        .try_run("command contention scope", |driver, mut conn| {
-            turn::TEST.try_run(driver, fiber!('_ => async move {
+        .try_run("command contention scope", |drv, mut conn| {
+            turn::TEST.try_run(drv, fiber!('_ => async move {
                 let tx = conn.transaction().await?;
                 let count = Stable::COUNT.run::<Value<i64>, _>(&tx, (), ()).await?;
                 assert_eq!(count, 1);

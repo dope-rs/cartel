@@ -14,7 +14,7 @@ use dope_test::{
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
 #[test]
-fn finishes_each_wake() {
+fn wakes_each() {
     AcceptScript::with(
         |peer| {
             let socket = peer.try_start(None, None)?;

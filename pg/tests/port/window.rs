@@ -20,7 +20,7 @@ use dope_test::{
 use o3::base::time::Positive;
 
 #[test]
-fn admission_at_capacity() -> Result<(), topology::Failure> {
+fn fills_queue() -> Result<(), topology::Failure> {
     let mut queued = Queries::ONE_INFLIGHT;
     queued.requests.frames = 3;
     for (startup, capacity) in [(true, Database::CAPACITY), (false, queued)] {
@@ -36,9 +36,9 @@ fn admission_at_capacity() -> Result<(), topology::Failure> {
             peer.read_closed()
         }, |server| -> Result<(), topology::Failure> {
             let plan = try_plan::<Database>(capacity).expect("one in flight");
-            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |runtime| {
+            topology::try_run(plan, server.addr(), (1, 1_000), Throughput, |rt| {
                 if startup {
-                    let client = runtime.root_client();
+                    let client = rt.root_client();
                     let command = client.command("SELECT 1");
                     let queries = dope_fiber::fiber!('_ => async move {
                         command.await.as_ref().map_err(Reply::from).expect("startup");
@@ -49,24 +49,24 @@ fn admission_at_capacity() -> Result<(), topology::Failure> {
                         }, reply::owned::Cause::Bound)) if capacity.get() == 1));
                         assert!(replies.map(|item| item.is_ok_and(|rows| rows.is_empty())).eq([true; 2]));
                     });
-                    turn::TEST.try_run(runtime, queries).expect("admission");
+                    turn::TEST.try_run(rt, queries).expect("admission");
                     return;
                 }
-                let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
-                let mut commands = [
+                let client = Queries::try_ready(rt).expect("PostgreSQL ready");
+                let mut cmds = [
                     pin!(Task::new(client.command("SELECT 1"))),
                     pin!(Task::new(client.command("SELECT 1"))),
                     pin!(Task::new(client.command("SELECT 1"))),
                 ];
                 let mut polls = [0_usize; 3];
                 let mut done = 0;
-                runtime
+                rt
                     .drive(
                         (),
-                        PollFn::new(|context| {
-                            for (command, polls) in commands.iter_mut().zip(&mut polls).skip(done) {
+                        PollFn::new(|ctx| {
+                            for (command, polls) in cmds.iter_mut().zip(&mut polls).skip(done) {
                                 *polls += 1;
-                                match context.poll(command.as_mut()) {
+                                match ctx.poll(command.as_mut()) {
                                     Poll::Ready(reply) => {
                                         assert!(reply.is_ok());
                                         done += 1;
@@ -92,7 +92,7 @@ fn admission_at_capacity() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn batch_waiter_capacity() -> Result<(), topology::Failure> {
+fn bounds_wait() -> Result<(), topology::Failure> {
     let listener = Pair::bind().expect("listener");
     let capacity = config::Capacities {
         admission_waiters: 1,
@@ -100,9 +100,9 @@ fn batch_waiter_capacity() -> Result<(), topology::Failure> {
     };
     let plan =
         try_window::<Database>(capacity, Positive::from_millis::<100>()).expect("request window");
-    topology::try_run(plan, listener.addr(), (1, 1_024), Throughput, |runtime| {
-        let client = runtime.root_client();
-        let mut results = runtime
+    topology::try_run(plan, listener.addr(), (1, 1_024), Throughput, |rt| {
+        let client = rt.root_client();
+        let mut results = rt
             .drive((), MixedRow::all_rows_each(client, &[(), ()]))
             .expect("batch");
         assert!(matches!(results.next(), Some(Err(reply::Error::Driver(
@@ -115,7 +115,7 @@ fn batch_waiter_capacity() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn admission_uses_window() -> Result<(), topology::Failure> {
+fn uses_win() -> Result<(), topology::Failure> {
     use cartel_pg::{schema::TypedQuery as _, sql::Cursor as _};
 
     let listener = Pair::bind().expect("listener");
@@ -127,8 +127,8 @@ fn admission_uses_window() -> Result<(), topology::Failure> {
         let mut waiting = pin!(Task::new(client.acquire()));
         let acquired = try_drive(
             runtime,
-            PollFn::new(|context| {
-                let poll = context.poll(waiting.as_mut());
+            PollFn::new(|ctx| {
+                let poll = ctx.poll(waiting.as_mut());
                 if let Some(command) = held.take() {
                     assert!(poll.is_pending());
                     drop(command);

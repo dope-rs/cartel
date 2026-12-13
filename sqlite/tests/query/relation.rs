@@ -8,16 +8,16 @@ use dope_fiber::fiber;
 use dope_test::turn;
 
 #[test]
-fn relational_queries() -> Result<(), plan::Error> {
-    if !crate::Child::try_run("query::relation::relational_queries").expect("child") {
+fn sums_groups() -> Result<(), plan::Error> {
+    if !crate::Child::try_run("query::relation::sums_groups").expect("child") {
         return Ok(());
     }
     assert_eq!(Reading::PRIMARY_KEY, r#"id,"bucket""key""#);
-    let runtime = Runtime::setup(&[])?;
+    let rt = Runtime::setup(&[])?;
     let init = [r#"CREATE TABLE readings (
         id INTEGER NOT NULL, "bucket""key" INTEGER NOT NULL, amount INTEGER NOT NULL,
         PRIMARY KEY (id, "bucket""key"))"#];
-    plan::Plan::<Readings>::try_memory(runtime, &init, schema::LIMITS, schema::MEMORY)?
+    plan::Plan::<Readings>::try_memory(rt, &init, schema::LIMITS, schema::MEMORY)?
         .try_run("installed queries", |app, mut conn| {
             turn::TEST.try_run(
                 app,

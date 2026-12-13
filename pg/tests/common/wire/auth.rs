@@ -38,20 +38,20 @@ pub struct Message<'a>(pub u32, pub &'a str);
 impl Message<'_> {
     const OFFER: &[u8] = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
 
-    fn write(self, socket: &peer::Stream<'_>) -> Result<(), peer::Error> {
-        let header = Frame::header(b'R', 4 + self.1.len());
+    fn write(self, sock: &peer::Stream<'_>) -> Result<(), peer::Error> {
+        let hdr = Frame::header(b'R', 4 + self.1.len());
         let code = self.0.to_be_bytes();
-        socket.write_all(&[header.as_slice(), &code, self.1.as_bytes()].concat())
+        sock.write_all(&[hdr.as_slice(), &code, self.1.as_bytes()].concat())
     }
 
-    pub fn reject(self, socket: &peer::Stream<'_>) -> Result<(), Error> {
-        socket.prepare()?;
-        startup::read(socket)?;
-        socket.write_all(Self::OFFER)?;
-        let frame = socket.tagged(b'p')?;
+    pub fn reject(self, sock: &peer::Stream<'_>) -> Result<(), Error> {
+        sock.prepare()?;
+        startup::read(sock)?;
+        sock.write_all(Self::OFFER)?;
+        let frame = sock.tagged(b'p')?;
         let (_, nonce) = first(&frame)?;
-        Message(self.0, &self.1.replace("{nonce}", nonce)).write(socket)?;
-        socket.read_closed()
+        Message(self.0, &self.1.replace("{nonce}", nonce)).write(sock)?;
+        sock.read_closed()
     }
 }
 
@@ -70,9 +70,9 @@ fn first(frame: &[u8]) -> Result<(&str, &str), Error> {
     Ok((bare, nonce))
 }
 
-fn sign(key: &[u8], value: &[u8]) -> Result<[u8; 32], Error> {
+fn sign(key: &[u8], val: &[u8]) -> Result<[u8; 32], Error> {
     let mac = Hmac::<Sha256>::new_from_slice(key).map_err(Error::Key)?;
-    Ok(mac.chain_update(value).finalize().into_bytes().into())
+    Ok(mac.chain_update(val).finalize().into_bytes().into())
 }
 
 pub struct Scram<'a> {
@@ -96,36 +96,36 @@ impl Scram<'_> {
             socket.write_all(Message::OFFER)?;
             peers.push(socket);
         }
-        let mut messages = Vec::with_capacity(count);
-        for (index, socket) in peers.iter().enumerate() {
+        let mut msgs = Vec::with_capacity(count);
+        for (idx, socket) in peers.iter().enumerate() {
             let frame = socket.tagged(b'p')?;
             let (bare, nonce) = first(&frame)?;
-            let shorter = (index + 1).saturating_sub(CONNECTIONS / 2);
+            let shorter = (idx + 1).saturating_sub(CONNECTIONS / 2);
             let salt = &self.salt[..self.salt.len() - shorter];
             let server = format!("r={nonce}server,s={},i={rounds}", STANDARD.encode(salt));
-            messages.push((bare.to_owned(), server, salt));
+            msgs.push((bare.to_owned(), server, salt));
         }
-        for (socket, (_, first, _)) in peers.iter().zip(&messages) {
+        for (socket, (_, first, _)) in peers.iter().zip(&msgs) {
             socket.write_all(b"N\0\0\0\x1aSNOTICE\0C00000\0Mauth\0\0")?;
             Message(11, first).write(socket)?;
         }
-        let mut sockets = peers.iter();
-        for group in messages.chunk_by(|left, right| left.2.len() == right.2.len()) {
+        let mut socks = peers.iter();
+        for group in msgs.chunk_by(|left, right| left.2.len() == right.2.len()) {
             let mut salted = [0; 32];
             pbkdf2::pbkdf2_hmac::<Sha256>(self.password, group[0].2, rounds, &mut salted);
             let client = sign(&salted, b"Client Key")?;
             let stored = Sha256::digest(client.as_slice());
             let server = sign(&salted, b"Server Key")?;
-            for ((first, offer, _), socket) in group.iter().zip(sockets.by_ref()) {
+            for ((first, offer, _), socket) in group.iter().zip(socks.by_ref()) {
                 let body = socket.tagged(b'p')?;
                 let reply = str::from_utf8(&body).map_err(Error::Utf8)?;
                 let (bare, proof) = reply.rsplit_once(",p=").ok_or(Error::UnexpectedRequest)?;
                 assert_eq!(bare.strip_prefix("c=biws,"), offer.split(',').next());
-                let message = format!("{first},{offer},{bare}");
-                let mask = sign(&stored, message.as_bytes())?;
+                let msg = format!("{first},{offer},{bare}");
+                let mask = sign(&stored, msg.as_bytes())?;
                 let expected: [u8; 32] = array::from_fn(|i| client[i] ^ mask[i]);
                 assert_eq!(STANDARD.decode(proof).map_err(Error::Base64)?, expected);
-                let mut verifier = sign(&server, message.as_bytes())?;
+                let mut verifier = sign(&server, msg.as_bytes())?;
                 if !self.valid {
                     verifier[0] ^= 1;
                 }

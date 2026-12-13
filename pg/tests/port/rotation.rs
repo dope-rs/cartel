@@ -32,7 +32,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 #[test]
-fn batch_wake_after_yield() -> Result<(), topology::Failure> {
+fn wakes_batch() -> Result<(), topology::Failure> {
     use cartel_pg::{Error::RequestTimeout, reply::Error::Driver};
     use dope::core::driver::route::table::conn::Capacity;
     use std::task::Poll;
@@ -43,12 +43,12 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
     )
     .expect("request window");
     let peer = topology::Peer::try_bind(Capacity::fixed::<3>()).expect("listener");
-    peer.try_run(plan, Duration::from_secs(1), |runtime| {
-        let client = runtime.client(topology::App::connector);
-        let peer = runtime.inspect().listener().handle();
+    peer.try_run(plan, Duration::from_secs(1), |rt| {
+        let client = rt.client(topology::App::connector);
+        let peer = rt.inspect().listener().handle();
         let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &[(); 3])));
         let mut peers = array::from_fn::<_, 3, _>(|index| {
-            runtime
+            rt
                 .drive((), dope_fiber::fiber!('_ => async move {
                     let io = Request::try_accept(peer, CATALOG_READY).await.ok().expect("peer handshake");
                     while client.live_count() != index + 1 {
@@ -58,7 +58,7 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
                 }))
                 .expect("handshake")
         });
-        let results = runtime
+        let results = rt
             .drive((), dope_fiber::fiber!('_ => async move {
                 assert!(turn::TEST.poll_once(batch.as_mut()).await.is_none());
                 for io in &mut peers {
@@ -90,8 +90,8 @@ fn batch_wake_after_yield() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn batch_late_reply() -> Result<(), topology::Failure> {
-    for (replace, slots, window) in [
+fn routes_reply() -> Result<(), topology::Failure> {
+    for (replace, slots, win) in [
         (true, 6, config::DEFAULT_OPERATION_WINDOW),
         (false, 4, Positive::from_millis::<150>()),
     ] {
@@ -121,7 +121,7 @@ fn batch_late_reply() -> Result<(), topology::Failure> {
             }
             peer.read_closed()
         }, |peer| -> Result<(), topology::Failure> {
-            let plan = try_window::<Database>(Queries::slots(1, slots), window).expect("window");
+            let plan = try_window::<Database>(Queries::slots(1, slots), win).expect("window");
             topology::try_run(plan, peer.addr(), (1, 1_024), Throughput, |runtime| {
                 let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
                 let input = [(); 3];
@@ -159,31 +159,29 @@ fn batch_late_reply() -> Result<(), topology::Failure> {
 }
 
 #[test]
-fn rotates_shared_admission() -> Result<(), topology::Failure> {
+fn rotates_load() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |listener| {
-            let sockets = [(); 3].map(|()| {
+            let socks = [(); 3].map(|()| {
                 listener
                     .try_start(Some(Duration::from_secs(1)), None)
                     .expect("peer handshake")
             });
 
-            let mut entries = sockets
-                .each_ref()
-                .map(|socket| Entry::readable(socket.as_fd()));
+            let mut entries = socks.each_ref().map(|sock| Entry::readable(sock.as_fd()));
             let mut choices = [0; 4];
             for step in 0..6 {
-                let events =
+                let evs =
                     Backend::wait::<_, Errno>(&mut entries, 1_000).expect("round-robin readiness");
-                let index = events
+                let index = evs
                     .entries()
                     .iter()
                     .position(|entry| entry.is_readable())
                     .expect("round-robin request");
-                let socket = &sockets[index];
-                let parse = socket.tagged(b'P').expect("Parse frame");
+                let sock = &socks[index];
+                let parse = sock.tagged(b'P').expect("Parse frame");
                 let command = usize::from(parse[8] - b'0');
-                postgres::read_empty(socket, b'S').expect("round-robin request");
+                postgres::read_empty(sock, b'S').expect("round-robin request");
                 match step {
                     0..4 => {
                         choices[command] = index;
@@ -192,21 +190,21 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
                             assert_ne!(choices[0], choices[1]);
                             assert_ne!(choices[0], choices[2]);
                             assert_ne!(choices[1], choices[2]);
-                            sockets[choices[2]]
+                            socks[choices[2]]
                                 .write_all(&SELECT_ONE_IDLE)
                                 .expect("release Z reserve");
                         }
                     }
                     4 => {
                         assert_eq!((command, index), (4, choices[2]));
-                        sockets[choices[0]]
+                        socks[choices[0]]
                             .write_all(&SELECT_ONE_IDLE)
                             .expect("release shared entry");
                     }
                     _ => {
                         assert_eq!(command, 5);
                         for lane in [choices[0], choices[1], index, choices[2]] {
-                            sockets[lane]
+                            socks[lane]
                                 .write_all(&SELECT_ONE_IDLE)
                                 .expect("remaining replies");
                         }
@@ -215,15 +213,15 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
             }
         },
         |server| {
-            let mut capacity = Queries::slots(3, 4);
-            capacity.requests.frames = 6;
-            capacity.responses.bytes = 512;
+            let mut cap = Queries::slots(3, 4);
+            cap.requests.frames = 6;
+            cap.responses.bytes = 512;
             {
-                let plan = try_plan::<Empty>(capacity).expect("valid pg configuration");
-                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |runtime| {
-                    let client = Queries::try_ready(runtime).expect("PostgreSQL ready");
+                let plan = try_plan::<Empty>(cap).expect("valid pg configuration");
+                topology::try_run(plan, server.addr(), (1, 1_024), Throughput, |rt| {
+                    let client = Queries::try_ready(rt).expect("PostgreSQL ready");
 
-                    let mut pool = runtime
+                    let mut pool = rt
                         .drive((), batch::Pool::<4>::acquire())
                         .expect("batch driver")
                         .expect("batch slots");
@@ -241,23 +239,22 @@ fn rotates_shared_admission() -> Result<(), topology::Failure> {
                         })
                     });
                     let mut queries = pin!(task::Task::new(queries));
-                    runtime
-                        .drive(
-                            (),
-                            PollFn::new(|context| {
-                                let result = context.poll(queries.as_mut());
-                                let work = context.work();
-                                while work.remaining() > 1 {
-                                    let _ = work.permit();
-                                }
-                                if result.is_pending() {
-                                    context.waker().wake();
-                                }
-                                result
-                            }),
-                        )
-                        .expect("saturated driver")
-                        .expect("independent query wakes");
+                    rt.drive(
+                        (),
+                        PollFn::new(|ctx| {
+                            let result = ctx.poll(queries.as_mut());
+                            let work = ctx.work();
+                            while work.remaining() > 1 {
+                                let _ = work.permit();
+                            }
+                            if result.is_pending() {
+                                ctx.waker().wake();
+                            }
+                            result
+                        }),
+                    )
+                    .expect("saturated driver")
+                    .expect("independent query wakes");
                 })?;
             }
             server.finish()?;

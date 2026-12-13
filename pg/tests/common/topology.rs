@@ -117,10 +117,10 @@ impl From<postgres::Error> for Failure {
     }
 }
 
-fn snapshot<T: Clone>(address: T) -> service::Snapshot<service::Endpoint<T, T>> {
+fn snap<T: Clone>(addr: T) -> service::Snapshot<service::Endpoint<T, T>> {
     service::Snapshot::from_one(
         service::Revision::new(1),
-        service::Endpoint::new(address.clone(), address),
+        service::Endpoint::new(addr.clone(), addr),
     )
 }
 
@@ -153,11 +153,11 @@ type Host<'pg, 'd, I> = Connector<
 
 impl Peer<()> {
     pub fn try_bind(
-        capacity: Capacity,
+        cap: Capacity,
     ) -> Result<Peer<impl for<'w> FnMut(open::Error<'w, Identity>)>, socket::BindError> {
         Ok(Self::new(
             socket::Listener::bind(([127, 0, 0, 1], 0).into())?,
-            capacity,
+            cap,
         ))
     }
 
@@ -177,7 +177,7 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
     pub fn try_run<I: port::Instance>(
         self,
         plan: Plan<Configured<I>>,
-        maximum: Duration,
+        max: Duration,
         scenario: impl for<'app, 'env, 'pg, 'scope, 'w, 'd> FnOnce(
             &mut session::App<
                 'app,
@@ -189,13 +189,13 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
         ),
     ) -> Result<(), Failure> {
         let opens = Cell::new(0);
-        self.pair::<Tcp, Counted, _>(plan, maximum, |stage, pg, pending, db, listener| {
+        self.pair::<Tcp, Counted, _>(plan, max, |stage, pg, pending, db, listener| {
             let host = pending
                 .bind_wire(&pg, Local::new(&opens), (), stage.driver(), db)
                 .map_err(|error| Build(Setup::Bind(error)))?;
             OBSERVE
-                .run(stage, App::new(host, listener), GUARD, |runtime| {
-                    scenario(runtime);
+                .run(stage, App::new(host, listener), GUARD, |rt| {
+                    scenario(rt);
                     Ok(())
                 })
                 .map_err(Run)
@@ -212,7 +212,7 @@ where
     pub fn pair<T, W, I>(
         self,
         plan: Plan<I>,
-        maximum: Duration,
+        max: Duration,
         run: impl for<'env, 'd, 'scope, 'w> FnOnce(
             &mut Core<'env, 'd, (), Reports<2>>,
             port::Port<'d, I>,
@@ -226,13 +226,9 @@ where
         W: wire::Spec,
         I: port::Instance,
     {
-        let address = self.bound.local_addr();
+        let addr = self.bound.local_addr();
         let node = plan
-            .assemble::<Bundle<T, W, Throughput>>(
-                snapshot(address),
-                Duration::from_millis(1),
-                maximum,
-            )
+            .assemble::<Bundle<T, W, Throughput>>(snap(addr), Duration::from_millis(1), max)
             .map_err(Failure::Health)?;
         let peer = server::Plan::new(self.capacity);
         let routes = Layout::<KeyTag<1>, Delivery<Retained, false, false>>::new(self.capacity);
@@ -284,7 +280,7 @@ where
         );
         Native::resolve(outcome, &mut close).map_err(|error| describe("peer session", error))?;
         match reports.into_events() {
-            Ok(events) if events.is_empty() => Ok(()),
+            Ok(evs) if evs.is_empty() => Ok(()),
             failure => Err(Failure::Reclaim(failure)),
         }
     }
@@ -303,7 +299,7 @@ pub(crate) fn describe<B: Debug, R, E: Debug>(
 
 pub(crate) fn try_run<I: port::Instance<Installation = Side>, Timing: timing::Policy, R>(
     plan: Plan<I>,
-    address: SocketAddr,
+    addr: SocketAddr,
     backoff: (u64, u64),
     timing: Timing,
     scenario: impl for<'app, 'life, 'port, 'd> FnOnce(
@@ -311,9 +307,7 @@ pub(crate) fn try_run<I: port::Instance<Installation = Side>, Timing: timing::Po
     ) -> R,
 ) -> Result<R, Failure> {
     Scope::<_, Infallible>::default()
-        .session::<false, _, _>(plan, address, backoff, timing, |runtime, _| {
-            Ok(scenario(runtime))
-        })
+        .session::<false, _, _>(plan, addr, backoff, timing, |rt, _| Ok(scenario(rt)))
         .map_err(|error| match error {
             Native::Build(Error::Prepare(BranchError::First(cause))) => Failure::Health(cause),
             Native::Build(Error::Prepare(BranchError::Second(cause))) => Failure::Claim(cause),
@@ -348,7 +342,7 @@ impl<R, E> Scope<R, E> {
     >(
         &mut self,
         plan: Plan<I>,
-        address: SocketAddr,
+        addr: SocketAddr,
         (base, max): (u64, u64),
         _: T,
         scenario: impl for<'app, 'life, 'port, 'd> FnOnce(
@@ -358,7 +352,7 @@ impl<R, E> Scope<R, E> {
     ) -> Result<R, Native<'_, Error, R, E>> {
         let node = plan
             .assemble::<Bundle<Tcp, Identity, Throughput, T>>(
-                snapshot(address),
+                snap(addr),
                 Duration::from_millis(base),
                 Duration::from_millis(max),
             )
@@ -382,7 +376,7 @@ impl<R, E> Scope<R, E> {
                     .map_err(|error| Build(Error::Install(manifold::BuildError::Create(error))))?;
                 let timer = stage.driver().driver_ref().timer();
                 OBSERVE
-                    .run(stage, host, GUARD, |runtime| scenario(runtime, timer))
+                    .run(stage, host, GUARD, |rt| scenario(rt, timer))
                     .map_err(Run)
             },
             &mut reports,
@@ -392,7 +386,7 @@ impl<R, E> Scope<R, E> {
             return result;
         }
         match reports.into_events() {
-            Ok(events) if events.is_empty() => result,
+            Ok(evs) if evs.is_empty() => result,
             failure => Err(Native::Build(Error::Reclaim(failure))),
         }
     }

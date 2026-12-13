@@ -13,7 +13,7 @@ impl<T: ToSql + ?Sized> ToSql for &T {
 impl<T: ToSql> ToSql for Option<T> {
     fn bind(&self, binder: &mut Binder<'_>, index: i32) -> Result<(), crate::Error> {
         match self {
-            Some(value) => value.bind(binder, index),
+            Some(val) => val.bind(binder, index),
             None => binder.bind_null(index),
         }
     }
