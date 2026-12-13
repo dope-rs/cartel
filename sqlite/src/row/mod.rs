@@ -104,7 +104,7 @@ impl Decode for Vec<u8> {
     type Borrowed<'row> = &'row [u8];
 
     fn borrow<'row>(row: &mut Reader<'row>) -> Result<Self::Borrowed<'row>, crate::Error> {
-        row.bytes::<false>()
+        row.blob()
     }
 
     fn retain<'source, 'arena, T: Copy + 'arena>(

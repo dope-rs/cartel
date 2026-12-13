@@ -234,7 +234,7 @@ where
                 maximum,
             )
             .map_err(Failure::Health)?;
-        let peer = server::Plan::<Identity, KeyTag<1>>::new(self.capacity, Identity);
+        let peer = server::Plan::new(self.capacity);
         let routes = Layout::<KeyTag<1>, Delivery<Retained, false, false>>::new(self.capacity);
         let layout = claim::Needs::from_tree(&(&node, routes))
             .and_then(|needs| needs.resolve::<Throughput>())

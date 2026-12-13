@@ -30,40 +30,29 @@ pub(crate) fn pg_views(
     root: &TokenStream,
     fields: &[impl ToTokens],
     target: TokenStream,
-    named: Option<(&syn::Ident, &[Option<syn::Ident>])>,
-) -> (TokenStream, TokenStream) {
+    named: Option<(&syn::Ident, &syn::Ident, &[Option<syn::Ident>])>,
+) -> TokenStream {
     let decode = quote!(#root::protocol::value::decode);
     let row = quote!(#root::schema::Row);
     let plans = quote!(#decode::plans);
-    let build = |values: &[TokenStream]| match named {
-        Some((view, ids)) => quote!(#view { #(#ids: #values,)* }),
-        None => quote!((#(#values,)*)),
-    };
     let desc = model::shape(fields, &row);
-    let values: Vec<_> = fields
-        .iter()
-        .map(|ty| quote!(<#ty as #row>::decode(reader)?))
-        .collect();
-    let body = build(&values);
     let mut shape = TokenStream::new();
     let mode = match (fields, named) {
         ([_, _], None) => quote!(#plans::Pair),
-        ([first, rest @ ..], Some(_)) if rest.len() <= 1 => {
-            let (parts, pat, value) = if let [last] = rest {
-                (
-                    quote!((#first, #last)),
-                    quote!((first, last)),
-                    build(&[quote!(first), quote!(last)]),
-                )
+        ([first, rest @ ..], Some((view, _, ids))) if rest.len() <= 1 => {
+            let (parts, project) = if let [last] = rest {
+                let values = [quote!(first), quote!(last)];
+                let body = quote!(let (first, last) = parts; #view { #(#ids: #values,)* });
+                (quote!((#first, #last)), body)
             } else {
-                (quote!(#first), quote!(value), build(&[quote!(value)]))
+                let body = quote!(let value = parts; #view { #(#ids: value,)* });
+                (quote!(#first), body)
             };
             shape = quote! {
                 impl #plans::Shape for #target {
                     type Parts = #parts;
                     fn project<'row>(parts: <Self::Parts as #row>::View<'row>) -> Self::View<'row> {
-                        let #pat = parts;
-                        #value
+                        #project
                     }
                 }
             };
@@ -71,8 +60,36 @@ pub(crate) fn pg_views(
         }
         _ => quote!(()),
     };
-    (
-        quote! {
+    let (reader, storage, result, ok) = if named.is_some() {
+        let result = quote!(::core::result::Result);
+        let ok = quote!(#result::Ok);
+        (decode.clone(), quote!(#root::schema::retained), result, ok)
+    } else {
+        (quote!(decode), quote!(retained), quote!(Result), quote!(Ok))
+    };
+    let (head, view, body, owned, store, kept, keep) = match named {
+        Some((view, record, ids)) => (
+            quote!(#row),
+            quote!(#view<'row>),
+            quote!(#view { #(#ids: <#fields as #row>::decode(reader)?,)* }),
+            quote!(Self { #(#ids: <#fields as #row>::decode_owned(reader)?,)* }),
+            quote!(#storage::Retain),
+            quote!(#record<#(<#fields as #storage::Retain>::Retained<'p, 'd>),*>),
+            quote!(#record { #(#ids: <#fields as #storage::Retain>::retain(reader)?,)* }),
+        ),
+        None => (
+            quote!(<#(#fields: Row),*> Row),
+            quote!((#(#fields::View<'row>,)*)),
+            quote!((#(<#fields as #row>::decode(reader)?,)*)),
+            quote!((#(#fields::decode_owned(reader)?,)*)),
+            quote!(<#(#fields: retained::Retain),*> retained::Retain),
+            quote!((#(#fields::Retained<'p, 'd>,)*)),
+            quote!((#(#fields::retain(reader)?,)*)),
+        ),
+    };
+    quote! {
+        impl #head for #target {
+            type View<'row> = #view;
             type Description = #desc;
             type Decoder = #mode;
             fn decode<'row>(reader: &mut #decode::RowReader<'row>)
@@ -80,9 +97,20 @@ pub(crate) fn pg_views(
             {
                 ::core::result::Result::Ok(#body)
             }
-        },
-        shape,
-    )
+            fn decode_owned(reader: &mut #reader::RowReader<'_>) -> #result<Self, #root::Error> {
+                #ok(#owned)
+            }
+        }
+        #shape
+        impl #store for #target {
+            type Retained<'p, 'd: 'p> = #kept;
+            fn retain<'p, 'd: 'p>(reader: &mut #storage::Reader<'_, 'p, 'd>)
+                -> #result<Self::Retained<'p, 'd>, #root::Error>
+            {
+                #ok(#keep)
+            }
+        }
+    }
 }
 
 #[derive(Default)]

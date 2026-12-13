@@ -1,7 +1,7 @@
 use crate::common;
 use cartel_sqlite::{Budget, Busy, Cache, Entry, Limits, Memory, Progress, Results, Scan, Work};
 use dope_core::driver::schedule;
-use dope_core::executor::boot;
+use dope_core::executor::{boot, root};
 use std::{mem, num::NonZero, time::Duration};
 
 pub const COMMANDS: &[&str] =
@@ -61,7 +61,7 @@ where
 {
     type Output = Result<Stage, E>;
 
-    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+    fn poll(self, context: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         match self.root.poll(context) {
             boot::Poll::Pending(root) => match self.stage {
                 Stage::Pending => {

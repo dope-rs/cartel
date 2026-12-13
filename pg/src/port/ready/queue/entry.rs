@@ -2,7 +2,7 @@ use crate::port::{
     Disposition, Orders, Responses, Row,
     ready::{
         Policy,
-        queue::Peer,
+        queue::{Peer, rank},
         targets::{Sequence, Transaction},
     },
     sessions::{
@@ -86,22 +86,16 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
         token: &region::Token<region::Identity<'d>>,
     ) {
         let slot = self.slot();
-        let Some((_, access, current)) = slot.active() else {
-            return;
+        let kind = match slot.active() {
+            Some((_, kind, old)) if old != recv => kind,
+            _ => return,
         };
-        if current == recv {
-            return;
-        }
-        slot.set_access(access, recv);
-        if matches!(access, Kind::Shared) {
-            if recv {
-                self.0.remove();
-            } else {
-                self.0.insert(if P::Order::RANKED {
-                    orders.depth(token).get() + slot.barriers()
-                } else {
-                    0
-                });
+        slot.set_access(kind, recv);
+        if kind == Kind::Shared {
+            match recv {
+                true => self.0.remove(),
+                false if P::Order::RANKED => self.0.insert(rank(slot, orders.depth(token))),
+                false => self.0.insert(0),
             }
         }
         if !recv {
@@ -143,7 +137,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
                 slot.set_access(Kind::Shared, recv);
                 if !recv {
                     self.0.insert(if P::Order::RANKED {
-                        depth.get() + slot.barriers()
+                        rank(slot, depth)
                     } else {
                         0
                     });
@@ -225,7 +219,7 @@ impl<'a, 'd, const ID: u8, P: Policy> Entry<'a, 'd, ID, P> {
     fn update_depth(self, bound: Bound<'d, ID>, access: Kind, recv: bool, depth: Depth) {
         match access {
             Kind::Shared if !recv && P::Order::RANKED => {
-                self.0.reweight(depth.get() + self.slot().barriers());
+                self.0.reweight(rank(self.slot(), depth));
             }
             Kind::Draining if self.slot().is_settled() => {
                 self.close_bound(

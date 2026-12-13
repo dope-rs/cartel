@@ -1,27 +1,31 @@
+use crate::backend::{Names, Parameters};
 use proc_macro2::TokenStream;
-use quote::{ToTokens, quote};
+use quote::quote;
 use syn::visit_mut;
 use syn::visit_mut::VisitMut as _;
 
-struct Param<'a, T>(&'a mut crate::backend::Names<T>, Option<syn::Lifetime>);
+struct Param<'a, T>(&'a mut Names<T>, Option<syn::Lifetime>);
 
-pub(super) fn lifetimes<T>(
-    params: &mut [(syn::Ident, syn::Type)],
-    names: &mut crate::backend::Names<T>,
-) -> Option<syn::Lifetime> {
-    let mut param = Param(names, None);
-    for (_, ty) in params {
-        param.visit_type_mut(ty);
-    }
-    param.1
+pub(super) fn signature(params: &mut Parameters) -> (Option<syn::Lifetime>, TokenStream) {
+    let mut param = Param(&mut params.names, None);
+    let decls = params
+        .inputs
+        .iter_mut()
+        .map(|(id, ty)| {
+            param.visit_type_mut(ty);
+            quote!(#id: #ty,)
+        })
+        .collect();
+    (param.1, decls)
 }
 
-pub(super) fn input<T: ToTokens>(parts: impl ExactSizeIterator<Item = T>) -> TokenStream {
-    if parts.len() == 1 {
-        quote!(#(#parts)*)
-    } else {
-        quote!((#(#parts),*))
+pub(super) fn input(params: &[(syn::Ident, syn::Type)]) -> (TokenStream, TokenStream) {
+    if let [(id, ty)] = params {
+        return (quote!(#ty), quote!(#id));
     }
+    let types = params.iter().map(|slot| &slot.1);
+    let values = params.iter().map(|slot| &slot.0);
+    (quote!((#(#types),*)), quote!((#(#values),*)))
 }
 
 impl<T> visit_mut::VisitMut for Param<'_, T> {

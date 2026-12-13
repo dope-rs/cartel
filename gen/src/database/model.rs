@@ -380,30 +380,11 @@ impl Model {
         match dialect {
             Dialect::Postgres => {
                 self.metadata(input, mapped, &mut owner);
-                let (views, layout) =
-                    super::pg_views(root, types, quote!(#name), Some((&view, &ids)));
-                owner.extend([quote! {
+                owner.extend(quote! {
                     #vis type #view<'row> = #record<#(<#types as #row>::View<'row>),*>;
-
-                    impl #row for #name {
-                        type View<'row> = #view<'row>;
-                        #views
-                        fn decode_owned(reader: &mut #root::protocol::value::decode::RowReader<'_>)
-                            -> ::core::result::Result<Self, #root::Error>
-                        {
-                            ::core::result::Result::Ok(Self { #(#ids: <#types as #row>::decode_owned(reader)?,)* })
-                        }
-                    }
-                    #layout
-                    impl #root::schema::retained::Retain for #name {
-                        type Retained<'p, 'd: 'p> = #record<#(<#types as #root::schema::retained::Retain>::Retained<'p, 'd>),*>;
-                        fn retain<'p, 'd: 'p>(reader: &mut #root::schema::retained::Reader<'_, 'p, 'd>)
-                            -> ::core::result::Result<Self::Retained<'p, 'd>, #root::Error>
-                        {
-                            ::core::result::Result::Ok(#record { #(#ids: <#types as #root::schema::retained::Retain>::retain(reader)?,)* })
-                        }
-                    }
-                }]);
+                });
+                let named = Some((&view, record, ids.as_slice()));
+                owner.extend(super::pg_views(root, types, quote!(#name), named));
             }
             Dialect::Sqlite => {
                 let params: Vec<_> = input.generics.type_params().map(|ty| &ty.ident).collect();

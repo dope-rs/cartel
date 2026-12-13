@@ -31,7 +31,7 @@ use schema::{
 };
 use std::{
     fmt, mem,
-    ops::{self, Bound, RangeBounds},
+    ops::{self, Bound},
 };
 
 pub use cartel_core::deadline::RequestPhase;
@@ -60,15 +60,6 @@ pub struct Binary<const OID: u32, B>(pub B);
 pub enum Range<T> {
     Empty,
     Bounds(Bound<T>, Bound<T>),
-}
-
-impl<T: Copy> Range<T> {
-    pub fn new(bounds: impl RangeBounds<T>) -> Self {
-        Self::Bounds(
-            bounds.start_bound().map(|&v| v),
-            bounds.end_bound().map(|&v| v),
-        )
-    }
 }
 
 type RequestFrame<'d> = data::Body<'d, data::Frame<frame::Policy>>;
@@ -172,14 +163,8 @@ impl AsRef<str> for Identifier {
 pub struct Uuid(pub [u8; 16]);
 
 impl Uuid {
-    pub const NIL: Self = Self([0u8; 16]);
-
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
-    }
-
-    pub const fn into_bytes(self) -> [u8; 16] {
-        self.0
     }
 
     pub const fn as_bytes(&self) -> &[u8; 16] {

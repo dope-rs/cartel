@@ -76,15 +76,6 @@ impl<'p, 'd, T: retained::Retain> Row<'p, 'd, T> {
     }
 }
 
-impl<'p, 'd, T: retained::Retain> Row<'p, 'd, T, true> {
-    pub fn try_retain(self) -> Result<Option<T::Retained<'p, 'd>>, crate::Error> {
-        let source = self.payload.into_source()?;
-        retained::Reader::nullable(&source)?
-            .map(retained::Reader::decode::<T>)
-            .transpose()
-    }
-}
-
 impl<T: schema::Row, const SCALAR: bool> Row<'_, '_, T, SCALAR> {
     pub fn validate(self) -> Result<(), crate::Error> {
         let wire = self.payload.wire();

@@ -8,9 +8,8 @@ pub struct Timeout(u32);
 
 impl Timeout {
     pub const DEFAULT: Self = Self(30_000);
-    pub const DISABLED: Self = Self(0);
 
-    pub fn new(duration: time::Duration) -> Result<Self, error::Error> {
+    pub const fn new(duration: time::Duration) -> Result<Self, error::Error> {
         let millis = duration.as_millis();
         if millis == 0 && !duration.is_zero() {
             return Err(error::Error::Short(duration));

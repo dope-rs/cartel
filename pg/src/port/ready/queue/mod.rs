@@ -18,6 +18,10 @@ use std::marker;
 type Peer<'a, 'd, const ID: u8, P> =
     round::Entry<'a, Slot<'d, ID>, <P as Policy>::Order, index::State<'d, ID, P>>;
 
+fn rank<const ID: u8>(slot: &Slot<'_, ID>, depth: Depth) -> usize {
+    depth.get() + slot.barriers()
+}
+
 pub struct Listed<'a, 'd, const ID: u8, P: Policy>(pub(super) Peer<'a, 'd, ID, P>);
 
 impl<'a, 'd, const ID: u8, P: Policy> Listed<'a, 'd, ID, P> {
@@ -57,7 +61,7 @@ impl<'p, 'd: 'p, const ID: u8, P: Policy> Candidate<'p, 'd, ID, P> for Listed<'p
 
     fn publish(self, ready: Ready<'p, 'd, ID, Sequence>, depth: Depth) {
         if P::Order::RANKED {
-            self.0.reweight(depth.get() + ready.slot.barriers());
+            self.0.reweight(rank(ready.slot, depth));
         }
         ready.wake();
     }

@@ -30,13 +30,6 @@ impl<'r, 'p, 'd: 'p> Reader<'r, 'p, 'd> {
         })
     }
 
-    pub(crate) fn nullable(source: &'r replies::Row<Bytes<'p, 'd>>) -> Result<Option<Self>, Error> {
-        Ok(RowReader::nullable(source.into())?.map(|reader| Self {
-            reader,
-            source: source.bytes(),
-        }))
-    }
-
     pub(crate) fn decode<T: Retain>(mut self) -> Result<T::Retained<'p, 'd>, Error> {
         let fields = T::retain(&mut self)?;
         self.reader.finish().map_err(Error::Protocol)?;

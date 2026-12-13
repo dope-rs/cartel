@@ -62,11 +62,12 @@ pub(crate) const fn parse<'a>(
     tail
 }
 
-pub(crate) const fn wire_length(value: usize) -> Result<i32, Error> {
-    const MAXIMUM: usize = i32::MAX as usize;
-    if value > MAXIMUM {
-        Err(Error::FrameLength { actual: value })
+pub(crate) const fn wire_length<const FRAME: bool>(actual: usize) -> Result<i32, Error> {
+    if actual <= i32::MAX as usize {
+        Ok(actual as i32)
+    } else if FRAME {
+        Err(Error::FrameLength { actual })
     } else {
-        Ok(value as i32)
+        Err(Error::ValueLength { actual })
     }
 }

@@ -29,8 +29,6 @@ pub const DEFAULT_OPERATION_WINDOW: Positive = Positive::from_secs::<30>();
 pub struct Config<P: ready::Policy = ready::RoundRobin, M = plan::Side> {
     connections: side::Capacity<M>,
     pub(super) admission_waiters: usize,
-    request_frame_bytes: usize,
-    response_items: usize,
     response_wire:
         bounded::raw::NonZeroU32<{ HEADER_BYTES as u32 }, { transfer::MAX_BYTES as u32 }>,
     pub(super) operation_window: Positive,
@@ -250,8 +248,6 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
         Ok(Self {
             connections: sockets,
             admission_waiters: waiters,
-            request_frame_bytes: frame,
-            response_items: items,
             response_wire: bound,
             operation_window: window,
             memory_bound: Memory {
@@ -282,27 +278,6 @@ impl<P: ready::Policy, M: plan::Mode> Config<P, M> {
 }
 
 impl<P: ready::Policy, M> Config<P, M> {
-    pub const fn capacities(&self) -> Capacities {
-        Capacities {
-            connections: self.connections.primary().entries().get(),
-            inflight: self.layouts.inflight.get(),
-            admission_waiters: self.admission_waiters,
-            requests: Request {
-                frames: self.layouts.requests.frames.slots() as usize,
-                frame_bytes: self.request_frame_bytes,
-            },
-            responses: Response {
-                items: self.response_items,
-                bytes: self.memory_bound.response_bytes,
-                frame_bytes: self.response_wire.into_usize(),
-            },
-            notifications: Notification {
-                items: self.layouts.notifications.get() as usize,
-                bytes: self.memory_bound.notification_bytes,
-            },
-        }
-    }
-
     /// Reserves fixed group storage without charging scalar or streaming calls.
     /// Replacements debit the prior group bytes; diagnostics remain bounded by
     /// the checked total, preserving every previously validated base limit.
@@ -331,24 +306,12 @@ impl<P: ready::Policy, M> Config<P, M> {
         Ok(self)
     }
 
-    pub const fn groups(&self) -> Option<Groups> {
-        match self.layouts.groups {
-            Some(layout) => Some(layout.limits()),
-            None => None,
-        }
-    }
-
     pub const fn memory_bound(&self) -> &Memory {
         &self.memory_bound
     }
 
     pub(crate) const fn frame_limit(&self) -> u32 {
         self.response_wire.get()
-    }
-
-    /// Maximum connector sockets reserved by this port.
-    pub const fn socket_limit(&self) -> usize {
-        self.connections.total().entries().get()
     }
 }
 

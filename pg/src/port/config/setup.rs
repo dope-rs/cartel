@@ -99,10 +99,6 @@ pub struct Plan<I: Instance, const ID: u8 = 0> {
 }
 
 impl<I: Instance, const ID: u8> Plan<I, ID> {
-    pub fn config(&self) -> &config::Config<I::Policy, I::Installation> {
-        &self.config
-    }
-
     pub fn assemble<E: env::Spec>(
         self,
         set: Endpoints<<E::Transport as net::Transport>::Addr>,

@@ -87,9 +87,8 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
 {
     type Output = Output<'local, 'd, I>;
 
-    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
-        let (budget, clock) = context.into_poll();
-        let now = clock.now();
+    fn poll(self, budget: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+        let now = budget.now();
         let atomic = const { I::SCHEMA.is_some() };
         let (mut install, mut phase) = match self {
             Self::Starting(start) => {

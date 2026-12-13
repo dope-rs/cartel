@@ -115,7 +115,7 @@ pub(crate) const fn build<const N: usize>(
             actual: N,
         });
     }
-    let length = match wire_length(N - 1 - EXECUTE.len() - SYNC.len()) {
+    let length = match wire_length::<true>(N - 1 - EXECUTE.len() - SYNC.len()) {
         Ok(length) => length,
         Err(error) => return Err(error),
     };

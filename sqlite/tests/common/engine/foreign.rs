@@ -1,4 +1,4 @@
-use crate::common;
+use crate::common::{self, catalog::ITEMS_TABLE};
 use cartel_sqlite::{Entry, Limits, Memory, Parameters, Results, Scan};
 use std::num::NonZero;
 
@@ -26,6 +26,22 @@ cartel_sqlite::sqlite_database! {
     const INSERT_PARENT: Entry = Entry::new("INSERT INTO parents (id) VALUES (?1)", 1, 0);
     const INSERT_CHILD: Entry = Entry::new("INSERT INTO children (id, parent) VALUES (?1, ?2)", 2, 0);
     const COUNT_CHILDREN: Entry = Entry::new("SELECT count(*) FROM children", 0, 1);
+}
+
+const MIGRATION: &[&str] = &[
+    ITEMS_TABLE,
+    "CREATE TABLE child (id REFERENCES items DEFERRABLE INITIALLY DEFERRED)",
+];
+
+pub const ADOPTED: &[&str] = &[
+    "INSERT INTO child VALUES (9)",
+    "INSERT INTO items VALUES (9)",
+];
+
+cartel_sqlite::sqlite_database! {
+    #[catalog(version = 1, from_zero = MIGRATION)]
+    pub struct Deferred;
+    const COUNT: Entry = Entry::new("SELECT count(*) FROM child", 0, 1);
 }
 
 pub const LIMITS: Limits = Limits {

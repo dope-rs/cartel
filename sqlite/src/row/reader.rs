@@ -39,17 +39,25 @@ impl<'row> Reader<'row> {
             return None;
         }
         let cached = self.kind;
-        if self.kind() != row::Kind::Null {
+        if cached.is_none() {
+            self.kind = Some(self.row.kind(self.column));
+        }
+        if self.kind != Some(row::Kind::Null) {
             return Some(self);
         }
         let end = self.column + columns as i32;
         if cached.is_some()
             && let Some(known) = self.known
         {
-            if i32::from(known.get()) < end {
+            let next = i32::from(known.get());
+            if next < end {
                 return Some(self);
             }
-            self.skip_nulls(end);
+            self.column = end;
+            if next == end {
+                self.known = None;
+                self.kind = Some(self.future);
+            }
             return None;
         }
         for column in self.column + 1..end {
@@ -66,36 +74,52 @@ impl<'row> Reader<'row> {
     }
 
     pub(super) fn text(&mut self) -> result::Result<&'row str, crate::Error> {
+        if let Err(mismatch) = self.require(row::Class::Text) {
+            return self.reject(mismatch);
+        }
         let column = self.column;
         let value = self.bytes::<true>()?;
         str::from_utf8(value).map_err(|error| crate::Error::ColumnUtf8 { column, error })
     }
 
-    pub(super) fn bytes<const TEXT: bool>(&mut self) -> Result<&'row [u8], crate::Error> {
-        let expected = if TEXT {
-            row::Class::Text
-        } else {
-            row::Class::Blob
-        };
-        let kind = self.kind();
-        if !expected.is_match(kind) {
-            return Err(self.reject(kind, expected));
+    pub(super) fn blob(&mut self) -> Result<&'row [u8], crate::Error> {
+        if let Err(mismatch) = self.require(row::Class::Blob) {
+            return self.reject(mismatch);
         }
-        self.read_bytes::<TEXT>()
+        self.bytes::<false>()
     }
 
-    fn reject(&mut self, actual: row::Kind, expected: row::Class) -> crate::Error {
-        let column = self.column;
-        let charged = match actual {
-            row::Kind::Null => {
-                self.skip_nulls(column + 1);
-                Ok(())
+    fn bytes<const TEXT: bool>(&mut self) -> Result<&'row [u8], crate::Error> {
+        let value = self.row.bytes::<TEXT>(self.column)?;
+        self.advance(value.len())?;
+        Ok(value)
+    }
+
+    fn require(&mut self, expected: row::Class) -> Result<row::Kind, (row::Class, row::Kind)> {
+        let actual = match self.kind {
+            Some(kind) => {
+                self.kind = None;
+                kind
             }
-            row::Kind::Integer | row::Kind::Real => self.advance(mem::size_of::<i64>()).map(drop),
-            row::Kind::Text => self.read_bytes::<true>().map(drop),
-            row::Kind::Blob => self.read_bytes::<false>().map(drop),
+            None => self.row.kind(self.column),
         };
-        charged.err().unwrap_or(crate::Error::ColumnType {
+        if !expected.is_match(actual) {
+            return Err((expected, actual));
+        }
+        Ok(actual)
+    }
+
+    #[cold]
+    fn reject<T>(&self, (expected, actual): (row::Class, row::Kind)) -> Result<T, crate::Error> {
+        let column = self.column;
+        let bytes = match actual {
+            row::Kind::Null => 0,
+            row::Kind::Integer | row::Kind::Real => mem::size_of::<i64>(),
+            row::Kind::Text => self.row.bytes::<true>(column)?.len(),
+            row::Kind::Blob => self.row.bytes::<false>(column)?.len(),
+        };
+        super::remaining(self.left, bytes)?;
+        Err(crate::Error::ColumnType {
             column,
             expected,
             actual,
@@ -106,16 +130,14 @@ impl<'row> Reader<'row> {
         self.left = super::remaining(self.left, bytes)?;
         let column = self.column;
         self.column += 1;
-        self.kind = None;
         Ok(column)
     }
 
     pub(super) fn integer<I: TryFrom<i64>, const SIGNED: bool>(
         &mut self,
     ) -> Result<I, crate::Error> {
-        let kind = self.kind();
-        if kind != row::Kind::Integer {
-            return Err(self.reject(kind, row::Class::Integer));
+        if let Err(mismatch) = self.require(row::Class::Integer) {
+            return self.reject(mismatch);
         }
         let column = self.advance(mem::size_of::<i64>())?;
         let value = self.row.integer(column);
@@ -130,53 +152,25 @@ impl<'row> Reader<'row> {
         }
     }
 
-    fn number(&mut self) -> result::Result<(i32, row::Kind), crate::Error> {
-        let kind = self.kind();
-        if !row::Class::Number.is_match(kind) {
-            return Err(self.reject(kind, row::Class::Number));
-        }
-        Ok((self.advance(mem::size_of::<f64>())?, kind))
-    }
-
     pub(super) fn real64(&mut self) -> result::Result<f64, crate::Error> {
-        let (column, _) = self.number()?;
+        if let Err(mismatch) = self.require(row::Class::Number) {
+            return self.reject(mismatch);
+        }
+        let column = self.advance(mem::size_of::<f64>())?;
         Ok(self.row.real(column))
     }
 
     pub(super) fn real32(&mut self) -> result::Result<f32, crate::Error> {
-        let (column, kind) = self.number()?;
+        let kind = match self.require(row::Class::Number) {
+            Ok(kind) => kind,
+            Err(mismatch) => return self.reject(mismatch),
+        };
+        let column = self.advance(mem::size_of::<f64>())?;
         Ok(if kind == row::Kind::Integer {
             self.row.integer(column) as f32
         } else {
             self.row.real(column) as f32
         })
-    }
-
-    fn read_bytes<const TEXT: bool>(&mut self) -> result::Result<&'row [u8], crate::Error> {
-        let value = self.row.bytes::<TEXT>(self.column)?;
-        self.advance(value.len())?;
-        Ok(value)
-    }
-
-    fn kind(&mut self) -> row::Kind {
-        if let Some(kind) = self.kind {
-            return kind;
-        }
-        let kind = self.row.kind(self.column);
-        self.kind = Some(kind);
-        kind
-    }
-
-    fn skip_nulls(&mut self, column: i32) {
-        self.column = column;
-        match self.known {
-            Some(known) if column == i32::from(known.get()) => {
-                self.known = None;
-                self.kind = Some(self.future);
-            }
-            None => self.kind = None,
-            Some(_) => {}
-        }
     }
 }
 

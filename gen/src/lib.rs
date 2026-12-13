@@ -85,7 +85,10 @@ pub fn pg_text(
             quote!(desc::Target::Exact(desc::JSONB)),
             quote!(desc::JSONB),
             quote!(json),
-            quote!(protocol::value::encode::write_jsonb(out, self.as_ref())),
+            quote!(protocol::value::encode::write_sized::<true>(
+                out,
+                self.as_bytes()
+            )),
             Default::default(),
         ),
         _ => {
@@ -232,7 +235,7 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         let value = match width {
             0 => quote!(#payload),
             4 => quote!(out.write_words(&[4i32.to_be_bytes(), #payload])),
-            _ => quote!(write_sized(out, &#payload)),
+            _ => quote!(write_sized::<false>(out, &#payload)),
         };
         quote! {
             impl Param for #ty {
@@ -243,7 +246,7 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         }
     };
     let mut items = TokenStream::new();
-    let bytes = quote!(write_sized(out, self.as_ref()));
+    let bytes = quote!(write_sized::<false>(out, self.as_ref()));
     for (types, oid) in [
         ([quote!(str), quote!(String)], quote!(desc::TEXT)),
         ([quote!([u8]), quote!(Vec<u8>)], quote!(desc::BYTEA)),
@@ -422,22 +425,8 @@ fn rows<const SQLITE: bool>(input: proc_macro::TokenStream) -> proc_macro::Token
             });
             continue;
         }
-        let (views, _) = database::pg_views(&quote!(crate), fields, quote!((#(#fields,)*)), None);
-        rows.extend(quote! {
-            impl<#(#fields: Row),*> Row for (#(#fields,)*) {
-                type View<'row> = (#(#fields::View<'row>,)*);
-                #views
-                fn decode_owned(reader: &mut decode::RowReader<'_>) -> Result<Self, crate::Error> {
-                    Ok((#(#fields::decode_owned(reader)?,)*))
-                }
-            }
-            impl<#(#fields: retained::Retain),*> retained::Retain for (#(#fields,)*) {
-                type Retained<'p, 'd: 'p> = (#(#fields::Retained<'p, 'd>,)*);
-                fn retain<'p, 'd: 'p>(reader: &mut retained::Reader<'_, 'p, 'd>) -> Result<Self::Retained<'p, 'd>, crate::Error> {
-                    Ok((#(#fields::retain(reader)?,)*))
-                }
-            }
-        });
+        let target = quote!((#(#fields,)*));
+        rows.extend(database::pg_views(&quote!(crate), fields, target, None));
     }
     rows.into()
 }

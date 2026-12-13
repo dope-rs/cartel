@@ -27,7 +27,6 @@ pub(crate) fn emit_query(
     let driver = names.lifetime("__cartel_driver_");
     let client = names.fresh("__cartel_client_");
     let caller = names.fresh("__CartelCaller");
-    let args = &code.params.args;
 
     let count = code.params.captures.len();
     let max = i16::MAX as usize;
@@ -37,7 +36,6 @@ pub(crate) fn emit_query(
             format!("PostgreSQL query has {count} parameters; maximum is {max}"),
         ));
     }
-    let bindings = (!code.params.inputs.is_empty()).then(|| code.params.bindings());
     let dispatch = quote!(<#query as ::cartel_pg::schema::TypedQuery>);
     let backend::Query { mode, row, sql, .. } = code;
     let (mode, span) = mode;
@@ -47,7 +45,7 @@ pub(crate) fn emit_query(
         )
     } else {
         let param = quote!(::cartel_pg::protocol::value::encode::Param);
-        let oids = (0..count).map(|i| code.params.ty(i));
+        let oids = code.params.types();
         let formats = oids.clone();
         quote! {
             const PARAM_OIDS: &[u32] = &[#(<#oids as #param>::OID,)*];
@@ -55,25 +53,18 @@ pub(crate) fn emit_query(
                 ::cartel_pg::schema::desc::Formats::codes::<true>(&[#(<#formats as #param>::FORMAT,)*]);
         }
     };
-    let mut params = code.params.inputs;
     let shape = match mode {
         Mode::Command | Mode::Required => quote! { ::cartel_pg::schema::result::Command },
         Mode::Scalar => quote!(::cartel_pg::schema::result::Rows<true>),
         _ => quote!(::cartel_pg::schema::result::Rows),
     };
-    let input = param::lifetimes(&mut params, &mut code.params.names);
+    let (input, decls) = param::signature(&mut code.params);
+    let args = &code.params.args;
     let bound = input.as_ref().map(|life| quote!(<#life>));
     let input = input.unwrap_or_else(|| code.params.names.lifetime("__cartel_input_"));
     let borrow = code.params.names.lifetime("__cartel_borrow_");
-    let fields = ext::list(code.params.captures.iter().map(|&index| {
-        let ty = ext::referent(&params[index].1);
-        quote!(&#borrow #ty)
-    }));
-    let decls = params.iter().map(|(id, ty)| quote!(#id: #ty));
-    let decls = quote!(#(#decls,)*);
-    let values = param::input(params.iter().map(|slot| &slot.0));
     let flat = bound.as_ref().map(|_bound| quote!(#input,));
-    let params = param::input(params.iter().map(|slot| &slot.1));
+    let (params, values) = param::input(&code.params.inputs);
     let call = quote!(#client.into(), #values);
     let lives = quote!(#app, #port: #app, #driver: #port);
     let shared = quote! {
@@ -174,7 +165,9 @@ pub(crate) fn emit_query(
             Some(batch),
         )
     };
-    let binding = bindings.map(|bindings| {
+    let binding = (!code.params.inputs.is_empty()).then(|| {
+        let fields = ext::list(code.params.types().map(|ty| quote!(&#borrow #ty)));
+        let bindings = code.params.bindings();
         quote! {
             impl #bound ::cartel_pg::protocol::value::encode::Parameters<#query> for #params {
                 type Values<#borrow> = #fields where Self: #borrow;

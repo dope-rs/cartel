@@ -5,10 +5,10 @@ pub(crate) struct Control<const SLOT: usize>;
 
 pub(crate) trait Program<I: catalogs::Catalog> {
     const SLOT: usize;
-    const PARAMETERS: usize;
-    const COLUMNS: usize;
-    const CONTROL: bool = false;
-    const COMMIT: bool = false;
+    const PARAMETERS: usize = 0;
+    const COLUMNS: usize = 0;
+    const CONTROL: bool = Self::SLOT < config::CTRL_STMTS;
+    const COMMIT: bool = Self::SLOT == 1;
     const READ_FIRST: bool = false;
 }
 
@@ -21,24 +21,14 @@ impl<I: catalogs::Catalog, const SLOT: usize> Program<I> for exec::Statement<I, 
 
 impl<I: catalogs::Catalog> Program<I> for Control<0> {
     const SLOT: usize = 0;
-    const PARAMETERS: usize = 0;
-    const COLUMNS: usize = 0;
-    const CONTROL: bool = true;
 }
 
 impl<I: catalogs::Catalog> Program<I> for Control<1> {
     const SLOT: usize = 1;
-    const PARAMETERS: usize = 0;
-    const COLUMNS: usize = 0;
-    const CONTROL: bool = true;
-    const COMMIT: bool = true;
 }
 
 impl<I: catalogs::Catalog> Program<I> for Control<2> {
     const SLOT: usize = 2;
-    const PARAMETERS: usize = 0;
-    const COLUMNS: usize = 0;
-    const CONTROL: bool = true;
 }
 
 const DEFERRED: &std::ffi::CStr = c"BEGIN DEFERRED";

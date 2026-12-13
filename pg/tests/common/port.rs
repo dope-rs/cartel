@@ -1,22 +1,21 @@
-use crate::common::Probe as _;
+use crate::common::{Probe as _, postgres};
 use crate::common::{Runtime, external::runtime::Operation, topology, wire::checked::Database};
 use cartel_pg::port::config::setup::Plan;
-use cartel_pg::port::{self, Instance, ready::RoundRobin};
-use cartel_pg::{api::Client, port::config, reply};
+use cartel_pg::port::{self, Instance};
+use cartel_pg::{api::Client, port::config, reply, schema::QuerySet};
 use dope::core::BranchError;
 use dope::{
     core::driver::schedule::clock::timer::{Alarm, Timer},
-    core::executor::drive,
-    manifold::{network::client::topology::plan::Standard, timing},
+    manifold::timing,
 };
 use dope_fiber::{
     session::Drive,
     task::{Fiber, wait},
 };
-use dope_test::turn;
+use dope_test::{harness::peer::TcpScript, turn};
 use o3::base::time::Positive;
+use std::iter;
 use std::num::NonZero;
-use std::{iter, net::SocketAddr};
 
 #[derive(Debug)]
 pub struct Reply<'a, 'd, const ID: u8> {
@@ -49,13 +48,6 @@ cartel_pg::pg_database! {
 
 pub struct Queries;
 
-impl Instance for Queries {
-    type Queries = Empty;
-    type Policy = RoundRobin;
-    type Installation = Standard;
-}
-
-type Startup = Result<Option<cartel_pg::Error>, drive::Error>;
 type PlanError = BranchError<cartel_pg::ConfigError, config::Error>;
 
 pub(crate) fn try_plan<I: Instance>(capacity: config::Capacities) -> Result<Plan<I>, PlanError> {
@@ -69,7 +61,6 @@ pub(crate) fn try_window<I: Instance>(
     plan(config::Config::with_window(capacity, window))
 }
 
-#[allow(dead_code)]
 #[track_caller]
 pub(crate) fn assert_pending<'d>(runtime: &mut impl Drive<'d>, query: impl Fiber<'d>) {
     let poll = runtime.drive((), turn::TEST.poll_once(query));
@@ -191,20 +182,16 @@ impl Queries {
         plan(config.and_then(|config| config.with_groups(limits)))
     }
 
-    #[track_caller]
-    pub fn startup(
-        address: SocketAddr,
-        capacity: config::Capacities,
-    ) -> Result<Startup, BranchError<PlanError, topology::Failure>> {
-        let plan = try_plan::<Empty>(capacity).map_err(BranchError::First)?;
-        topology::try_run(plan, address, (1, 1_000), timing::Throughput, |runtime| {
-            let client = runtime.root_client();
-            match runtime.drive((), client.wait_ready())? {
-                Err(reply::Error::Driver(reason)) => Ok(Some(reason)),
-                _ => Ok(None),
-            }
-        })
-        .map_err(BranchError::Second)
+    pub fn startup<Q: QuerySet>(
+        server: TcpScript<'_, Result<(), postgres::Error>>,
+        plan: Plan<Q>,
+    ) -> Result<Result<(), Operation>, topology::Failure> {
+        let address = server.addr();
+        let result = topology::try_run(plan, address, (1, 1_000), timing::Throughput, |runtime| {
+            Self::try_ready(runtime).map(drop)
+        })?;
+        server.finish()??;
+        Ok(result)
     }
 
     pub fn try_ready<'app, 'port: 'app, 'd: 'port, I: port::Instance + 'port, P: timing::Policy>(

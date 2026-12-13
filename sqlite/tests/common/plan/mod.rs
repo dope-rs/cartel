@@ -12,7 +12,7 @@ use dope_core::{
         settings::{self, demands::slots},
         storage::Loan,
     },
-    executor::{Build as _, boot, session},
+    executor::{Build as _, boot, root, session},
 };
 use dope_manifold::timing::Throughput;
 use dope_test::{harness::support::file, turn};
@@ -26,7 +26,10 @@ pub enum Error {
     Runtime(runtime::Error),
     Plan(database::Error),
     Create(String),
-    Domain(domain::Cause<runtime::Error>, Result<(), open::Failure>),
+    Domain(
+        domain::Cause<runtime::Error>,
+        Result<(), Box<open::Failure>>,
+    ),
     Completion(open::Failure),
     ExpectedStep(Run<()>),
     Client(cartel_sqlite::Error),
@@ -65,7 +68,7 @@ pub struct Pending<R>(pub R);
 impl<'d, R: boot::Root<'d>> boot::Root<'d> for Pending<R> {
     type Output = Option<R>;
 
-    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+    fn poll(self, context: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         boot::Poll::Ready(match self.0.poll(context) {
             boot::Poll::Pending(root) => Some(root),
             boot::Poll::Ready(_) => None,
@@ -76,7 +79,7 @@ impl<'d, R: boot::Root<'d>> boot::Root<'d> for Pending<R> {
 impl<'d, R: boot::Root<'d>> boot::Root<'d> for Polls<'_, R> {
     type Output = R::Output;
 
-    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+    fn poll(self, context: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         *self.count += 1;
         match self.root.poll(context) {
             boot::Poll::Pending(root) => boot::Poll::Pending(Self {
@@ -239,7 +242,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             Ok(output) => Ok((output, cleanup)),
             Err(error) => Err(Error::Domain(
                 error.cause().map_storage(|cause| *cause),
-                cleanup,
+                cleanup.map_err(Box::new),
             )),
         }
     }

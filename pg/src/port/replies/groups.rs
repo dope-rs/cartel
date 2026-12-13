@@ -24,16 +24,12 @@ use std::{mem::ManuallyDrop, ops::DerefMut};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Plan {
-    limits: Groups,
+    usage: usage::Usage,
     groups: capacity::Count,
     records: records::Plan<Position>,
 }
 
 impl Plan {
-    pub(crate) const fn limits(self) -> Groups {
-        self.limits
-    }
-
     pub(crate) const fn allocated(self) -> usize {
         self.records.bytes()
     }
@@ -58,7 +54,7 @@ impl Plan {
             },
         )?;
         Ok(Self {
-            limits,
+            usage: usage::Usage::new(usage::Bytes::new(limits.bytes.get()), limits.records.get()),
             groups,
             records,
         })
@@ -157,10 +153,7 @@ impl<'d, const ID: u8> Access<'d, ID> {
             owners,
             records,
             region,
-            usage: usage::Usage::new(
-                usage::Bytes::new(layout.limits.bytes.get()),
-                layout.limits.records.get(),
-            ),
+            usage: layout.usage,
         })
     }
 
@@ -275,18 +268,6 @@ impl Ledger {
             position,
             fields: server::Fields::read(cursor),
         })
-    }
-
-    pub(crate) fn command(&self, index: usize) -> Option<server::Fields<'_>> {
-        let (position, cursor) = records::Batch::iter(self.inner.as_ref()).next()?;
-        match position {
-            Position::Command(n) if n as usize == index => Some(server::Fields::read(cursor)),
-            _ => None,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.iter().len()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -265,10 +265,6 @@ where
 impl<'port, 'd, I: Instance<Queries: 'd>, N: Name, const ID: u8>
     Guard<Held<'_, 'port, 'd, I, ID>, N>
 {
-    pub fn name(&self) -> &str {
-        self.name.as_ref()
-    }
-
     pub fn release(self) -> impl Fiber<'d, Output = Result<(), Error<'d, ID>>> {
         self.close(Quoted::ReleaseSavepoint)
     }

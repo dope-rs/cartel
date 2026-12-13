@@ -92,10 +92,6 @@ impl<'o, 'p, 'd, T, const N: usize, const ID: u8> Failure<'o, 'p, 'd, T, N, ID> 
         })
     }
 
-    pub fn outcome(&self, index: usize) -> Option<Outcome<&Row<'p, 'd, T>, &ReplyFailure<'d>>> {
-        self.outcomes().nth(index)
-    }
-
     pub fn diagnostics(&self) -> &Ledger {
         &self.0.body.diagnostics
     }
@@ -108,11 +104,6 @@ impl<'o, 'p, 'd, T, const N: usize, const ID: u8> Failure<'o, 'p, 'd, T, N, ID> 
     /// Any failure already posted to the Sync response remains separately available.
     pub fn cause(&self) -> Option<&Error<'d, ID>> {
         self.0.body.cause.as_ref()
-    }
-
-    /// Borrows the first exact server diagnostic associated with this command.
-    pub fn diagnostic(&self, index: usize) -> Option<server::Fields<'_>> {
-        self.diagnostics().command(index)
     }
 
     const fn admit() {

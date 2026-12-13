@@ -126,12 +126,7 @@ fn main() -> Result<(), String> {
         )
         .map_err(|error| message(error.kind()))?;
     let result = result.map_err(|error| {
-        let cause = error.cause();
-        let output = match &error {
-            domain::Error::Storage(_) => None,
-            domain::Error::Close(state) => state.result().as_ref().ok(),
-            domain::Error::Retired { result, .. } => result.as_ref().ok(),
-        };
+        let (cause, output) = error.diagnostic();
         format!("runtime {cause:?}, operation {output:?}, completion {cleanup:?}")
     })?;
     if let Err(failure) = cleanup {

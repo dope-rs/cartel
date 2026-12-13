@@ -88,14 +88,6 @@ pub(crate) fn emit_query(
     let arg = arena
         .as_ref()
         .map(|arena| quote!(#arena: &#rows mut ::cartel_sqlite::row::Arena<'_>,));
-    let args = &code.params.args;
-    let direct = code
-        .params
-        .captures
-        .iter()
-        .copied()
-        .eq(0..code.params.inputs.len());
-    let binding = (!direct).then(|| code.params.bindings());
     let mut row = code.row;
     if matches!(mode, Mode::Scalar) {
         row = quote!(::core::option::Option<#row>);
@@ -103,19 +95,25 @@ pub(crate) fn emit_query(
     let sql = code.sql;
     let first = code.read_only.then(|| quote!(.read_first()));
     let count = code.params.captures.len();
-    let mut params = code.params.inputs;
     let columns = if matches!(mode, Mode::Command) {
         quote!(0)
     } else {
         quote!(<#row as ::cartel_sqlite::row::Decode>::N_COLS)
     };
-    let input = param::lifetimes(&mut params, &mut code.params.names);
+    let (input, decls) = param::signature(&mut code.params);
     let lives = input.iter().chain(&rows);
     let lives = quote!(#(#lives,)*);
-    let decls = params.iter().map(|(id, ty)| quote!(#id: #ty));
-    let (decl, values) = if let Some(binding) = binding {
-        let shape = param::input(params.iter().map(|slot| &slot.1));
-        let values = param::input(params.iter().map(|slot| &slot.0));
+    let params = &code.params.inputs;
+    let (decl, values) = if code.params.captures.iter().copied().eq(0..params.len()) {
+        let values = crate::ext::list(params.iter().map(|(id, ty)| match ty {
+            syn::Type::Reference(r) if r.mutability.is_some() => quote!(&*#id),
+            _ => quote!(#id),
+        }));
+        (quote!(#access struct #query;), values)
+    } else {
+        let args = &code.params.args;
+        let binding = code.params.bindings();
+        let (shape, values) = param::input(params);
         let bound = input.as_ref().map(|life| quote!(<#life>));
         let decl = quote! {
             #access struct #query<P = ()>(P);
@@ -130,12 +128,6 @@ pub(crate) fn emit_query(
             }
         };
         (decl, quote!(#query(#values)))
-    } else {
-        let values = crate::ext::list(params.iter().map(|(id, ty)| match ty {
-            syn::Type::Reference(r) if r.mutability.is_some() => quote!(&*#id),
-            _ => quote!(#id),
-        }));
-        (quote!(#access struct #query;), values)
     };
     let (receiver, ret, run) = 'method: {
         let required = matches!(mode, Mode::One | Mode::Value);
@@ -175,7 +167,7 @@ pub(crate) fn emit_query(
         #vis fn #method<#call, #driver: #call, #lives #source, const #depth: usize>(
             #client: &#call #receiver #source,
             #arg
-            #(#decls,)*
+            #decls
         ) -> #ret
             + use<#call, #driver, #lives #source, #depth>
         where

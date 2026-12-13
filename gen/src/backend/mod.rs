@@ -147,8 +147,10 @@ impl Parameters {
         Ok((ty, self.captures.len()))
     }
 
-    pub(super) fn ty(&self, slot: usize) -> &syn::Type {
-        ext::referent(&self.inputs[self.captures[slot]].1)
+    pub(super) fn types(&self) -> impl DoubleEndedIterator<Item = &syn::Type> + Clone {
+        self.captures
+            .iter()
+            .map(|&index| ext::referent(&self.inputs[index].1))
     }
 
     pub(super) fn references(&self, proofs: &mut TokenStream) {

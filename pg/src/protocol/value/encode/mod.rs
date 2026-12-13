@@ -40,19 +40,14 @@ fn write_range<T: Param>(
     Ok(())
 }
 
-fn wire_length(value: usize) -> Result<i32, encode::Error> {
-    i32::try_from(value).map_err(|_width| encode::Error::ValueLength { actual: value })
-}
-
-fn write_sized(out: &mut encode::Writer<'_>, payload: &[u8]) -> Result<(), encode::Error> {
-    let len = payload.len();
-    out.write_slices([&(len as u32).to_be_bytes(), payload])
-        .map_err(|error| wire_length(len).err().unwrap_or(error))
-}
-
-pub(crate) fn write_jsonb(out: &mut encode::Writer<'_>, value: &str) -> Result<(), encode::Error> {
-    let len = value.len() + 1;
-    out.write_slices([&wire_length(len)?.to_be_bytes(), &[0x01], value.as_bytes()])
+pub(crate) fn write_sized<const JSONB: bool>(
+    out: &mut encode::Writer<'_>,
+    payload: &[u8],
+) -> Result<(), encode::Error> {
+    let prefix: &[u8] = if JSONB { &[1] } else { &[] };
+    let len = prefix.len() + payload.len();
+    out.write_slices([&(len as u32).to_be_bytes(), prefix, payload])
+        .map_err(|error| encode::wire_length::<false>(len).err().unwrap_or(error))
 }
 
 pub struct Payload<P: ?Sized>(PhantomData<P>);
@@ -116,10 +111,6 @@ where
     Value<T, MAX>: Copy;
 
 impl<'a, const MAX: usize> Text<&'a [u8], MAX> {
-    pub fn try_new(value: &'a str) -> Result<Self, consume::Error> {
-        Ok(Self(Value::try_from(value.as_bytes())?))
-    }
-
     pub fn try_binary(value: &'a [u8]) -> Result<Self, consume::Error> {
         Ok(Self(Value::try_from(value)?))
     }
@@ -141,7 +132,7 @@ impl<const MAX: usize> Param for Text<&[u8], MAX> {
     }
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        write_sized(out, self.0.as_slice())
+        write_sized::<false>(out, self.0.as_slice())
     }
 }
 
@@ -149,7 +140,7 @@ impl<const OID: u32, B: AsRef<[u8]>> Param for crate::Binary<OID, B> {
     const OID: u32 = OID;
 
     fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> {
-        write_sized(out, self.0.as_ref())
+        write_sized::<false>(out, self.0.as_ref())
     }
 }
 

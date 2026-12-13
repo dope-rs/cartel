@@ -241,7 +241,7 @@ pub(super) const fn stmt_lengths(
         };
         rest = tail;
     }
-    let length = match encode::wire_length(parse) {
+    let length = match encode::wire_length::<true>(parse) {
         Ok(length) => length,
         Err(error) => return Err(error),
     };

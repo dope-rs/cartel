@@ -195,20 +195,6 @@ impl<'d, const ID: u8> Error<'d, ID> {
         }
     }
 
-    pub fn target(&self) -> Option<api::Target<'d, ID>> {
-        match self {
-            Self::Pinned(target) => Some(*target),
-            _ => None,
-        }
-    }
-
-    pub fn as_server(&self) -> Option<&server::Diagnostic<resident::State<'d>>> {
-        match self {
-            Self::Server(error) => Some(error),
-            _ => None,
-        }
-    }
-
     pub fn try_own(self) -> Result<owned::Error, (Self, owned::Cause)> {
         match self {
             Self::Driver(error) => Ok(owned::Error::Driver(error)),

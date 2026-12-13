@@ -1,6 +1,7 @@
 use o3::alloc;
 use std::{marker, mem, ops};
 
+use self::ValueError::{I32Width, I64Width};
 use crate::protocol::value::{decode, encode};
 use crate::protocol::{Length, Reason, Wire};
 use crate::schema::{Field, desc};
@@ -184,8 +185,8 @@ pub enum ValueError {
 impl From<ValueError> for crate::Error {
     fn from(error: ValueError) -> Self {
         match error {
-            ValueError::I32Width(actual) => Self::Protocol(Reason::ArrayI32Width { actual }),
-            ValueError::I64Width(actual) => Self::Protocol(Reason::ArrayI64Width { actual }),
+            I32Width(actual) => Self::Protocol(Reason::ArrayI32Width { actual }),
+            I64Width(actual) => Self::Protocol(Reason::ArrayI64Width { actual }),
             ValueError::Text(error) => Self::Protocol(Reason::ArrayTextUtf8 {
                 valid: error.valid,
                 error: error.error,
@@ -205,14 +206,15 @@ fn finish(bytes: Wire<'_>) -> Result<(), crate::Error> {
     }
 }
 
+fn fixed<const N: usize>(bytes: Wire<'_>) -> Result<[u8; N], Length> {
+    bytes.as_slice().try_into().or(Err(bytes.length()))
+}
+
 impl<'row> Element<'row> for i32 {
     type Owned = Self;
 
     fn __value(bytes: Wire<'row>) -> Result<Self, ValueError> {
-        let Ok(value) = bytes.as_slice().try_into() else {
-            return Err(ValueError::I32Width(bytes.length()));
-        };
-        Ok(Self::from_be_bytes(value))
+        fixed(bytes).map(Self::from_be_bytes).map_err(I32Width)
     }
 }
 
@@ -220,10 +222,7 @@ impl<'row> Element<'row> for i64 {
     type Owned = Self;
 
     fn __value(bytes: Wire<'row>) -> Result<Self, ValueError> {
-        let Ok(value) = bytes.as_slice().try_into() else {
-            return Err(ValueError::I64Width(bytes.length()));
-        };
-        Ok(Self::from_be_bytes(value))
+        fixed(bytes).map(Self::from_be_bytes).map_err(I64Width)
     }
 }
 
