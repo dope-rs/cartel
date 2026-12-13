@@ -8,7 +8,7 @@ err_expect = "allow"
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.48.0"
+version = "0.48.1"
 readme = "README.md"
 license = "MIT"
 repository = "https://github.com/dope-rs/cartel"
@@ -26,8 +26,8 @@ dope-runtime = { path = "../dope/layer1/runtime", version = "0.79.0" }
 o3 = "0.64.1"
 pin-project = "1"
 ryu = "1"
-cartel-core = { path = "core", version = "0.48.0" }
-cartel-gen = { path = "gen", version = "0.48.0" }
+cartel-core = { path = "core", version = "0.48.1" }
+cartel-gen = { path = "gen", version = "0.48.1" }
 libsqlite3-sys = { version = "=0.39.1", features = ["bundled"] }
 
 [profile.release]
