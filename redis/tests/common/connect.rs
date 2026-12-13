@@ -40,11 +40,7 @@ use dope_test::{
 };
 use o3::base::cell::region;
 
-pub struct Peer(
-    pub settings::Config,
-    pub server::Plan<Identity, KeyTag<1>>,
-    pub Reports<2>,
-);
+pub struct Peer(pub settings::Config, pub server::Plan, pub Reports<2>);
 
 impl Peer {
     pub fn try_new<P: settings::Profile>(
@@ -54,7 +50,7 @@ impl Peer {
         let peer = Layout::<KeyTag<1>, Delivery<Retained, false, false>>::new(cap);
         let config = Needs::from_tree(&(client, peer))?.resolve::<P>()?;
         let reports = Reports::new(config, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        Ok(Self(config, server::Plan::new(cap, Identity), reports))
+        Ok(Self(config, server::Plan::new(cap), reports))
     }
 }
 

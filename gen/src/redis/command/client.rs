@@ -2,10 +2,13 @@ use crate::redis::command::Method;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-enum Receiver {
-    Pooled,
-    Leased,
-    Acquired,
+pub(super) fn frame(encode: &TokenStream, ty: &TokenStream, reject: TokenStream) -> TokenStream {
+    quote! {
+        let frame = match port.requests.frame() {
+            Ok(frame) => #encode,
+            Err(cause) => return #ty::rejected(#reject, cause),
+        };
+    }
 }
 
 pub(super) fn direct(
@@ -26,53 +29,51 @@ pub(super) fn direct(
     };
     let check = empty.map(|list| quote!(if #list.is_empty() { return Command::empty(self); }));
     let ready = empty.is_some().then(|| quote!(, ()));
-    let mode = quote!(crate::port::command::sessions::Conditional::<true>);
-    let rejected = if scope.is_some() {
-        quote!(#mode::change(self, false))
+    let raw = scope.map(|scope| {
+        let change = quote!(crate::port::command::sessions::Conditional::<true>::change);
+        (change, scope)
+    });
+    let (reply, target, reject) = if let Some((change, scope)) = &raw {
+        (
+            quote!(crate::client::RawResponse),
+            quote!(#change(self, !(#scope))),
+            quote!(#change(self, false)),
+        )
     } else {
-        quote!(self)
+        (quote!(Response), quote!(self), quote!(self))
     };
-    for (receiver, output) in [
-        (Receiver::Pooled, Some(pooled)),
-        (Receiver::Leased, leased),
-        (Receiver::Acquired, acquired),
-    ] {
-        let Some(output) = output else { continue };
-        let (binding, ty, owner) = match receiver {
-            Receiver::Pooled => (quote!(self), quote!(Self), quote!(self)),
-            Receiver::Leased => (quote!(&mut self), quote!(&mut Self), quote!(self)),
-            Receiver::Acquired => (
-                quote!(self),
-                quote!(Redis<'app, 's, 'd, B, ID>),
-                quote!(client),
-            ),
-        };
-        let (ret, target) = if let Some(scope) = scope {
-            let ret = if matches!(receiver, Receiver::Leased) {
-                quote!(Response<'app,'s,'d,crate::client::RawTarget<#ty>,#result,ID>)
-            } else {
-                quote!(crate::client::RawResponse<'app,'s,'d,#ty,#result,ID>)
-            };
-            (ret, quote!(#mode::change(#owner, !(#scope))))
+    let frame = frame(&encode, &quote!(Command), reject);
+    let body = quote! {
+        #check
+        let port = self.as_ref();
+        #frame
+        let deadline = port.deadline;
+        Command::new(#target, frame, deadline)
+    };
+    pooled.extend(quote! {
+        #access fn #name(self, #args) -> #reply<'app,'s,'d,Self,#result,ID #ready> { #body }
+    });
+    if let Some(output) = leased {
+        let ty = if raw.is_some() {
+            quote!(crate::client::RawTarget<&mut Self>)
         } else {
-            (quote!(Response<'app,'s,'d,#ty,#result,ID #ready>), owner)
+            quote!(&mut Self)
         };
-        let body = match receiver {
-            Receiver::Acquired => quote! {
+        output.extend(quote! {
+            #access fn #name(&mut self, #args) -> Response<'app,'s,'d,#ty,#result,ID #ready> { #body }
+        });
+    }
+    if let Some(output) = acquired {
+        let target = if let Some((change, scope)) = raw {
+            quote!(#change(client, !(#scope)))
+        } else {
+            quote!(client)
+        };
+        output.extend(quote! {
+            #access fn #name(self, #args) -> #reply<'app,'s,'d,Redis<'app,'s,'d,B,ID>,#result,ID> {
                 let (client, frame) = self.frame.into_parts();
                 Command::new(#target, #encode, self.deadline)
-            },
-            Receiver::Pooled | Receiver::Leased => quote! {
-                #check
-                let port = self.as_ref();
-                let frame = match port.requests.frame() {
-                    Ok(frame) => #encode,
-                    Err(cause) => return Command::rejected(#rejected, cause),
-                };
-                let deadline = port.deadline;
-                Command::new(#target, frame, deadline)
-            },
-        };
-        output.extend(quote! { #access fn #name(#binding, #args) -> #ret { #body } });
+            }
+        });
     }
 }

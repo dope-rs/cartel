@@ -15,22 +15,8 @@ use crate::{
 pub struct BitOperation<'a>(&'a [u8]);
 
 impl<'a> BitOperation<'a> {
-    pub const AND: Self = Self(b"AND");
-    pub const OR: Self = Self(b"OR");
-    pub const XOR: Self = Self(b"XOR");
-    pub const DIFF: Self = Self(b"DIFF");
-    pub const DIFF1: Self = Self(b"DIFF1");
-    pub const ANDOR: Self = Self(b"ANDOR");
-    pub const ONE: Self = Self(b"ONE");
-
     pub const fn from_bytes(value: &'a [u8]) -> Self {
         Self(value)
-    }
-}
-
-impl AsRef<[u8]> for BitOperation<'_> {
-    fn as_ref(&self) -> &[u8] {
-        self.0
     }
 }
 

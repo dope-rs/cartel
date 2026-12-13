@@ -1,12 +1,7 @@
+use crate::common::{command::list::*, topology::Prepared};
 use cartel_redis::client::ops::Hashes;
-use common::{command::list::*, topology::Prepared};
 use dope_fiber::session::Drive as _;
 use dope_test::alloc::Tracker;
-
-pub mod common;
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn pair_survives_reuse() {

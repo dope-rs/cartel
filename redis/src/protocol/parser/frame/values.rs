@@ -21,11 +21,7 @@ impl Text<'_, '_, '_> {
     }
 
     pub fn iter(&self) -> impl FusedIterator<Item = (&[u8], &str)> {
-        let rows = match &self.0 {
-            Owner::Rows(batch, _) => Some(batch.get().iter()),
-            Owner::Nil(_) => None,
-            Owner::Empty(never) => match *never {},
-        };
+        let rows = self.0.rows().map(|rows| rows.0.iter());
         rows.into_iter().flatten()
     }
 }

@@ -11,7 +11,7 @@ use cartel_redis::protocol::parser::frame;
 use cartel_redis::{
     Port,
     client::{
-        GeoUnit, Node,
+        self, GeoUnit,
         settings::{self, DEFAULT_BACKOFF, DEFAULT_BACKOFF_MAXIMUM},
     },
     transaction,
@@ -27,9 +27,12 @@ use dope::{
         },
         executor::Build as _,
     },
-    manifold::service,
+    manifold::{app::env::Bundle, network::wire::Identity, service, timing::Throughput},
+    net::tcp::Tcp,
 };
 use o3::mem::slot;
+
+type Node = client::Node<0, Bundle<Tcp, Identity, Throughput>, frame::Plan, 1>;
 
 fn output_error(error: io::Error) -> ExitCode {
     Cli::fail(format_args!("output failed {error}"))
@@ -137,7 +140,7 @@ impl Input {
                     input,
                     |input, _storage, core, domains: &mut <Node as Resource>::Domains, seed| {
                         let (plan, config, Self { addr, command }) = input.into_inner();
-                        let node: Node = Node {
+                        let node = Node {
                             config,
                             plan,
                             set: service::Snapshot::from_one(
@@ -153,7 +156,7 @@ impl Input {
                                     .await.map(Some).map_err(|error| Cli::fail(format_args!("INFO failed {:?}", error.diagnostic()))),
                                 Some(Action::Near { key, lon, lat, radius }) => {
                                     let members = redis.geo_search_radius(
-                                        key.as_bytes(), lon, lat, radius, GeoUnit::KILOMETERS,
+                                        key.as_bytes(), lon, lat, radius, GeoUnit::from_bytes(b"km"),
                                     ).await.map_err(|error| Cli::fail(format_args!("GEOSEARCH failed {:?}", error.diagnostic())))?;
                                     let mut output = io::stdout().lock();
                                     for [member] in &members {

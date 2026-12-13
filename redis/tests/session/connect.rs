@@ -43,14 +43,13 @@ const WIDE: Builder = Builder::new(Capacities {
 #[test]
 fn capacities_match() {
     let config = DIRECT.build().expect("direct pool");
-    assert_eq!((config.connections(), config.inflight()), (2, 4));
+    assert_eq!(config.connections(), 2);
+    assert_eq!(config.request_pool().slots(), 4);
     assert!(config.waiters() == wait::Capacity::new(3));
-    assert_eq!(
-        (config.max_frame().get(), config.frame_values().get()),
-        (6, 7)
-    );
     let bound = config.memory_bound();
     assert_eq!((bound.request_bytes, bound.ingress.owners.get()), (24, 6));
+    assert_eq!(bound.ingress.active, 2 * 6);
+    assert_eq!(bound.parse_tape_bytes, (2 * 6 + 7) * 16);
     let bulk = DIRECT.bulk(Bulk::new(2, 100)).build().expect("bulk pool");
     assert_eq!(bulk.memory_bound().request_bytes, 224);
 
@@ -67,7 +66,7 @@ fn capacities_match() {
     let parser = TAPE.parser_lanes(1).build().expect("one lane");
     assert_eq!(parser.memory_bound().parse_tape_bytes, (6 + 7) * 16);
     let wide = WIDE.frame_limit::<LARGE>().build().expect("larger frame");
-    assert_eq!(wide.max_frame().get(), LARGE);
+    assert_eq!(wide.memory_bound().ingress.active, LARGE);
 }
 
 #[test]

@@ -319,15 +319,10 @@ pub(super) fn emit(
             ))
         }
     };
-    let access = if session.is_some() {
-        quote!(pub(crate))
+    let (access, scope) = if session.is_some() {
+        (quote!(pub(crate)), quote!(bool))
     } else {
-        quote!(pub)
-    };
-    let scope = if session.is_some() {
-        quote!(bool)
-    } else {
-        quote!(())
+        (quote!(pub), quote!(()))
     };
     let rows = iter
         .as_ref()
@@ -356,15 +351,14 @@ pub(super) fn emit(
             fn #name<'lease>(&'lease mut self, #args) -> impl dope_fiber::task::Fiber<'d, Output = Result<#result, crate::ReplyFailure<'app,'d,ID>>>
         };
         sigs.extend(quote!(#sig + use<'lease,'app,'s,'d,Self,ID>;));
+        let reply = quote!(Response::<'_,'_,'_,_,#result,ID>);
+        let frame = client::frame(&encode, &reply, quote!(target));
         changes.extend(quote! {
             #sig + use<'lease,'app,'s,'d,B,ID> {
                 let port = *self.as_ref();
                 let target = #target;
-                let frame = match port.requests.frame() {
-                    Ok(frame) => #encode,
-                    Err(cause) => return Response::<'_,'_,'_,_,#result,ID>::rejected(target, cause),
-                };
-                Response::<'_,'_,'_,_,#result,ID>::new(target,frame,port.deadline)
+                #frame
+                #reply::new(target,frame,port.deadline)
             }
         });
         return Ok(());

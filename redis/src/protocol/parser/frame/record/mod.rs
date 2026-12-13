@@ -8,7 +8,7 @@ use crate::{
         self, Delivery, Node,
         frame::{
             Archive, Array, ArrayNode, Bulk, Data, GroupNode, Groups, Held, Maybe, Reader, Reply,
-            Row, groups::Owner, reply::sealed::mismatch, rows,
+            Row, groups::Owner, mismatch, rows,
         },
         sealed,
         storage::{Length, Storage, sealed::Tag},

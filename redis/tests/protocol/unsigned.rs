@@ -1,9 +1,7 @@
+use crate::common::{command::unsigned, topology::Prepared};
 use cartel_redis::client::ops::{Counters, Keys};
 use cartel_redis::value::reply::{Decode, Failure, Invalid, Number};
-use common::{command::unsigned, topology::Prepared};
 use dope_fiber::session::Drive as _;
-
-pub mod common;
 
 #[test]
 fn unsigned_domain() {

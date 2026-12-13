@@ -1,4 +1,12 @@
 use crate::common::{Probe as _, Yield, connect, session};
+use crate::common::{
+    session::{
+        BASE,
+        held::{self, PING, Socket as _},
+        hello::*,
+    },
+    topology::{Prepared, ReplyError},
+};
 use cartel_redis::client::ops::{Server, Session};
 use cartel_redis::protocol::parser::frame::{Plan, Step};
 use cartel_redis::protocol::parser::storage;
@@ -6,14 +14,6 @@ use cartel_redis::value::reply;
 use cartel_redis::{
     client::settings::{self, Builder},
     init,
-};
-use common::{
-    session::{
-        BASE,
-        held::{self, PING, Socket as _},
-        hello::*,
-    },
-    topology::{Prepared, ReplyError},
 };
 use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::session::PROPAGATE;
@@ -28,8 +28,6 @@ use dope_test::{
 };
 use o3::base::time::Positive;
 use std::{iter, time::Duration};
-
-pub mod common;
 
 #[test]
 fn receives_large_frame() -> Result<(), ReplyError> {
@@ -58,7 +56,7 @@ fn receives_large_frame() -> Result<(), ReplyError> {
         },
         |server| {
             Prepared::session(config, server, |runtime, redis, _| {
-                let ping = redis.cmd::<cartel_redis::Bytes<'_, '_>>(&[b"PING"]);
+                let ping = redis.command::<cartel_redis::Bytes<'_, '_>, _>(&[b"PING"]);
                 let reply = Prepared::ok(runtime.drive((), ping).expect("drive"));
                 assert_eq!(
                     (reply.len(), reply.first(), reply.last()),
@@ -152,7 +150,7 @@ fn exclusive_session() -> Result<(), ReplyError<held::Error>> {
                 Prepared::ok(redis.sequence::<(), 0, 1>(&[], 1, iter::once([b"MULTI"])).await);
                 redis.wait_active().await
                     .unwrap_or_else(|e| panic!("new lane: {:?}", e.diagnostic()));
-                assert!(TEST.poll_once(redis.cmd::<()>(&[b"CLIENT", b"REPLY", b"OFF"])).await.is_none());
+                assert!(TEST.poll_once(redis.command::<(), _>(&[b"CLIENT", b"REPLY", b"OFF"])).await.is_none());
                 Prepared::ok(redis.ping().await);
             })).expect("driver")
         ),
@@ -192,24 +190,18 @@ fn resp3_before_commands() -> Result<(), ReplyError> {
             Ok(())
         },
         move |server| {
-            Prepared::try_new(
-                Prepared::config(Prepared::commands(2))?,
-                server.addr(),
-                plan,
-            )
-                .map_err(ReplyError::Topology)?
+            Prepared(Prepared::config(Prepared::commands(2))?, server.addr(), plan)
                 .try_run(|runtime, redis, _| {
                     runtime.drive((), redis.wait_active()).expect("drive HELLO")
                         .unwrap_or_else(|e| panic!("admitted: {:?}", e.diagnostic()));
-                    let reply = Prepared::ok(runtime.drive((), redis.cmd::<Value>(&[b"PING"])).expect("drive reply"));
+                    let reply = Prepared::ok(runtime.drive((), redis.command::<Value, _>(&[b"PING"])).expect("drive reply"));
                     let Value::Array(values) = reply else { panic!("array") };
                     assert!(matches!(&values[..], [Value::Nil, Value::Boolean(false), Value::Double(-1.25), Value::BigNumber(n), Value::Set(items), Value::Verbatim(text)]
                         if n.as_ref() == b"+18446744073709551616" && matches!(&items[..], [Value::Status(item)] if item.as_ref() == b"item") && text.as_ref() == b"txt:abc"));
-                    assert!(matches!(runtime.drive((), redis.cmd::<()>(&[b"PING"])), Ok(Err(reply::Failure::Server(value))) if value.as_ref() == b"ERR!"));
+                    assert!(matches!(runtime.drive((), redis.command::<(), _>(&[b"PING"])), Ok(Err(reply::Failure::Server(value))) if value.as_ref() == b"ERR!"));
                     let text = Prepared::ok(runtime.drive((), redis.info(b"server")).expect("drive INFO"));
                     assert_eq!(text.as_ref(), b"abc");
-                })
-                .map_err(ReplyError::Reclaim)?;
+                })?;
             ReplyError::finish(server)
         },
     )?
@@ -242,12 +234,11 @@ fn reconnect_replays_init() -> Result<(), ReplyError> {
         |server| {
             let scope = *b"scope";
             let args = [scope.as_slice()];
-            Prepared::try_new(
+            Prepared(
                 Prepared::config(BASE.window(Positive::from_millis::<25>()))?,
                 server.addr(),
                 Verify(&args).try_plan().expect("connection initialization"),
             )
-            .map_err(ReplyError::Topology)?
             .try_run(|runtime, redis, _| {
                 let held = Join::new(
                     redis.command::<(), _>(&[b"PING"]),
@@ -303,8 +294,7 @@ fn reconnect_replays_init() -> Result<(), ReplyError> {
                     runtime.drive((), redis.command::<(), _>(&[b"PING"])),
                     Ok(Ok(_))
                 ));
-            })
-            .map_err(ReplyError::Reclaim)?;
+            })?;
             ReplyError::finish(server)
         },
     )?
@@ -375,8 +365,7 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
                 } else {
                     init
                 };
-                Prepared::try_new(config, address, init)
-                    .map_err(ReplyError::Topology)?
+                Prepared(config, address, init)
                     .try_run(|runtime, redis, _| {
                         let first = runtime.drive((), redis.command::<(), _>(&[b"PING"]))
                             .expect("drive queued command before initialization");
@@ -398,8 +387,7 @@ fn rejection_stops_init() -> Result<(), ReplyError> {
                             };
                             assert!(matched, "initialization failure: {:?}", failure.diagnostic());
                         }
-                    })
-                    .map_err(ReplyError::Reclaim)?;
+                    })?;
             }
             ReplyError::finish(server)
         },
@@ -441,7 +429,9 @@ fn lane_failure_survives() {
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let addr = bound.local_addr();
         let init = Plan::new().password("secret").expect("AUTH plan");
-        let node = Prepared::try_node(config, addr, init).expect("Redis plan");
+        let node = Prepared(config, addr, init)
+            .try_node::<1>()
+            .expect("Redis plan");
         let connect::Peer(layout, peer, mut reports) =
             connect::Peer::try_new::<Throughput>(&node, cap).expect("topology");
         Executor((), layout)

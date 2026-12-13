@@ -47,11 +47,6 @@ use dope_test::{
 use o3::base::time::Positive;
 use o3::buffer::storage::{AllocError, alloc::Error::Allocation};
 
-pub mod common;
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
-
 #[test]
 fn keeps_first_refusal() {
     let root = Directory::try_new("r", |result| result.expect("fixture directory cleanup"))
@@ -245,7 +240,7 @@ fn exchange<T, P>(
                             let connected = result
                                 .unwrap_or_else(|e| panic!("AUTH and SELECT ready: {:?}", e.diagnostic()));
                             let redis = connected.redis();
-                            let raw = Prepared::ok(redis.cmd::<frame::Reply>(&[b"GET", b"key"]).await);
+                            let raw = Prepared::ok(redis.command::<frame::Reply, _>(&[b"GET", b"key"]).await);
                             let Event::Bulk(bytes) = raw.value() else { panic!("bulk") };
                             if large.is_none() {
                                 assert_eq!(bytes.as_ref(), b"uds");

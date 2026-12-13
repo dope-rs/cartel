@@ -3,8 +3,8 @@ use crate::{
     protocol::parser::{
         self, Node, Walk,
         frame::{
-            self, Bulk, Data, Reader,
-            groups::{Shape, fault::Fault},
+            self, Data, Reader,
+            groups::{self, Shape, fault::Fault},
             rows::Scan,
         },
         storage::{Coordinate, sealed::Tag},
@@ -94,13 +94,11 @@ impl<'r, 'a, 's, 'd, const FOLLOW: bool, M> Members<'r, 'a, 's, 'd, FOLLOW, M> {
     fn scores(&mut self, len: u32) -> Result<u32, Fault> {
         let mut node = self.take().1;
         let nested = matches!(node.tag(), Tag::Array);
-        if !nested && !len.is_multiple_of(2) {
-            return Err(Fault::ArrayMultiple {
-                width: 2,
-                actual: len as usize,
-            });
-        }
-        let rows = if nested { len } else { len / 2 };
+        let rows = if nested {
+            len
+        } else {
+            groups::chunks::<2>(len).map_err(Fault::ArrayMultiple)?
+        };
         let mut left = rows;
         loop {
             if nested {
@@ -197,16 +195,10 @@ impl<'a, 's, 'd, const W: usize, K: Shape<W>> Decode<'a, 's, 'd, W> for K {
         members: &mut Members<'_, 'a, 's, 'd, FOLLOW>,
         len: u32,
     ) -> Result<u32, Fault> {
-        let width = Bulk::<W>::WIDTH;
         if K::SCORED {
             return members.scores(len);
         }
-        if !len.is_multiple_of(width.get()) {
-            return Err(Fault::ArrayMultiple {
-                width: W,
-                actual: len as usize,
-            });
-        }
+        let rows = groups::chunks::<W>(len).map_err(Fault::ArrayMultiple)?;
         for _ in 0..len {
             let node = members.take().1;
             match (node.tag(), K::EXPECTED) {
@@ -214,7 +206,7 @@ impl<'a, 's, 'd, const W: usize, K: Shape<W>> Decode<'a, 's, 'd, W> for K {
                 (_, expected) => return Err(Fault::Expected(expected, node)),
             }
         }
-        Ok(len / width)
+        Ok(rows)
     }
 }
 

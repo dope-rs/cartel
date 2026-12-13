@@ -3,23 +3,45 @@
 //! Driver storage cannot mint a client before attachment:
 //!
 
-use std::{convert::Infallible, mem};
+use std::{convert::Infallible, mem, time};
 
-use dope::core::client;
+use dope::{
+    core::{
+        client::{self, provider},
+        driver::{
+            self,
+            route::{self, KeyTag},
+            settings::{Resource, claim, errors},
+        },
+    },
+    manifold::{
+        app::{creation, env},
+        client::{conn::engine, session::ingress},
+        network::{
+            client::topology::plan::{Grant, Plan},
+            wire::Identity,
+        },
+        service::{self, MAX_ENDPOINTS, bindings::failures, discover, sync},
+        timing::Throughput,
+    },
+    net::{self, tcp::Tcp},
+};
 use dope_fiber::task::Fiber;
 use o3::{
+    base::cell::region,
     buffer::pool,
     mem::{Lease, Return, lease},
 };
 
-use crate::protocol::parser::frame::rows;
+use crate::protocol::parser::frame::{self, rows};
 use crate::request::batch::{self, Program};
 use crate::{
-    Response, api,
+    Port, Response, api,
     port::command::{
         Command,
         sessions::{Change, Conditional, Token},
     },
+    protocol::parser::storage,
     request::{self, encode},
 };
 use conn::acquire;
@@ -29,16 +51,167 @@ use ops::scripts;
 pub mod conn;
 pub mod connect;
 mod failure;
-mod node;
-pub mod nonempty;
 pub mod ops;
 pub mod plan;
 pub mod settings;
 
 pub(crate) use failure::{Failure, Recorded};
-pub use node::Node;
 
 pub(super) const CONN_LIMIT: usize = u32::MAX as usize;
+
+type Link<const ID: u8> = Plan<KeyTag<ID>, CONN_LIMIT>;
+type Addr<E> = <<E as env::Spec>::Transport as net::Transport>::Addr;
+type Endpoints<E, const N: usize> = service::Snapshot<service::Endpoint<Addr<E>, Addr<E>>, N>;
+type Pool<'d, const ID: u8, E, const N: usize> = service::Pool<
+    'd,
+    KeyTag<ID>,
+    <E as env::Spec>::Transport,
+    sync::Replace,
+    Addr<E>,
+    N,
+    discover::Silent<CONN_LIMIT>,
+>;
+
+pub struct Node<
+    const ID: u8 = 0,
+    E: env::Spec = env::Bundle<Tcp, Identity, Throughput>,
+    Init = frame::Plan,
+    const N: usize = MAX_ENDPOINTS,
+> {
+    pub config: settings::Config,
+    pub set: Endpoints<E, N>,
+    pub plan: Link<ID>,
+    pub init: Init,
+}
+
+pub struct Prepared<'d, const ID: u8, E: env::Spec, I, const N: usize> {
+    grant: Grant<'d, KeyTag<ID>>,
+    ingress: ingress::Plan<ingress::Local>,
+    set: Endpoints<E, N>,
+    plan: Link<ID>,
+    init: I,
+}
+
+impl<const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize, const N: usize>
+    Node<ID, E, frame::Plan<I, EXPECTED, COUNT>, N>
+where
+    E: env::Spec<Wire = Identity>,
+    I: scripts::Initial + Unpin,
+{
+    pub fn new(
+        config: settings::Config,
+        set: Endpoints<E, N>,
+        base: time::Duration,
+        max: time::Duration,
+        init: frame::Plan<I, EXPECTED, COUNT>,
+    ) -> Result<Self, plan::Error> {
+        Ok(Self {
+            plan: Port::<ID>::plan(&config, base, max)?,
+            config,
+            set,
+            init,
+        })
+    }
+}
+
+impl<const ID: u8, E: env::Spec, Init, const N: usize> Resource for Node<ID, E, Init, N> {
+    type Domains = <Link<ID> as Resource>::Domains;
+
+    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
+        self.plan.include_in(needs)
+    }
+}
+
+impl<const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize, const N: usize> provider::Setup
+    for Node<ID, E, frame::Plan<I, EXPECTED, COUNT>, N>
+where
+    E: env::Spec<Wire = Identity>,
+    Addr<E>: Eq,
+    I: scripts::Initial + Unpin,
+{
+    type Key = KeyTag<ID>;
+    type Error = plan::Error;
+    type NativeError = creation::Error;
+    type Profile = E::Driver;
+    type Pending<'d>
+        = Prepared<'d, ID, E, frame::Plan<I, EXPECTED, COUNT>, N>
+    where
+        Self: 'd;
+    type Storage<'d>
+        = storage::Storage<'d>
+    where
+        Self: 'd;
+    type Port<'storage, 'd>
+        = Port<'storage, 'd, ID>
+    where
+        Self: 'd,
+        'd: 'storage;
+
+    fn prepare<'storage, 'd: 'storage>(
+        self,
+        storage: &'storage mut Self::Storage<'d>,
+        driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, <Self::Key as route::Identity>::Path>,
+    ) -> Result<(Self::Port<'storage, 'd>, Self::Pending<'d>), Self::Error>
+    where
+        Self: 'd,
+    {
+        let (grant, replies) = Grant::new(seed);
+        let port = Port::try_new(&self.config, storage, driver, replies)?;
+        let pending = Prepared {
+            grant,
+            ingress: self.config.memory_bound().ingress.plan(),
+            set: self.set,
+            plan: self.plan,
+            init: self.init,
+        };
+        Ok((port, pending))
+    }
+}
+
+impl<'s, 'd: 's, const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize, const N: usize>
+    provider::Bind<'d, Prepared<'d, ID, E, frame::Plan<I, EXPECTED, COUNT>, N>> for Port<'s, 'd, ID>
+where
+    E: env::Spec<Wire = Identity> + 'd,
+    Addr<E>: Eq,
+    I: scripts::Initial + Unpin + 'd,
+{
+    type Key = KeyTag<ID>;
+    type Domains = <Link<ID> as Resource>::Domains;
+    type Error = creation::Error;
+    type Root<'port>
+        = engine::Machine<
+        'port,
+        'd,
+        engine::Bundle<
+            Self::Key,
+            frame::Plan<I, EXPECTED, COUNT, &'port Self>,
+            Pool<'d, ID, E, N>,
+            E,
+        >,
+    >
+    where
+        Self: 'port,
+        'd: 'port;
+
+    fn bind<'port>(
+        &'port self,
+        (pending, domains): (
+            Prepared<'d, ID, E, frame::Plan<I, EXPECTED, COUNT>, N>,
+            &'d mut Self::Domains,
+        ),
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Self::Root<'port>, Self::Error>
+    where
+        'd: 'port,
+    {
+        let app = pending.init.bind(self);
+        pending
+            .plan
+            .bind_local(Identity, driver, pending.grant, domains)
+            .prepare(pending.ingress, failures::Root, app, pending.set, driver)
+    }
+}
 
 type RawTarget<T> = Change<T, false, Conditional<true>>;
 type RawResponse<'app, 's, 'd, T, R, const ID: u8> =
@@ -53,19 +226,8 @@ type Outcome<'s, 'app, 'd, S, F, const ID: u8> = Result<
 pub struct GeoUnit<'a>(&'a [u8]);
 
 impl<'a> GeoUnit<'a> {
-    pub const METERS: Self = Self(b"m");
-    pub const KILOMETERS: Self = Self(b"km");
-    pub const MILES: Self = Self(b"mi");
-    pub const FEET: Self = Self(b"ft");
-
     pub const fn from_bytes(value: &'a [u8]) -> Self {
         Self(value)
-    }
-}
-
-impl AsRef<[u8]> for GeoUnit<'_> {
-    fn as_ref(&self) -> &[u8] {
-        self.0
     }
 }
 
@@ -116,10 +278,6 @@ impl<B: ?Sized, const ID: u8> Return for Redis<'_, '_, '_, B, ID> {
 }
 
 impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> {
-    pub fn cmd<R>(self, args: &[&[u8]]) -> RawResponse<'app, 's, 'd, Self, R, ID> {
-        self.slices::<R, false, _>(&[], args)
-    }
-
     pub fn slices<'a, R, const SECRET: bool, const N: usize>(
         self,
         prefix: &[&[u8]; N],

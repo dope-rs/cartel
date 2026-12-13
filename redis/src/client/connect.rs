@@ -219,7 +219,7 @@ impl<'app, 's, 'd, B: ?Sized + 'app, const ID: u8, T: Transport> Contact<'app, '
     ) -> impl Fiber<'d, Output = Result<Connected<'app, 's, 'd, B, ID, T>, Error<'d, ID>>> {
         dope_fiber::fiber!('d => async move {
             let vacant = self.root.pending.try_reserve().map_err(Error::Reserve)?;
-            let (result, attempt) = vacant.start((), target).await;
+            let (result, attempt) = vacant.start((), target, None).await;
             let attempt = match result {
                 Ok(()) => attempt,
                 Err(cause) => return Err(Error::Attempt { key: attempt.id(), cause }),

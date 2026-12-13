@@ -7,16 +7,12 @@ use std::ops::Deref;
 
 pub struct Text<'a, 'd, const OK: bool>(pub(crate) Bytes<'a, 'd>);
 
-impl<'a, 'd, const OK: bool> Text<'a, 'd, OK> {
+impl<const OK: bool> Text<'_, '_, OK> {
     pub(crate) const EXPECTED: reply::Expectation = if OK {
         reply::Expectation::Status
     } else {
         reply::Expectation::TypeName
     };
-
-    pub fn into_bytes(self) -> Bytes<'a, 'd> {
-        self.0
-    }
 }
 
 impl<const OK: bool> AsRef<[u8]> for Text<'_, '_, OK> {

@@ -46,7 +46,7 @@ use dope::core::{
     driver::route::{Identity, KeyTag},
 };
 use dope::manifold::client::{attempt, close, conn, deadline};
-use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact, service};
+use dope::manifold::{client::conn::open, network::conn::egress::reserve::exact};
 use dope::net::link::egress::{self, data};
 use dope_fiber::{
     reply::{order, store, usage},
@@ -67,7 +67,6 @@ use value::{
 };
 
 type Buffer = data::Frame<Policy>;
-type Endpoints<A> = service::Snapshot<service::Endpoint<A, A>>;
 type StoredError = Failure<Rejected<Value, alloc::Error>, Shared>;
 type ReplyFailure<'app, 'd, const ID: u8> = Failure<Error<'d, ID>, Bytes<'app, 'd>>;
 type Response<'app, 's, 'd, T, R, const ID: u8, L = Infallible, K = conn::Id<'d, KeyTag<ID>>> =

@@ -1,3 +1,7 @@
+use crate::common::{
+    command::list::*,
+    topology::{Prepared, ReplyError},
+};
 use cartel_redis::client::ops::{Hashes, Sets};
 use cartel_redis::{
     Bytes,
@@ -7,19 +11,13 @@ use cartel_redis::{
         reply::{Actual, Decode, Expectation, Failure, Kind},
     },
 };
-use common::{
-    command::list::*,
-    topology::{Prepared, ReplyError},
-};
 use dope_fiber::session::Drive as _;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
-pub mod common;
-
 #[test]
 fn owned_rows() {
+    use crate::common::command::{restored, scored};
     use cartel_redis::client::GeoCoord;
-    use common::command::{restored, scored};
 
     let replies: [(&[u8], &[u8]); _] = [
         (
@@ -75,12 +73,12 @@ fn owned_rows() {
         }
 
         {
-            let maybe = || redis.cmd::<Vec<Option<Bytes>>>(&HMGET);
+            let maybe = || redis.command::<Vec<Option<Bytes>>, _>(&HMGET);
             let mut values = Prepared::ok(runtime.drive((), maybe()).expect("raw HMGET"));
             assert!(values.iter().map(Option::as_deref).eq(expected));
             let last = values.pop().flatten().expect("retained value");
             drop(values);
-            let strict = || redis.cmd::<Vec<Bytes>>(&[b"SMEMBERS", b"set"]);
+            let strict = || redis.command::<Vec<Bytes>, _>(&[b"SMEMBERS", b"set"]);
             let items = Prepared::ok(runtime.drive((), strict()).expect("raw SMEMBERS"));
             assert!(
                 items
@@ -109,7 +107,7 @@ fn owned_rows() {
             assert_eq!(last.as_ref(), b"two");
         }
 
-        let hash = || redis.cmd::<Vec<(Bytes, Bytes)>>(&[b"HGETALL", b"hash"]);
+        let hash = || redis.command::<Vec<(Bytes, Bytes)>, _>(&[b"HGETALL", b"hash"]);
         let rows = Prepared::ok(runtime.drive((), hash()).expect("HGETALL"));
         assert!(
             rows.iter()
@@ -125,16 +123,22 @@ fn owned_rows() {
             "Server([69, 82, 82, 32, 255])"
         );
         assert!(matches!(error, Failure::Server(value) if value.as_ref() == b"ERR \xff"));
-        let scores =
-            redis.cmd::<Vec<(Bytes, f64)>>(&[b"ZREVRANGE", b"board", b"0", b"-1", b"WITHSCORES"]);
+        let scores = redis.command::<Vec<(Bytes, f64)>, _>(&[
+            b"ZREVRANGE",
+            b"board",
+            b"0",
+            b"-1",
+            b"WITHSCORES",
+        ]);
         assert!(
             matches!(runtime.drive((), scores), Ok(Ok(values)) if values.iter()
             .map(|(b, n)| (b.as_ref(), *n)).eq([(b"alice".as_slice(), 42.5), (b"bob", -7.0)]))
         );
-        let coords = redis.cmd::<Vec<Option<GeoCoord>>>(&[b"GEOPOS", b"map", b"a", b"b"]);
+        let coords = redis.command::<Vec<Option<GeoCoord>>, _>(&[b"GEOPOS", b"map", b"a", b"b"]);
         let coords = Prepared::ok(runtime.drive((), coords).expect("GEOPOS"));
         assert_eq!(coords, [Some(GeoCoord::new(1.25, -2.5)), None]);
-        let page = redis.cmd::<(u64, Vec<Bytes>)>(&[b"ZSCAN", b"board", b"17", b"COUNT", b"100"]);
+        let page =
+            redis.command::<(u64, Vec<Bytes>), _>(&[b"ZSCAN", b"board", b"17", b"COUNT", b"100"]);
         assert!(
             matches!(runtime.drive((), page), Ok(Ok((23, keys))) if keys.iter()
             .map(AsRef::as_ref).eq([b"a".as_slice(), b"2.5", b"b", b"-1"]))
@@ -246,7 +250,7 @@ fn array() {
 
 #[test]
 fn integer_array() -> Result<(), ReplyError> {
-    use common::session::held::Socket as _;
+    use crate::common::session::held::Socket as _;
     use dope_test::harness::{GUARD, peer};
     const IDS: &[u8] = b"*1\r\n$3\r\nIDS\r\n";
     let cases = [
@@ -276,7 +280,7 @@ fn integer_array() -> Result<(), ReplyError> {
                 redis.wait_active().await
                     .unwrap_or_else(|e| panic!("Redis ready: {:?}", e.diagnostic()));
                 for (_, expected) in cases {
-                    let reply = redis.cmd::<Vec<i64>>(&[b"IDS"]).await;
+                    let reply = redis.command::<Vec<i64>, _>(&[b"IDS"]).await;
                     let actual = match &reply {
                         Ok(values) => Ok(values.as_slice()),
                         Err(Failure::Decode(Decode::Expected {

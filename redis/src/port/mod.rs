@@ -10,29 +10,25 @@ use cartel_core::{
         usage::Counted,
     },
 };
-use client::{ops::scripts::Initial, plan::Error, settings};
-use dope::core::client::{Context, Provider, provider};
+use client::{plan::Error, settings};
+use dope::core::client::{Context, Provider};
 use dope::{
     core::driver::{
         self, route,
         schedule::{clock::timer, ready},
-        settings::Resource,
     },
     manifold::{
-        app::{Maintain, Park, creation, env},
+        app::{Maintain, Park},
         client::{
             app::Admission,
             attempt, close,
-            conn::{self, Activation, Id, engine, open::Exhaustion},
+            conn::{self, Activation, Id, open::Exhaustion},
         },
         network::{
             client::topology::plan,
             conn::{egress, identity::Bind},
-            wire::Identity,
         },
-        service::{self, bindings::failures::Root, discover, sync},
     },
-    net,
 };
 use dope_fiber::task::wait;
 use o3::{
@@ -69,27 +65,7 @@ use routes::{Closing, Routes, State, slot::Slot};
 use sealed::failures::Failures;
 use submit::Queued;
 
-type Pool<'port, 'd, const ID: u8, App, E> = engine::Machine<
-    'port,
-    'd,
-    engine::Bundle<
-        route::KeyTag<ID>,
-        App,
-        service::Pool<
-            'd,
-            route::KeyTag<ID>,
-            <E as env::Spec>::Transport,
-            sync::Replace,
-            <<E as env::Spec>::Transport as net::Transport>::Addr,
-            16,
-            discover::Silent<{ client::CONN_LIMIT }>,
-        >,
-        E,
-    >,
->;
 type Pending<'d> = (egress::NonEmpty<Buffer>, timer::Alarm<'d>);
-type Prepared<'d, const ID: u8, E, I> =
-    (client::Node<ID, E, I>, plan::Grant<'d, route::KeyTag<ID>>);
 type Key<'d, const ID: u8> = links::raw::Key<'d, Path<ID>>;
 type Input<'i, 'd> = slot::Occupied<'i, Pending<'d>, (), slot::Tagged>;
 type Replies<'s, 'd, const ID: u8> =
@@ -202,28 +178,6 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
         self.activity.wake_send();
     }
 
-    pub fn try_bind<'port, E, I: Initial + Unpin + 'port, const EXPECTED: i64, const COUNT: usize>(
-        &'port self,
-        config: &settings::Config,
-        init: frame::Plan<I, EXPECTED, COUNT>,
-        plan: plan::Plan<route::KeyTag<ID>, { client::CONN_LIMIT }>,
-        set: crate::Endpoints<<E::Transport as net::Transport>::Addr>,
-        driver: &mut driver::Local<'d>,
-        (grant, domains): (
-            plan::Grant<'d, route::KeyTag<ID>>,
-            &'d mut <client::Node<ID, E> as Resource>::Domains,
-        ),
-    ) -> Result<Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>, creation::Error>
-    where
-        E: env::Spec<Wire = Identity> + 'd,
-        <E::Transport as net::Transport>::Addr: Eq,
-    {
-        let ingress = config.memory_bound().ingress.plan();
-        let app = init.bind(self);
-        plan.bind_local(Identity, driver, grant, domains)
-            .prepare::<_, _, _, sync::Replace, _, E, 16>(ingress, Root, app, set, driver)
-    }
-
     pub(crate) fn activate<R>(&self, act: &Activation<'_, 'd, route::KeyTag<ID>, R>) -> Admission {
         let token = act.connection();
         let ready = act.ready();
@@ -313,45 +267,6 @@ impl<'s, 'd, const ID: u8> Port<'s, 'd, ID> {
     ) {
         close.request(rule);
         self.fail(id, cause, driver.region_token());
-    }
-}
-
-impl<'storage, 'd: 'storage, const ID: u8, E, I, const EXPECTED: i64, const COUNT: usize>
-    provider::Bind<'d, Prepared<'d, ID, E, frame::Plan<I, EXPECTED, COUNT>>>
-    for Port<'storage, 'd, ID>
-where
-    E: env::Spec<Wire = Identity> + 'd,
-    <E::Transport as net::Transport>::Addr: Eq,
-    I: Initial + Unpin + 'd,
-{
-    type Key = route::KeyTag<ID>;
-    type Domains = <client::Node<ID, E> as Resource>::Domains;
-    type Error = creation::Error;
-    type Root<'port>
-        = Pool<'port, 'd, ID, frame::Plan<I, EXPECTED, COUNT, &'port Self>, E>
-    where
-        Self: 'port,
-        'd: 'port;
-
-    fn bind<'port>(
-        &'port self,
-        ((node, grant), domains): (
-            Prepared<'d, ID, E, frame::Plan<I, EXPECTED, COUNT>>,
-            &'d mut Self::Domains,
-        ),
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Self::Root<'port>, Self::Error>
-    where
-        'd: 'port,
-    {
-        self.try_bind(
-            &node.config,
-            node.init,
-            node.plan,
-            node.set,
-            driver,
-            (grant, domains),
-        )
     }
 }
 

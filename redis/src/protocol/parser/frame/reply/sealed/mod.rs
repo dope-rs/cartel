@@ -1,45 +1,10 @@
 use crate::{
-    protocol::{
-        Line,
-        parser::{
-            self,
-            frame::{self, Reply},
-        },
+    protocol::parser::{
+        self,
+        frame::{self, Payload as _, Reply, mismatch},
     },
     value::{self, reply},
 };
-
-pub(in crate::protocol::parser::frame) fn mismatch<'a, 'd: 'a, const ID: u8>(
-    event: crate::Stored<'_, 'd>,
-    held: frame::Held<'a, 'd>,
-    expected: reply::Expectation,
-) -> crate::ReplyFailure<'a, 'd, ID> {
-    let bytes = |frame, held: frame::Held<'a, 'd>| crate::Bytes::new(frame, held.bytes);
-    match event {
-        value::Event::Nil => reply::Actual::Nil,
-        value::Event::Ok => reply::Actual::Ok,
-        value::Event::Integer(n) => reply::Actual::Integer(n),
-        value::Event::Boolean(value) => reply::Actual::Boolean(value),
-        value::Event::Double(value) => reply::Actual::Double(value),
-        value::Event::Status(frame) => reply::Actual::Status(bytes(frame, held)),
-        value::Event::Bulk(frame) => reply::Actual::Bulk(bytes(frame, held)),
-        value::Event::Error(frame) => return reply::Failure::Server(bytes(frame, held)),
-        value::Event::BigNumber(frame) => reply::Actual::BigNumber(bytes(frame, held)),
-        value::Event::Verbatim(frame) => reply::Actual::Verbatim(bytes(frame, held)),
-        value::Event::Array(array) => reply::Actual::Array { len: array.len() },
-        value::Event::Map(array) => aggregate(Line::Map, &array),
-        value::Event::Set(array) => aggregate(Line::Set, &array),
-        value::Event::Attribute(array) => aggregate(Line::Attribute, &array),
-    }
-    .expected(expected)
-}
-
-fn aggregate<B>(line: Line, array: &frame::Array<'_, '_>) -> reply::Actual<B> {
-    reply::Actual::Aggregate {
-        line,
-        len: array.len(),
-    }
-}
 
 /// An error reply is reported as its server error whatever was expected.
 pub(in crate::protocol::parser::frame) fn actual<'arena, 'region: 'arena, const ID: u8>(
@@ -76,7 +41,7 @@ where
         }
         event => return Err(mismatch(event, held, expected)),
     };
-    Ok(R::from(crate::Bytes::new(frame, held.bytes)))
+    Ok(held.bytes(frame))
 }
 
 fn discard<'arena, 'region, const ID: u8>(

@@ -29,11 +29,15 @@ pub(super) enum Owner<'s, 'a, 'd, K, T> {
 }
 
 impl<K, T> Owner<'_, '_, '_, K, T> {
-    pub(super) fn len(&self) -> u32 {
+    pub(super) fn rows(&self) -> Option<(&T, u32)> {
         match self {
-            Self::Rows(_, len) => *len,
-            Self::Nil(_) | Self::Empty(_) => 0,
+            Self::Rows(batch, len) => Some((batch.get(), *len)),
+            Self::Nil(_) | Self::Empty(_) => None,
         }
+    }
+
+    pub(super) fn len(&self) -> u32 {
+        self.rows().map_or(0, |rows| rows.1)
     }
 }
 
@@ -50,10 +54,10 @@ impl<'s, 'a, 'region, const W: usize, K> Groups<'s, 'a, 'region, W, K> {
     }
 
     pub(super) fn archive(&self) -> &Archive<'s, 'region> {
-        let Owner::Rows(batch, _) = &self.owner else {
+        let Some((archive, _)) = self.owner.rows() else {
             unreachable!("rows")
         };
-        batch.get()
+        archive
     }
 
     pub fn len(&self) -> usize {
@@ -68,9 +72,9 @@ impl<'s, 'a, 'region, const W: usize, K> Groups<'s, 'a, 'region, W, K> {
     where
         K: Copy,
     {
-        match &self.owner {
-            Owner::Rows(batch, len) => Iter::new(record::resume::<0>(batch.get()), *len),
-            Owner::Nil(_) | Owner::Empty(_) => Iter::empty(),
+        match self.owner.rows() {
+            Some((archive, len)) => Iter::new(record::resume::<0>(archive), len),
+            None => Iter::empty(),
         }
     }
 }
@@ -86,6 +90,17 @@ where
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
+}
+
+fn chunks<const W: usize>(actual: u32) -> Result<u32, Length> {
+    let width = Bulk::<W>::WIDTH;
+    if !actual.is_multiple_of(width.get()) {
+        return Err(Length {
+            width: W,
+            actual: actual as usize,
+        });
+    }
+    Ok(actual / width)
 }
 
 impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
@@ -104,12 +119,10 @@ impl<'s, 'arena, 'region> Groups<'s, 'arena, 'region, 1> {
     pub fn try_chunks<const N: usize>(
         self,
     ) -> Result<Groups<'s, 'arena, 'region, N>, Rejected<Self, Length>> {
-        let width = Bulk::<N>::WIDTH.get() as usize;
-        let actual = self.len();
-        if !actual.is_multiple_of(width) {
-            return Err(Rejected::new(self, Length { width, actual }));
+        match chunks::<N>(self.owner.len()) {
+            Ok(len) => Ok(self.reshape(len)),
+            Err(cause) => Err(Rejected::new(self, cause)),
         }
-        Ok(self.reshape((actual / width) as u32))
     }
 }
 

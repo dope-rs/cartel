@@ -6,10 +6,10 @@ use crate::value::{
     self,
     list::{bulks, pair},
     numeric::Numeric as _,
-    reply::{Expectation, Output},
+    reply::{Actual, Expectation, Failure, Output},
 };
 use cartel_core::reply::retain;
-use groups::fault::{Fault, Payload as _};
+use groups::fault::{Fault, Payload};
 use o3::{
     alloc,
     base::num::bounded,
@@ -223,6 +223,58 @@ fn values<'a, const W: usize>(
     spans: [Span; W],
 ) -> [&'a [u8]; W] {
     spans.map(|span| frame.as_ref().bytes(span))
+}
+
+trait Arity {
+    fn arity(&self) -> u32;
+}
+
+impl Arity for u32 {
+    fn arity(&self) -> u32 {
+        *self
+    }
+}
+
+impl Arity for Array<'_, '_> {
+    fn arity(&self) -> u32 {
+        self.len
+    }
+}
+
+fn mismatch<C, B, T>(
+    event: value::Event<B, impl Arity>,
+    payload: impl Payload<T, B>,
+    expected: Expectation,
+) -> Failure<C, T> {
+    use protocol::Line;
+    use value::Event;
+
+    match event {
+        Event::Nil => Actual::Nil,
+        Event::Ok => Actual::Ok,
+        Event::Integer(n) => Actual::Integer(n),
+        Event::Boolean(value) => Actual::Boolean(value),
+        Event::Double(value) => Actual::Double(value),
+        Event::Status(bytes) => Actual::Status(payload.bytes(bytes)),
+        Event::Bulk(bytes) => Actual::Bulk(payload.bytes(bytes)),
+        Event::Error(bytes) => return Failure::Server(payload.bytes(bytes)),
+        Event::BigNumber(bytes) => Actual::BigNumber(payload.bytes(bytes)),
+        Event::Verbatim(bytes) => Actual::Verbatim(payload.bytes(bytes)),
+        Event::Array(array) => Actual::Array {
+            len: array.arity() as usize,
+        },
+        Event::Map(array) => aggregate(Line::Map, &array),
+        Event::Set(array) => aggregate(Line::Set, &array),
+        Event::Attribute(array) => aggregate(Line::Attribute, &array),
+    }
+    .expected(expected)
+}
+
+fn aggregate<B>(line: protocol::Line, array: &impl Arity) -> Actual<B> {
+    Actual::Aggregate {
+        line,
+        len: array.arity() as usize,
+    }
 }
 
 fn take<'arena, 'region>(

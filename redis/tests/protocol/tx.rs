@@ -1,7 +1,4 @@
-use cartel_redis::client::ops::{Server, Sets, Strings};
-use cartel_redis::client::settings::{Builder, Bulk, Capacities};
-use cartel_redis::{Value, client::conn::tx, protocol, transaction, value::reply};
-use common::{
+use crate::common::{
     command::Changed,
     session::{
         self, CAPACITIES, MULTI, TRANSACTION,
@@ -9,11 +6,12 @@ use common::{
     },
     topology::{Prepared, ReplyError},
 };
+use cartel_redis::client::ops::{Server, Sets, Strings};
+use cartel_redis::client::settings::{Builder, Bulk, Capacities};
+use cartel_redis::{Value, client::conn::tx, protocol, transaction, value::reply};
 use dope_fiber::session::Drive as _;
 use dope_test::harness::{GUARD, peer::AcceptScript};
 use std::{net::Shutdown, num::NonZero, time::Duration};
-
-pub mod common;
 
 #[test]
 fn pipelined_transaction() -> Result<(), ReplyError> {
@@ -119,7 +117,7 @@ fn closes_dirty_leases() -> Result<(), ReplyError> {
 
 #[test]
 fn resumes_queued() -> Result<(), ReplyError> {
-    use common::{
+    use crate::common::{
         Probe as _,
         command::list::{ARRAY, MEMBERS},
     };

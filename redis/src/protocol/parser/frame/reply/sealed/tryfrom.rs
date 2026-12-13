@@ -5,8 +5,8 @@ use crate::{
         frame::{
             self, Archive, Groups, Reply, Response,
             groups::{self, Owner, fault::Fault, members},
-            record,
-            reply::sealed::{actual, discard, mismatch, text, verbatim},
+            mismatch, record,
+            reply::sealed::{actual, discard, text, verbatim},
         },
         storage::{Coordinate, Region},
     },

@@ -8,6 +8,11 @@ use dope_fiber::{
 use dope_test::harness::peer;
 use std::{net::Shutdown, time::Duration};
 
+use crate::common::{
+    command::scripts::BULK_EVAL_PREFIX,
+    session::{BASE, CAPACITIES, held::*},
+    topology::{self, Prepared, ReplyError},
+};
 use cartel_redis::{
     Error::{Closed, Protocol, Unavailable},
     client::{
@@ -17,18 +22,11 @@ use cartel_redis::{
     protocol::{self, Line, Truncated},
     value::reply::{self, Failure::Control},
 };
-use common::{
-    command::scripts::BULK_EVAL_PREFIX,
-    session::{BASE, CAPACITIES, held::*},
-    topology::{self, Prepared, ReplyError},
-};
 use dope_test::{
     harness::{GUARD, peer::AcceptScript},
     turn,
 };
 use o3::base::time::Positive;
-
-pub mod common;
 
 fn assert_committed_close<T, B>(result: Result<T, reply::Failure<cartel_redis::Error<'_>, B>>) {
     assert!(
@@ -206,7 +204,7 @@ fn mixed_close_drains() -> Result<(), topology::ReplyError<Error>> {
 
 #[test]
 fn parser_waits_for_replies() -> Result<(), topology::ReplyError<Error>> {
-    use common::command::list::MEMBERS;
+    use crate::common::command::list::MEMBERS;
     let config = Builder::new(settings::Capacities {
         connections: 2,
         inflight: 3,

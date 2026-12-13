@@ -1,11 +1,9 @@
+use crate::common::{command::scored::*, topology::Prepared};
 use cartel_redis::client::ops::Sorted;
 use cartel_redis::value::reply::{
     Actual, Decode, Expectation, Failure, Float, Invalid, Kind, Number,
 };
-use common::{command::scored::*, topology::Prepared};
 use dope_fiber::session::Drive as _;
-
-pub mod common;
 
 #[test]
 fn scored_reply_contracts() {

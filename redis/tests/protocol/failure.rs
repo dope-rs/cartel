@@ -1,13 +1,11 @@
 use crate::common::Probe as _;
-use cartel_redis::{Error::Protocol, protocol, value::reply};
-use common::{
+use crate::common::{
     session::{CAPACITIES, held::PING},
     topology::{Prepared, ReplyError},
 };
+use cartel_redis::{Error::Protocol, protocol, value::reply};
 use dope_test::turn;
 use protocol::{Line, Number};
-
-pub mod common;
 
 #[test]
 fn retains_invalid_facts() -> Result<(), ReplyError> {
@@ -53,7 +51,7 @@ fn retains_invalid_facts() -> Result<(), ReplyError> {
         ],
         |(args, _, bytes), node| {
             node.try_run(|runtime, redis, _| {
-            let result = turn::TEST.try_run(runtime, redis.cmd::<()>(args));
+            let result = turn::TEST.try_run(runtime, redis.slices::<(), false, _>(&[], args));
             assert!(
                 matches!(&result, Ok(Err(reply::Failure::Control(cause))) if match cause {
                     Protocol(protocol::Error::Number { line, cause }) =>
@@ -130,7 +128,7 @@ fn resumes_lines_after_push() -> Result<(), ReplyError> {
         |(args, _, bytes), node| {
             node.try_run(|runtime, redis, _| {
                 let result = turn::TEST
-                    .try_run(runtime, redis.cmd::<Text<true>>(args))
+                    .try_run(runtime, redis.slices::<Text<true>, false, _>(&[], args))
                     .expect("drive");
                 assert!(match (bytes[PUSH + LINE - 1], result) {
                     (b'\n', Ok(text)) => text.as_ref() == &bytes[PUSH + 1..PUSH + LINE - 2],

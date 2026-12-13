@@ -173,10 +173,6 @@ impl Config {
         self.waiters
     }
 
-    pub const fn inflight(&self) -> usize {
-        self.pool.slots() as usize
-    }
-
     pub const fn request_pool(&self) -> pool::Layout {
         self.pool
     }
@@ -191,14 +187,6 @@ impl Config {
 
     pub const fn parser(&self) -> capacity::Capacity {
         self.parser
-    }
-
-    pub const fn max_frame(&self) -> limit::Bound<limit::Frame> {
-        self.parser.frame()
-    }
-
-    pub const fn frame_values(&self) -> limit::Bound<limit::Value> {
-        self.parser.values()
     }
 
     pub const fn memory_bound(&self) -> MemoryBound {

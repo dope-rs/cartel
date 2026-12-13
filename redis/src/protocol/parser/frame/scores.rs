@@ -17,11 +17,7 @@ impl<'s, 'd> Scores<'s, '_, 'd> {
     }
 
     pub fn iter(&self) -> ScoreIter<'_, 's, 'd> {
-        ScoreIter(match &self.0 {
-            Owner::Rows(batch, _) => Some(batch.get().iter()),
-            Owner::Nil(_) => None,
-            Owner::Empty(never) => match *never {},
-        })
+        ScoreIter(self.0.rows().map(|rows| rows.0.iter()))
     }
 }
 

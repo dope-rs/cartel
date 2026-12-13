@@ -50,7 +50,7 @@ impl<'s> Region<'s> {
 }
 
 /// An array length that does not satisfy the requested width.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Length {
     pub width: usize,
     pub actual: usize,

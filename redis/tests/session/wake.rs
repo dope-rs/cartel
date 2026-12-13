@@ -1,14 +1,12 @@
+use crate::common::session::held::{self, Socket as _};
 use crate::common::{Counted, Probe as _};
-use common::session::held::{self, Socket as _};
-use common::{session, topology};
+use crate::common::{session, topology};
 use dope_fiber::task::{Join, time::sleep::Sleep};
 use dope_test::{
     harness::peer::AcceptScript,
     turn::{self},
 };
 use std::{cell::Cell, time::Duration};
-
-pub mod common;
 
 #[test]
 fn wakes_waiters() -> Result<(), topology::ReplyError<held::Error>> {
