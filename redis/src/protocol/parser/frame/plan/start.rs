@@ -7,13 +7,13 @@ use crate::{
     protocol::{self, parser::frame::Step},
     request,
 };
+use cartel_core::frame::Policy;
 use dope::{
     core::driver::{self, route},
     manifold::{
         client::{close, conn},
         network::conn::egress::metadata::Queue,
     },
-    net::link::egress::Rejection,
 };
 use o3::{alloc, base::Either, buffer::storage::Shared};
 use zeroize::Zeroizing;
@@ -125,18 +125,8 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
         }
     };
     if let Err(rejected) = queue.try_insert(driver.region_token(), frame) {
-        let cause = Rejection::Capacity {
-            charge: rejected.load.charge(),
-            cause: rejected.cause,
-        };
-        drop(rejected.load);
+        let cause = client::Failure::RequestEgress(Policy::discard(rejected));
         let rule = close::Directive::permanent(close::Reason::Capacity(close::Capacity::Transport));
-        port.fail_reply(
-            client::Failure::RequestEgress(cause),
-            id,
-            rule,
-            close,
-            driver,
-        );
+        port.fail_reply(cause, id, rule, close, driver);
     }
 }

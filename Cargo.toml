@@ -23,7 +23,7 @@ dope-core = { path = "../dope/layer0/core", version = "0.79.0" }
 dope-fiber = { path = "../dope/layer2/fiber", version = "0.79.0" }
 dope-manifold = { path = "../dope/layer1/manifold", version = "0.79.0" }
 dope-runtime = { path = "../dope/layer1/runtime", version = "0.79.0" }
-o3 = { path = "../o3", version = "0.64" }
+o3 = "0.64.1"
 pin-project = "1"
 ryu = "1"
 cartel-core = { path = "core", version = "0.48.0" }

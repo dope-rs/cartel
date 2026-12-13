@@ -1,4 +1,5 @@
-use dope::net::link::egress::data;
+use dope::manifold::network::conn::egress::reserve::error::Capacity;
+use dope::net::link::egress::{Rejection, data};
 use o3::{
     buffer::pool::{self, owners, state},
     mem,
@@ -10,6 +11,14 @@ use std::{
 use zeroize::Zeroize as _;
 
 pub struct Policy<S = state::Uninit>(Sensitivity, PhantomData<S>);
+
+impl Policy {
+    pub fn discard<T>(Capacity { load, cause }: Capacity<T>) -> Rejection {
+        let charge = load.charge();
+        drop(load.into_inner());
+        Rejection::Capacity { charge, cause }
+    }
+}
 
 impl<S: state::State> mem::Return for Policy<S> {
     type Item = pool::Span<owners::Plain, pool::Owned, S>;

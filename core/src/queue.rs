@@ -23,10 +23,10 @@ pub struct Mismatch {
     pub actual: NonZero<u32>,
 }
 
-pub struct Reservation<'lane, 'd, T, W>(fair::raw::Permit<'lane, 'd, NonEmpty<T>, W>);
+pub struct Reservation<'lane, 'd, T, W>(fair::Permit<'lane, 'd, NonEmpty<T>, W>);
 
-impl<'q, 'd, T> From<fair::raw::Permit<'q, 'd, NonEmpty<T>>> for Reservation<'q, 'd, T, ()> {
-    fn from(permit: fair::raw::Permit<'q, 'd, NonEmpty<T>>) -> Self {
+impl<'q, 'd, T> From<fair::Permit<'q, 'd, NonEmpty<T>>> for Reservation<'q, 'd, T, ()> {
+    fn from(permit: fair::Permit<'q, 'd, NonEmpty<T>>) -> Self {
         Self(permit)
     }
 }
@@ -37,10 +37,6 @@ impl<'d, T, W: Weight> Reservation<'_, 'd, T, W> {
             *total = total.wrapping_add(item.geometry().wire().into_nonzero().get() as usize);
         }
         self.0.insert::<false, 0>(token, item);
-    }
-
-    fn refund(self, token: &mut region::Token<region::Identity<'d>>, item: &NonEmpty<T>) {
-        self.0.state_mut(token).refund(item.geometry().wire());
     }
 }
 
@@ -56,10 +52,10 @@ impl<'d, T> Reservation<'_, 'd, T, ()> {
     }
 }
 
-pub struct Lane<'a, 'd, T, W = usize>(fair::raw::Binding<'a, 'd, NonEmpty<T>, W>);
+pub struct Lane<'a, 'd, T, W = usize>(fair::Binding<'a, 'd, NonEmpty<T>, W>);
 
-impl<'a, 'd, T, W> From<fair::raw::Binding<'a, 'd, NonEmpty<T>, W>> for Lane<'a, 'd, T, W> {
-    fn from(binding: fair::raw::Binding<'a, 'd, NonEmpty<T>, W>) -> Self {
+impl<'a, 'd, T, W> From<fair::Binding<'a, 'd, NonEmpty<T>, W>> for Lane<'a, 'd, T, W> {
+    fn from(binding: fair::Binding<'a, 'd, NonEmpty<T>, W>) -> Self {
         Self(binding)
     }
 }
@@ -87,12 +83,6 @@ impl<'lane, 'd, T, W: Weight> Lane<'lane, 'd, T, W> {
         self.0.reserve().map(Reservation)
     }
 
-    pub fn pop_front(self, token: &mut region::Token<region::Identity<'d>>) -> Option<NonEmpty<T>> {
-        let (item, permit) = self.0.take_front(token)?;
-        Reservation(permit).refund(token, &item);
-        Some(item)
-    }
-
     pub fn clear(
         self,
         work: app::Work<'_, 'd>,
@@ -108,7 +98,8 @@ impl<'lane, 'd, T, W: Weight> Lane<'lane, 'd, T, W> {
                 break egress::Cleared::Retry;
             }
             let (item, permit) = head.take();
-            Reservation(permit).refund(token, &item);
+            permit.state_mut(token).refund(item.geometry().wire());
+            drop(permit);
             drop(item);
             released = true;
         };

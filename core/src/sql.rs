@@ -1,4 +1,5 @@
 use dope_fiber::task::Fiber;
+use o3::buffer::write::Digits;
 use std::marker::PhantomData;
 
 pub trait Table {
@@ -13,7 +14,7 @@ pub trait Column<const I: usize> {
 
 #[doc(hidden)]
 pub struct Ordinal {
-    digits: [u8; usize::MAX.ilog10() as usize + 1],
+    digits: [u8; 20],
     start: usize,
 }
 
@@ -23,19 +24,14 @@ impl Ordinal {
             return Err(LengthError::Missing { index, width });
         }
         let offset = index + 1;
-        let Some(mut number) = prior.checked_add(offset) else {
+        let Some(number) = prior.checked_add(offset) else {
             return Err(LengthError::Overflow {
                 current: prior,
                 additional: offset,
             });
         };
-        let mut digits = [0; usize::MAX.ilog10() as usize + 1];
-        let mut start = digits.len();
-        while number != 0 {
-            start -= 1;
-            digits[start] = b'0' + (number % 10) as u8;
-            number /= 10;
-        }
+        let mut digits = [0; 20];
+        let start = digits.len() - Digits::write_len(number, &mut digits).len();
         Ok(Self { digits, start })
     }
 

@@ -4,7 +4,7 @@ mod sealed;
 pub(crate) use sealed::storage::Outbound;
 pub use sealed::storage::{Buffer, Storage};
 
-use crate::{RequestFrame, error};
+use crate::{Error, RequestFrame};
 use cartel_core::frame;
 use dope::{
     manifold::network::conn::egress::{NonEmpty, metadata},
@@ -36,13 +36,9 @@ pub(crate) fn try_insert<'d>(
     sink: &metadata::Queue<'_, 'd, RequestFrame<'d>>,
     token: &mut region::Token<region::Identity<'d>>,
     frame: NonEmpty<RequestFrame<'d>>,
-) -> Result<(), error::Error> {
-    sink.try_insert(token, frame).map_err(|rejected| {
-        error::Error::RequestEgress(egress::Rejection::Capacity {
-            charge: rejected.load.charge(),
-            cause: rejected.cause,
-        })
-    })
+) -> Result<(), Error> {
+    sink.try_insert(token, frame)
+        .map_err(|cause| Error::RequestEgress(frame::Policy::discard(cause)))
 }
 
 #[derive(Clone)]

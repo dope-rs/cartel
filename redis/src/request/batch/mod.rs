@@ -7,7 +7,8 @@ use crate::request::{
 use crate::{Buffer, protocol::parser::frame::rows};
 use cartel_core::frame::Sensitivity;
 use dope::manifold::network::conn::egress::NonEmpty;
-use o3::buffer::{pool, write::measured};
+use o3::buffer::pool;
+use o3::buffer::write::{Digits, measured};
 use std::{marker::PhantomData, mem::MaybeUninit};
 
 mod decimal;
@@ -87,12 +88,10 @@ impl<T: Decimal> Payload for Number<T> {
         meter: &mut impl Meter,
         buf: &'a mut Self::Scratch,
     ) -> Result<Self::Ready<'a>, request::Error> {
+        const WIDTHS: [[u8; 2]; 32] = Digits::PAIRS.as_chunks().0[0];
         let digits = self.0.format(buf);
         let size = digits.len();
-        let widths = b"0001020304050607080910111213141516171819202122232425262728293031"
-            .as_chunks::<2>()
-            .0;
-        let width = &widths[size & 31][usize::from(size < 10)..];
+        let width = &WIDTHS[size & 31][usize::from(size < 10)..];
         if let Some(len) = meter.length() {
             *len = len.field(width.len(), size)?;
         }
