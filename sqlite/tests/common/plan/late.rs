@@ -1,7 +1,10 @@
-use dope_core::executor::task::{Fiber, Task, context::PollCall};
-use dope_core::{driver::settings, executor};
-use dope_fiber::{dope, fiber_fn};
-use dope_test::fibers;
+use crate::common::{Probe as _, Yield};
+use dope_core::executor;
+use dope_fiber::{
+    fiber_fn,
+    task::{Fiber, Task, context::PollCall},
+};
+use dope_test::turn;
 use std::{cell, convert::Infallible, mem, pin, task::Poll};
 
 use cartel_sqlite::Entry;
@@ -21,11 +24,11 @@ cartel_sqlite::sqlite_database! {
 
 #[fiber_fn('d)]
 pub(crate) async fn leak_scan<'d>(tx: &mut cartel_sqlite::Transaction<'_, 'd, Db>) {
-    fibers::Yield::new().await;
+    Yield::new().await;
     let scan = Db::ROWS_OVER_LIMIT.run::<cartel_sqlite::Value<i64>, _>(tx, (), ());
     let mut task = Task::new(scan);
     assert!(
-        fibers::TEST
+        turn::TEST
             .poll_once(pin::Pin::new(&mut task))
             .await
             .is_none()
@@ -33,19 +36,16 @@ pub(crate) async fn leak_scan<'d>(tx: &mut cartel_sqlite::Transaction<'_, 'd, Db
     mem::forget(task);
 }
 
-pub struct Held<F> {
-    pub task: cell::Cell<Option<F>>,
+pub struct Held<'a, F>(pub &'a cell::Cell<Option<F>>);
+
+impl<F> Drop for Held<'_, F> {
+    fn drop(&mut self) {
+        drop(self.0.take());
+    }
 }
 
-impl<'d, F> executor::raw::Layout<'d> for Held<F> {
+impl<F> executor::Observer<'_> for Held<'_, F> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
-
-// SAFETY: the dependent application owns its pinned task until its own destruction;
-// it declares no routes or lifecycle delegates.
-unsafe impl<'d, F> executor::raw::App<'d> for Held<F> {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
 }
 
 pub struct Wait;

@@ -42,6 +42,7 @@ pub(crate) enum PrepareError {
     Native(sys::Fault),
     Missing(u32),
     Tail(u32),
+    Window { delta: usize, len: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -123,12 +124,6 @@ impl<'a> Sql<'a> {
 
     pub(super) const fn bytes(&self) -> &'a [u8] {
         self.bytes
-    }
-
-    pub(super) fn suffix(self, offset: usize) -> Self {
-        Self {
-            bytes: self.bytes.get(offset..).unwrap_or_default(),
-        }
     }
 
     pub(in crate::engine) fn pragma(
@@ -215,6 +210,9 @@ impl From<PrepareError> for sys::Failure {
                 offset: offset as usize,
             }
             .into(),
+            PrepareError::Window { delta, len } => {
+                crate::Error::StatementWindow { delta, len }.into()
+            }
         }
     }
 }

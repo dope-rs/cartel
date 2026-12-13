@@ -1,7 +1,7 @@
 use crate::api::work::{self, Permission};
 use crate::{
     Installed, catalogs,
-    conn::{self, opening::Opening},
+    conn::{app::open, opening::Opening},
     database::{self, Kind, Location},
     runtime::local,
     sys,
@@ -10,7 +10,16 @@ use dope_core::{
     driver::schedule::clock,
     executor::{boot, root},
 };
-use std::{marker, pin, task};
+use o3::mem::slot;
+use std::{cell, marker, pin, task};
+
+pub(in crate::engine) struct Vacant<'s>(&'s sys::Database);
+
+impl<'s> Vacant<'s> {
+    pub(in crate::engine) fn target(self) -> &'s sys::Database {
+        self.0
+    }
+}
 
 pub(crate) enum Start<'local, 'd: 'local, I: catalogs::Catalog> {
     Input {
@@ -24,15 +33,17 @@ pub(crate) struct Installation<'local, 'd: 'local, I: catalogs::Catalog> {
     pub(super) owner: Installed<'local, 'd, I, true>,
     pub(super) commands: sys::Commands<'d>,
     pub(super) claim: work::Claim<'local, 'd, I>,
+    pub(super) primary: slot::Vacant<'local, crate::Error, (), slot::Tagged>,
 }
 
 impl<'local, 'd, I: catalogs::Catalog> Installation<'local, 'd, I> {
     fn acquire(
-        source: &'local local::State<'d, I>,
+        local: pin::Pin<&'local local::State<'d, I>>,
         report: &'local mut crate::open::Completion,
     ) -> Result<(Self, Opening), crate::open::Error> {
+        let source = &local.get_ref().0;
         let work = &source.work;
-        let report = report.admit()?;
+        let (primary, report) = report.admit()?;
         let database::Input {
             location,
             options,
@@ -53,11 +64,11 @@ impl<'local, 'd, I: catalogs::Catalog> Installation<'local, 'd, I> {
         };
         let db = opened?;
         let claim = work::Claim::admit(source, source.config.work.open.progress)?;
-        super::progress(work, &db);
-        source.connection.set(Some(db));
+        db.progress(work);
+        sys::Database::install(Vacant(&source.connection), db);
         let owner = crate::Installed {
             source,
-            report,
+            report: cell::Cell::from_mut(report),
             pinned: marker::PhantomPinned,
         };
 
@@ -66,6 +77,7 @@ impl<'local, 'd, I: catalogs::Catalog> Installation<'local, 'd, I> {
                 owner,
                 commands,
                 claim,
+                primary,
             },
             Opening::new(storage, options),
         ))
@@ -73,23 +85,14 @@ impl<'local, 'd, I: catalogs::Catalog> Installation<'local, 'd, I> {
 }
 
 impl<'local, 'd, I: catalogs::Catalog> Start<'local, 'd, I> {
-    pub(super) fn source(&self) -> &'local local::State<'d, I> {
-        match self {
-            Self::Input { local, .. } => local.get_ref(),
-            Self::Active(install, _) => install.owner.source,
-        }
-    }
-
     pub(super) fn advance(
         self,
         begin: Option<sys::Sql<'_>>,
         budget: root::Budget<'_, 'd>,
         now: clock::Moment<'d>,
     ) -> boot::Poll<Self, Result<Installation<'local, 'd, I>, crate::open::Error>> {
-        use conn::ffi::open;
-
         let (install, mut opening) = match self {
-            Self::Input { local, report } => match Installation::acquire(local.get_ref(), report) {
+            Self::Input { local, report } => match Installation::acquire(local, report) {
                 Ok((install, opening)) => (install, Some(opening)),
                 Err(error) => return boot::Poll::Ready(Err(error)),
             },
@@ -106,20 +109,20 @@ impl<'local, 'd, I: catalogs::Catalog> Start<'local, 'd, I> {
         };
         let source = install.owner.source;
         let work = &source.work;
-        let native = match conn::ffi::db(source) {
+        let native = match super::db(source) {
             Ok(native) => native,
             Err(error) => return boot::Poll::Ready(Err(error.into())),
         };
         let error = 'attempt: {
             if let Some(setup) = &mut opening {
-                match setup.configure(native, source, budget) {
+                match setup.configure(&native, source, budget) {
                     Ok(task::Poll::Pending) => {
                         return boot::Poll::Pending(Self::Active(install, opening));
                     }
                     Ok(task::Poll::Ready(())) => {}
                     Err(error) => break 'attempt error,
                 }
-                super::authorizer(work, native);
+                native.authorizer(work);
                 opening = None;
                 if begin.is_some() && budget.try_continue().is_none() {
                     return boot::Poll::Pending(Self::Active(install, opening));
@@ -133,15 +136,7 @@ impl<'local, 'd, I: catalogs::Catalog> Start<'local, 'd, I> {
             }
             return boot::Poll::Ready(Ok(install));
         };
-        match open::retry(
-            error,
-            true,
-            work,
-            &source.retry,
-            &source.config,
-            budget,
-            now,
-        ) {
+        match open::retry(error, true, source, budget, now) {
             Ok(()) => boot::Poll::Pending(Self::Active(install, opening)),
             Err(error) => boot::Poll::Ready(Err(error.into())),
         }

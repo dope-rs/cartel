@@ -1,6 +1,6 @@
-use crate::{OpenOptions, database};
+use crate::{OpenOptions, database, sys};
 use dope_core::driver::schedule::clock::timer;
-use o3::alloc::{self, array};
+use o3::alloc;
 use std::{mem, path};
 
 mod layout;
@@ -8,8 +8,6 @@ pub mod local;
 pub mod raw;
 
 pub use layout::Layout;
-
-type Memory = array::raw::Block<mem::MaybeUninit<raw::Unit>, usize>;
 
 /// Proof that process-wide SQLite configuration is installed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,7 +34,7 @@ impl Runtime {
     /// Requires writable static data and no statement logging or statement virtual table.
     /// Build with `LIBSQLITE3_FLAGS=-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS`.
     pub fn install(permit: raw::Permit) -> Result<Self, Error> {
-        permit.initialize()?;
+        sys::Database::initialize(permit)?;
         Ok(Self(()))
     }
 }

@@ -11,7 +11,7 @@ pub const RELATIONS_COMMANDS: &[&str] = &[
 ];
 
 pub const BROKEN_COMMANDS: &[&str] = &[
-    "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+    RELATIONS_COMMANDS[0],
     "CREATE TABLE children (
                 id INTEGER PRIMARY KEY,
                 parent INTEGER NOT NULL REFERENCES parents(id)

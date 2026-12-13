@@ -1,5 +1,6 @@
 use crate::{limits, sys};
-use std::{cell, mem, num::NonZeroU32, ops::ControlFlow};
+use o3::base::cell;
+use std::{cell::Cell, mem, num::NonZeroU32};
 
 mod health;
 mod sealed;
@@ -20,11 +21,11 @@ pub(in crate::engine::api) enum Scope {
 }
 
 pub(crate) struct Work {
-    pub(in crate::engine::api) primary: cell::Cell<u64>,
-    scope: cell::Cell<Scope>,
+    pub(in crate::engine::api) primary: Cell<u64>,
+    scope: Cell<Scope>,
     pub(in crate::engine) ending: sys::Ending,
     pub(in crate::engine) health: Health,
-    pub(in crate::engine) debt: cell::Cell<Debt>,
+    pub(in crate::engine) debt: Cell<Debt>,
 }
 
 #[derive(Clone, Copy)]
@@ -35,16 +36,16 @@ pub(in crate::engine) enum Debt {
     Failed,
 }
 
-pub(in crate::engine) struct Grant<'meter>(&'meter cell::Cell<Scope>);
+pub(in crate::engine) struct Grant<'meter>(&'meter Cell<Scope>);
 
 impl Work {
     pub(crate) const fn new() -> Self {
         Self {
-            primary: cell::Cell::new(0),
-            scope: cell::Cell::new(Scope::Idle),
+            primary: Cell::new(0),
+            scope: Cell::new(Scope::Idle),
             ending: sys::Ending::new(),
             health: Health::new(),
-            debt: cell::Cell::new(Debt::None),
+            debt: Cell::new(Debt::None),
         }
     }
 
@@ -91,22 +92,6 @@ impl Work {
         self.scope.set(Scope::Active);
     }
 
-    pub(in crate::engine) fn tick(&self) -> ControlFlow<()> {
-        if self.scope.get() == Scope::Idle {
-            return ControlFlow::Continue(());
-        }
-        let left = self.primary.get().saturating_sub(1);
-        if left == 0 && self.ending.is_finished() {
-            return ControlFlow::Continue(());
-        }
-        self.primary.set(left);
-        if left == 0 {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-
     fn end(&self) {
         self.scope.set(Scope::Idle);
     }
@@ -116,13 +101,66 @@ impl Work {
         Grant(&self.scope)
     }
 
-    pub(in crate::engine) fn allows(&self, role: Permission) -> bool {
+    fn allows(&self, role: Permission) -> bool {
         self.scope.get() == Scope::Granted(role)
             || role == Permission::Control && self.ending.is_active()
     }
 
     pub(in crate::engine) fn has_budget(&self) -> bool {
         self.primary.get() != 0
+    }
+}
+
+impl cell::raw::Progress for Work {
+    fn progress(&self) -> i32 {
+        if self.scope.get() == Scope::Idle {
+            return 0;
+        }
+        let left = self.primary.get().saturating_sub(1);
+        if left == 0 && self.ending.is_finished() {
+            return 0;
+        }
+        self.primary.set(left);
+        i32::from(left == 0)
+    }
+}
+
+impl cell::raw::Authorize for Work {
+    fn decide(&self, action: i32, [first, second, database, _]: [cell::raw::Name<'_>; 4]) -> i32 {
+        let allowed = match action {
+            libsqlite3_sys::SQLITE_PRAGMA => {
+                if self.allows(Permission::Schema)
+                    && let Some(name) = first.get()
+                {
+                    let name = name.to_bytes();
+                    name.eq_ignore_ascii_case(b"table_info")
+                        || name.eq_ignore_ascii_case(b"user_version")
+                            && match database.get() {
+                                None => true,
+                                Some(db) => db.to_bytes().eq_ignore_ascii_case(b"main"),
+                            }
+                } else {
+                    false
+                }
+            }
+            libsqlite3_sys::SQLITE_ATTACH
+            | libsqlite3_sys::SQLITE_DETACH
+            | libsqlite3_sys::SQLITE_CREATE_VTABLE
+            | libsqlite3_sys::SQLITE_DROP_VTABLE => false,
+            libsqlite3_sys::SQLITE_FUNCTION => {
+                matches!(second.get(), Some(name) if !name.to_bytes().eq_ignore_ascii_case(b"load_extension"))
+            }
+            libsqlite3_sys::SQLITE_TRANSACTION | libsqlite3_sys::SQLITE_SAVEPOINT => {
+                self.allows(Permission::Control)
+            }
+            action => (libsqlite3_sys::SQLITE_CREATE_INDEX..=libsqlite3_sys::SQLITE_RECURSIVE)
+                .contains(&action),
+        };
+        if allowed {
+            libsqlite3_sys::SQLITE_OK
+        } else {
+            libsqlite3_sys::SQLITE_DENY
+        }
     }
 }
 

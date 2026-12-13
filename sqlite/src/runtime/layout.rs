@@ -1,31 +1,30 @@
 use crate::{
-    api::stmt::{self, control},
+    api::stmt::control,
     catalogs, config, database, open,
     runtime::{self, local},
 };
-use dope_core::dope_sys::{io::reactor::event, table::token::host};
+use dope_core::dope_sys::io::reactor::event;
 use dope_core::driver::{
     life::{self, domain},
-    retained::flight::Arena,
     settings::{self, claim, errors},
     storage,
 };
 use dope_core::executor::{self, Build, session};
+use dope_core::ring::{Engine, Spec};
+use o3::alloc::array;
 use o3::base::cell::region;
-use std::marker;
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;
 type Output<R> = Result<R, open::RunError<R>>;
 type Outcome<R> = Result<Output<R>, domain::Error<runtime::Error, Output<R>>>;
 type App<'a, 'e, 'l, 'd, I, T> = session::App<'a, 'e, 'd, crate::Installed<'l, 'd, I>, T>;
 
 /// Exact SQLite storage factory for one driver domain and query catalog.
 pub struct Layout<'sql, I: catalogs::Catalog> {
-    config: config::Config,
-    database: database::Input<'sql>,
-    backing_bytes: usize,
-    lookaside: crate::memory::Lookaside,
-    marker: marker::PhantomData<I>,
+    pub(super) config: config::Config,
+    pub(super) database: database::Input<'sql>,
+    pub(super) backing: array::raw::Layout<local::Fields<'sql, I>>,
+    pub(super) lookaside: crate::memory::Lookaside,
 }
 
 impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
@@ -58,7 +57,10 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
     }
 
     fn enter<'d, R, T: event::Report<Event = Reported>>(
-        (run, cleanup): (impl FnOnce(&mut App<'_, '_, '_, '_, I, T>) -> R, &mut open::Completion),
+        (run, cleanup): (
+            impl FnOnce(&mut App<'_, '_, '_, '_, I, T>) -> R,
+            &mut open::Completion,
+        ),
         storage: storage::Loan<'_, '_, 'd, Self>,
         core: &mut life::Core<'_, 'd, (), T>,
         _: &'d mut (),
@@ -73,14 +75,6 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
             .map_err(open::RunError::Session)
     }
 
-    pub(super) const fn dimensions(&self) -> (&config::Config, usize, crate::Lookaside) {
-        (&self.config, self.backing_bytes, self.lookaside)
-    }
-
-    pub(super) fn into_parts(self) -> (config::Config, database::Input<'sql>) {
-        (self.config, self.database)
-    }
-
     pub(crate) fn try_new(
         database: database::Input<'sql>,
         open_sql: usize,
@@ -88,35 +82,17 @@ impl<'sql, I: catalogs::Catalog> Layout<'sql, I> {
         memory: crate::Memory,
     ) -> Result<Self, database::Error> {
         use runtime::Error::CapacityOverflow;
-        use runtime::raw::Span;
 
         let shape = catalogs::Shape::try_of::<I>().map_err(database::Error::Catalog)?;
-        let sql = shape
-            .max_sql_bytes
-            .max(control::MAX_SQL_BYTES)
-            .max(open_sql);
+        let sql = shape.max_sql_bytes.max(control::MAX_SQL_LEN).max(open_sql);
         let config = config::Config::from_parts(limits, memory, sql)?;
-        let items = shape
-            .statements
-            .checked_add(config::CONTROL_STATEMENT_ITEMS)
-            .ok_or(CapacityOverflow)?;
-        let slots = stmt::bytes(items).ok_or(CapacityOverflow)?;
-        let rows = config
-            .result_bytes()
-            .checked_next_multiple_of(Span::ALIGNMENT)
-            .ok_or(CapacityOverflow)?;
-        let aside = memory.lookaside.bytes().next_multiple_of(Span::ALIGNMENT);
-        let backing = rows
-            .checked_add(slots)
-            .ok_or(CapacityOverflow)?
-            .checked_add(aside)
+        let backing = array::raw::Layout::new(config.result_bytes(), memory.lookaside.bytes())
             .ok_or(CapacityOverflow)?;
         Ok(Self {
             config,
             database,
-            backing_bytes: backing,
+            backing,
             lookaside: memory.lookaside,
-            marker: marker::PhantomData,
         })
     }
 }

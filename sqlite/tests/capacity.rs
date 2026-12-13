@@ -1,18 +1,17 @@
-use crate::common::plan;
-use cartel_sqlite::runtime::{self, Runtime};
+use crate::common::{Probe as _, Sealed as _, plan};
+use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::sql::Cursor as _;
-use cartel_sqlite::{Action, Collect, Command, Error, First, Progress, Static, Value, open};
+use cartel_sqlite::{Action, Collect, Command, Error, First, Progress, Static, Value};
 use common::engine::capacity::*;
-use dope_fiber::{dope, fiber};
-use dope_test::fibers;
+use dope_fiber::fiber;
+use dope_test::turn;
 use std::{mem, num::NonZero};
 
 pub mod common;
 
 #[test]
 fn capacity_contracts() -> Result<(), plan::Error> {
-    // SAFETY: this binary installs SQLite once before native calls and keeps every owner local.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     row_limits(runtime)?;
     parameter_limits(runtime)?;
     row_layout_and_payload(runtime)?;
@@ -29,7 +28,7 @@ fn row_limits(runtime: Runtime) -> Result<(), plan::Error> {
         limits.scan.rows = rows;
         plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?
             .try_run("SQLite row limit", |driver, mut conn| {
-                fibers::TEST.try_run(driver, fiber!('_ => async move {
+                turn::TEST.try_run(driver, fiber!('_ => async move {
                     let (mut native, mut arena) = conn.split();
                     let width = if rows == 3 { 600 } else { 1 };
                     for (id, name) in ["a".repeat(width), "b".repeat(width)].iter().enumerate() {
@@ -82,7 +81,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
     limits.parameters.bytes = 64;
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, MEMORY)?
         .try_run("SQLite parameters", |driver, conn| {
-            fibers::TEST.try_run(driver, fiber!('_ => async move {
+            turn::TEST.try_run(driver, fiber!('_ => async move {
                 Db::INSERT_ENTRY.run::<Command, _>(&conn, (), (0_i64, (Static("small"), ()))).await?;
                 assert!(matches!(
                     Db::INSERT_ENTRY.run::<Command, _>(&conn, (), (0_i64, ())).await,
@@ -114,7 +113,7 @@ fn parameter_limits(runtime: Runtime) -> Result<(), plan::Error> {
         .try_run(
             "SQLite native parameters",
             |driver, mut conn| {
-                fibers::TEST.try_run(driver, fiber!('_ => async move {
+                turn::TEST.try_run(driver, fiber!('_ => async move {
                 let (native, mut arena) = conn.split();
                 assert!(matches!(
                     Native::VALUE.run::<Value<i64>, _>(&native, (), ()).await,
@@ -161,7 +160,7 @@ fn row_layout_and_payload(runtime: Runtime) -> Result<(), plan::Error> {
         plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_run(
             "SQLite row bytes",
             |driver, mut conn| {
-                fibers::TEST.try_run(driver, fiber!('_ => async move {
+                turn::TEST.try_run(driver, fiber!('_ => async move {
                     let (native, mut arena) = conn.split();
                     let row = Db::EXACT_ROW.run::<First<(u8, String)>, _>(
                         &native, arena.reborrow(), (),
@@ -189,7 +188,7 @@ fn validate_shape_once(runtime: Runtime) -> Result<(), plan::Error> {
     plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_run(
         "SQLite column shape",
         |driver, mut conn| {
-            fibers::TEST.try_run(
+            turn::TEST.try_run(
                 driver,
                 fiber!('_ => async move {
                     let (native, mut arena) = conn.split();
@@ -226,11 +225,10 @@ fn prepare_failure_retires(runtime: Runtime) -> Result<(), plan::Error> {
     let mut memory = MEMORY;
     memory.results.bytes = 512;
     memory.statement_bytes = 4 << 10;
-    let result = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_install()?;
+    let error = plan::Plan::<Db>::try_memory(runtime, COMMANDS, limits, memory)?.try_rejected()?;
     assert!(
-        matches!(result, Err(open::RunError::Install(open::Error::Step(
-        Error::StatementBytes { required, available },
-    ))) if required > available && available == 4 << 10)
+        matches!(error, Error::StatementBytes { required, available }
+        if required > available && available == 4 << 10)
     );
     Ok(())
 }

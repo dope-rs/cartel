@@ -1,25 +1,22 @@
 use crate::common::{
-    MEMORY,
+    MEMORY, Probe as _, Sealed as _,
     catalog::{Commands, Stable},
     engine::contend::{LIMITS, WAL_COMMANDS},
     plan,
 };
-use cartel_sqlite::runtime::{self, Runtime};
+use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::{Checkpoint, Error, Journal, OpenOptions, Value, Wal, open};
-use dope_core::platform::thread;
-use dope_fiber::{dope, fiber};
+use dope_core::dope_sys::thread;
+use dope_fiber::fiber;
 use dope_runtime::process;
-use dope_test::fibers;
+use dope_test::turn;
 use std::num::NonZero;
 
 pub mod common;
 
 #[test]
 fn wal_contracts() -> Result<(), plan::Error> {
-    // SAFETY: this binary has one test; installation precedes every SQLite call
-    // and worker start. Only Cartel uses installed SQLite; Core handles and
-    // allocations remain exclusively owned by their originating worker until release.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     checkpoint_range(runtime)?;
     reader_sees_wal_commit(runtime)
 }
@@ -81,7 +78,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
     plan::Plan::<Stable>::try_new(read_db, LIMITS, MEMORY)?.try_run(
         "WAL reader scope",
         |driver, mut reader| {
-            fibers::TEST.try_run(
+            turn::TEST.try_run(
                 driver,
                 fiber!('_ => async move {
                     let tx = reader.transaction().await?;
@@ -106,7 +103,7 @@ fn reader_sees_wal_commit(runtime: Runtime) -> Result<(), plan::Error> {
                             plan::Plan::<Stable>::try_new(write_db, LIMITS, MEMORY)
                                 .expect("peer write plan")
                                 .try_run("peer write scope", |driver, writer| {
-                                    fibers::TEST.try_run(driver, Stable::insert(&writer, 1))
+                                    turn::TEST.try_run(driver, Stable::insert(&writer, 1))
                                 })
                                 .expect("peer write");
                         },

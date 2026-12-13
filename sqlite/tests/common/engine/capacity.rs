@@ -1,6 +1,6 @@
 use crate::common;
 use cartel_sqlite::{
-    Budget, Busy, Entry, Limits, Memory, Parameters, Program, Progress, Results, Scan, Work, row,
+    Budget, Busy, Entry, Limits, Memory, Parameters, Program, Results, Scan, Work, row,
 };
 use std::{num::NonZero, time::Duration};
 
@@ -34,18 +34,14 @@ pub const LIMITS: Limits = Limits {
         row_bytes: 1 << 10,
     },
     program: Program::new(NonZero::<u32>::MIN.saturating_add(999_999)),
-    work: {
-        let mut work = Work::uniform(Budget {
-            progress: Progress::new(NonZero::<u64>::MIN.saturating_add(99)),
-            busy: Busy {
-                window: Duration::from_millis(1),
-                interval: Duration::from_millis(1),
-                retries: NonZero::<u32>::MIN,
-            },
-        });
-        work.open.progress = common::LIMITS.work.open.progress;
-        work
-    },
+    work: Work::uniform(Budget {
+        busy: Busy {
+            window: Duration::from_millis(1),
+            retries: NonZero::<u32>::MIN,
+            ..common::LIMITS.work.call.busy
+        },
+        ..common::LIMITS.work.call
+    }),
 };
 
 pub const MEMORY: Memory = Memory {
@@ -66,22 +62,19 @@ cartel_sqlite::sqlite_database! {
 #[repr(align(128))]
 pub struct Aligned(pub i64);
 
-// SAFETY: this row consumes exactly one integer and retains no input borrow.
-unsafe impl row::raw::Scalar for Aligned {
-    type Description = i64;
-    fn read(row: &mut row::raw::Reader<'_>) -> Result<Self, cartel_sqlite::Error> {
-        <i64 as row::raw::Decode>::borrow(row).map(Self)
+impl row::Scalar for Aligned {
+    type Fields = i64;
+    fn from_fields(value: i64) -> Result<Self, cartel_sqlite::Error> {
+        Ok(Self(value))
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct CountedEntry;
 
-// SAFETY: the tuple decoder consumes the full entry and this marker retains no data.
-unsafe impl row::raw::Scalar for CountedEntry {
-    type Description = (i64, String);
-    const N_COLS: usize = <Self::Description as row::raw::Decode>::N_COLS;
-    fn read(row: &mut row::raw::Reader<'_>) -> Result<Self, cartel_sqlite::Error> {
-        <Self::Description as row::raw::Decode>::borrow(row).map(|_| Self)
+impl row::Scalar for CountedEntry {
+    type Fields = (i64, String);
+    fn from_fields(_: (i64, &str)) -> Result<Self, cartel_sqlite::Error> {
+        Ok(Self)
     }
 }

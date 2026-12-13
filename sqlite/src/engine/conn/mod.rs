@@ -1,4 +1,4 @@
-pub(crate) mod ffi;
+pub(crate) mod app;
 mod opening;
 
 use crate::{
@@ -7,31 +7,17 @@ use crate::{
     runtime::local,
     sys,
 };
-use dope_core::executor::task::Fiber;
-use dope_fiber::{dope, fiber};
+use dope_fiber::{fiber, task::Fiber};
+use exec::task::Task;
+use o3::alloc::array;
 use std::{cell, mem, num::NonZeroU32};
-use stmt::control::Control;
+use stmt::control::{Control, Program};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u8)]
-pub(crate) enum Borrow {
-    Vacant,
-    Borrowed,
-    Closed,
-    Closing,
-    Released,
-    Retiring,
-}
-
-impl Borrow {
-    pub(crate) const fn is_borrowed(self) -> bool {
-        matches!(self, Self::Borrowed | Self::Closing)
-    }
-}
+type Storage<'d, I> = array::raw::Partition<local::Fields<'d, I>, app::Retired>;
 
 /// Statement and retry authority, independent of retained row backing.
-pub struct Native<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty> {
-    pub(crate) source: &'call local::State<'d, I>,
+pub struct Native<'call, 'd: 'call, I: catalogs::Catalog + 'd = catalogs::Empty> {
+    pub(crate) source: &'call Storage<'d, I>,
 }
 
 /// A transaction capability whose native calls cannot outlive it.
@@ -47,7 +33,7 @@ pub enum TransactionBehavior {
     Exclusive,
 }
 
-pub struct Savepoint<'call, 'd: 'call, I: catalogs::Catalog = catalogs::Empty> {
+pub struct Savepoint<'call, 'd: 'call, I: catalogs::Catalog + 'd = catalogs::Empty> {
     sql: exec::Sql<'call, 'd, I, 1>,
     depth: NonZeroU32,
 }
@@ -110,8 +96,11 @@ impl<'s, 'd, I: catalogs::Catalog> Native<'s, 'd, I> {
     fn control<'query, const SLOT: usize, const N: usize>(
         &'query mut self,
         tx: exec::Tx<'query, N>,
-    ) -> impl Fiber<'d, Output = Result<(), crate::Error>> {
-        exec::raw::Task::<I, _, _, exec::Command, N>::new(
+    ) -> impl Fiber<'d, Output = Result<(), crate::Error>>
+    where
+        Control<SLOT>: Program<I>,
+    {
+        Task::<I, _, _, exec::Command, N>::new(
             exec::Sql {
                 source: self.source,
                 tx,
@@ -165,7 +154,7 @@ impl<'d, I: catalogs::Catalog> Transaction<'_, 'd, I> {
     }
 
     fn ended(self, result: Result<(), crate::Error>) -> Result<(), crate::Error> {
-        if result.is_ok() || ffi::db(self.native.source).is_ok_and(|db| !db.is_active()) {
+        if result.is_ok() || app::db(self.native.source).is_ok_and(|db| !db.is_active()) {
             mem::forget(self);
         }
         result
@@ -243,8 +232,8 @@ impl<I: catalogs::Catalog> Drop for Savepoint<'_, '_, I> {
 
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<ffi::Connection<'_, '_, '_, catalogs::Empty>>() == word);
-    assert!(mem::size_of::<Option<ffi::Connection<'_, '_, '_, catalogs::Empty>>>() == word);
+    assert!(mem::size_of::<app::Connection<'_, '_, '_, catalogs::Empty>>() == word);
+    assert!(mem::size_of::<Option<app::Connection<'_, '_, '_, catalogs::Empty>>>() == word);
     assert!(mem::size_of::<Native<'_, '_, catalogs::Empty>>() == word);
-    assert!(mem::size_of::<ffi::Installed<'_, '_, catalogs::Empty>>() == 2 * word);
+    assert!(mem::size_of::<app::Installed<'_, '_, catalogs::Empty>>() == 2 * word);
 };

@@ -1,17 +1,16 @@
-use crate::common::plan;
-use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Action, Command, Error, Value, open};
+use crate::common::{Probe as _, Sealed as _, plan};
+use cartel_sqlite::runtime::Runtime;
+use cartel_sqlite::{Action, Command, Error, Value};
 use common::engine::foreign::*;
-use dope_fiber::{dope, fiber};
-use dope_test::fibers;
+use dope_fiber::fiber;
+use dope_test::turn;
 use libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY;
 
 pub mod common;
 
 #[test]
 fn foreign_key_contracts() -> Result<(), plan::Error> {
-    // SAFETY: this binary installs SQLite once and retains every native owner locally.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     let database = plan::Plan::try_memory(runtime, RELATIONS_COMMANDS, LIMITS, MEMORY)?;
     assert_relations(database, false, 0)?;
 
@@ -27,10 +26,8 @@ fn foreign_key_contracts() -> Result<(), plan::Error> {
 
     let path = dir.path().join("broken.db");
     assert!(matches!(
-        plan::Plan::<Relations>::try_file(runtime, &path, BROKEN_COMMANDS, LIMITS, MEMORY)?.try_install()?,
-        Err(open::RunError::Install(open::Error::Step(
-            Error::Sqlite { action: Action::Step, code }
-        ))) if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
+        plan::Plan::<Relations>::try_file(runtime, &path, BROKEN_COMMANDS, LIMITS, MEMORY)?.try_rejected()?,
+        Error::Sqlite { action: Action::Step, code } if code.get() == SQLITE_CONSTRAINT_FOREIGNKEY
     ));
     assert_eq!(
         plan::Plan::<Relations>::try_file(runtime, &path, &[], LIMITS, MEMORY)?
@@ -46,7 +43,7 @@ fn assert_relations(
     expected: i64,
 ) -> Result<(), plan::Error> {
     plan.try_run("foreign key scope", |driver, conn| {
-        fibers::TEST.try_run(
+        turn::TEST.try_run(
             driver,
             fiber!('_ => async move {
                 if seed {

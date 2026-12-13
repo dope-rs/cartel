@@ -1,16 +1,17 @@
 use crate::common::{
+    Probe as _, Sealed as _,
     database::{COMMANDS, Db, UserQuery, UserQueryPeerIds, WritableRead},
     engine::capacity::Aligned,
     plan,
 };
-use cartel_sqlite::runtime::{self, Runtime};
+use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::{
     All, Collect, Command, Error, First, Static, TransactionBehavior, Value, open,
 };
 use cartel_sqlite::{row, sql::Cursor as _};
 use dope_core::executor::session::PROPAGATE;
-use dope_fiber::{dope, fiber};
-use dope_test::fibers;
+use dope_fiber::fiber;
+use dope_test::turn;
 use std::mem;
 
 pub mod common;
@@ -28,8 +29,7 @@ fn query_dispatch() -> Result<(), plan::Error> {
         )
     );
     assert_eq!((entry.parameters, entry.columns), (3, 2));
-    // SAFETY: this test installs SQLite before native calls and retains every worker owner.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     assert!(matches!(
         plan::Plan::<WritableRead>::try_memory(
             runtime,
@@ -37,10 +37,8 @@ fn query_dispatch() -> Result<(), plan::Error> {
             common::schema::LIMITS,
             common::schema::MEMORY
         )?
-        .try_install()?,
-        Err(open::RunError::Install(open::Error::Step(
-            Error::WritableStatement { statement: 0 }
-        )))
+        .try_rejected()?,
+        Error::WritableStatement { statement: 0 }
     ));
     plan::Plan::try_schema(runtime)?.stored(|stage, core| {
         let mut cleanup = open::Completion::new();
@@ -53,7 +51,7 @@ fn query_dispatch() -> Result<(), plan::Error> {
                 assert!(matches!(driver.root_client(), Err(Error::LocalConnectionBorrowed)));
             }
             let mut conn = driver.root_client()?;
-            fibers::TEST.try_run(driver, fiber!('_ => async move {
+            turn::TEST.try_run(driver, fiber!('_ => async move {
                 let mut contacts = UserQuery::contacts(&mut conn);
                 let mut bytes = 0;
                 while let Some((_, name, avatar)) = contacts.next().await? {

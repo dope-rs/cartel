@@ -18,12 +18,12 @@ pub struct Config {
 }
 
 #[derive(PartialEq, Eq)]
-struct Native {
-    stmt_bytes: Capacity,
-    main_kib: num::NonZero<i32>,
-    temp_kib: num::NonZero<i32>,
-    program_ops: num::NonZero<i32>,
-    sql_bytes: i32,
+pub(crate) struct Native {
+    pub(crate) stmt_bytes: Capacity,
+    pub(crate) main_kib: num::NonZero<i32>,
+    pub(crate) temp_kib: num::NonZero<i32>,
+    pub(crate) program_ops: num::NonZero<i32>,
+    pub(crate) sql_bytes: i32,
 }
 
 enum Pager {
@@ -33,7 +33,7 @@ enum Pager {
 
 type Capacity = bounded::NonZeroUsize<1, { isize::MAX as usize }>;
 
-pub(crate) const CONTROL_STATEMENT_ITEMS: usize = 3;
+pub(crate) const CTRL_STMTS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Work {
@@ -49,7 +49,7 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    pub(crate) const PROGRESS_INTERVAL: i32 = 1_000;
+    pub(crate) const PROGRESS_OPS: i32 = 1_000;
 }
 
 /// Scheduler bounds for SQLite lock contention without OS-thread sleeps.
@@ -188,24 +188,8 @@ impl Config {
         self.result_bytes
     }
 
-    pub(crate) const fn stmt_bytes(&self) -> usize {
-        self.native.stmt_bytes.get()
-    }
-
-    pub(crate) const fn main_kib(&self) -> i32 {
-        self.native.main_kib.get()
-    }
-
-    pub(crate) const fn temp_kib(&self) -> i32 {
-        self.native.temp_kib.get()
-    }
-
-    pub(crate) const fn program_ops(&self) -> i32 {
-        self.native.program_ops.get()
-    }
-
-    pub(crate) const fn sql_bytes(&self) -> i32 {
-        self.native.sql_bytes
+    pub(crate) const fn native(&self) -> &Native {
+        &self.native
     }
 
     fn pager_kib(bytes: usize, pager: Pager) -> Result<num::NonZero<i32>, database::Error> {
@@ -216,7 +200,7 @@ impl Config {
                 Pager::Temporary => database::Error::TemporaryCacheInteger { actual: bytes },
             });
         }
-        let Some(kib) = num::NonZero::<i32>::new(kib as i32) else {
+        let Some(kib) = num::NonZero::<i32>::new(-(kib as i32)) else {
             return Err(match pager {
                 Pager::Main => database::Error::MainCacheBytes { actual: bytes },
                 Pager::Temporary => database::Error::TemporaryCacheBytes { actual: bytes },

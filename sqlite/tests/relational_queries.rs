@@ -1,24 +1,24 @@
-use cartel_sqlite::{runtime, sql::Table as _};
-use common::{
+use crate::common::{
+    Probe as _, Sealed as _,
     catalog::{Reading, Readings},
     plan, schema,
 };
-use dope_fiber::{dope, fiber};
-use dope_test::fibers;
+use cartel_sqlite::{runtime::Runtime, sql::Table as _};
+use dope_fiber::fiber;
+use dope_test::turn;
 
 pub mod common;
 
 #[test]
 fn relational_queries() -> Result<(), plan::Error> {
     assert_eq!(Reading::PRIMARY_KEY, r#"id,"bucket""key""#);
-    // SAFETY: this test owns native SQLite initialization and shutdown.
-    let runtime = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     let init = [r#"CREATE TABLE readings (
         id INTEGER NOT NULL, "bucket""key" INTEGER NOT NULL, amount INTEGER NOT NULL,
         PRIMARY KEY (id, "bucket""key"))"#];
     plan::Plan::<Readings>::try_memory(runtime, &init, schema::LIMITS, schema::MEMORY)?
         .try_run("installed queries", |app, mut conn| {
-            fibers::TEST.try_run(
+            turn::TEST.try_run(
                 app,
                 fiber!('_ => async move {
                     let (db, mut rows) = conn.split();

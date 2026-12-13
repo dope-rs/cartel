@@ -181,12 +181,12 @@ impl OpenOptions {
 
     pub(crate) fn sync(&self, db: &sys::Connection, work: &work::Work) -> Result<(), sys::Failure> {
         let sql = match self.synchronous {
-            Synchronous::Off => c"PRAGMA synchronous=0",
-            Synchronous::Normal => c"PRAGMA synchronous=1",
-            Synchronous::Full => c"PRAGMA synchronous=2",
-            Synchronous::Extra => c"PRAGMA synchronous=3",
+            Synchronous::Off => const { sys::Sql::fixed(c"PRAGMA synchronous=0") },
+            Synchronous::Normal => const { sys::Sql::fixed(c"PRAGMA synchronous=1") },
+            Synchronous::Full => const { sys::Sql::fixed(c"PRAGMA synchronous=2") },
+            Synchronous::Extra => const { sys::Sql::fixed(c"PRAGMA synchronous=3") },
         };
-        db.exec(work, sys::Sql::fixed(sql))
+        db.exec(work, sql)
     }
 
     pub(crate) fn checkpoint(&self, db: &sys::Connection) -> Result<(), crate::Error> {

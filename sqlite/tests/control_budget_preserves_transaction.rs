@@ -1,27 +1,24 @@
-use cartel_sqlite::{
-    Action, Error, Progress, Value,
-    runtime::{self, Runtime},
-};
-use common::{
+use crate::common::{
+    Probe as _, Sealed as _,
     catalog::{STABLE_COMMANDS, Stable},
     plan,
 };
-use dope_fiber::{dope, fiber};
-use dope_test::fibers;
+use cartel_sqlite::{Action, Error, Progress, Value, runtime::Runtime};
+use dope_fiber::fiber;
+use dope_test::turn;
 use std::num::NonZero;
 
 pub mod common;
 
 #[test]
 fn control_budget_keeps_tx() -> Result<(), plan::Error> {
-    // SAFETY: this binary exclusively owns SQLite and its installed allocator.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     let mut limits = common::LIMITS;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
     plan::Plan::<Stable>::try_memory(runtime, STABLE_COMMANDS, limits, common::MEMORY)?.try_run(
         "transaction control installation",
         |driver, mut conn| {
-            fibers::TEST.try_run(driver, fiber!('_ => async move {
+            turn::TEST.try_run(driver, fiber!('_ => async move {
                 let mut attempts = 0;
                 let mut committed = 0;
                 for id in 1..=3_000_i64 {

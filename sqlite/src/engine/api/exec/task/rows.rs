@@ -2,9 +2,9 @@ use crate::{
     Error,
     api::{exec, stmt::Prepared},
     config::Config,
-    row,
+    row, sys,
 };
-use o3::alloc::VecExt as _;
+use o3::alloc;
 use std::{convert::Infallible, marker::PhantomData, num::NonZero, task::Poll};
 
 #[doc(hidden)]
@@ -21,7 +21,7 @@ pub trait Output: Sized {
         value: <Self::Scan as Scan<Self::Row>>::View<'_>,
         config: &Config,
     ) -> Result<(), Error>;
-    fn finish(self, stmt: &Prepared<'_>) -> Result<Self::Result, Error>;
+    fn finish(self, stmt: &Prepared) -> Result<Self::Result, Error>;
 }
 
 fn scan<O>(output: O, config: &Config) -> (O, usize) {
@@ -31,12 +31,9 @@ fn scan<O>(output: O, config: &Config) -> (O, usize) {
 pub trait Scan<R> {
     type View<'r>;
     const COLUMNS: Option<usize> = None;
-    /// # Safety
-    /// The statement is on a row whose column count has been admitted. SINGLE consumes only the first row.
-    unsafe fn read<'r, const SINGLE: bool>(
+    fn read<'r, const SINGLE: bool>(
         &mut self,
-        _: &'r mut Prepared<'_>,
-        _: &Config,
+        _: super::Current<'r>,
     ) -> Result<Self::View<'r>, Error> {
         Err(Error::UnexpectedRows {
             expected: 0,
@@ -45,27 +42,27 @@ pub trait Scan<R> {
     }
 }
 
-impl<R: row::raw::Decode> Scan<R> for usize {
+impl<R: row::Decode> Scan<R> for usize {
     type View<'r> = R::Borrowed<'r>;
     const COLUMNS: Option<usize> = Some(R::N_COLS);
 
-    unsafe fn read<'r, const SINGLE: bool>(
+    fn read<'r, const SINGLE: bool>(
         &mut self,
-        stmt: &'r mut Prepared<'_>,
-        config: &Config,
+        current: super::Current<'r>,
     ) -> Result<Self::View<'r>, Error> {
         if !SINGLE {
             *self = self.checked_sub(1).ok_or(Error::ScanRows {
-                capacity: config.scan_rows(),
+                capacity: current.config.scan_rows(),
             })?;
         }
-        row::raw::Reader::read::<R>(stmt, config.row_bytes().cast_unsigned())
+        let bytes = current.config.row_bytes().cast_unsigned();
+        row::Reader::read::<R>(sys::Row::admitted(current), bytes)
     }
 }
 
 pub(in crate::engine::api::exec) struct Borrow<R>(PhantomData<fn() -> R>);
 
-impl<R: row::raw::Decode> Output for Borrow<R> {
+impl<R: row::Decode> Output for Borrow<R> {
     const EOF: Poll<()> = Poll::Ready(());
     type Row = R;
     type Scan = usize;
@@ -77,23 +74,23 @@ impl<R: row::raw::Decode> Output for Borrow<R> {
     fn push(&mut self, _: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
         Ok(())
     }
-    fn finish(self, _: &Prepared<'_>) -> Result<(), Error> {
+    fn finish(self, _: &Prepared) -> Result<(), Error> {
         Ok(())
     }
 }
 
 pub trait Changes {
-    fn read(stmt: &Prepared<'_>) -> Self;
+    fn read(stmt: &Prepared) -> Self;
 }
 
 impl Changes for () {
-    fn read(_: &Prepared<'_>) -> Self {
+    fn read(_: &Prepared) -> Self {
         Self::default()
     }
 }
 
 impl Changes for u64 {
-    fn read(stmt: &Prepared<'_>) -> Self {
+    fn read(stmt: &Prepared) -> Self {
         stmt.changes()
     }
 }
@@ -113,7 +110,7 @@ impl<R: Changes> Output for exec::Command<R> {
     fn push(&mut self, value: Infallible, _: &Config) -> Result<(), Error> {
         match value {}
     }
-    fn finish(self, stmt: &Prepared<'_>) -> Result<R, Error> {
+    fn finish(self, stmt: &Prepared) -> Result<R, Error> {
         Ok(R::read(stmt))
     }
 }
@@ -154,12 +151,12 @@ where
         }
         Ok(())
     }
-    fn finish(self, _: &Prepared<'_>) -> Result<Self::Result, Error> {
+    fn finish(self, _: &Prepared) -> Result<Self::Result, Error> {
         Required::<REQUIRED>::finish(self.0)
     }
 }
 
-impl<'r, R: row::raw::Decode, const REQUIRED: bool> Output for exec::First<'r, R, REQUIRED>
+impl<'r, R: row::Decode, const REQUIRED: bool> Output for exec::First<'r, R, REQUIRED>
 where
     Required<REQUIRED>: Cardinality<R::Borrowed<'r>>,
 {
@@ -181,12 +178,12 @@ where
         }
         Ok(())
     }
-    fn finish(self, _: &Prepared<'_>) -> Result<Self::Result, Error> {
+    fn finish(self, _: &Prepared) -> Result<Self::Result, Error> {
         Required::<REQUIRED>::finish(self.value)
     }
 }
 
-impl<'r, R: row::raw::Decode> Output for exec::Collect<'r, R>
+impl<'r, R: row::Decode> Output for exec::Collect<'r, R>
 where
     R::Borrowed<'r>: 'r,
 {
@@ -195,14 +192,14 @@ where
     type Input = row::Arena<'r>;
     type Result = &'r [R::Borrowed<'r>];
     fn start(arena: Self::Input, config: &Config) -> Result<(Self, Self::Scan), Error> {
-        let output = Self(row::raw::Retainer::new(arena, config.result_rows())?);
+        let output = Self(row::Retainer::new(arena, config.result_rows())?);
         Ok(scan(output, config))
     }
     fn push(&mut self, value: R::Borrowed<'_>, _: &Config) -> Result<(), Error> {
         let value = R::retain(value, &mut self.0)?;
         self.0.push(value)
     }
-    fn finish(self, _: &Prepared<'_>) -> Result<Self::Result, Error> {
+    fn finish(self, _: &Prepared) -> Result<Self::Result, Error> {
         Ok(self.0.finish())
     }
 }
@@ -229,7 +226,7 @@ impl<R: row::Owned> Output for exec::All<R> {
             });
         }
         let value = R::try_own(value, &mut self.bytes)?;
-        let vacant = match self.values.vacant() {
+        let vacant = match alloc::raw::Vacant::spare(&mut self.values) {
             Some(vacant) => vacant,
             None => {
                 let size = size_of::<R>();
@@ -240,9 +237,7 @@ impl<R: row::Owned> Output for exec::All<R> {
                         available: self.bytes,
                     });
                 };
-                let vacant = self
-                    .values
-                    .try_spare::<false>(extra)
+                let vacant = alloc::raw::Vacant::try_spare::<false>(&mut self.values, extra)
                     .map_err(Error::Allocation)?;
                 self.bytes -= extra.get() * size;
                 vacant
@@ -251,7 +246,7 @@ impl<R: row::Owned> Output for exec::All<R> {
         vacant.insert(value);
         Ok(())
     }
-    fn finish(self, _: &Prepared<'_>) -> Result<Vec<R>, Error> {
+    fn finish(self, _: &Prepared) -> Result<Vec<R>, Error> {
         Ok(self.values)
     }
 }

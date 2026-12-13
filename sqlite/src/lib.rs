@@ -19,9 +19,9 @@ pub use cartel_gen::sqlite_database;
 #[doc(hidden)]
 pub use catalogs::Entry;
 pub use catalogs::{Catalog, Shape};
-pub use conn::ffi::{Connection, Installed};
+pub use conn::app::{Connection, Installed};
 pub use conn::{Native, Savepoint, Transaction, TransactionBehavior};
-pub use dope_core::executor::task::Fiber;
+pub use dope_fiber::task::Fiber;
 pub use error::Error;
 pub use limits::{Budget, Busy, Limits, Parameters, Program, Progress, Scan, Work};
 pub use memory::{Cache, Lookaside, Memory, Results};

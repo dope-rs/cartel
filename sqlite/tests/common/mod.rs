@@ -3,14 +3,13 @@ use cartel_sqlite::{
     Work,
 };
 use dope_core::{
-    dope_sys::{
-        io::reactor::event::{Reclaimed, Report},
-        table::token::host,
-    },
-    driver::retained::flight::Arena,
+    dope_sys::io::reactor::event::{Reclaimed, Report},
+    ring::{Engine, Spec},
 };
 use dope_test::harness::support::file;
-use std::{num::NonZero, path::Path, time::Duration};
+use std::{num::NonZero, time::Duration};
+
+dope_fiber::probe!(dope_fiber);
 
 pub const LIMITS: Limits = Limits {
     parameters: Parameters {
@@ -54,6 +53,9 @@ pub const MEMORY: Memory = Memory {
     lookaside: lookaside(NonZero::<u16>::MIN.saturating_add(63)),
 };
 
+mod sealed;
+pub use sealed::Sealed;
+
 pub mod catalog;
 
 pub mod database;
@@ -72,14 +74,14 @@ impl Shutdown {
     pub fn try_dir(
         name: &str,
     ) -> Result<file::Directory<impl FnOnce(Result<(), file::Error>)>, plan::Error> {
-        file::Directory::try_with(Path::new(env!("CARGO_TARGET_TMPDIR")), name, |result| {
+        file::Directory::try_new(name, |result| {
             assert!(result.is_ok(), "SQLite fixture cleanup: {result:?}");
         })
         .map_err(plan::Error::Directory)
     }
 }
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;
 
 impl Report for Shutdown {
     type Event = Reported;

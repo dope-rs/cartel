@@ -1,22 +1,21 @@
 mod rows;
 
-use crate::{Error, api, catalogs, row, sql, sys};
+use crate::{Error, api, catalogs, config::Config, row, sql, sys};
 use api::{
     exec::{Sql, active},
     stmt::control::Program,
     work,
 };
-use dope_core::executor::task::context::Continue::Permit;
-use dope_core::executor::task::{
-    Fiber, PollFn,
-    context::{self, Context},
+use dope_fiber::{
+    task::context::Continue::Permit,
+    task::{Fiber, PollFn, context, context::Context},
 };
 use o3::base::Either::{Left, Right};
 use std::{
     convert::Infallible,
-    marker, mem,
+    mem,
     ops::ControlFlow::{self, Break, Continue},
-    ptr,
+    ptr::NonNull,
     task::{Poll, ready},
 };
 
@@ -33,9 +32,8 @@ pub(crate) struct Task<
     O: Output,
     const N: usize,
 > {
-    sql: Sql<'call, 'd, I, N>,
+    source: (Sql<'call, 'd, I, N>, C),
     phase: Phase<'call, 'd, I, P, O>,
-    program: marker::PhantomData<C>,
 }
 
 enum Phase<'s, 'd, I: catalogs::Catalog, P, O: Output> {
@@ -45,12 +43,46 @@ enum Phase<'s, 'd, I: catalogs::Catalog, P, O: Output> {
     Finished,
 }
 
+pub struct Current<'row> {
+    stmt: NonNull<libsqlite3_sys::sqlite3_stmt>,
+    config: &'row Config,
+}
+
+impl Current<'_> {
+    pub(in crate::engine) fn into_stmt(self) -> NonNull<libsqlite3_sys::sqlite3_stmt> {
+        self.stmt
+    }
+}
+
 enum Resume {
     Retry,
     Rows,
 }
 
 type View<'r, O> = <<O as Output>::Scan as Scan<<O as Output>::Row>>::View<'r>;
+type Step<B, C = ()> = Result<ControlFlow<B, C>, Error>;
+
+trait Rows<'r, O: Output> {
+    type Item;
+    const LEND: bool;
+    fn push(out: &mut O, row: View<'r, O>, config: &Config) -> Step<Self::Item>;
+}
+
+impl<'r, O: Output> Rows<'r, O> for () {
+    type Item = Infallible;
+    const LEND: bool = false;
+    fn push(out: &mut O, row: View<'r, O>, config: &Config) -> Step<Infallible> {
+        out.push(row, config).map(Continue)
+    }
+}
+
+impl<'r, R: row::Decode> Rows<'r, Borrow<R>> for Borrow<R> {
+    type Item = R::Borrowed<'r>;
+    const LEND: bool = true;
+    fn push(_: &mut Self, row: Self::Item, _: &Config) -> Step<Self::Item> {
+        Ok(Break(row))
+    }
+}
 
 impl<'s, 'd, I, P, C, O, const N: usize> Task<'s, 'd, I, P, C, O, N>
 where
@@ -59,27 +91,39 @@ where
     C: Program<I>,
     O: Output,
 {
-    pub(crate) fn new(sql: Sql<'s, 'd, I, N>, _: C, params: P, input: O::Input) -> Self {
+    pub(crate) fn new(sql: Sql<'s, 'd, I, N>, program: C, params: P, input: O::Input) -> Self {
         Self {
-            sql,
+            source: (sql, program),
             phase: Phase::Input(params, input),
-            program: marker::PhantomData,
         }
     }
 
     /// A lending poll is issued only by next's exclusive, one-shot borrow of this phase.
-    fn drive<'r, L, const LEND: bool>(
-        sql: &'r Sql<'s, 'd, I, N>,
+    fn drive<'r, M: Rows<'r, O>>(
+        (sql, program): &'r (Sql<'s, 'd, I, N>, C),
         phase: &mut Phase<'s, 'd, I, P, O>,
         cx: &mut Context<'_, 'd>,
-        lend: impl Fn(View<'r, O>) -> Result<L, View<'r, O>>,
-    ) -> Poll<Result<ControlFlow<O::Result, L>, Error>> {
+    ) -> Poll<Step<O::Result, M::Item>> {
         let source = sql.source;
         let work = &source.work;
-        let config = &source.config;
+        let config: &'r Config = &source.config;
+        let retry = &source.retry;
+        let mut checked = Ok(());
+        let mut rewound = false;
         let (mut claim, input) = match mem::replace(phase, Phase::Done) {
             Phase::Input(params, input) => (sql.admit::<C>()?, Left((params, input))),
-            Phase::Active(state, resume, claim) => (claim, Right((state, resume))),
+            Phase::Active(state, resume, claim) => {
+                if matches!(resume, Resume::Retry) {
+                    let (now, wake) = active::sample(cx);
+                    let Poll::Ready(result) = retry.poll(now, wake) else {
+                        *phase = Phase::Active(state, resume, claim);
+                        return Poll::Pending;
+                    };
+                    checked = result;
+                    rewound = true;
+                }
+                (claim, Right((state, resume)))
+            }
             Phase::Finished => {
                 *phase = Phase::Finished;
                 return O::EOF.map(|value| Ok(Break(value)));
@@ -87,23 +131,10 @@ where
             Phase::Done if O::EOF.is_ready() => return Poll::Ready(Err(Error::CursorClosed)),
             Phase::Done => return Poll::Pending,
         };
-        let retry = &source.retry;
-        let pending = matches!(input, Right((_, Resume::Retry)));
-        let stmt = claim.select::<C>();
-        let (mut state, mut resume, checked) = match input {
-            Right((state, resume)) => {
-                let checked = if pending {
-                    let (now, wake) = active::sample(cx);
-                    let Poll::Ready(result) = retry.poll(now, wake) else {
-                        *phase = Phase::Active(state, resume, claim);
-                        return Poll::Pending;
-                    };
-                    result
-                } else {
-                    Ok(())
-                };
-                (state, resume, checked)
-            }
+        let mut slots = claim.ready();
+        let stmt = slots.select(program);
+        let (mut state, mut resume) = match input {
+            Right(ready) => ready,
             Left((params, output)) => {
                 let bound = stmt.bind::<I, C, _>(params.bindings(), config);
                 drop(params);
@@ -115,18 +146,18 @@ where
                 let state = match started {
                     Ok(state) => state,
                     Err(error) => {
+                        drop(slots);
                         claim.finish();
                         return Poll::Ready(Err(error));
                     }
                 };
-                (state, Resume::Retry, Ok(()))
+                (state, Resume::Retry)
             }
         };
         let first = matches!(resume, Resume::Retry);
-        let mut rewound = pending;
         let end = (|| {
             checked?;
-            let stop = O::EOF.is_ready() && !LEND && C::READ_FIRST;
+            let stop = O::EOF.is_ready() && !M::LEND && C::READ_FIRST;
             if stop && !first {
                 return Ok(Continue(sys::Step::Done));
             }
@@ -154,15 +185,14 @@ where
                 }
             }
             while matches!(current, sys::Step::Row) && !(C::READ_FIRST && O::FIRST) {
-                // SAFETY: first-step admission holds for this VM. Only the one-shot
-                // exclusive next loan returns a view, without stepping or resetting it.
-                let value = unsafe { state.1.read::<false>(&mut *ptr::from_mut(stmt), config) };
-                let value = match value.map(&lend) {
-                    Ok(Ok(row)) => return Ok(Break(Poll::Ready(Continue(row)))),
-                    Ok(Err(view)) => Ok(view),
-                    Err(error) => Err(error),
+                let row = Current {
+                    stmt: stmt.as_non_null(),
+                    config,
                 };
-                value.and_then(|v| state.0.push(v, config))?;
+                let value = state.1.read::<false>(row)?;
+                if let Break(row) = M::push(&mut state.0, value, config)? {
+                    return Ok(Break(Poll::Ready(Continue(row))));
+                }
                 let Permit(_) = cx.try_continue() else {
                     return Ok(Break(Poll::Pending));
                 };
@@ -173,6 +203,7 @@ where
         })();
         let end = match end {
             Ok(Break(poll)) => {
+                drop(slots);
                 *phase = Phase::Active(state, resume, claim);
                 return poll.map(Ok);
             }
@@ -184,8 +215,11 @@ where
             let result = match end {
                 Ok(sys::Step::Done) => output.finish(stmt),
                 Ok(sys::Step::Row) => {
-                    // SAFETY: this admitted first row has a nonzero scan budget.
-                    unsafe { scan.read::<true>(stmt, config) }
+                    let row = Current {
+                        stmt: stmt.as_non_null(),
+                        config,
+                    };
+                    scan.read::<true>(row)
                         .and_then(|v| output.push(v, config))
                         .and_then(|()| output.finish(stmt))
                 }
@@ -204,6 +238,7 @@ where
             }
             result
         };
+        drop(slots);
         claim.finish();
         if O::EOF.is_ready() && result.is_ok() {
             *phase = Phase::Finished;
@@ -225,7 +260,7 @@ impl<'d, I: catalogs::Catalog, P: api::Query<C, O::Row>, C: Program<I>, O: Outpu
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.get_mut();
-        let event = Self::drive::<Infallible, false>(&this.sql, &mut this.phase, cx, Err);
+        let event = Self::drive::<()>(&this.source, &mut this.phase, cx);
         event.map_ok(|event| match event {
             Break(value) => value,
             Continue(row) => match row {},
@@ -239,7 +274,7 @@ impl<
     I: catalogs::Catalog,
     P: api::Query<C, R>,
     C: Program<I>,
-    R: row::raw::Decode,
+    R: row::Decode,
     const N: usize,
 > sql::Cursor<'r, 'd> for Task<'_, 'd, I, P, C, Borrow<R>, N>
 {
@@ -247,13 +282,13 @@ impl<
     type Error = Error;
 
     fn next(&'r mut self) -> impl Fiber<'d, Output = Result<Option<Self::Row>, Error>> {
-        let sql = &self.sql;
+        let source = &self.source;
         let mut loan = Some(&mut self.phase);
         PollFn::new(move |cx| {
             let Some(phase) = loan.as_deref_mut() else {
                 return Poll::Pending;
             };
-            let result = ready!(Self::drive::<_, true>(sql, phase, cx, Ok));
+            let result = ready!(Self::drive::<Borrow<R>>(source, phase, cx));
             loan = None;
             Poll::Ready(result.map(ControlFlow::continue_value))
         })
@@ -275,13 +310,14 @@ where
         else {
             return;
         };
-        let work = &self.sql.source.work;
-        let tx = self.sql.tx;
+        let (sql, program) = &self.source;
+        let work = &sql.source.work;
+        let tx = sql.tx;
         if matches!(resume, Resume::Retry) {
             if C::PARAMETERS != 0 {
-                claim.select::<C>().clear_for::<I, C>();
+                claim.ready().select(program).clear_for::<I, C>();
             }
-        } else if let Err(fault) = claim.select::<C>().reset::<I, C, N>(tx, work) {
+        } else if let Err(fault) = claim.ready().select(program).reset::<I, C, N>(tx, work) {
             work.health.defer(fault.charged(work).error());
         }
         claim.finish();

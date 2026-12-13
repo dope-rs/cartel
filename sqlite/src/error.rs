@@ -89,6 +89,10 @@ pub enum Error {
     StatementTail {
         offset: usize,
     },
+    StatementWindow {
+        delta: usize,
+        len: usize,
+    },
     CatalogStatementSql {
         statement: usize,
     },

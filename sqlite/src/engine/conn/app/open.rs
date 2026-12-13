@@ -1,14 +1,24 @@
-use crate::api::work::{Permission, Work};
-use crate::{Schema, catalogs, config, conn, retry::Retry, sys};
+use crate::api::work::{self, Permission};
+use crate::{Schema, catalogs, conn, sys};
 use dope_core::{
     driver::schedule::clock,
     executor::{boot, root},
 };
+use o3::mem::slot;
 use std::task;
+
+pub(in crate::engine) struct CatalogDb<'db>(&'db sys::Connection);
+
+impl<'db> CatalogDb<'db> {
+    pub(in crate::engine) fn connection(self) -> &'db sys::Connection {
+        self.0
+    }
+}
 
 pub(crate) enum Open<'local, 'd: 'local, I: catalogs::Catalog, const DECLARED: bool> {
     Starting(super::Start<'local, 'd, I>),
     Active(super::Installation<'local, 'd, I>, Phase<'d>),
+    Failing(Failing<'local, 'd, I>),
 }
 
 pub(crate) enum Phase<'sql> {
@@ -17,35 +27,57 @@ pub(crate) enum Phase<'sql> {
     Commands,
     Prepare(usize),
     Commit,
-    Failing,
 }
 
-impl Phase<'_> {
-    fn failing(report: &mut crate::open::Completion, error: crate::Error) -> Self {
-        report.failure = Some(crate::open::Failure::Interrupted {
-            cause: error,
-            cleanup: None,
-        });
-        Self::Failing
+type Output<'local, 'd, I> = Result<crate::Installed<'local, 'd, I>, crate::open::Error>;
+
+pub(crate) struct Failing<'local, 'd: 'local, I: catalogs::Catalog> {
+    owner: crate::Installed<'local, 'd, I, true>,
+    claim: work::Claim<'local, 'd, I>,
+    primary: slot::Occupied<'local, crate::Error, (), slot::Tagged>,
+}
+
+impl<'local, 'd, I: catalogs::Catalog> Failing<'local, 'd, I> {
+    fn new(install: super::Installation<'local, 'd, I>, error: crate::Error) -> Self {
+        Self {
+            owner: install.owner,
+            claim: install.claim,
+            primary: install.primary.insert(error),
+        }
+    }
+
+    fn retire<const DECLARED: bool>(
+        mut self,
+        budget: root::Budget<'_, 'd>,
+    ) -> boot::Poll<Open<'local, 'd, I, DECLARED>, Output<'local, 'd, I>> {
+        let work = &self.owner.source.work;
+        let mut slots = self.claim.slots();
+        while slots.last().is_some_and(|last| last.retire(work) != 0) {
+            if budget.try_continue().is_none() {
+                drop(slots);
+                return boot::Poll::Pending(Open::Failing(self));
+            }
+        }
+        boot::Poll::Ready(Err(self.primary.take().0.into()))
     }
 }
 
-pub(super) fn retry<'d>(
+pub(super) fn retry<'d, I: catalogs::Catalog>(
     error: sys::Failure,
     safe: bool,
-    work: &Work,
-    slot: &Retry<'d>,
-    config: &config::Config,
+    source: &conn::Storage<'d, I>,
     budget: root::Budget<'_, 'd>,
     now: clock::Moment<'d>,
 ) -> Result<(), crate::Error> {
     match error {
-        sys::Failure::Native(fault) if safe && fault.is_busy() && work.has_budget() => slot.defer(
-            &config.work.open.contention,
-            now,
-            fault,
-            budget.target().into(),
-        ),
+        sys::Failure::Native(fault) if safe && fault.is_busy() && source.work.has_budget() => {
+            source.retry.defer(
+                &source.config.work.open.contention,
+                now,
+                fault,
+                budget.target().into(),
+            )
+        }
         error => Err(error.finish()),
     }
 }
@@ -53,17 +85,11 @@ pub(super) fn retry<'d>(
 impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
     for Open<'local, 'd, I, DECLARED>
 {
-    type Output = Result<crate::Installed<'local, 'd, I>, crate::open::Error>;
+    type Output = Output<'local, 'd, I>;
 
     fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         let (budget, clock) = context.into_poll();
         let now = clock.now();
-        let source = match &self {
-            Self::Starting(start) => start.source(),
-            Self::Active(install, _) => install.owner.source,
-        };
-        let work = &source.work;
-        let config = &source.config;
         let atomic = const { I::SCHEMA.is_some() };
         let (mut install, mut phase) = match self {
             Self::Starting(start) => {
@@ -88,22 +114,23 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                 }
                 (install, phase)
             }
-            Self::Active(install, mut phase) => {
-                if !matches!(phase, Phase::Failing) {
-                    match source.retry.poll(now, budget.target().into()) {
-                        task::Poll::Pending => {
-                            return boot::Poll::Pending(Self::Active(install, phase));
-                        }
-                        task::Poll::Ready(Ok(())) => {}
-                        task::Poll::Ready(Err(error)) => {
-                            phase = Phase::failing(install.owner.report, error);
-                        }
+            Self::Active(install, phase) => {
+                match install.owner.source.retry.poll(now, budget.target().into()) {
+                    task::Poll::Pending => {
+                        return boot::Poll::Pending(Self::Active(install, phase));
+                    }
+                    task::Poll::Ready(Ok(())) => (install, phase),
+                    task::Poll::Ready(Err(error)) => {
+                        return Failing::new(install, error).retire(budget);
                     }
                 }
-                (install, phase)
             }
+            Self::Failing(failing) => return failing.retire(budget),
         };
-        let native = match conn::ffi::db(source) {
+        let source = install.owner.source;
+        let work = &source.work;
+        let config = &source.config;
+        let native = match super::db(source) {
             Ok(native) => native,
             Err(error) => return boot::Poll::Ready(Err(error.into())),
         };
@@ -152,16 +179,14 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                         }
                     })
                 }
-                Phase::Prepare(mut used) => match slots.prepare(native, work, config, &mut used) {
-                    Ok(true) => {
-                        if !atomic {
-                            break;
-                        }
-                        Ok(Phase::Commit)
+                Phase::Prepare(mut used) => {
+                    match slots.prepare(CatalogDb(&native), work, config, &mut used) {
+                        Ok(true) if !atomic => break,
+                        Ok(true) => Ok(Phase::Commit),
+                        Ok(false) => Ok(Phase::Prepare(used)),
+                        Err(error) => Err(error),
                     }
-                    Ok(false) => Ok(Phase::Prepare(used)),
-                    Err(error) => Err(error),
-                },
+                }
                 Phase::Commit => match work.charge::<1>().output(()).and_then(|()| {
                     slots
                         .control::<1>(work)
@@ -170,40 +195,26 @@ impl<'local, 'd, I: catalogs::Catalog, const DECLARED: bool> boot::Root<'d>
                     Ok(()) => break,
                     Err(error) => Err(error),
                 },
-                Phase::Failing => {
-                    if !slots.last().is_some_and(|last| last.retire(work) != 0) {
-                        use crate::open::Failure::{Cleanup, Interrupted};
-                        let cause = match install.owner.report.failure.take() {
-                            Some(Interrupted { cause, .. } | Cleanup(cause, _)) => cause,
-                            None => crate::Error::ConnectionPoisoned,
-                        };
-                        return boot::Poll::Ready(Err(cause.into()));
-                    }
-                    if budget.try_continue().is_none() {
-                        return boot::Poll::Pending(Self::Active(install, phase));
-                    }
-                    continue;
-                }
             };
             match outcome {
                 Ok(next) => phase = next,
                 Err(error) => {
+                    drop(slots);
                     let safe = !atomic
                         || matches!(phase, Phase::Version(_) | Phase::Prepare(_) | Phase::Commit);
-                    match retry(error, safe, work, &source.retry, config, budget, now) {
+                    match retry(error, safe, source, budget, now) {
                         Ok(()) => return boot::Poll::Pending(Self::Active(install, phase)),
-                        Err(error) => {
-                            phase = Phase::failing(install.owner.report, error);
-                            continue;
-                        }
+                        Err(error) => return Failing::new(install, error).retire(budget),
                     }
                 }
             }
             if budget.try_continue().is_none() {
+                drop(slots);
                 return boot::Poll::Pending(Self::Active(install, phase));
             }
         }
+        drop(slots);
         install.claim.finish();
-        boot::Poll::Ready(Ok(conn::ffi::ready(install.owner)))
+        boot::Poll::Ready(Ok(super::ready(install.owner)))
     }
 }

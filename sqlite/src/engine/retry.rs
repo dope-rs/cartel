@@ -45,7 +45,7 @@ impl<'d> Retry<'d> {
         limits: &config::Contention,
         now: clock::Moment<'d>,
         fault: sys::Fault,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> Result<(), crate::Error> {
         let mut budget = match self.state.get() {
             State::Idle => Budget {
@@ -87,7 +87,7 @@ impl<'d> Retry<'d> {
     pub(crate) fn poll(
         &self,
         now: clock::Moment<'d>,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<(), crate::Error>> {
         let (budget, alarm) = match self.state.get() {
             State::PendingYield(budget) => (budget, None),

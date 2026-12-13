@@ -1,10 +1,20 @@
-use crate::{api::work, open::journal, sys};
-use o3::{alloc::VecExt as _, base::marker::ThreadBound};
-use std::{marker::PhantomData, mem, path, ptr};
-use sys::sql::PrepareError;
+use crate::{
+    api::work,
+    conn::app,
+    open::journal,
+    runtime::{self, Error, local},
+    sys,
+};
+use o3::{
+    alloc::array,
+    base::{cell, marker::ThreadBound},
+};
+use std::{cell::Cell, marker::PhantomData, mem, ops, ptr};
 use sys::{Failure, Fault, Sql, Step};
 
+mod row;
 mod stmts;
+pub(crate) use row::Row;
 pub use stmts::Binder;
 pub(crate) use stmts::{Ending, Statement};
 
@@ -13,7 +23,95 @@ pub(crate) struct Connection {
     _thread: ThreadBound,
 }
 
-pub(crate) struct Filename(pub(in crate::engine) std::ffi::CString);
+#[derive(Default)]
+pub(crate) struct Database(Cell<Option<ptr::NonNull<libsqlite3_sys::sqlite3>>>);
+
+pub(crate) struct Lease<'s>(mem::ManuallyDrop<Connection>, PhantomData<&'s Database>);
+
+impl ops::Deref for Lease<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl Database {
+    pub(crate) fn initialize(_: runtime::raw::Permit) -> Result<(), Error> {
+        if has_option(c"ENABLE_MEMORY_MANAGEMENT") {
+            return Err(Error::GlobalCache);
+        }
+        if !has_option(c"DISABLE_PAGECACHE_OVERFLOW_STATS") {
+            return Err(Error::CacheStats);
+        }
+        if has_option(c"ENABLE_STMTVTAB") {
+            return Err(Error::StatementVtab);
+        }
+        if has_option(c"OMIT_WSD") {
+            return Err(Error::WritableStatic);
+        }
+        if has_option(c"ENABLE_SQLLOG") {
+            return Err(Error::StatementLog);
+        }
+        let code =
+            unsafe { libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MULTITHREAD) };
+        if code != libsqlite3_sys::SQLITE_OK {
+            return Err(Error::Threading(sys::Code::new(code)));
+        }
+        let cache = libsqlite3_sys::sqlite3_pcache_methods2 {
+            iVersion: 1,
+            pArg: ptr::null_mut(),
+            xInit: None,
+            xShutdown: None,
+            xCreate: None,
+            xCachesize: None,
+            xPagecount: None,
+            xFetch: None,
+            xUnpin: None,
+            xRekey: None,
+            xTruncate: None,
+            xDestroy: None,
+            xShrink: None,
+        };
+        // SAFETY: MULTITHREAD admitted the uninitialized phase, and Permit excludes
+        // concurrent calls. These native cases only copy values, invoke no callbacks,
+        // and return SQLITE_OK. Each connection installs lookaside before its first SQL.
+        // A null xInit selects the audited native cache, replacing any prior custom cache.
+        unsafe {
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_URI, 0);
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MEMSTATUS, 0);
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_LOOKASIDE, 0, 0);
+            libsqlite3_sys::sqlite3_config(
+                libsqlite3_sys::SQLITE_CONFIG_PAGECACHE,
+                ptr::null_mut::<std::ffi::c_void>(),
+                0,
+                20,
+            );
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_PCACHE2, &raw const cache);
+        }
+        let code = unsafe { libsqlite3_sys::sqlite3_initialize() };
+        if code != libsqlite3_sys::SQLITE_OK {
+            // SAFETY: the permit retains exclusive startup authority and we rejected OMIT_WSD,
+            // the only native build path where shutdown can return a non-OK code.
+            unsafe { libsqlite3_sys::sqlite3_shutdown() };
+            return Err(Error::Initialization(sys::Code::new(code)));
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine) fn install(vacant: app::Vacant<'_>, db: Connection) {
+        vacant.target().0.set(Some(mem::ManuallyDrop::new(db).raw));
+    }
+
+    pub(in crate::engine) fn get(&self) -> Option<Lease<'_>> {
+        let db = Connection::new(self.0.get()?);
+        Some(Lease(mem::ManuallyDrop::new(db), PhantomData))
+    }
+
+    pub(crate) fn take(close: app::Close<'_>) -> Option<Connection> {
+        close.target().0.take().map(Connection::new)
+    }
+}
 
 #[repr(i32)]
 enum Policy {
@@ -22,38 +120,17 @@ enum Policy {
     TrustedSchema = libsqlite3_sys::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
 }
 impl Connection {
-    pub(in crate::engine) fn prepare<'db, 'sql>(
-        &'db self,
-        sql: sys::Sql<'sql>,
-        flags: u32,
-    ) -> Result<(Option<Statement<'db>>, sys::Sql<'sql>), PrepareError> {
-        let bytes = sql.bytes();
-        let mut stmt = ptr::null_mut();
-        let mut tail = ptr::null();
-        // SAFETY: Sql admits this length for the live input and both outputs are writable.
-        let code = unsafe {
-            libsqlite3_sys::sqlite3_prepare_v3(
-                self.as_ptr(),
-                bytes.as_ptr().cast(),
-                bytes.len() as i32,
-                flags,
-                &mut stmt,
-                &mut tail,
-            )
-        };
-        result(sys::Action::Prepare, code).map_err(PrepareError::Native)?;
-        let stmt = ptr::NonNull::new(stmt).map(|raw| Statement {
-            raw,
-            database: PhantomData,
-        });
-        let offset = tail.addr().wrapping_sub(bytes.as_ptr().addr());
-        Ok((stmt, sql.suffix(offset)))
-    }
-
     const SAFETY_FLAGS: i32 = libsqlite3_sys::SQLITE_OPEN_NOMUTEX
         | libsqlite3_sys::SQLITE_OPEN_PRIVATECACHE
         | libsqlite3_sys::SQLITE_OPEN_NOFOLLOW
         | libsqlite3_sys::SQLITE_OPEN_EXRESCODE;
+
+    fn new(raw: ptr::NonNull<libsqlite3_sys::sqlite3>) -> Self {
+        Self {
+            raw,
+            _thread: ThreadBound::NEW,
+        }
+    }
 
     pub(crate) fn open(path: &std::ffi::CStr, flags: i32) -> Result<Self, crate::Error> {
         let mut raw = ptr::null_mut();
@@ -68,10 +145,7 @@ impl Connection {
         let Some(raw) = ptr::NonNull::new(raw) else {
             return Err(sys::Fault::new(sys::Action::Open, sys::Code::new(code)).error());
         };
-        let db = Self {
-            raw,
-            _thread: ThreadBound::NEW,
-        };
+        let db = Self::new(raw);
         result(sys::Action::Open, code).map_err(Fault::error)?;
         db.configure(Policy::ForeignKeys)?;
         db.configure(Policy::Defensive)?;
@@ -79,8 +153,25 @@ impl Connection {
         Ok(db)
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut libsqlite3_sys::sqlite3 {
-        self.raw.as_ptr()
+    pub(crate) fn progress(&self, work: &work::Work) {
+        unsafe {
+            libsqlite3_sys::sqlite3_progress_handler(
+                self.raw.as_ptr(),
+                crate::config::Budget::PROGRESS_OPS,
+                Some(cell::raw::Bound::<work::Work>::progress),
+                cell::raw::Bound::new(work).context(),
+            );
+        }
+    }
+
+    pub(crate) fn authorizer(&self, work: &work::Work) {
+        unsafe {
+            libsqlite3_sys::sqlite3_set_authorizer(
+                self.raw.as_ptr(),
+                Some(cell::raw::Bound::<work::Work>::authorizer),
+                cell::raw::Bound::new(work).context(),
+            );
+        }
     }
 
     pub(crate) fn limit(&self, id: i32, value: i32) -> i32 {
@@ -96,13 +187,16 @@ impl Connection {
         Ok(())
     }
 
-    pub(crate) fn lookaside(
+    pub(crate) fn lookaside<I: crate::catalogs::Catalog>(
         &self,
-        memory: *mut u8,
-        layout: crate::memory::Lookaside,
+        source: &array::raw::Partition<local::Fields<'_, I>, app::Retired>,
     ) -> Result<(), Failure> {
-        let (width, slots) = layout.sqlite_parts();
-        let memory = if slots == 0 { ptr::null_mut() } else { memory };
+        let (width, slots) = source.lookaside.sqlite_parts();
+        let memory = if slots == 0 {
+            ptr::null_mut()
+        } else {
+            source.tail_ptr()
+        };
         let code = unsafe {
             libsqlite3_sys::sqlite3_db_config(
                 self.raw.as_ptr(),
@@ -134,24 +228,9 @@ impl Connection {
     }
 }
 
-impl Filename {
-    pub(crate) fn new(path: &path::Path, capacity: usize) -> Result<Self, crate::Error> {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if bytes.len() > capacity {
-            return Err(crate::Error::PathBytes {
-                actual: bytes.len(),
-                capacity,
-            });
-        }
-        let mut owned = Vec::new();
-        owned
-            .try_grow(bytes.len() + 1)
-            .map_err(crate::Error::Allocation)?;
-        owned.extend_from_slice(bytes);
-        std::ffi::CString::new(owned)
-            .map(Self)
-            .map_err(|error| crate::Error::PathNul(error.nul_position()))
-    }
+fn has_option(option: &std::ffi::CStr) -> bool {
+    // SAFETY: in any phase, SQLite only compares this live NUL-terminated name with its static option table.
+    unsafe { libsqlite3_sys::sqlite3_compileoption_used(option.as_ptr()) != 0 }
 }
 
 impl Connection {
@@ -159,7 +238,7 @@ impl Connection {
         &'db self,
         work: &work::Work,
         sql: Sql<'_>,
-    ) -> Result<Statement<'db>, Failure> {
+    ) -> Result<Statement<&'db Connection>, Failure> {
         let stmt = Statement::prepare(self, work, sql, 0)
             .map_err(|error| Failure::from(error).charged(work.charge::<2>()))?;
         if PREPAID && let Err(error) = work.charge::<2>().output(()) {
@@ -210,7 +289,7 @@ impl Connection {
     }
 
     pub(in crate::engine) fn is_active(&self) -> bool {
-        is_active(self.as_ptr())
+        is_active(self.raw.as_ptr())
     }
 
     pub(crate) fn integer(&self, work: &work::Work, sql: Sql<'_>) -> Result<i64, Failure> {

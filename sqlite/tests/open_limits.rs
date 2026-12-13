@@ -1,26 +1,63 @@
-use crate::common::{Shutdown, plan};
-use cartel_sqlite::runtime::{self, Runtime};
-use cartel_sqlite::{Access, Action, Error, OpenOptions, Progress, RequestPhase, Value, open};
+use crate::common::{Probe as _, Sealed as _, Shutdown, plan};
+use cartel_sqlite::runtime::Runtime;
+use cartel_sqlite::{
+    Access, Action, Catalog, Error, OpenOptions, Progress, RequestPhase, Value, open,
+};
 use common::catalog::*;
-use dope_core::{driver::settings::demands::slots::Slots, platform::thread};
-use dope_fiber::{dope, fiber};
+use dope_core::{dope_sys::thread, driver::settings::demands::slots::Slots};
+use dope_fiber::fiber;
 use dope_runtime::process;
-use dope_test::fibers;
+use dope_test::turn;
 use std::{num::NonZero, path::Path, time};
 
 pub mod common;
 
 #[test]
 fn work_limit_releases() -> Result<(), plan::Error> {
-    // SAFETY: no SQLite call can pass this binary's initializer before it returns.
-    // Only Cartel uses installed SQLite; native handles remain
-    // exclusively owned by their originating worker.
-    let runtime = Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
     let dir = Shutdown::try_dir("cartel-sqlite-open-limits")?;
+    let stats = dir.path().join("statistics.db");
+    let utf16 = dir.path().join("utf16.db");
+    let busy = dir.path().join("contention.db");
+    let analyze = [
+        "ANALYZE",
+        "WITH RECURSIVE copies(n) AS (
+            VALUES(1) UNION ALL SELECT n + 1 FROM copies WHERE n < 1024
+        ) INSERT INTO sqlite_stat1 SELECT 'items', NULL, '1' FROM copies",
+    ];
+    let runtime = Runtime::setup(&[
+        (&stats, &[], &analyze, "statistics fixture"),
+        (
+            &utf16,
+            &["PRAGMA encoding='UTF-16le'"],
+            &[],
+            "UTF-16 fixture",
+        ),
+    ])?;
     path_is_admitted(runtime);
     open_work_is_aggregate(runtime, dir.path())?;
-    short_commands_limit(runtime)?;
-    startup_timeout_releases(runtime, &dir.path().join("contention.db"))
+    plan::Plan::<Commands>::try_memory(runtime, &SHORT_WORK_COMMANDS[..2], LIMITS, MEMORY)?
+        .try_install()?
+        .expect("short command prefix fits the open work budget");
+    let mut limits = LIMITS;
+    limits.work.open.progress = Progress::new(NonZero::<u64>::MIN);
+    for error in [
+        plan::Plan::<Commands>::try_memory(runtime, SHORT_WORK_COMMANDS, LIMITS, MEMORY)?
+            .try_rejected()?,
+        plan::Plan::<Stable>::try_file(runtime, &stats, &[], limits, MEMORY)?.try_rejected()?,
+    ] {
+        assert!(matches!(error, Error::WorkExhausted), "{error:?}");
+    }
+    startup_timeout_releases(runtime, &busy)?;
+    for (path, access) in [
+        (&busy, Access::Read),
+        (&stats, Access::Create),
+        (&utf16, Access::Create),
+    ] {
+        let db = OpenOptions::new().access(access).open(runtime, path)?;
+        let count = plan::Plan::try_new(db, LIMITS, MEMORY)?.try_count("reopen", Stable::COUNT)?;
+        assert_eq!(count, 1, "{path:?}");
+    }
+    Ok(())
 }
 
 fn path_is_admitted(runtime: Runtime) {
@@ -51,13 +88,11 @@ fn open_work_is_aggregate(runtime: Runtime, dir: &Path) -> Result<(), plan::Erro
         ("aggregate.db", AGGREGATE_WORK_COMMANDS, bounded, Some(1001)),
     ] {
         let path = dir.join(name);
-        let result = plan::Plan::<Commands>::try_file(runtime, &path, commands, limits, MEMORY)?
-            .try_install()?;
+        let install = plan::Plan::<Commands>::try_file(runtime, &path, commands, limits, MEMORY)?;
         if let Some(rows) = rows {
-            assert!(matches!(result,
-                Err(open::RunError::Install(open::Error::Step(Error::WorkLimit {
-                    action: Action::Step, code
-                }))) if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
+            assert!(matches!(install.try_rejected()?,
+                Error::WorkLimit { action: Action::Step, code }
+                    if code.primary() == libsqlite3_sys::SQLITE_INTERRUPT
             ));
             assert_eq!(
                 plan::Plan::try_file(runtime, &path, &[], LIMITS, MEMORY)?
@@ -65,31 +100,36 @@ fn open_work_is_aggregate(runtime: Runtime, dir: &Path) -> Result<(), plan::Erro
                 rows
             );
         } else {
-            result.expect("one command fits the open work budget");
+            install
+                .try_install()?
+                .expect("one command fits the open work budget");
         }
     }
     Ok(())
 }
 
-fn short_commands_limit(runtime: Runtime) -> Result<(), plan::Error> {
-    for (commands, fits) in [
-        (&SHORT_WORK_COMMANDS[..2], true),
-        (SHORT_WORK_COMMANDS, false),
-    ] {
-        let result =
-            plan::Plan::<Commands>::try_memory(runtime, commands, LIMITS, MEMORY)?.try_install()?;
-        if fits {
-            result.expect("short command prefix fits the open work budget");
-        } else {
+fn busy_polls<I: Catalog>(runtime: Runtime, path: &Path, retries: NonZero<u32>) -> usize {
+    let mut limits = LIMITS;
+    limits.work.open.busy.window = time::Duration::MAX;
+    limits.work.open.busy.interval = time::Duration::ZERO;
+    limits.work.open.busy.retries = retries;
+    plan::Plan::<I>::try_file(runtime, path, CONTENDED_COMMANDS, limits, MEMORY)
+        .expect("yielding contention plan")
+        .stored(|stage, core| {
+            let mut cleanup = open::Completion::new();
+            let mut polls = 0;
             assert!(matches!(
-                result,
-                Err(open::RunError::Install(open::Error::Step(
-                    Error::WorkExhausted
-                )))
+                core.drive(plan::Polls {
+                    root: stage.pinned().install(&mut cleanup),
+                    count: &mut polls,
+                }),
+                Ok(Err(open::Error::Step(Error::Busy { action: Action::Step, code })))
+                    if code.primary() == libsqlite3_sys::SQLITE_BUSY
             ));
-        }
-    }
-    Ok(())
+            assert!(cleanup.take().is_ok(), "yielded startup cleanup");
+            polls
+        })
+        .expect("yielding SQLite scope")
 }
 
 fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::Error> {
@@ -99,61 +139,37 @@ fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::E
         .commands(CONTENDED_COMMANDS)?;
     holder
         .try_run("command contention scope", |driver, mut conn| {
-            fibers::TEST.try_run(driver, fiber!('_ => async move {
-                let count = Stable::COUNT.run::<Value<i64>, _>(&conn, (), ()).await?;
-                assert_eq!(count, 1);
+            turn::TEST.try_run(driver, fiber!('_ => async move {
                 let tx = conn.transaction().await?;
+                let count = Stable::COUNT.run::<Value<i64>, _>(&tx, (), ()).await?;
+                assert_eq!(count, 1);
+                let once = NonZero::<u32>::MIN;
+                assert_eq!(busy_polls::<VaultTwo>(runtime, path, once), 2);
                 Stable::insert(&tx, 2).await?;
-            thread::Join::scope(
-                move || {
-                    for (retries, expected) in [
-                        (NonZero::<u32>::MIN, 2..=2),
-                        (NonZero::<u32>::MIN.saturating_add(4_095), 2..=100),
-                    ] {
+                thread::Join::scope(
+                    move || {
+                        for (retries, expected) in [
+                            (once, 2..=2),
+                            (once.saturating_add(4_095), 2..=100),
+                        ] {
+                            let polls = busy_polls::<Commands>(runtime, path, retries);
+                            assert!(expected.contains(&polls), "startup polls: {polls}");
+                        }
                         let mut limits = LIMITS;
-                        limits.work.open.busy.window = time::Duration::MAX;
-                        limits.work.open.busy.interval = time::Duration::ZERO;
-                        limits.work.open.busy.retries = retries;
-                        plan::Plan::<Commands>::try_file(
-                            runtime, path, CONTENDED_COMMANDS, limits, MEMORY,
-                        ).expect("yielding contention plan")
-                            .stored(|stage, core| {
-                                let mut cleanup = open::Completion::new();
-                                let mut polls = 0;
-                                assert!(matches!(
-                                    core.drive(plan::Polls {
-                                        root: stage.pinned().install(&mut cleanup),
-                                        count: &mut polls,
-                                    }),
-                                    Ok(Err(open::Error::Step(Error::Busy {
-                                        action: Action::Step, code,
-                                    }))) if code.primary() == libsqlite3_sys::SQLITE_BUSY
-                                ));
-                                assert!(expected.contains(&polls), "startup polls: {polls}");
-                                assert!(cleanup.take().is_ok(), "yielded startup cleanup");
-                            })
-                            .expect("yielding SQLite scope");
-                    }
-                    let mut limits = LIMITS;
-                    limits.work.open.busy.window = time::Duration::from_millis(20);
-                    let result = plan::Plan::<Commands>::try_with(rival, limits, MEMORY, Slots::ZERO)
-                        .expect("contention plan construction failed")
-                        .try_install().expect("contention driver");
-                    assert!(
-                        matches!(result, Err(open::RunError::Install(
-                        open::Error::Step(Error::RequestTimeout {
-                            elapsed,
-                            action: Action::Step,
-                            code,
-                        })
-                    )) if elapsed.phase() == RequestPhase::Contention && code.primary() == 5),
-                        "contention must exhaust the startup deadline"
-                    );
-                },
-                process::STACK,
-                |join| join.finish(),
-            )
-            .expect("contention worker failed");
+                        limits.work.open.busy.window = time::Duration::from_millis(20);
+                        let result = plan::Plan::<Commands>::try_with(rival, limits, MEMORY, Slots::ZERO)
+                            .expect("contention plan construction failed")
+                            .try_rejected().expect("contention driver");
+                        assert!(
+                            matches!(result, Error::RequestTimeout { elapsed, action: Action::Step, code }
+                                if elapsed.phase() == RequestPhase::Contention && code.primary() == 5),
+                            "contention must exhaust the startup deadline"
+                        );
+                    },
+                    process::STACK,
+                    |join| join.finish(),
+                )
+                .expect("contention worker failed");
                 tx.rollback().await?;
                 Ok::<(), Error>(())
             }))
@@ -162,16 +178,5 @@ fn startup_timeout_releases(runtime: Runtime, path: &Path) -> Result<(), plan::E
     plan::Plan::<Commands>::try_file(runtime, path, CONTENDED_COMMANDS, LIMITS, MEMORY)?
         .try_install()?
         .expect("SQLite installation succeeds");
-    assert_eq!(
-        plan::Plan::try_new(
-            OpenOptions::new()
-                .access(Access::Read)
-                .open(runtime, path)?,
-            LIMITS,
-            MEMORY,
-        )?
-        .try_count("SQLite count scope", Stable::COUNT)?,
-        1
-    );
     Ok(())
 }

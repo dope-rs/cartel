@@ -45,7 +45,7 @@ impl<const N: usize> Tx<'_, N> {
     #[cold]
     pub(crate) fn failure<I: catalogs::Catalog, C: Program<I>, const STEP: bool>(
         self,
-        stmt: &mut sys::Statement<'_>,
+        stmt: &mut sys::Statement,
         work: &Work,
         fault: sys::Fault,
     ) -> sys::Fault {

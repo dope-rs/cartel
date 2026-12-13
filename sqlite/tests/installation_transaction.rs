@@ -1,22 +1,20 @@
-use cartel_sqlite::{Action, Entry, Error, open, runtime};
+use cartel_sqlite::{Action, Entry, Error, runtime::Runtime};
 use common::{
-    catalog::{LIMITS, MEMORY},
+    Sealed as _,
+    catalog::{ITEMS_TABLE, LIMITS, MEMORY},
     plan,
 };
 
 pub mod common;
 
 const DEFERRED_SCHEMA: &[&str] = &[
-    "CREATE TABLE items (id INTEGER PRIMARY KEY)",
+    ITEMS_TABLE,
     "CREATE TABLE child (id REFERENCES items DEFERRABLE INITIALLY DEFERRED)",
 ];
 
 const ORPHAN_COMMANDS: &[&str] = &["INSERT INTO child VALUES (9)"];
 
-const ADOPTED_COMMANDS: &[&str] = &[
-    "INSERT INTO child VALUES (9)",
-    "INSERT INTO items VALUES (9)",
-];
+const ADOPTED_COMMANDS: &[&str] = &[ORPHAN_COMMANDS[0], "INSERT INTO items VALUES (9)"];
 
 cartel_sqlite::sqlite_database! {
     #[catalog(version = 1, from_zero = DEFERRED_SCHEMA)]
@@ -27,24 +25,19 @@ cartel_sqlite::sqlite_database! {
 #[test]
 fn commit_failure_rollback() -> Result<(), plan::Error> {
     let dir = common::Shutdown::try_dir("cartel-installation")?;
-    // SAFETY: this binary owns SQLite from before initialization until all installations close.
-    let runtime = runtime::Runtime::install(unsafe { runtime::raw::Permit::exclusive() })?;
+    let runtime = Runtime::setup(&[])?;
     let path = dir.path().join("deferred.db");
     assert!(matches!(
-        plan::Plan::<Deferred>::try_file(runtime, &path, ORPHAN_COMMANDS, LIMITS, MEMORY)?.try_install()?,
-        Err(open::RunError::Install(open::Error::Step(
-            Error::Sqlite { action: Action::Step, code }
-        ))) if code.get() == libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY
+        plan::Plan::<Deferred>::try_file(runtime, &path, ORPHAN_COMMANDS, LIMITS, MEMORY)?.try_rejected()?,
+        Error::Sqlite { action: Action::Step, code }
+            if code.get() == libsqlite3_sys::SQLITE_CONSTRAINT_FOREIGNKEY
     ));
-    assert_eq!(
-        plan::Plan::<Deferred>::try_file(runtime, &path, &[], LIMITS, MEMORY)?
-            .try_count("schema, version and orphan rolled back", Deferred::COUNT)?,
-        0
-    );
-    assert_eq!(
-        plan::Plan::<Deferred>::try_file(runtime, &path, ADOPTED_COMMANDS, LIMITS, MEMORY)?
-            .try_count("deferred constraint satisfied at commit", Deferred::COUNT)?,
-        1
-    );
+    for (commands, expected) in [(&[][..], 0), (ADOPTED_COMMANDS, 1)] {
+        let plan = plan::Plan::try_file(runtime, &path, commands, LIMITS, MEMORY)?;
+        assert_eq!(
+            plan.try_count("deferred foreign key", Deferred::COUNT)?,
+            expected
+        );
+    }
     Ok(())
 }

@@ -1,48 +1,60 @@
 use crate::{
     api::{stmt, work::Work},
-    catalogs, config, conn, database, open, retry, runtime, sys,
+    catalogs, config,
+    conn::app,
+    database, open, retry, runtime, sys,
 };
 use dope_core::{driver::storage, executor::boot};
+use o3::alloc::array;
 use std::{cell, marker, pin};
 
 /// Pinned SQLite resources owned by one generative driver domain.
-pub struct State<'d, I: catalogs::Catalog> {
+pub struct State<'d, I: catalogs::Catalog + 'd>(pub(crate) Source<'d, I>);
+
+type Source<'d, I> = array::raw::Partition<Fields<'d, I>, app::Retired>;
+pub(crate) struct Fields<'d, I: catalogs::Catalog> {
     pub(crate) config: config::Config,
     pub(crate) work: Work,
     pub(crate) retry: retry::Retry<'d>,
-    pub(crate) statements: stmt::raw::Storage<I>,
-    pub(crate) connection: cell::Cell<Option<sys::Connection>>,
-    pub(crate) buffers: Buffers,
-    pub(crate) borrow: cell::Cell<conn::Borrow>,
-    proof: marker::PhantomData<(cell::Cell<&'d I>, marker::PhantomPinned)>,
+    pub(crate) connection: sys::Database,
+    pub(crate) lookaside: crate::Lookaside,
+    proof: marker::PhantomData<(cell::Cell<(&'d (), I)>, marker::PhantomPinned)>,
     pub(crate) database: cell::Cell<Option<database::Input<'d>>>,
 }
 
-pub(crate) struct Buffers {
-    pub(crate) rows: cell::UnsafeCell<runtime::raw::Span>,
-    pub(crate) lookaside: (runtime::raw::Span, crate::Lookaside),
-    /// Backs both spans, the statement slots and the connection's lookaside until this state drops.
-    pub(in crate::runtime) _memory: runtime::Memory,
+impl<I: catalogs::Catalog> array::raw::Plane for Fields<'_, I> {
+    type Item = stmt::Prepared;
+    const COUNT: usize = I::STATEMENTS.len() + config::CTRL_STMTS;
 }
 
 impl<'d, I: catalogs::Catalog> State<'d, I> {
-    pub(in crate::runtime) fn new(
+    pub(in crate::runtime) fn new<'sql: 'd>(
         context: storage::Context<'_, 'd>,
-        layout: runtime::Layout<'d, I>,
+        layout: runtime::Layout<'sql, I>,
     ) -> Result<Self, runtime::Error> {
-        let (retry, slots, buffers) = runtime::raw::allocate(&layout, context)?;
-        let (config, database) = layout.into_parts();
-        Ok(Self {
-            config,
+        let storage = layout
+            .backing
+            .try_allocate()
+            .map_err(runtime::Error::Allocation)?;
+        let retry = if layout.config.work.is_timed() {
+            retry::Retry::timed(
+                context
+                    .timer()
+                    .try_alarm()
+                    .map_err(runtime::Error::TimerCapacity)?,
+            )
+        } else {
+            retry::Retry::yielding()
+        };
+        Ok(Self(storage.bind(Fields {
+            config: layout.config,
             work: Work::new(),
             retry,
-            statements: slots,
-            connection: cell::Cell::new(None),
-            buffers,
-            borrow: cell::Cell::new(conn::Borrow::Vacant),
+            connection: sys::Database::default(),
+            lookaside: layout.lookaside,
             proof: marker::PhantomData,
-            database: cell::Cell::new(Some(database)),
-        })
+            database: cell::Cell::new(Some(layout.database)),
+        })))
     }
 
     /// Delivers retained cleanup errors to `report` after this installation is dropped.
@@ -50,7 +62,7 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         self: pin::Pin<&'local Self>,
         report: &'local mut open::Completion,
     ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>> {
-        conn::ffi::Open::<I, true>::Starting(conn::ffi::Start::Input {
+        app::Open::<I, true>::Starting(app::Start::Input {
             local: self,
             report,
         })
@@ -61,22 +73,25 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         self: pin::Pin<&'local Self>,
         report: &'local mut open::Completion,
     ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>> {
-        conn::ffi::Open::<I, false>::Starting(conn::ffi::Start::Input {
+        app::Open::<I, false>::Starting(app::Start::Input {
             local: self,
             report,
         })
     }
 
     pub fn config(self: pin::Pin<&Self>) -> &config::Config {
-        &self.get_ref().config
+        &self.get_ref().0.config
     }
 }
 
 impl<I: catalogs::Catalog> Drop for State<'_, I> {
     fn drop(&mut self) {
-        self.retry.finish();
-        if let Some(db) = self.connection.take() {
-            self.statements.exclusive().retire_all::<true>(&self.work);
+        self.0.retry.finish();
+        if let Some(db) = sys::Database::take(app::Close::fallback(self)) {
+            let work = &self.0.work;
+            db.progress(work);
+            db.authorizer(work);
+            stmt::Slots::new(&self.0).retire_all::<true>(work);
             drop(db);
         }
     }

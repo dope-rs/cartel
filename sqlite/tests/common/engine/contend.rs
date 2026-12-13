@@ -1,6 +1,6 @@
 use crate::common::{self, catalog::ITEMS_TABLE};
 use cartel_sqlite::{Budget, Busy, Command, Connection, Entry, Error, Limits, Transaction, Work};
-use dope_fiber::{dope, fiber_fn};
+use dope_fiber::fiber_fn;
 use std::{num::NonZero, time::Duration};
 
 pub const WAL_COMMANDS: &[&str] = &[ITEMS_TABLE, "INSERT INTO items (id) VALUES (0)"];

@@ -1,19 +1,40 @@
 use crate::api::work;
-use std::mem;
+use o3::buffer::storage::text::{Suffix, Terminated};
+use std::{mem, path};
 
 pub use action::Action;
 pub use code::Code;
 pub(crate) use fault::{Failure, Fault};
-pub use ffi::Binder;
-pub(crate) use ffi::{Connection, Ending, Filename, Statement};
+pub use sealed::Binder;
+pub(crate) use sealed::{Connection, Database, Ending, Lease, Row, Statement};
 pub use sql::Schema;
 pub(crate) use sql::{Commands, Control, Sql};
 
 mod action;
 mod code;
 mod fault;
-mod ffi;
+mod sealed;
 mod sql;
+
+pub(crate) struct Filename(pub(in crate::engine) Box<std::ffi::CStr>);
+
+impl Filename {
+    pub(crate) fn new(path: &path::Path, capacity: usize) -> Result<Self, crate::Error> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.len() > capacity {
+            return Err(crate::Error::PathBytes {
+                actual: bytes.len(),
+                capacity,
+            });
+        }
+        let name = Terminated::try_part(bytes).map_err(crate::Error::PathNul)?;
+        let Ok(empty) = Suffix::try_new(&[]) else {
+            unreachable!("suffix")
+        };
+        let name = Terminated::try_copy(name, empty).map_err(crate::Error::Allocation)?;
+        Ok(Self(name.into_boxed()))
+    }
+}
 
 pub(crate) enum Step {
     Row,
@@ -45,7 +66,7 @@ impl Finalized {
 
 pub(in crate::engine) fn finish<T>(
     work: &work::Work,
-    stmt: ffi::Statement<'_>,
+    stmt: Statement<&Connection>,
     result: Result<T, Failure>,
 ) -> Result<T, Failure> {
     let end = stmt.finalize();
@@ -55,7 +76,7 @@ pub(in crate::engine) fn finish<T>(
 
 pub(in crate::engine) fn complete<const ROW: bool, T>(
     work: &work::Work,
-    mut stmt: ffi::Statement<'_>,
+    mut stmt: Statement<&Connection>,
     result: Result<T, Failure>,
 ) -> Result<T, Failure> {
     let result = result.and_then(|value| match Step::try_from(stmt.step())? {

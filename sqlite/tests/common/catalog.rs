@@ -127,7 +127,7 @@ pub const SHORT_WORK_COMMANDS: &[&str] =
 pub const CONTENDED_COMMANDS: &[&str] = &["CREATE TABLE added (id INTEGER PRIMARY KEY)"];
 
 pub const NUL_COMMANDS: &[&str] = &["SELECT\0 1"];
-pub const EMPTY_COMMANDS: &[&str] = &["   "];
+pub const EMPTY_SQL: &[&str] = &["", "   ", "-- comment"];
 pub const PARAMETER_COMMANDS: &[&str] = &["CREATE TABLE parameter AS SELECT ?1"];
 pub const ROW_COMMANDS: &[&str] = &["SELECT 1"];
 pub const FORBIDDEN_COMMANDS: &[&[&str]] = &[&["BEGIN"], &["PRAGMA foreign_keys = OFF"]];

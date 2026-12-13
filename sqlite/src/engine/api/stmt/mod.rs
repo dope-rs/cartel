@@ -1,10 +1,16 @@
-use crate::{Error, api, catalogs, config::Config, sys};
+use crate::{
+    Error, api, catalogs,
+    config::{self, Config},
+    conn::app,
+    runtime::local,
+    sys,
+};
 use api::{exec, stmt, work};
 use std::{mem, ptr, result};
 use stmt::control::Program;
 
 pub(crate) mod control;
-pub(crate) mod raw;
+use o3::alloc::array;
 
 pub(in crate::engine) struct CatalogSql<'sql>(&'sql str);
 
@@ -16,26 +22,19 @@ impl<'sql> CatalogSql<'sql> {
 
 const PERSIST: u32 = libsqlite3_sys::SQLITE_PREPARE_PERSISTENT;
 
-pub(crate) fn bytes(items: usize) -> Option<usize> {
-    let slots = items.checked_mul(mem::size_of::<Prepared<'_>>())?;
-    slots
-        .checked_add(mem::size_of::<usize>())?
-        .checked_next_multiple_of(crate::runtime::raw::Span::ALIGNMENT)
-}
-
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::align_of::<Prepared<'_>>() == mem::align_of::<usize>());
-    assert!(mem::size_of::<Prepared<'_>>() == word + 2 * mem::size_of::<u32>());
+    assert!(mem::align_of::<Prepared>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<Prepared>() == word + 2 * mem::size_of::<u32>());
 };
 
-pub struct Prepared<'connection> {
-    statement: sys::Statement<'connection>,
+pub struct Prepared {
+    statement: sys::Statement,
     parameters: u32,
     columns: u32,
 }
 
-impl<'connection> Prepared<'connection> {
+impl Prepared {
     pub(crate) fn bind<I: catalogs::Catalog, C: Program<I>, P: api::Bind>(
         &mut self,
         params: P,
@@ -88,13 +87,13 @@ impl<'connection> Prepared<'connection> {
     }
 
     fn new<const P: usize, const N: usize>(
-        db: &'connection sys::Connection,
+        db: app::CatalogDb<'_>,
         work: &work::Work,
         sql: sys::Sql<'_>,
         params: [usize; P],
         columns: [usize; N],
     ) -> result::Result<Self, sys::Failure> {
-        let compiled = sys::Statement::prepare(db, work, sql, PERSIST);
+        let compiled = sys::Statement::catalog(db, work, sql, PERSIST);
         let work = work.charge::<1>();
         let stmt = compiled.map_err(|error| sys::Failure::from(error).charged(work))?;
         match stmt
@@ -144,7 +143,7 @@ impl<'connection> Prepared<'connection> {
 }
 
 fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
-    stmt: &mut sys::Statement<'_>,
+    stmt: &mut sys::Statement,
     tx: exec::Tx<'_, N>,
     work: &work::Work,
 ) -> Result<sys::Step, sys::Fault> {
@@ -155,4 +154,117 @@ fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
         stmt.step()
     };
     sys::Step::try_from(code).map_err(|fault| tx.failure::<I, C, true>(stmt, work, fault))
+}
+
+pub(crate) struct Slots<'slot, 'd, I: catalogs::Catalog, const READY: bool = false>(
+    array::raw::Slots<'slot, local::Fields<'d, I>, READY>,
+);
+
+pub(crate) struct Last<'a>(array::raw::Position<'a, Prepared, true>);
+
+impl<I: catalogs::Catalog> Slots<'_, '_, I> {
+    pub(in crate::engine) fn prepare(
+        &mut self,
+        db: app::CatalogDb<'_>,
+        work: &work::Work,
+        config: &config::Config,
+        used: &mut usize,
+    ) -> Result<bool, sys::Failure> {
+        let Some(position) = self.0.next_slot() else {
+            return Ok(true);
+        };
+        let index = position.index();
+        let stmt = if let Some(sql) = control::SQL.get(index) {
+            let _grant = work.grant(work::Permission::Control);
+            Prepared::new(db, work, *sql, [], [])?
+        } else {
+            let slot = index - control::SQL.len();
+            let Some(meta) = I::STATEMENTS.get(slot) else {
+                return Ok(true);
+            };
+            let stmt = Prepared::new(
+                db,
+                work,
+                CatalogSql(meta.sql).into(),
+                [meta.parameters],
+                [meta.columns],
+            )?;
+            if meta.read_first && !stmt.statement.is_readonly() {
+                stmt.statement.retire(work);
+                return Err(crate::Error::WritableStatement { statement: slot }.into());
+            }
+            stmt
+        };
+        let required = *used + stmt.statement.bytes();
+        let limit = config.native().stmt_bytes.get();
+        if required > limit {
+            stmt.statement.retire(work);
+            return Err(crate::Error::StatementBytes {
+                required,
+                available: limit,
+            }
+            .into());
+        }
+        position.insert(stmt);
+        *used = required;
+        Ok(index + 1 == control::SQL.len() + I::STATEMENTS.len())
+    }
+
+    pub(in crate::engine) fn control<const SLOT: usize>(
+        &mut self,
+        work: &work::Work,
+    ) -> Result<(), sys::Fault>
+    where
+        control::Control<SLOT>: control::Program<I>,
+    {
+        let stmt = self.select(&control::Control::<SLOT>);
+        stmt.step::<I, control::Control<SLOT>, 0>(exec::Tx::NONE, work)?;
+        stmt.reset::<I, control::Control<SLOT>, 0>(exec::Tx::NONE, work)
+    }
+
+    pub(crate) fn last(&mut self) -> Option<Last<'_>> {
+        self.0.last().map(Last)
+    }
+
+    pub(crate) fn retire_all<const FORWARD: bool>(&mut self, work: &work::Work) {
+        let entries = self.0.drain();
+        if FORWARD {
+            for entry in entries {
+                entry.statement.retire(work);
+            }
+        } else {
+            for entry in entries.rev() {
+                entry.statement.retire(work);
+            }
+        }
+    }
+}
+
+impl Last<'_> {
+    pub(crate) fn retire(self, work: &work::Work) -> usize {
+        let (stmt, index) = self.0.pop();
+        stmt.statement.retire(work);
+        index
+    }
+}
+
+impl<'slot, 'd, I: catalogs::Catalog, const READY: bool> Slots<'slot, 'd, I, READY> {
+    pub(crate) fn new(
+        source: &'slot array::raw::Partition<local::Fields<'d, I>, app::Retired>,
+    ) -> Self {
+        let Some(slots) = source.try_slots() else {
+            unreachable!("catalog")
+        };
+        Self(slots)
+    }
+
+    pub(in crate::engine::api) fn select<C: control::Program<I>>(
+        &mut self,
+        _: &C,
+    ) -> &mut Prepared {
+        let Some(stmt) = self.0.get_mut(C::SLOT) else {
+            unreachable!("program")
+        };
+        stmt
+    }
 }

@@ -1,35 +1,109 @@
 use crate::{
     api::{Static, work::Work},
+    conn::app,
     open::journal,
     row, sys,
 };
 use std::{cell, marker::PhantomData, mem, ptr};
 use sys::sql::PrepareError;
 
+pub(crate) enum Stored {}
+
 /// Owns one live native statement, tied to the database that prepared it.
-pub(crate) struct Statement<'db> {
+pub(crate) struct Statement<Owner = Stored> {
     pub(in crate::engine) raw: ptr::NonNull<libsqlite3_sys::sqlite3_stmt>,
-    pub(super) database: PhantomData<&'db sys::ffi::Connection>,
+    database: PhantomData<Owner>,
 }
 
-impl<'db> Statement<'db> {
-    pub(crate) fn prepare(
-        db: &'db sys::ffi::Connection,
+impl Statement {
+    pub(in crate::engine) fn catalog(
+        db: app::CatalogDb<'_>,
         work: &Work,
         sql: sys::Sql<'_>,
         flags: u32,
     ) -> Result<Self, PrepareError> {
-        let (stmt, rest) = db.prepare(sql, flags)?;
-        let bytes = sql.bytes().len();
-        let stmt = stmt.ok_or(PrepareError::Missing(bytes as u32))?;
-        let tail = rest.bytes().trim_ascii_start();
+        let stmt = Statement::prepare(db.connection(), work, sql, flags)?;
+        Ok(Self {
+            raw: stmt.raw,
+            database: PhantomData,
+        })
+    }
+}
+
+impl<'db> Statement<&'db sys::Connection> {
+    pub(super) fn prepare(
+        db: &'db sys::Connection,
+        work: &Work,
+        sql: sys::Sql<'_>,
+        flags: u32,
+    ) -> Result<Self, PrepareError> {
+        let bytes = sql.bytes();
+        let mut stmt = ptr::null_mut();
+        let mut tail = ptr::null();
+        // SAFETY: Sql admits this length for the live input and both outputs are writable.
+        let code = unsafe {
+            libsqlite3_sys::sqlite3_prepare_v3(
+                db.raw.as_ptr(),
+                bytes.as_ptr().cast(),
+                bytes.len() as i32,
+                flags,
+                &mut stmt,
+                &mut tail,
+            )
+        };
+        super::result(sys::Action::Prepare, code).map_err(PrepareError::Native)?;
+        let stmt = ptr::NonNull::new(stmt).map(|raw| Self {
+            raw,
+            database: PhantomData,
+        });
+        let start = bytes.as_ptr().addr();
+        let Some(rest) = tail
+            .addr()
+            .checked_sub(start)
+            .and_then(|offset| bytes.get(offset..))
+        else {
+            if let Some(stmt) = stmt {
+                stmt.retire(work);
+            }
+            return Err(PrepareError::Window {
+                delta: tail.addr().wrapping_sub(start),
+                len: bytes.len(),
+            });
+        };
+        let stmt = stmt.ok_or(PrepareError::Missing(bytes.len() as u32))?;
+        let tail = rest.trim_ascii_start();
         if !matches!(tail, [] | [0]) {
             stmt.retire(work);
-            return Err(PrepareError::Tail((bytes - tail.len()) as u32));
+            return Err(PrepareError::Tail((bytes.len() - tail.len()) as u32));
         }
         Ok(stmt)
     }
 
+    pub(in crate::engine) fn integer(&mut self) -> Result<i64, sys::Failure> {
+        Ok(sys::Row::first(self, row::Class::Integer)?.integer(0))
+    }
+
+    pub(super) fn journal(&mut self) -> Result<journal::Mode, sys::Failure> {
+        let bytes = sys::Row::first(self, row::Class::Text)?.bytes::<true>(0)?;
+        if bytes.eq_ignore_ascii_case(b"delete") {
+            Ok(journal::Mode::Delete)
+        } else if bytes.eq_ignore_ascii_case(b"truncate") {
+            Ok(journal::Mode::Truncate)
+        } else if bytes.eq_ignore_ascii_case(b"persist") {
+            Ok(journal::Mode::Persist)
+        } else if bytes.eq_ignore_ascii_case(b"memory") {
+            Ok(journal::Mode::Memory)
+        } else if bytes.eq_ignore_ascii_case(b"wal") {
+            Ok(journal::Mode::Wal)
+        } else if bytes.eq_ignore_ascii_case(b"off") {
+            Ok(journal::Mode::Off)
+        } else {
+            Err(crate::Error::JournalMode.into())
+        }
+    }
+}
+
+impl<Owner> Statement<Owner> {
     pub(crate) fn binder(&mut self, bytes: usize) -> Binder<'_> {
         Binder {
             statement: self.raw,
@@ -105,50 +179,6 @@ impl<'db> Statement<'db> {
         unsafe { libsqlite3_sys::sqlite3_clear_bindings(self.raw.as_ptr()) };
     }
 
-    fn first(&mut self, expected: row::Class) -> Result<(), sys::Failure> {
-        check_cols(self.columns(), 1)?;
-        if let sys::Step::Done = sys::Step::try_from(self.step())? {
-            return Err(crate::Error::QueryReturnedNoRows.into());
-        }
-        // SAFETY: this statement is on a row with the admitted single column.
-        let actual = unsafe { row::raw::kind(self.raw, 0) };
-        if !expected.is_match(actual) {
-            return Err(crate::Error::ColumnType {
-                column: 0,
-                expected,
-                actual,
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    pub(in crate::engine) fn integer(&mut self) -> Result<i64, sys::Failure> {
-        self.first(row::Class::Integer)?;
-        Ok(unsafe { libsqlite3_sys::sqlite3_column_int64(self.raw.as_ptr(), 0) })
-    }
-
-    pub(super) fn journal(&mut self) -> Result<journal::Mode, sys::Failure> {
-        self.first(row::Class::Text)?;
-        // SAFETY: this is the admitted UTF-8 column of the current, exclusively held row.
-        let bytes = unsafe { row::raw::bytes::<true>(self.raw, 0) }?;
-        if bytes.eq_ignore_ascii_case(b"delete") {
-            Ok(journal::Mode::Delete)
-        } else if bytes.eq_ignore_ascii_case(b"truncate") {
-            Ok(journal::Mode::Truncate)
-        } else if bytes.eq_ignore_ascii_case(b"persist") {
-            Ok(journal::Mode::Persist)
-        } else if bytes.eq_ignore_ascii_case(b"memory") {
-            Ok(journal::Mode::Memory)
-        } else if bytes.eq_ignore_ascii_case(b"wal") {
-            Ok(journal::Mode::Wal)
-        } else if bytes.eq_ignore_ascii_case(b"off") {
-            Ok(journal::Mode::Off)
-        } else {
-            Err(crate::Error::JournalMode.into())
-        }
-    }
-
     pub(in crate::engine) fn finalize(self) -> Option<sys::Finalized> {
         let code = unsafe { libsqlite3_sys::sqlite3_finalize(self.raw.as_ptr()) };
         super::result(sys::Action::Finalize, code)
@@ -163,7 +193,7 @@ impl<'db> Statement<'db> {
     }
 }
 
-fn check_cols(actual: u32, expected: usize) -> Result<u32, crate::Error> {
+pub(super) fn check_cols(actual: u32, expected: usize) -> Result<u32, crate::Error> {
     if expected != usize::MAX && actual as usize != expected {
         return Err(crate::Error::ColumnCount {
             expected,
@@ -180,7 +210,7 @@ impl Ending {
         Self(cell::Cell::new(None))
     }
 
-    pub(in crate::engine) fn step(&self, stmt: &mut Statement<'_>) -> i32 {
+    pub(in crate::engine) fn step(&self, stmt: &mut Statement) -> i32 {
         self.0.set(Some(stmt.raw));
         let result = stmt.step();
         self.0.set(None);

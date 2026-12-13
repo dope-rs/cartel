@@ -1,17 +1,19 @@
+use cartel_example::Cli;
 use cartel_sqlite::{
     Budget, Busy, Cache, Limits, Lookaside, Memory, Parameters, Program, Progress, Results, Scan,
     Work, sql::Cursor as _,
 };
-use clap::{Arg, Command, arg, value_parser};
+use clap::{Command, arg, value_parser};
 use dope_core::{
-    dope_sys::{io::reactor::event, table::token::host},
-    driver::{life::domain, retained::flight::Arena, settings::Config},
+    dope_sys::io::reactor::event,
+    driver::{life::domain, settings::Config},
+    ring::{Engine, Spec},
 };
-use dope_fiber::{dope, fiber};
+use dope_fiber::{fiber, session::Drive as _};
 use dope_manifold::timing::Throughput;
 use std::{fmt::Debug, num::NonZero, path::PathBuf, time::Duration};
 
-mod ffi;
+mod sealed;
 
 const FROM_ZERO: &[&str] = &[
     "CREATE TABLE item (id INTEGER PRIMARY KEY, lookup_key INTEGER NOT NULL)",
@@ -45,40 +47,42 @@ cartel_sqlite::sqlite_database! {
     }
 }
 
+struct Input {
+    database: PathBuf,
+    action: Action,
+}
+
 enum Action {
     Add { id: i64, key: i64 },
     Get { key: i64 },
     List,
 }
 
-fn key() -> Arg {
-    arg!(key: <KEY>).value_parser(value_parser!(i64))
-}
-
-fn input() -> Result<(PathBuf, Action), String> {
-    let id = arg!(id: <ID>).value_parser(value_parser!(i64));
+fn input() -> Input {
+    let id = arg!(<ID>).value_parser(value_parser!(i64));
+    let key = || arg!(<KEY>).value_parser(value_parser!(i64));
     let mut args = Command::new("cartel-sqlite")
-        .arg(arg!(database: <DATABASE>).value_parser(value_parser!(PathBuf)))
+        .arg(arg!(<DATABASE>).value_parser(value_parser!(PathBuf)))
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(Command::new("add").args([id, key()]))
         .subcommand(Command::new("get").arg(key()))
         .subcommand(Command::new("list"))
         .get_matches();
-    let database = args.remove_one("database").ok_or("missing database")?;
-    let (name, mut args) = args.remove_subcommand().ok_or("missing command")?;
+    let database = Cli::required(args.remove_one("DATABASE"));
+    let (name, mut command) = Cli::required(args.remove_subcommand());
     let action = match name.as_str() {
-        "list" => Action::List,
         "add" => Action::Add {
-            id: args.remove_one("id").ok_or("missing id")?,
-            key: args.remove_one("key").ok_or("missing key")?,
+            id: Cli::required(command.remove_one("ID")),
+            key: Cli::required(command.remove_one("KEY")),
         },
         "get" => Action::Get {
-            key: args.remove_one("key").ok_or("missing key")?,
+            key: Cli::required(command.remove_one("KEY")),
         },
-        _ => return Err("unknown command".into()),
+        "list" => Action::List,
+        _ => unreachable!("command"),
     };
-    Ok((database, action))
+    Input { database, action }
 }
 
 fn message(error: impl Debug) -> String {
@@ -86,19 +90,20 @@ fn message(error: impl Debug) -> String {
 }
 
 fn main() -> Result<(), String> {
-    let (database, action) = input()?;
-    let plan = ffi::install()
+    let Input { database, action } = input();
+    let plan = sealed::install()
         .map_err(message)?
         .open::<Vault>(database, LIMITS, MEMORY)
         .map_err(message)?;
     let mut place = domain::Place::default();
-    let (result, cleanup) = plan.run(
-        Config::for_profile::<Throughput>(),
-        &mut place,
-        &mut Report,
-        |app| {
-            let mut db = app.root_client().map_err(message)?;
-            app.drive((), fiber!('_ => async move {
+    let (result, cleanup) = plan
+        .run(
+            Config::for_profile::<Throughput>(),
+            &mut place,
+            &mut Report,
+            |app| {
+                let mut db = app.root_client().map_err(message)?;
+                app.drive((), fiber!('_ => async move {
                 match action {
                     Action::Add { id, key } => {
                         let tx = db.transaction().await.map_err(message)?;
@@ -117,13 +122,17 @@ fn main() -> Result<(), String> {
                 }
             }))
             .map_err(message)?
-        },
-    ).map_err(|error| message(error.kind()))?;
-    let result = result.map_err(|error| match error {
-        domain::Error::Storage(cause) => format!("storage {cause:?}, completion {cleanup:?}"),
-        domain::Error::Close(close) => format!(
-            "close {:?}, operation {:?}, completion {cleanup:?}", close.failure(), close.result()
-        ),
+            },
+        )
+        .map_err(|error| message(error.kind()))?;
+    let result = result.map_err(|error| {
+        let cause = error.cause();
+        let output = match &error {
+            domain::Error::Storage(_) => None,
+            domain::Error::Close(state) => state.result().as_ref().ok(),
+            domain::Error::Retired { result, .. } => result.as_ref().ok(),
+        };
+        format!("runtime {cause:?}, operation {output:?}, completion {cleanup:?}")
     })?;
     if let Err(failure) = cleanup {
         return Err(format!("operation {result:?}, completion {failure:?}"));
@@ -137,7 +146,7 @@ fn main() -> Result<(), String> {
 struct Report;
 
 impl event::Report for Report {
-    type Event = <Arena as host::raw::Drain>::Reported;
+    type Event = <Engine as Spec>::Reported;
 
     fn report(&mut self, event: Self::Event) {
         if !matches!(event, event::Reclaimed::Shutdown) {

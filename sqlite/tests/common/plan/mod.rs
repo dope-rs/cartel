@@ -1,6 +1,6 @@
-use crate::common::catalog::{ITEMS_TABLE, STABLE_COMMANDS, Stable};
+use crate::common::catalog::ITEMS_TABLE;
 use crate::common::database::COMMANDS;
-use crate::common::{MEMORY, Shutdown, engine::contend, schema};
+use crate::common::{MEMORY, Probe as _, Shutdown, engine::contend, schema};
 use cartel_sqlite::{
     Catalog, Connection, Installed, Limits, Memory, OpenOptions, Statement, Value,
 };
@@ -15,8 +15,8 @@ use dope_core::{
     executor::{Build as _, boot, session},
 };
 use dope_manifold::timing::Throughput;
-use dope_test::{fibers, harness::support::file};
-use std::{fmt, path, ptr};
+use dope_test::{harness::support::file, turn};
+use std::{fmt, path};
 
 pub mod late;
 
@@ -28,9 +28,10 @@ pub enum Error {
     Create(String),
     Domain(domain::Cause<runtime::Error>, Result<(), open::Failure>),
     Completion(open::Failure),
+    ExpectedStep(Run<()>),
     Client(cartel_sqlite::Error),
     Call(cartel_sqlite::Error),
-    Run(fibers::Run),
+    Run(turn::Run),
 }
 
 impl From<runtime::Error> for Error {
@@ -59,13 +60,16 @@ pub struct Polls<'a, R> {
     pub count: &'a mut usize,
 }
 
-pub struct Cancel<R>(pub R);
+pub struct Pending<R>(pub R);
 
-impl<'d, R: boot::Root<'d>> boot::Root<'d> for Cancel<R> {
-    type Output = bool;
+impl<'d, R: boot::Root<'d>> boot::Root<'d> for Pending<R> {
+    type Output = Option<R>;
 
-    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, bool> {
-        boot::Poll::Ready(matches!(self.0.poll(context), boot::Poll::Pending(_)))
+    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+        boot::Poll::Ready(match self.0.poll(context) {
+            boot::Poll::Pending(root) => Some(root),
+            boot::Poll::Ready(_) => None,
+        })
     }
 }
 
@@ -188,7 +192,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             Connection<'app, 'local, 'd, I>,
         ) -> Result<
             Result<R, cartel_sqlite::Error>,
-            fibers::Run,
+            turn::Run,
         >,
     {
         let result = self.try_app(
@@ -233,12 +237,22 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
             .map_err(|error| Error::Create(format!("{:?}", error.kind())))?;
         match result {
             Ok(output) => Ok((output, cleanup)),
-            Err(error) => Err(Error::Domain(error.cause().map_storage(|cause| *cause), cleanup)),
+            Err(error) => Err(Error::Domain(
+                error.cause().map_storage(|cause| *cause),
+                cleanup,
+            )),
         }
     }
 
     pub fn try_install(self) -> Result<Run<()>, Error> {
         self.try_app(|_| (), &mut Shutdown)
+    }
+
+    pub fn try_rejected(self) -> Result<cartel_sqlite::Error, Error> {
+        match self.try_install()? {
+            Err(open::RunError::Install(open::Error::Step(error))) => Ok(error),
+            other => Err(Error::ExpectedStep(other)),
+        }
     }
 
     #[track_caller]
@@ -248,7 +262,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         stmt: Statement<I, SLOT>,
     ) -> Result<i64, Error> {
         self.try_run(reason, move |driver, conn| {
-            fibers::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&conn, (), ()))
+            turn::TEST.try_run(driver, stmt.run::<Value<i64>, _>(&conn, (), ()))
         })
     }
 
@@ -260,46 +274,5 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     ) -> Result<Self, Error> {
         let storage = db.plan::<I>(limits, memory).map_err(Error::Plan)?;
         Ok(Self { storage, base })
-    }
-}
-
-impl Plan<'_, Stable> {
-    /// # Safety
-    /// SQLite must have no installed Cartel runtime and no concurrent callers.
-    pub unsafe fn initialize(
-        path: &path::Path,
-        before: &[&str],
-        after: &[&str],
-    ) -> Result<(), std::ffi::NulError> {
-        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-        let mut db = ptr::null_mut();
-        assert_eq!(
-            unsafe { libsqlite3_sys::sqlite3_open(path.as_ptr(), &mut db) },
-            libsqlite3_sys::SQLITE_OK
-        );
-        for sql in before.iter().chain(STABLE_COMMANDS).chain(after) {
-            let sql = std::ffi::CString::new(*sql)?;
-            assert_eq!(
-                unsafe {
-                    libsqlite3_sys::sqlite3_exec(
-                        db,
-                        sql.as_ptr(),
-                        None,
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                    )
-                },
-                libsqlite3_sys::SQLITE_OK
-            );
-        }
-        assert_eq!(
-            unsafe { libsqlite3_sys::sqlite3_close(db) },
-            libsqlite3_sys::SQLITE_OK
-        );
-        assert_eq!(
-            unsafe { libsqlite3_sys::sqlite3_shutdown() },
-            libsqlite3_sys::SQLITE_OK
-        );
-        Ok(())
     }
 }

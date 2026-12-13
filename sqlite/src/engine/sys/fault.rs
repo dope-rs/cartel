@@ -101,7 +101,10 @@ impl Fault {
         matches!(self.kind, Kind::Busy)
     }
 
-    pub(in crate::engine) fn rewind(self, stmt: &mut sys::Statement<'_>) -> Result<(), Self> {
+    pub(in crate::engine) fn rewind(
+        self,
+        stmt: &mut sys::Statement<&sys::Connection>,
+    ) -> Result<(), Self> {
         let code = stmt.reset();
         if code == libsqlite3_sys::SQLITE_OK || code == self.code.get() {
             Ok(())
