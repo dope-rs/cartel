@@ -2,7 +2,9 @@ use crate::database::{
     Argument, Dialect,
     bindings::{Bindings, same, ungroup},
     model::{self, Model, Scope},
+    one, reject,
     scalar::{self, array, builtin, literal},
+    sql::Sql,
 };
 use crate::ext;
 use proc_macro2::TokenStream;
@@ -11,23 +13,22 @@ use std::{borrow::Cow, ptr};
 
 pub(super) enum Column<'a> {
     Local(&'a str, &'a syn::Type),
-    Import(&'a Model, String),
+    Import(&'a Model, syn::Ident),
 }
 
 impl Column<'_> {
-    pub(super) fn name(&self) -> Cow<'_, str> {
+    pub(super) fn name(&self, alias: Option<usize>) -> Sql {
         match self {
-            Self::Local(name, _) => Cow::Borrowed(name),
-            Self::Import(model, key) => Cow::Owned(format!("\0{}:{key}\0", model.table)),
+            Self::Local(name, _) => model::column(alias, name),
+            Self::Import(model, field) => Sql::column(&model.name, alias, Some(field)),
         }
     }
 
     pub(super) fn ty(&self) -> Cow<'_, syn::Type> {
         match self {
             Self::Local(_, ty) => Cow::Borrowed(ty),
-            Self::Import(model, key) => {
+            Self::Import(model, field) => {
                 let name = &model.name;
-                let field = quote::format_ident!("__cartel_column_{key}");
                 Cow::Owned(
                     syn::parse_quote!(<#name as ::cartel_pg::sql::Column<{ #name::#field().0 }>>::Value),
                 )
@@ -73,20 +74,20 @@ impl<'a> Fields<'a> {
                     syn::Error::new_spanned(field, "expected a joined model component")
                 })
             }
-            _ => Err(syn::Error::new_spanned(expr, "expected a model argument")),
+            _ => reject(expr, "expected a model argument"),
         }
     }
 
-    pub(super) fn value(&self, expr: &syn::Expr) -> Option<(String, &'a syn::Type)> {
+    pub(super) fn value(&self, expr: &syn::Expr) -> Option<(Sql, &'a syn::Type)> {
         let Scope::Value(slot, ty) = self.argument(ext::expr_ident(expr)?)? else {
             return None;
         };
-        Some((format!("input.f{slot}"), *ty))
+        Some((format!("input.f{slot}").into(), *ty))
     }
 
     pub(super) fn field(&self, expr: &syn::Expr) -> syn::Result<Column<'a>> {
         let syn::Expr::Field(field) = expr else {
-            return Err(syn::Error::new_spanned(expr, "expected a model field"));
+            return reject(expr, "expected a model field");
         };
         let scope = self.scope(base(field)?)?;
         let mut target = self.arguments[0].2;
@@ -94,10 +95,7 @@ impl<'a> Fields<'a> {
             target = &pair[0];
         }
         if !ptr::eq(scope, target) {
-            return Err(syn::Error::new_spanned(
-                field,
-                "expected a target model field",
-            ));
+            return reject(field, "expected a target model field");
         }
         Ok(scope.column(field)?.1)
     }
@@ -106,7 +104,7 @@ impl<'a> Fields<'a> {
         &self,
         expr: &syn::Expr,
         bindings: &mut Bindings,
-    ) -> syn::Result<(String, syn::Type)> {
+    ) -> syn::Result<(Sql, syn::Type)> {
         let expr = ungroup(expr);
         match expr {
             syn::Expr::Field(field) => self.column_type(expr, field, bindings, false),
@@ -144,7 +142,7 @@ impl<'a> Fields<'a> {
         &self,
         expr: &syn::Expr,
         bindings: &mut Bindings,
-    ) -> syn::Result<(String, syn::Type)> {
+    ) -> syn::Result<(Sql, syn::Type)> {
         let expr = ungroup(expr);
         let (Dialect::Postgres, syn::Expr::Field(field)) = (bindings.dialect, expr) else {
             return self.expression(expr, bindings);
@@ -158,15 +156,12 @@ impl<'a> Fields<'a> {
         field: &syn::ExprField,
         bindings: &mut Bindings,
         describe: bool,
-    ) -> syn::Result<(String, syn::Type)> {
+    ) -> syn::Result<(Sql, syn::Type)> {
         let scope = self
             .scope(base(field)?)
             .map_err(|error| scalar::rejected(self, bindings, expr, error))?;
         if self.write_only.is_some_and(|target| ptr::eq(scope, target)) {
-            return Err(syn::Error::new_spanned(
-                field,
-                "insert values read only source fields",
-            ));
+            return reject(field, "insert values read only source fields");
         }
         let (alias, column) = scope.column(field)?;
         let declared = column.ty();
@@ -182,17 +177,16 @@ impl<'a> Fields<'a> {
             }
             _ => declared.into_owned(),
         };
-        Ok((model::column(alias, &column.name(), self.qualified), ty))
+        Ok((column.name(self.qualified.then_some(alias)), ty))
     }
 
     pub(super) fn window(
         &self,
         call: &syn::ExprMethodCall,
         bindings: &mut Bindings,
-    ) -> syn::Result<(String, TokenStream)> {
-        use crate::database::one;
+    ) -> syn::Result<(Sql, TokenStream)> {
         let syn::Expr::Call(fun) = &*call.receiver else {
-            return Err(syn::Error::new_spanned(call, "expected a window function"));
+            return reject(call, "expected a window function");
         };
         let name = function(&fun.func)
             .ok_or_else(|| syn::Error::new_spanned(&fun.func, "expected a window function"))?;
@@ -201,7 +195,7 @@ impl<'a> Fields<'a> {
             "row_number" | "rank" | "dense_rank"
                 if fun.args.is_empty() && name.arguments.is_none() =>
             {
-                (format!("{}()", method.to_ascii_uppercase()), quote!(i64))
+                (Sql::from(method.to_ascii_uppercase()) + "()", quote!(i64))
             }
             "lag" | "lead" if fun.args.len() == 2 => {
                 let (field, ty) = self.expression(&fun.args[0], bindings)?;
@@ -211,21 +205,18 @@ impl<'a> Fields<'a> {
                     if args.len() != 2
                         || !matches!(&args[0], syn::GenericArgument::Type(syn::Type::Infer(_)))
                     {
-                        return Err(syn::Error::new_spanned(
-                            types,
-                            "lag and lead infer the input type",
-                        ));
+                        return reject(types, "lag and lead infer the input type");
                     }
                     let syn::GenericArgument::Type(out) = &args[1] else {
-                        return Err(syn::Error::new_spanned(types, "expected a result type"));
+                        return reject(types, "expected a result type");
                     };
                     bindings.checks.extend(same(&ty, out, &fun.args[0]));
                 } else if !name.arguments.is_none() {
-                    return Err(syn::Error::new_spanned(name, "unexpected window arguments"));
+                    return reject(name, "unexpected window arguments");
                 }
                 let cell = scalar::basis(&ty, bindings.dialect);
                 (
-                    format!("{}({field},{offset})", method.to_ascii_uppercase()),
+                    Sql::from(method.to_ascii_uppercase()) + "(" + field + "," + offset + ")",
                     quote!(::core::option::Option<#cell>),
                 )
             }
@@ -235,25 +226,19 @@ impl<'a> Fields<'a> {
             "count" | "sum" | "avg" | "min" | "max" if name.arguments.is_none() => {
                 self.aggregate(&method, one(&fun.args, fun)?, bindings)?
             }
-            _ => return Err(syn::Error::new_spanned(fun, "unsupported window function")),
+            _ => return reject(fun, "unsupported window function"),
         };
         let syn::Expr::Closure(window) = one(&call.args, call)? else {
-            return Err(syn::Error::new_spanned(
-                call,
-                "expected a window declaration",
-            ));
+            return reject(call, "expected a window declaration");
         };
         let syn::Pat::Ident(arg) = one(&window.inputs, window)? else {
-            return Err(syn::Error::new_spanned(
-                window,
-                "expected a window argument",
-            ));
+            return reject(window, "expected a window argument");
         };
         let mut body = &*window.body;
         let mut clauses = Vec::new();
         while let syn::Expr::MethodCall(clause) = body {
             if !clause.attrs.is_empty() || clause.turbofish.is_some() {
-                return Err(syn::Error::new_spanned(clause, "expected a window clause"));
+                return reject(clause, "expected a window clause");
             }
             clauses.push(clause);
             body = &clause.receiver;
@@ -261,9 +246,9 @@ impl<'a> Fields<'a> {
         if !ext::is_plain(arg)
             || !ext::expr_ident(body).is_some_and(|id| ext::name(id) == ext::name(&arg.ident))
         {
-            return Err(syn::Error::new_spanned(body, "unknown window argument"));
+            return reject(body, "unknown window argument");
         }
-        let (mut parts, mut order) = (String::new(), String::new());
+        let (mut parts, mut order) = (Sql::default(), Sql::default());
         for clause in clauses.into_iter().rev() {
             let expr = one(&clause.args, clause)?;
             let (target, prefix, (expr, suffix)) = match clause.method.to_string().as_str() {
@@ -281,12 +266,14 @@ impl<'a> Fields<'a> {
                 }
             };
             let (sql, _) = self.expression(expr, bindings)?;
-            target.extend([if target.is_empty() { prefix } else { "," }, &sql, suffix]);
+            *target += if target.is_empty() { prefix } else { "," };
+            *target += sql;
+            *target += suffix;
         }
         if !parts.is_empty() && !order.is_empty() {
-            parts.push(' ');
+            parts += " ";
         }
-        Ok((format!("{sql} OVER ({parts}{order})"), ty))
+        Ok((sql + " OVER (" + parts + order + ")", ty))
     }
 
     pub(super) fn aggregate(
@@ -294,11 +281,10 @@ impl<'a> Fields<'a> {
         name: &str,
         expr: &syn::Expr,
         bindings: &mut Bindings,
-    ) -> syn::Result<(String, TokenStream)> {
-        use crate::database::Dialect;
+    ) -> syn::Result<(Sql, TokenStream)> {
         if name == "count" {
             let (sql, _) = self.expression(expr, bindings)?;
-            return Ok((format!("COUNT({sql})"), quote!(i64)));
+            return Ok((Sql::from("COUNT(") + sql + ")", quote!(i64)));
         }
         let (sql, operand) = self.operand(expr, bindings)?;
         let operand = scalar::basis(&operand, bindings.dialect);
@@ -323,32 +309,24 @@ impl<'a> Fields<'a> {
             }
             ("sum" | "avg", Dialect::Sqlite) => {
                 let syn::Type::Path(path) = &operand else {
-                    return Err(syn::Error::new_spanned(
-                        operand,
-                        "numeric aggregate requires a numeric field",
-                    ));
+                    return reject(operand, "numeric aggregate requires a numeric field");
                 };
                 let id = path.path.segments.last().map(|seg| &seg.ident);
                 let input = id.map(ToString::to_string);
                 let result = match (name, input.as_deref()) {
                     ("sum", Some("i32" | "i64")) => quote!(i64),
                     ("avg", Some("i32" | "i64")) | (_, Some("f64")) => quote!(f64),
-                    _ => {
-                        return Err(syn::Error::new_spanned(
-                            operand,
-                            "unsupported aggregate result for this dialect",
-                        ));
-                    }
+                    _ => return reject(operand, "unsupported aggregate result for this dialect"),
                 };
                 bindings
                     .checks
                     .extend(same(&quote!(::core::primitive::#id), &operand, expr));
                 result
             }
-            _ => return Err(syn::Error::new_spanned(expr, "unknown aggregate")),
+            _ => return reject(expr, "unknown aggregate"),
         };
         Ok((
-            format!("{}({sql})", name.to_ascii_uppercase()),
+            Sql::from(name.to_ascii_uppercase()) + "(" + sql + ")",
             quote!(::core::option::Option<#ty>),
         ))
     }

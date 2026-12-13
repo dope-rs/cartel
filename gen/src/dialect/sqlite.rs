@@ -17,7 +17,7 @@ pub(crate) fn schema(attr: &syn::Attribute) -> syn::Result<TokenStream> {
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("version") && version.is_none() {
             let lit: syn::LitInt = meta.value()?.parse()?;
-            version = Some(lit.base10_parse::<NonZeroI32>()?.get());
+            version = Some(lit.base10_parse::<NonZeroI32>()?);
         } else if meta.path.is_ident("from_zero") && ddl.is_none() {
             ddl = Some(meta.value()?.parse::<syn::Expr>()?);
         } else {
@@ -31,14 +31,14 @@ pub(crate) fn schema(attr: &syn::Attribute) -> syn::Result<TokenStream> {
             "version and from_zero are both required",
         ));
     };
+    let version = version.get();
     Ok(quote! {
         const SCHEMA: ::core::option::Option<&::cartel_sqlite::Schema<'_>> = ::core::option::Option::Some(&const {
-            if let ::core::option::Option::Some(version) = ::core::num::NonZeroI32::new(#version)
-                && let ::core::result::Result::Ok(schema) = ::cartel_sqlite::Schema::from_zero(version, #ddl)
-            {
-                schema
-            } else {
-                panic!("invalid schema SQL")
+            let ::core::option::Option::Some(version) = ::core::num::NonZeroI32::new(#version)
+                else { panic!("invalid schema version") };
+            match ::cartel_sqlite::Schema::from_zero(version, #ddl) {
+                ::core::result::Result::Ok(schema) => schema,
+                ::core::result::Result::Err(_) => panic!("invalid schema SQL"),
             }
         });
     })
@@ -107,7 +107,7 @@ pub(crate) fn emit_query(
     let columns = if matches!(mode, Mode::Command) {
         quote!(0)
     } else {
-        quote!(<#row as ::cartel_sqlite::row::raw::Decode>::N_COLS)
+        quote!(<#row as ::cartel_sqlite::row::Decode>::N_COLS)
     };
     let input = param::lifetimes(&mut params, &mut code.params.names);
     let lives = input.iter().chain(&rows);
@@ -144,7 +144,7 @@ pub(crate) fn emit_query(
                 let view = code.params.names.lifetime("__cartel_view_");
                 break 'method (
                     quote!(mut),
-                    quote!(impl for<#view> ::cartel_sqlite::sql::Cursor<#view, #driver, Error = ::cartel_sqlite::Error, Row = <#row as ::cartel_sqlite::row::raw::Decode>::Borrowed<#view>>),
+                    quote!(impl for<#view> ::cartel_sqlite::sql::Cursor<#view, #driver, Error = ::cartel_sqlite::Error, Row = <#row as ::cartel_sqlite::row::Decode>::Borrowed<#view>>),
                     quote!(cursor::<#row, #depth>(#client, #values)),
                 );
             }

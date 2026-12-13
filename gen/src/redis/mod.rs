@@ -1,4 +1,4 @@
-use proc_macro2::{Delimiter, Group, TokenStream};
+use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::BTreeSet;
 use syn::{GenericArgument, punctuated::Punctuated};
@@ -7,29 +7,52 @@ mod command;
 mod layout;
 mod scope;
 
-pub(super) fn expand(input: syn::ItemTrait) -> syn::Result<TokenStream> {
+pub(super) fn expand(input: syn::File) -> syn::Result<TokenStream> {
     let mut bodies = Default::default();
     let mut shared = BTreeSet::new();
-    for (opcode, item) in input.items.into_iter().enumerate() {
-        let syn::TraitItem::Fn(method) = item else {
-            return Err(syn::Error::new_spanned(
-                item,
-                "expected a Redis command signature",
-            ));
+    let mut traits = TokenStream::new();
+    let mut opcode = 0;
+    for item in input.items {
+        let syn::Item::Trait(group) = item else {
+            return Err(syn::Error::new_spanned(item, "expected a Redis family"));
         };
-        command::emit(&mut bodies, &mut shared, method, opcode)?;
+        let name = group.ident;
+        let mut methods = TokenStream::new();
+        let mut family = (name != "Driver").then_some(&mut methods);
+        for item in group.items {
+            let syn::TraitItem::Fn(method) = item else {
+                return Err(syn::Error::new_spanned(item, "expected a Redis command"));
+            };
+            command::emit(
+                &mut bodies,
+                family.as_deref_mut(),
+                &mut shared,
+                method,
+                opcode,
+            )?;
+            opcode += 1;
+        }
+        if !methods.is_empty() {
+            let target = quote!(crate::port::command::Direct<'app, 's, 'd, ID>);
+            traits.extend(quote! {
+                pub trait #name<'app, 's: 'app, 'd: 's, const ID: u8>: #target { #methods }
+                impl<'app, 's: 'app, 'd: 's, const ID: u8, T: #target> #name<'app, 's, 'd, ID> for T {}
+            });
+        }
     }
     let shared = scope::dispatch(&shared);
-    let [pooled, leased, acquired, calls] =
-        bodies.map(|parts| Group::new(Delimiter::Brace, parts.into_iter().collect()));
+    let [pooled, leased, acquired, calls, session, changes] = bodies;
     Ok(quote! {
         pub(crate) fn reusable<'a>(words: impl Iterator<Item = &'a [u8]>) -> bool {
             #shared
         }
-        pub mod batch #calls
-        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> #pooled
-        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID> #leased
-        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> crate::api::Acquired<'d, o3::mem::Lease<Redis<'app,'s,'d,B,ID>,o3::mem::lease::Open>> #acquired
+        #traits
+        pub trait Session<'app, 's: 'app, 'd: 's, const ID: u8> { #session }
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Session<'app, 's, 'd, ID> for Connection<'app, 's, 'd, B, ID> { #changes }
+        pub mod batch { #calls }
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Redis<'app, 's, 'd, B, ID> { #pooled }
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> Connection<'app, 's, 'd, B, ID> { #leased }
+        impl<'app, 's: 'app, 'd: 's, B: ?Sized, const ID: u8> crate::api::Acquired<'d, o3::mem::Lease<Redis<'app,'s,'d,B,ID>,o3::mem::lease::Open>> { #acquired }
     })
 }
 
@@ -142,6 +165,7 @@ pub(super) fn transaction(tokens: proc_macro2::TokenStream) -> syn::Result<Token
     let columns: Vec<_> = (0..count)
         .map(|i| quote::format_ident!("value_{i}"))
         .collect();
+    let values = (count != 0).then(|| quote!((#(#columns,)*)));
     let fields = quote! {
         #errors
         pub struct Fields;
@@ -153,7 +177,7 @@ pub(super) fn transaction(tokens: proc_macro2::TokenStream) -> syn::Result<Token
             fn read<'a, 's: 'a, 'd: 's>(fields: #frame::rows::Projection<'_,'a,'s,'d,#shape>) -> Self::Values<'a,'s,'d> {
                 #(let (#columns, fields) = fields.field();)*
                 let _ = &fields;
-                (#(#columns,)*)
+                #values
             }
         }
     };

@@ -10,15 +10,20 @@ enum Receiver {
 
 pub(super) fn direct(
     (pooled, leased, acquired): (
-        &mut Vec<TokenStream>,
-        Option<&mut Vec<TokenStream>>,
-        Option<&mut Vec<TokenStream>>,
+        &mut TokenStream,
+        Option<&mut TokenStream>,
+        Option<&mut TokenStream>,
     ),
+    family: Option<&mut TokenStream>,
     (name, args, encode): Method,
     result: &TokenStream,
     scope: Option<&TokenStream>,
     empty: Option<&syn::Ident>,
 ) {
+    let (pooled, leased, access) = match family {
+        Some(methods) => (methods, None, None),
+        None => (pooled, leased, Some(quote!(pub))),
+    };
     let check = empty.map(|list| quote!(if #list.is_empty() { return Command::empty(self); }));
     let ready = empty.is_some().then(|| quote!(, ()));
     let mode = quote!(crate::port::command::sessions::Conditional::<true>);
@@ -68,6 +73,6 @@ pub(super) fn direct(
                 Command::new(#target, frame, deadline)
             },
         };
-        output.push(quote! { pub fn #name(#binding, #args) -> #ret { #body } });
+        output.extend(quote! { #access fn #name(#binding, #args) -> #ret { #body } });
     }
 }

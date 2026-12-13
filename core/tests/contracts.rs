@@ -3,26 +3,36 @@ use dope_test::{harness::Executor, reclaim};
 use std::mem;
 
 use cartel_core::{
-    frame::{Buffer, Sensitivity},
-    queue, reply,
-    reply::{layout, raw::Receiver, recv, usage},
+    Bytes,
+    frame::Sensitivity,
+    queue,
+    reply::{
+        layout, recv,
+        store::{Arena, LaneIndex},
+        usage,
+    },
 };
-use dope::core::executor::task::wait;
-use dope::{core::driver::settings, manifold::network::conn::egress};
+use dope::{
+    core::driver::settings,
+    manifold::network::conn::egress::{self, NonEmpty},
+    net::link::egress::data,
+};
+use dope_fiber::task::wait;
 use o3::{
     base::cell::{brand, region},
     buffer::{
-        pool,
+        self, pool,
+        pool::state::Initialized,
         storage::inline,
-        write::{Commit, Sink as _},
+        write::{Commit, Sink as _, SpareExt as _},
     },
-    depot::queue::pool::fair,
+    depot::queue::pool::{Plan, fair::Lanes},
     mem::Rejected,
 };
 
 #[test]
 fn completed_frames() {
-    let pool = pool::Pool::try_new(1, 8).expect("the frame pool must allocate");
+    let pool = pool::Pool::<Initialized>::try_new(1, 8).expect("the frame pool must allocate");
     for (kind, bytes, cleared) in [
         (
             Sensitivity::Plain,
@@ -31,145 +41,120 @@ fn completed_frames() {
         ),
         (Sensitivity::Secret, b"secret".as_slice(), &[0; 6]),
     ] {
-        let origin;
         {
-            let span = (pool.acquire()).expect("the frame pool has one slot");
-            origin = span.as_ref().as_ptr();
-            let mut frame = Buffer::new(span, kind);
-            let mut out = frame.spare();
+            let span = pool.acquire().expect("the frame pool has one slot");
+            let mut frame = data::Frame::new(span, kind.policy::<Initialized>());
+            let mut out = frame.item_mut().spare();
             out.write_slice(bytes).expect("the frame fits");
             Commit::commit(out);
-            let frame = egress::NonEmpty::try_new(frame)
+            let frame = NonEmpty::try_new(frame)
                 .map_err(Rejected::discard)
                 .expect("nonempty initialized frame");
             assert_eq!(frame.as_inner().as_ref(), bytes);
             assert_eq!(pool.available(), 0);
         }
         assert_eq!(pool.available(), 1);
-        // SAFETY: The pool retains the slot; the completed frame initialized exactly bytes.len() bytes.
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(origin, bytes.len()) },
-            cleared
-        );
+        let mut returned = pool.acquire().expect("released slot");
+        let mut output = buffer::raw::Output::from(&mut returned);
+        assert_eq!(&output.as_mut_slice()[..bytes.len()], cleared);
     }
 }
 
 #[test]
-fn restores_input_credit() {
-    let requests = fair::Plan::new(1, 1).expect("required fixture outcome");
-    let replies = layout::Layout::new(
-        layout::Capacity::new(
-            layout::Lanes::new(1),
-            layout::Entries::new(1),
-            layout::Data::new(1),
-            usage::Bytes::new(1),
-            1,
-        ),
-        layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
-    )
-    .expect("topology fixture completed");
-    region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let requests = queue::Arena::try_new(requests, &token).expect("request storage");
-        let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
-            .expect("reply storage")
-            .try_arena::<(), ()>()
-            .expect("reply arena");
-        let arena = requests
-            .try_bind(replies.capacity())
-            .expect("matching lane extent");
-        let requests = unsafe { queue::raw::Lane::from_index(&arena, reply::raw::LaneIndex::ZERO) };
-        let replies = replies
-            .try_lane(reply::raw::LaneIndex::ZERO)
-            .expect("reply lane");
-        let (token, issue) = (&mut token, &mut issue);
-        let slot = requests.reserve().expect("request slot");
-        let first = Receiver::try_new(replies, token, issue, [recv::Accepted::Unit], ())
-            .expect("reply slot");
-        slot.push(token, egress::NonEmpty::from_array(&[11; 7]));
-        assert_eq!(requests.weight(token), 7);
-        assert_eq!(
-            requests
-                .pop_front(token)
-                .as_ref()
-                .map(|f| f.as_inner().as_ref()),
-            Some([11; 7].as_slice())
-        );
-        let slot = requests.reserve().expect("request slot");
-        let full = Receiver::try_new(replies, token, issue, [recv::Accepted::Unit], ());
-        drop(slot);
-        assert!(matches!(
-            full,
-            Err(recv::attach::Error::Full { len, capacity })
-                if len.get() == 1 && capacity.get() == 1
-        ));
-        assert!(requests.is_empty(token));
-        assert_eq!(requests.weight(token), 0);
-        assert_eq!(replies.depth(token).get(), 1);
-        drop(requests.reserve().expect("request credit returned"));
-        first.retire();
-    });
+fn reply_projection() {
+    let source = Bytes::new(b"abcd".as_slice().into(), None);
+    let field = source.try_project(1..3).expect("share").expect("field");
+    assert!(field.try_project(0..3).expect("invalid field").is_none());
+    let empty = field.try_project(2..2).expect("share").expect("end");
+    assert!(empty.is_empty());
+    let tail = field.project(1..2).expect("narrow");
+    assert!(std::ptr::eq(tail.as_ref(), &source[2..3]));
+    assert!(source.project(4..4).expect("end").is_empty());
+    assert!(tail.project(1..2).is_none());
 }
 
 #[test]
 fn queue_domain() {
-    let replies = layout::Layout::new(
-        layout::Capacity::new(
-            layout::Lanes::new(2),
-            layout::Entries::new(2),
-            layout::Data::new(2),
-            usage::Bytes::new(2),
-            2,
+    let small = &[11; 7];
+    let large = &[5; 50];
+    for (n, slots, index, frame, bytes) in [
+        (
+            1,
+            1,
+            LaneIndex::ZERO,
+            NonEmpty::from_array(small),
+            small.as_slice(),
         ),
-        layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1),
-    )
-    .expect("reply layout");
-    region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let replies = reply::raw::Storage::<(), usage::Usage>::try_new(replies, token.proof())
-            .expect("reply storage")
-            .try_arena::<(), ()>()
-            .expect("reply arena");
-        let config = fair::Plan::new(1, 1).expect("queue layout");
-        let mismatch = queue::Arena::<(), ()>::try_new(config, &token)
-            .expect("queue storage")
-            .try_bind(replies.capacity())
-            .err().expect("different lane extent");
-        assert_eq!((mismatch.expected.get(), mismatch.actual.get()), (2, 1));
-
-        let config = fair::Plan::new(3, 2).expect("queue layout");
-        let requests = queue::Arena::try_new(config, &token)
-            .expect("queue storage")
-            .try_bind(replies.capacity())
-            .expect("matching lane extent");
-        let first = unsafe { queue::raw::Lane::from_index(&requests, reply::raw::LaneIndex::ZERO) };
-        let reply = replies
-            .try_lane(reply::raw::LaneIndex::new::<1>())
-            .expect("second reply lane");
-        let second = unsafe { queue::raw::Lane::from_index(&requests, reply.index()) };
-        let slot = second.reserve().expect("request slot");
-        let response = Receiver::try_new(reply, &mut token, &mut issue, [recv::Accepted::Unit], ())
-            .expect("reply slot");
-        slot.push(&mut token, egress::NonEmpty::from_array(&[5; 50]));
-        assert!(first.is_empty(&token));
-        first
-            .reserve()
-            .expect("first lane slot")
-            .push(&mut token, egress::NonEmpty::from_array(&[1; 10]));
-        first
-            .reserve()
-            .expect("shared slot")
-            .push(&mut token, egress::NonEmpty::from_array(&[2; 20]));
-        assert_eq!((first.weight(&token), second.weight(&token)), (30, 50));
-        assert_eq!(
-            second
-                .pop_front(&mut token)
-                .as_ref()
-                .map(|f| f.as_inner().as_ref()),
-            Some([5; 50].as_slice())
+        (
+            2,
+            3,
+            LaneIndex::new::<1>(),
+            NonEmpty::from_array(large),
+            large.as_slice(),
+        ),
+    ] {
+        let plan = Plan::fair(slots, n).expect("queue layout");
+        let capacity = layout::Capacity::new(
+            layout::Lanes::new(n),
+            layout::Entries::new(n),
+            layout::Data::new(n),
+            usage::Bytes::new(n),
+            n,
         );
-        response.retire();
-    });
+        let limit = layout::Limit::new(layout::Data::new(1), usage::Bytes::new(1), 1);
+        let layout = layout::Layout::new(capacity, limit).expect("reply layout");
+        region::Seed::scope(&mut (), |seed, ()| {
+            let (seed, lanes) = seed.split();
+            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
+            let arena = Arena::<(), usage::Usage>::try_new(layout, &issue, lanes).expect("replies");
+            let lanes = Lanes::try_new(plan, &token).expect("requests");
+            let requests = arena.requests(lanes).expect("matching lane extent");
+            let key = arena.try_key(index).expect("reply lane");
+            let lane = queue::Lane::from(requests.binding(key));
+            let reply = arena.lane(key);
+            let (token, issue) = (&mut token, &mut issue);
+            let slot = lane.reserve().expect("request slot");
+            let response = reply
+                .try_register(token, issue, [recv::Accepted::Unit], ((), None))
+                .expect("reply slot");
+            slot.push(token, frame);
+            if n == 2 {
+                let key = arena.try_key(LaneIndex::ZERO).expect("first lane");
+                let first = queue::Lane::from(requests.binding(key));
+                assert!(first.is_empty(token));
+                for item in [
+                    NonEmpty::from_array(&[1; 10]),
+                    NonEmpty::from_array(&[2; 20]),
+                ] {
+                    first
+                        .reserve()
+                        .expect("dedicated or shared")
+                        .push(token, item);
+                }
+                assert_eq!(first.weight(token), 30);
+            }
+            assert_eq!(lane.weight(token), bytes.len());
+            assert_eq!(
+                lane.pop_front(token).expect("frame").as_inner().as_ref(),
+                bytes
+            );
+            if n == 1 {
+                let slot = lane.reserve().expect("request slot");
+                let full = reply.try_register(token, issue, [recv::Accepted::Unit], ((), None));
+                drop(slot);
+                assert!(matches!(
+                    full,
+                    Err(recv::attach::Error::Full { len, capacity })
+                        if len.get() == 1 && capacity.get() == 1
+                ));
+                assert!(lane.is_empty(token));
+                assert_eq!(lane.weight(token), 0);
+                assert_eq!(reply.depth(token).get(), 1);
+                drop(lane.reserve().expect("request credit returned"));
+            }
+            response.retire();
+        });
+    }
 }
 
 #[test]
@@ -185,10 +170,9 @@ fn clear_budget() {
                 let work = turn.turn().app();
                 let budget = work.remaining();
                 let token = context.region_token();
-                let plan = fair::Plan::new(budget + extra, 1).expect("queue layout");
-                let arena = queue::Arena::<_, ()>::try_new(plan, token).expect("queue storage");
-                let lane =
-                    unsafe { queue::raw::Lane::from_index(&arena, reply::raw::LaneIndex::ZERO) };
+                let plan = Plan::fair(budget + extra, 1).expect("queue layout");
+                let arena = Lanes::<_, ()>::try_new(plan, token).expect("queue storage");
+                let lane = queue::Lane::from(arena.bind(0).expect("request lane"));
                 if extra == 0 {
                     assert!(lane.clear(work, token, &ready) == egress::Cleared::Done);
                     assert_eq!(work.remaining(), budget);
@@ -197,15 +181,15 @@ fn clear_budget() {
                     let value = inline::Bytes::<{ mem::size_of::<usize>() }, u16>::from(
                         value.to_ne_bytes(),
                     );
-                    let value = egress::NonEmpty::try_new(value).expect("nonempty inline value");
+                    let value = NonEmpty::try_new(value).expect("nonempty inline value");
                     lane.reserve().expect("queue entry").push(token, value);
                 }
                 assert!(lane.clear(work, token, &ready) == expected);
                 assert_eq!(
-                    lane.pop_front(token).map(egress::NonEmpty::into_inner),
-                    (extra == 1).then(|| inline::Bytes::<{ mem::size_of::<usize>() }, u16>::from(
-                        budget.to_ne_bytes()
-                    ))
+                    lane.pop_front(token)
+                        .as_ref()
+                        .map(|f| f.as_inner().as_ref()),
+                    (extra == 1).then_some(budget.to_ne_bytes().as_slice())
                 );
                 assert!(lane.is_empty(token));
             }

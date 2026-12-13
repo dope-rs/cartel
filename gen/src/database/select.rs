@@ -1,13 +1,14 @@
 use crate::backend::Mode;
-use crate::database::{Argument, Dialect, bindings::Bindings, imported, model::Scope, one};
-use quote::quote;
-use std::mem;
+use crate::database::{Argument, Dialect, bindings::Bindings, model::Scope, one, reject, sql::Sql};
+use proc_macro2::TokenStream;
+use quote::{ToTokens, quote};
+use std::{mem, ops::AddAssign};
 use syn::punctuated::Punctuated;
 
 pub(super) enum Write {
-    Insert(String),
-    Conflict(String),
-    Final(String),
+    Insert(Sql),
+    Conflict(Sql),
+    Final(Sql),
 }
 
 pub(super) enum JoinKind {
@@ -21,21 +22,21 @@ pub(super) enum JoinKind {
 
 pub(super) struct Join {
     pub(super) kind: JoinKind,
-    pub(super) relation: String,
-    pub(super) on: String,
+    pub(super) relation: Sql,
+    pub(super) on: Sql,
 }
 
 #[derive(Default)]
 pub(super) struct Source {
-    pub(super) table: Option<String>,
-    pub(super) compound: Option<String>,
+    pub(super) table: Option<Sql>,
+    pub(super) compound: Option<Sql>,
     pub(super) joins: Vec<Join>,
 }
 
 #[derive(Default)]
 pub(super) struct Group {
-    pub(super) key: Option<(String, proc_macro2::TokenStream)>,
-    pub(super) having: Vec<String>,
+    pub(super) key: Option<(Sql, TokenStream)>,
+    pub(super) having: Vec<Sql>,
     pub(super) mode: Option<Mode>,
 }
 
@@ -46,10 +47,10 @@ pub(super) enum Lock {
 
 #[derive(Default)]
 pub(super) struct Page {
-    pub(super) ordering: Vec<String>,
+    pub(super) ordering: Vec<Sql>,
     pub(super) lock: Option<Lock>,
-    pub(super) limit: Option<String>,
-    pub(super) offset: Option<String>,
+    pub(super) limit: Option<Sql>,
+    pub(super) offset: Option<Sql>,
 }
 
 #[derive(Default)]
@@ -58,9 +59,9 @@ pub(super) struct Select {
     pub(super) source: Source,
     pub(super) group: Group,
     pub(super) page: Page,
-    pub(super) fields: Vec<String>,
-    pub(super) distinct: Option<String>,
-    pub(super) predicates: Vec<String>,
+    pub(super) fields: Vec<Sql>,
+    pub(super) distinct: Option<Sql>,
+    pub(super) predicates: Vec<Sql>,
     pub(super) change: Option<Write>,
 }
 
@@ -69,24 +70,57 @@ impl Select {
         self.change.is_some() && self.fields.is_empty()
     }
 
-    pub(super) fn is_full(&self, scope: &Scope<'_>, bindings: &mut Bindings, reason: &str) -> bool {
+    pub(super) fn try_full(
+        &mut self,
+        scope: &Scope<'_>,
+        bindings: &Bindings,
+        source: &impl ToTokens,
+        reason: &str,
+    ) -> syn::Result<Option<TokenStream>> {
         if self.terminal.is_some() || self.change.is_some() {
-            return false;
+            return reject(source, reason);
         }
         let mut fields = self.fields.iter();
         if self.fields.is_empty() || scope.has_cols(&mut fields) && fields.as_slice().is_empty() {
-            return true;
+            return Ok(None);
         }
         if !scope.is_import() {
-            return false;
+            return reject(source, reason);
         }
         let mut expected = Vec::new();
         scope.columns(&mut expected, true);
         let root = bindings.root;
-        let actual = imported::sql(&self.fields.join(","), bindings);
-        let expected = imported::sql(&expected.join(","), bindings);
-        bindings.checks.extend(quote!(assert!(#root::sql::Parts::is_equal((#actual).as_bytes(), (#expected).as_bytes()), #reason);));
-        true
+        let [actual, expected] = [&mut self.fields, &mut expected].map(|fields| {
+            let mut sql = Sql::default();
+            append(&mut sql, "", ",", fields.drain(..));
+            sql.emit(root)
+        });
+        Ok(Some(quote! {
+            let __columns: &str = #actual;
+            if !#root::sql::Parts::is_equal(__columns.as_bytes(), (#expected).as_bytes()) {
+                panic!(#reason);
+            }
+        }))
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        checked: Option<TokenStream>,
+        mut mapped: Option<Sql>,
+        root: &TokenStream,
+    ) {
+        if let Some(check) = checked {
+            if let Some(body) = self.source.compound.as_mut().or(mapped.as_mut()) {
+                let text = body.emit(root);
+                *body = Sql::fragment(quote!(const { #check #text }));
+            } else {
+                mapped = Some(Sql::fragment(quote!(const { #check __columns })));
+            }
+        }
+        if let Some(sql) = mapped {
+            self.fields.clear();
+            self.fields.push(sql);
+        }
     }
 
     pub(super) fn aggregate(
@@ -97,9 +131,9 @@ impl Select {
         binds: &mut Bindings,
         outer: &[Argument<'_>],
         expr: &syn::Expr,
-    ) -> syn::Result<proc_macro2::TokenStream> {
+    ) -> syn::Result<TokenStream> {
         let (sql, ty) = if name == "count" && args.is_empty() {
-            ("COUNT(*)".to_owned(), quote!(i64))
+            (Sql::from("COUNT(*)"), quote!(i64))
         } else {
             let (fields, body) = binds.closure(one(args, expr)?, &[scope], outer)?;
             fields.aggregate(name, body, binds)?
@@ -120,8 +154,8 @@ impl Select {
         Ok(shape)
     }
     pub(super) fn mutate(
-        &self,
-        mut sql: String,
+        &mut self,
+        mut sql: Sql,
         mut prefix: &str,
         dialect: Dialect,
         at: &syn::Expr,
@@ -132,16 +166,13 @@ impl Select {
             || self.group.mode.is_some()
             || self.distinct.is_some()
         {
-            return Err(syn::Error::new_spanned(at, "write targets one base model"));
+            return reject(at, "write targets one base model");
         }
-        for join in &self.source.joins {
+        for join in &mut self.source.joins {
             if !matches!((dialect, &join.kind), (Dialect::Postgres, JoinKind::Inner)) {
-                return Err(syn::Error::new_spanned(
-                    at,
-                    "joined writes require PostgreSQL inner joins",
-                ));
+                return reject(at, "joined writes require PostgreSQL inner joins");
             }
-            sql.extend([prefix, &join.relation]);
+            sql = sql + prefix + mem::take(&mut join.relation);
             prefix = ",";
         }
         Ok(Write::Final(sql))
@@ -156,49 +187,38 @@ impl Select {
         outer: &[Argument<'_>],
         at: &syn::Expr,
     ) -> syn::Result<()> {
-        let change = match (self.change.take(), name) {
+        self.change = Some(match (self.change.take(), name) {
             (Some(Write::Insert(mut sql)), "on_conflict") => {
                 let (fields, body) = bindings.closure(one(args, at)?, &[scope], outer)?;
-                sql.push_str(" ON CONFLICT (");
+                sql += " ON CONFLICT (";
                 if let syn::Expr::Tuple(tuple) = body
                     && tuple.attrs.is_empty()
                     && !tuple.elems.is_empty()
                 {
                     let mut sep = "";
                     for key in &tuple.elems {
-                        sql.extend([sep, &fields.field(key)?.name()]);
+                        sql = sql + sep + fields.field(key)?.name(None);
                         sep = ",";
                     }
                 } else {
-                    sql.push_str(&fields.field(body)?.name());
+                    sql += fields.field(body)?.name(None);
                 }
-                sql.push(')');
-                Write::Conflict(sql)
+                Write::Conflict(sql + ")")
             }
-            (Some(Write::Insert(mut sql)), "on_conflict_do_nothing") if args.is_empty() => {
-                sql.push_str(" ON CONFLICT DO NOTHING");
-                Write::Final(sql)
+            (Some(Write::Insert(sql)), "on_conflict_do_nothing") if args.is_empty() => {
+                Write::Final(sql + " ON CONFLICT DO NOTHING")
             }
-            (Some(Write::Conflict(mut sql)), "do_nothing") if args.is_empty() => {
-                sql.push_str(" DO NOTHING");
-                Write::Final(sql)
+            (Some(Write::Conflict(sql)), "do_nothing") if args.is_empty() => {
+                Write::Final(sql + " DO NOTHING")
             }
-            (Some(Write::Conflict(mut sql)), "do_update") => {
+            (Some(Write::Conflict(sql)), "do_update") => {
                 let (fields, body) = bindings.closure(one(args, at)?, &[scope], outer)?;
-                let mut set = String::new();
+                let mut set = Sql::default();
                 bindings.writes::<false>(body, &fields, &mut set, None)?;
-                sql.push_str(" DO UPDATE SET ");
-                sql.push_str(&set);
-                Write::Final(sql)
+                Write::Final(sql + " DO UPDATE SET " + set)
             }
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    at,
-                    "invalid insert conflict clause",
-                ));
-            }
-        };
-        self.change = Some(change);
+            _ => return reject(at, "invalid insert conflict clause"),
+        });
         Ok(())
     }
 
@@ -207,10 +227,10 @@ impl Select {
         scope: &Scope<'_>,
         dialect: Dialect,
         expr: &syn::Expr,
-        fields: Option<&[String]>,
-    ) -> syn::Result<String> {
+        fields: Option<&[Sql]>,
+    ) -> syn::Result<Sql> {
         if self.change.is_some() {
-            return Err(syn::Error::new_spanned(expr, "set operands are reads"));
+            return reject(expr, "set operands are reads");
         }
         let nest = self.page.lock.is_some()
             || self.source.compound.is_some()
@@ -221,7 +241,7 @@ impl Select {
         if !nest {
             return Ok(sql);
         }
-        Ok(["SELECT * FROM (", &sql, ") AS arm"].concat())
+        Ok(Sql::from("SELECT * FROM (") + sql + ") AS arm")
     }
 
     pub(super) fn sql(
@@ -230,8 +250,8 @@ impl Select {
         single: bool,
         dialect: Dialect,
         at: &syn::Expr,
-        fields: Option<&[String]>,
-    ) -> syn::Result<String> {
+        fields: Option<&[Sql]>,
+    ) -> syn::Result<Sql> {
         let write = self.change.is_some();
         if self.page.lock.is_some()
             && (write
@@ -240,48 +260,28 @@ impl Select {
                 || self.distinct.is_some()
                 || self.source.compound.is_some())
         {
-            return Err(syn::Error::new_spanned(
-                at,
-                "row locks require a plain PostgreSQL select",
-            ));
+            return reject(at, "row locks require a plain PostgreSQL select");
         }
         if write
             && (!self.page.ordering.is_empty()
                 || self.page.limit.is_some()
                 || self.page.offset.is_some())
         {
-            return Err(syn::Error::new_spanned(
-                at,
-                "write bounds belong in the predicate",
-            ));
+            return reject(at, "write bounds belong in the predicate");
         }
-        let limit = match (single, self.page.limit.as_deref()) {
-            (true, None) => Some("1"),
-            (true, Some(_)) => {
-                return Err(syn::Error::new_spanned(
-                    at,
-                    "one and first already bound the query to one row",
-                ));
-            }
-            (false, None) if matches!(dialect, Dialect::Sqlite) && self.page.offset.is_some() => {
-                Some("-1")
-            }
-            (_, limit) => limit,
-        };
+        if single && self.page.limit.is_some() {
+            return reject(at, "one and first already bound the query to one row");
+        }
         let mut sql = match self.change {
             Some(Write::Conflict(_)) => {
-                return Err(syn::Error::new_spanned(
-                    at,
-                    "conflict target needs do_update or do_nothing",
-                ));
+                return reject(at, "conflict target needs do_update or do_nothing");
             }
             Some(Write::Insert(sql) | Write::Final(sql)) => sql,
             None if let Some(sql) = self.source.compound => sql,
             None => {
-                let mut sql = String::from("SELECT ");
+                let mut sql = Sql::from("SELECT ");
                 if let Some(distinct) = self.distinct {
-                    sql.push_str(&distinct);
-                    sql.push(' ');
+                    sql = sql + distinct + " ";
                 }
                 if let Some(fields) = fields {
                     append(&mut sql, "", ",", fields);
@@ -291,8 +291,7 @@ impl Select {
                     }
                     append(&mut sql, "", ",", mem::take(&mut self.fields));
                 }
-                sql.push_str(" FROM ");
-                sql.push_str(&self.source.table.unwrap_or_else(|| scope.source()));
+                sql = sql + " FROM " + self.source.table.map_or_else(|| scope.source(), Ok)?;
                 for join in self.source.joins.drain(..) {
                     let keyword = match join.kind {
                         JoinKind::Inner => " INNER JOIN ",
@@ -302,7 +301,7 @@ impl Select {
                         JoinKind::Lateral => " INNER JOIN LATERAL ",
                         JoinKind::LeftLateral => " LEFT JOIN LATERAL ",
                     };
-                    sql.extend([keyword, &join.relation, " ON ", &join.on]);
+                    sql = sql + keyword + join.relation + " ON " + join.on;
                 }
                 sql
             }
@@ -316,24 +315,26 @@ impl Select {
                 .chain(self.source.joins.into_iter().map(|join| join.on)),
         );
         if let Some((key, _)) = self.group.key {
-            sql.push_str(" GROUP BY ");
-            sql.push_str(&key);
+            sql = sql + " GROUP BY " + key;
         }
         append(&mut sql, " HAVING ", " AND ", self.group.having);
         append(&mut sql, " ORDER BY ", ",", self.page.ordering);
-        if let Some(limit) = limit {
-            sql.push_str(" LIMIT ");
-            sql.push_str(limit);
+        match self.page.limit {
+            Some(limit) => sql = sql + " LIMIT " + limit,
+            None if single => sql += " LIMIT 1",
+            None if matches!(dialect, Dialect::Sqlite) && self.page.offset.is_some() => {
+                sql += " LIMIT -1";
+            }
+            None => {}
         }
-        if let Some(offset) = &self.page.offset {
-            sql.push_str(" OFFSET ");
-            sql.push_str(offset);
+        if let Some(offset) = self.page.offset {
+            sql = sql + " OFFSET " + offset;
         }
         if let Some(lock) = self.page.lock {
-            sql.push_str(match lock {
+            sql += match lock {
                 Lock::Update => " FOR UPDATE",
                 Lock::Share => " FOR SHARE",
-            });
+            };
         }
         if write {
             append(&mut sql, " RETURNING ", ",", self.fields);
@@ -342,16 +343,14 @@ impl Select {
     }
 }
 
-pub(super) fn append(
-    sql: &mut String,
-    prefix: &str,
-    sep: &str,
-    items: impl IntoIterator<Item: AsRef<str>>,
-) {
+pub(super) fn append<T>(sql: &mut Sql, prefix: &str, sep: &str, items: impl IntoIterator<Item = T>)
+where
+    Sql: AddAssign<T>,
+{
     let mut next = prefix;
     for item in items {
-        sql.push_str(next);
-        sql.push_str(item.as_ref());
+        AddAssign::<&str>::add_assign(sql, next);
+        *sql += item;
         next = sep;
     }
 }

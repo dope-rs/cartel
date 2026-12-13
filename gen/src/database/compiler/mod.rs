@@ -3,10 +3,10 @@ use crate::database::{
     Dialect, Models,
     bindings::{self, Bindings},
     fields::ordering,
-    imported,
     model::{Model, Scope},
-    one,
-    select::{JoinKind, Lock, Select, Write},
+    one, reject,
+    select::{JoinKind, Lock, Select, Write, append},
+    sql::{self, Sql},
 };
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -51,10 +51,7 @@ impl<'a> Compiler<'a> {
             syn::ReturnType::Type(_, ty) => *ty,
         };
         let [locals @ .., syn::Stmt::Expr(expr, None)] = fun.block.stmts.as_slice() else {
-            return Err(syn::Error::new_spanned(
-                &fun.block,
-                "a query is one typed expression",
-            ));
+            return reject(&fun.block, "a query is one typed expression");
         };
         let mut this = Self {
             owner,
@@ -65,25 +62,19 @@ impl<'a> Compiler<'a> {
                 models,
                 root,
                 dialect,
-                fragments: Vec::new(),
             },
             select: Select::default(),
             ctes: Vec::new(),
         };
         let origin = Origin::default();
-        let mut with = String::new();
+        let mut with = Sql::default();
         source::declare(&mut this, locals, origin, &mut with)?;
         let (scope, shape) = this.query(expr, origin)?;
         let selected = match this.select.terminal {
             Some(done) => done,
             None if let Some(kind) = this.select.group.mode => (kind, Span::call_site()),
             None if this.select.is_command() => (Mode::Command, Span::call_site()),
-            None => {
-                return Err(syn::Error::new_spanned(
-                    expr,
-                    "query requires a result mode",
-                ));
-            }
+            None => return reject(expr, "query requires a result mode"),
         };
         let (mode, _) = selected;
         let single = matches!(
@@ -94,8 +85,7 @@ impl<'a> Compiler<'a> {
         let early = single || matches!(mode, Mode::Cursor) && this.select.change.is_none();
         let mut sql = this.select.sql(&scope, single, dialect, expr, None)?;
         if !with.is_empty() {
-            with.extend([" ", &sql]);
-            sql = with;
+            sql = with + " " + sql;
         }
         let row = backend::Query::row(output, selected, dialect, root, owner.1);
         if !matches!(mode, Mode::Command | Mode::Required) {
@@ -108,10 +98,9 @@ impl<'a> Compiler<'a> {
                 let _: *mut #desc = ::core::ptr::null_mut::< <#shape as #decode>::Description >();
             });
         }
-        let sql = imported::sql(&sql, &this.bindings);
         Ok(Some(backend::Query {
             params: this.bindings.params,
-            sql,
+            sql: sql.emit(root),
             read_only: early,
             row,
             mode: selected,
@@ -128,7 +117,7 @@ impl<'a> Compiler<'a> {
             && let Some((_, model)) = self.ctes.iter().find(|cte| cte.0 == name)
         {
             let scope = Scope::Model((model, model.name.clone()), origin.base, false);
-            self.select.source.table = Some(format!("\"{name}\" AS q{}", origin.base));
+            self.select.source.table = Some(format!("\"{name}\" AS q{}", origin.base).into());
             let shape = scope.row(None);
             return Ok((scope, shape));
         }
@@ -154,34 +143,21 @@ impl<'a> Compiler<'a> {
                 let (table, method) = source::operation(call)?;
                 let name = method.ident.to_string();
                 if matches!(name.as_str(), "update" | "delete") {
-                    return Err(syn::Error::new_spanned(
-                        method,
-                        "unsupported initial model operation",
-                    ));
+                    return reject(method, "unsupported initial model operation");
                 }
                 let scope = Scope::Model(self.model(&table.ident)?, origin.base, false);
                 let shape = scope.row(None);
                 let types = match &method.arguments {
                     syn::PathArguments::None => None,
                     syn::PathArguments::AngleBracketed(types) => Some(types),
-                    other => {
-                        return Err(syn::Error::new_spanned(
-                            other,
-                            "model operation type arguments",
-                        ));
-                    }
+                    other => return reject(other, "model operation type arguments"),
                 };
                 ((scope, shape), (name, &method.ident), &call.args, types)
             }
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    expr,
-                    "expected a typed query expression",
-                ));
-            }
+            _ => return reject(expr, "expected a typed query expression"),
         };
         if self.select.terminal.is_some() {
-            return Err(syn::Error::new_spanned(expr, "result mode ends the query"));
+            return reject(expr, "result mode ends the query");
         }
         let join = match name.as_str() {
             "join" => Some((JoinKind::Inner, "Inner")),
@@ -193,10 +169,7 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         if types.is_some() && join.is_none() {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "only join names a model type",
-            ));
+            return reject(expr, "only join names a model type");
         }
         let set = match (name.as_str(), &self.bindings.dialect) {
             ("union", _) => Some(" UNION "),
@@ -215,21 +188,16 @@ impl<'a> Compiler<'a> {
             if fields.is_empty() && left.change.is_none() {
                 scope.columns(&mut fields, true);
             }
-            let mut left = left.arm(&scope, dialect, expr, Some(&fields))?;
+            let left = left.arm(&scope, dialect, expr, Some(&fields))?;
             let (other, right_ty) = self.query(right, origin)?;
             if self.select.terminal.is_some() {
-                return Err(syn::Error::new_spanned(
-                    right,
-                    "set operands are unfinished reads",
-                ));
+                return reject(right, "set operands are unfinished reads");
             }
             let right = mem::take(&mut self.select).arm(&other, dialect, right, None)?;
             self.bindings
                 .checks
                 .extend(bindings::same(&shape, &right_ty, expr));
-            left.reserve(op.len() + right.len());
-            left.extend([op, &right]);
-            self.select.source.compound = Some(left);
+            self.select.source.compound = Some(left + op + right);
             self.select.fields = fields;
             return Ok((scope, shape));
         }
@@ -253,10 +221,10 @@ impl<'a> Compiler<'a> {
                     | "on_conflict_do_nothing"
             )
         {
-            return Err(syn::Error::new_spanned(
+            return reject(
                 expr,
                 "only a write may be followed by returning or required",
-            ));
+            );
         }
         let row =
             |bindings: &mut Bindings| bindings.closure(one(args, expr)?, &[&scope], origin.outer);
@@ -268,7 +236,9 @@ impl<'a> Compiler<'a> {
                 let (fields, body) = row(&mut self.bindings)?;
                 let mut keys = Vec::new();
                 expr::project(self, origin, &fields, body, &mut keys)?;
-                self.select.distinct = Some(format!("DISTINCT ON ({})", keys.join(",")));
+                let mut sql = Sql::from("DISTINCT ON (");
+                append(&mut sql, "", ",", keys);
+                self.select.distinct = Some(sql + ")");
             }
             "for_update" | "for_share"
                 if args.is_empty() && matches!(self.bindings.dialect, Dialect::Postgres) =>
@@ -279,7 +249,7 @@ impl<'a> Compiler<'a> {
                     Lock::Share
                 };
                 if self.select.page.lock.replace(lock).is_some() {
-                    return Err(syn::Error::new_spanned(expr, "duplicate row lock"));
+                    return reject(expr, "duplicate row lock");
                 }
             }
             "group_by" => {
@@ -287,7 +257,7 @@ impl<'a> Compiler<'a> {
                 let (key, ty) = fields.expression(body, &mut self.bindings)?;
                 let ty = quote!(#ty);
                 if self.select.group.key.replace((key, ty)).is_some() {
-                    return Err(syn::Error::new_spanned(expr, "duplicate group_by"));
+                    return reject(expr, "duplicate group_by");
                 }
             }
             "having" if self.select.group.key.is_some() => {
@@ -321,7 +291,7 @@ impl<'a> Compiler<'a> {
                         .checks
                         .extend(quote!(let _ = #filter { rows: (), condition: #value };));
                     if !value.value {
-                        self.select.predicates.push("FALSE".to_owned());
+                        self.select.predicates.push("FALSE".into());
                     }
                 } else {
                     let (fields, body) = self.bindings.scope(arg, &[&scope], origin.outer)?;
@@ -339,10 +309,7 @@ impl<'a> Compiler<'a> {
             "select" | "returning" => {
                 let (mut fields, body) = row(&mut self.bindings)?;
                 if (name == "returning") != self.select.change.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        expr,
-                        "select reads a table; returning reads a write",
-                    ));
+                    return reject(expr, "select reads a table; returning reads a write");
                 }
                 fields.qualified =
                     name != "returning" || matches!(self.bindings.dialect, Dialect::Postgres);
@@ -366,10 +333,9 @@ impl<'a> Compiler<'a> {
                 let (expr, suffix) = ordering(body, name == "order_by_desc");
                 let (mut sql, _) = fields.expression(expr, &mut self.bindings)?;
                 if self.select.source.compound.is_some() {
-                    sql = imported::ordinal(&self.select.fields, &sql, body, &mut self.bindings)?;
+                    sql = sql::ordinal(&self.select.fields, &sql, body, self.bindings.root)?;
                 }
-                sql.push_str(suffix);
-                self.select.page.ordering.push(sql);
+                self.select.page.ordering.push(sql + suffix);
             }
             "limit" | "offset" => {
                 let sql = self.bindings.count(one(args, expr)?, false)?;
@@ -379,7 +345,7 @@ impl<'a> Compiler<'a> {
                     &mut self.select.page.offset
                 };
                 if bound.replace(sql).is_some() {
-                    return Err(syn::Error::new_spanned(expr, "duplicate query bound"));
+                    return reject(expr, "duplicate query bound");
                 }
             }
             "on_conflict" | "on_conflict_do_nothing" | "do_nothing" | "do_update" => {
@@ -398,15 +364,12 @@ impl<'a> Compiler<'a> {
             }
             "insert" | "insert_each" | "update" => {
                 let (mut fields, body) = row(&mut self.bindings)?;
-                let mut columns = String::new();
-                let mut values = (name != "update").then(String::new);
+                let mut columns = Sql::default();
+                let mut values = (name != "update").then(Sql::default);
                 fields.write_only = values.is_some().then_some(&scope);
                 if name == "insert_each" {
                     if !matches!(self.bindings.dialect, Dialect::Postgres) {
-                        return Err(syn::Error::new_spanned(
-                            expr,
-                            "insert_each requires PostgreSQL",
-                        ));
+                        return reject(expr, "insert_each requires PostgreSQL");
                     }
                     self.bindings
                         .writes::<true>(body, &fields, &mut columns, values.as_mut())?;
@@ -415,18 +378,21 @@ impl<'a> Compiler<'a> {
                         .writes::<false>(body, &fields, &mut columns, values.as_mut())?;
                 }
                 if values.is_some() && !matches!(expr, syn::Expr::Call(_)) {
-                    return Err(syn::Error::new_spanned(expr, "write targets one model"));
+                    return reject(expr, "write targets one model");
                 }
-                let table = scope.source();
+                let table = scope.source()?;
                 self.select.change = Some(match values {
-                    Some(values) if name == "insert_each" => Write::Insert(format!(
-                        "INSERT INTO {table} ({columns}) SELECT * FROM UNNEST({values})"
-                    )),
                     Some(values) => {
-                        Write::Insert(format!("INSERT INTO {table} ({columns}) VALUES ({values})"))
+                        let join = if name == "insert_each" {
+                            ") SELECT * FROM UNNEST("
+                        } else {
+                            ") VALUES ("
+                        };
+                        let insert = Sql::from("INSERT INTO ") + table + " (" + columns;
+                        Write::Insert(insert + join + values + ")")
                     }
                     None => self.select.mutate(
-                        format!("UPDATE {table} SET {columns}"),
+                        Sql::from("UPDATE ") + table + " SET " + columns,
                         " FROM ",
                         self.bindings.dialect,
                         expr,
@@ -437,7 +403,7 @@ impl<'a> Compiler<'a> {
             }
             "delete" if args.is_empty() => {
                 self.select.change = Some(self.select.mutate(
-                    format!("DELETE FROM {}", scope.source()),
+                    Sql::from("DELETE FROM ") + scope.source()?,
                     " USING ",
                     self.bindings.dialect,
                     expr,
@@ -449,7 +415,7 @@ impl<'a> Compiler<'a> {
                 Some(mode) if args.is_empty() && !matches!(mode, Mode::Command) => {
                     self.select.terminal = Some((mode, op.span()));
                 }
-                _ => return Err(syn::Error::new_spanned(expr, "unsupported query operation")),
+                _ => return reject(expr, "unsupported query operation"),
             },
         }
         Ok((scope, shape))

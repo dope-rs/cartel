@@ -9,7 +9,7 @@ mod redis;
 
 #[proc_macro]
 pub fn redis_commands(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    redis::expand(syn::parse_macro_input!(input as syn::ItemTrait))
+    redis::expand(syn::parse_macro_input!(input as syn::File))
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -74,7 +74,7 @@ pub fn pg_text(
             quote!(text),
             quote!(self.as_ref().payload(out)),
             quote! {
-                impl<S: AsRef<[u8]>> fmt::Display for #name<S> {
+                impl<S: ops::Deref<Target = str>> fmt::Display for #name<S> {
                     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                         fmt::Display::fmt(&**self, f)
                     }
@@ -85,7 +85,7 @@ pub fn pg_text(
             quote!(desc::Target::Exact(desc::JSONB)),
             quote!(desc::JSONB),
             quote!(json),
-            quote!(protocol::value::encode::jsonb_payload(out, self.as_ref())),
+            quote!(protocol::value::encode::write_jsonb(out, self.as_ref())),
             Default::default(),
         ),
         _ => {
@@ -100,7 +100,7 @@ pub fn pg_text(
                 const FORMAT: u16 = 0;
                 const SQL_CAST: &'static str = "::ltree";
             },
-            quote! { const DYNAMIC_TYPES: u8 = desc::DYNAMIC_LTREE; },
+            quote! { const DYNAMIC_TYPES: u8 = desc::LTREE_FLAG; },
             Default::default(),
         )
     } else {
@@ -112,14 +112,14 @@ pub fn pg_text(
                     fn clone(&self) -> Self { *self }
                 }
                 impl #name {
-                    pub fn try_share(mut self) -> Result<#name<storage::Shared>, (Self, alloc::Exhausted)> {
+                    pub fn try_share(mut self) -> Result<#name<storage::Str>, (Self, alloc::Exhausted)> {
                         match self.0.try_share() {
                             Ok(shared) => Ok(#name(shared)),
                             Err(error) => Err((self, error)),
                         }
                     }
                 }
-                impl #name<storage::Shared> {
+                impl #name<storage::Str> {
                     pub fn try_clone(&self) -> Result<Self, o3::mem::rc::Error> {
                         Ok(Self(self.0.try_clone()?))
                     }
@@ -146,7 +146,7 @@ pub fn pg_text(
         impl<'a> From<&'a str> for #name<&'a str> {
             fn from(value: &'a str) -> Self { Self(Value::from(value)) }
         }
-        impl<S: AsRef<[u8]>> #name<S> {
+        impl<S: ops::Deref<Target = str>> #name<S> {
             pub fn as_param(&self) -> #name<&str> {
                 self.as_ref().into()
             }
@@ -157,28 +157,28 @@ pub fn pg_text(
             type Base = #name;
             type Null = ();
         }
-        impl<S: AsRef<[u8]>> Param for #name<S> where Self: crate::schema::sealed::Sealed {
+        impl<S: ops::Deref<Target = str>> Param for #name<S> where Self: crate::schema::sealed::Sealed {
             const OID: u32 = #oid;
             #format
-            fn payload<const FITS: bool>(&self, out: &mut protocol::encode::Writer<'_, FITS>) -> Result<(), protocol::encode::Error> {
+            fn payload(&self, out: &mut protocol::encode::Writer<'_>) -> Result<(), protocol::encode::Error> {
                 #payload
             }
         }
-        impl<S: AsRef<[u8]>> ops::Deref for #name<S> {
+        impl<S: ops::Deref<Target = str>> ops::Deref for #name<S> {
             type Target = str;
             fn deref(&self) -> &str { self.0.as_str() }
         }
-        impl<S: AsRef<[u8]>> AsRef<str> for #name<S> {
+        impl<S: ops::Deref<Target = str>> AsRef<str> for #name<S> {
             fn as_ref(&self) -> &str { self }
         }
-        impl<S: AsRef<[u8]>> PartialEq<str> for #name<S> {
+        impl<S: ops::Deref<Target = str>> PartialEq<str> for #name<S> {
             fn eq(&self, other: &str) -> bool { self.as_ref() == other }
         }
-        impl<S: AsRef<[u8]>> PartialEq<&str> for #name<S> {
+        impl<S: ops::Deref<Target = str>> PartialEq<&str> for #name<S> {
             fn eq(&self, other: &&str) -> bool { self.as_ref() == *other }
         }
-        impl #name<Bytes<'_, '_>> {
-            pub fn try_owned(self) -> Result<#name<storage::Shared>, (Self, storage::AllocError)> {
+        impl #name<cartel_core::Text<'_, '_>> {
+            pub fn try_owned(self) -> Result<#name<storage::Str>, (Self, storage::AllocError)> {
                 self.0.try_owned()
             }
         }
@@ -196,7 +196,7 @@ pub fn pg_text(
             }
         }
         impl Store<#name> for #name {
-            type Output<'p, 'd: 'p> = #name<Bytes<'p, 'd>>;
+            type Output<'p, 'd: 'p> = #name<cartel_core::Text<'p, 'd>>;
             fn keep<'r, 'p, 'd: 'p>(input: Input<'r, 'p, 'd, &'r str>) -> Result<Self::Output<'p, 'd>, Error> {
                 keep_text(input)
             }
@@ -216,24 +216,34 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let time = quote!(Ok(Self(i64::from_be_bytes(
         *column.fixed::<{ Self::WIDTH }>()?
     ))));
-    let slices = quote!(write_with_len(out, &self.to_be_bytes()));
-    let words = quote!(out.write_words(&[4i32.to_be_bytes(), self.to_be_bytes()]));
-    let wrapped = quote!(self.0.payload(out));
+    let numeric = quote!(self.to_be_bytes());
+    let wrapped = quote!(self.0.to_be_bytes());
     let binding = |ty: &TokenStream, oid: &TokenStream, payload: &TokenStream, width: usize| {
         let maximum = (width != 0).then(|| {
             let wire = width + 4;
-            quote!(const MAX_WIRE: usize = #wire;)
+            quote! {
+                const MAX_WIRE: usize = #wire;
+
+                fn bounded(&self, field: pattern::Field<'_, '_, Payload<Self>>) {
+                    field.write::<#width>((&#payload).into());
+                }
+            }
         });
+        let value = match width {
+            0 => quote!(#payload),
+            4 => quote!(out.write_words(&[4i32.to_be_bytes(), #payload])),
+            _ => quote!(write_sized(out, &#payload)),
+        };
         quote! {
             impl Param for #ty {
                 const OID: u32 = #oid;
                 #maximum
-                fn payload<const FITS: bool>(&self, out: &mut encode::Writer<'_, FITS>) -> Result<(), encode::Error> { #payload }
+                fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> { #value }
             }
         }
     };
     let mut items = TokenStream::new();
-    let bytes = quote!(write_with_len(out, self.as_ref()));
+    let bytes = quote!(write_sized(out, self.as_ref()));
     for (types, oid) in [
         ([quote!(str), quote!(String)], quote!(desc::TEXT)),
         ([quote!([u8]), quote!(Vec<u8>)], quote!(desc::BYTEA)),
@@ -249,19 +259,19 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             Some(1000u32),
             1usize,
             &quote!(column.read_bool()),
-            &quote!(write_with_len(out, &[*self as u8])),
+            &quote!([*self as u8]),
         ),
-        (quote!(i16), 21, Some(1005), 2, &number, &slices),
-        (quote!(i32), 23, Some(1007), 4, &number, &words),
-        (quote!(i64), 20, Some(1016), 8, &number, &slices),
-        (quote!(f32), 700, Some(1021), 4, &number, &words),
-        (quote!(f64), 701, Some(1022), 8, &number, &slices),
+        (quote!(i16), 21, Some(1005), 2, &number, &numeric),
+        (quote!(i32), 23, Some(1007), 4, &number, &numeric),
+        (quote!(i64), 20, Some(1016), 8, &number, &numeric),
+        (quote!(f32), 700, Some(1021), 4, &number, &numeric),
+        (quote!(f64), 701, Some(1022), 8, &number, &numeric),
         (
             quote!(crate::Range<i32>),
             3904,
             None,
             0,
-            &quote!(column.range(i32::from_be_bytes)),
+            &quote!(column.range()),
             &quote!(write_range(out, self)),
         ),
         (
@@ -269,7 +279,7 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             3926,
             None,
             0,
-            &quote!(column.range(i64::from_be_bytes)),
+            &quote!(column.range()),
             &quote!(write_range(out, self)),
         ),
         (quote!(crate::Date), 1082, None, 4, &date, &wrapped),
@@ -281,7 +291,7 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             None,
             16,
             &quote!(Ok(Self::from_bytes(*column.fixed::<{ Self::WIDTH }>()?))),
-            &quote!(write_with_len(out, self.as_bytes())),
+            &quote!(*self.as_bytes()),
         ),
     ] {
         if let Some(array) = array {
@@ -311,9 +321,40 @@ pub fn sqlite_rows(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     use quote::{format_ident, quote};
     let mut rows = proc_macro2::TokenStream::from(rows::<true>(input));
     for name in [
-        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "bool", "f32",
+        "f64",
     ] {
         let ty = format_ident!("{name}");
+        let read = match name {
+            "f32" => quote!(row.real32()),
+            "f64" => quote!(row.real64()),
+            "bool" => quote!(Ok(row.integer::<i64, true>()? != 0)),
+            _ => quote!(row.integer::<Self, { Self::MIN != 0 }>()),
+        };
+        rows.extend(quote! {
+            impl Sealed for #ty {}
+            impl Decode for #ty {
+                type Description = Self;
+                type Borrowed<'row> = Self;
+                const N_COLS: usize = 1;
+                fn borrow<'row>(row: &mut row::Reader<'row>) -> Result<Self, crate::Error> {
+                    #read
+                }
+                fn retain<'source, 'arena, T: Copy + 'arena>(
+                    value: Self, _: &mut row::Retainer<'arena, T>,
+                ) -> Result<Self, crate::Error> {
+                    Ok(value)
+                }
+            }
+            impl row::Owned for #ty {
+                fn try_own(value: Self, _: &mut usize) -> Result<Self, crate::Error> {
+                    Ok(value)
+                }
+            }
+        });
+        if matches!(name, "f32" | "f64" | "bool") {
+            continue;
+        }
         let limit = match name {
             "u64" => Some(quote!(ParameterU64)),
             "usize" => Some(quote!(ParameterUsize)),
@@ -327,13 +368,6 @@ pub fn sqlite_rows(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }
         });
         rows.extend(quote! {
-            // SAFETY: Reader::integer validates and consumes exactly one native integer.
-            unsafe impl crate::row::raw::Scalar for #ty {
-                type Description = Self;
-                fn read(row: &mut crate::row::raw::Reader<'_>) -> Result<Self, crate::Error> {
-                    row.integer::<Self, { Self::MIN != 0 }>()
-                }
-            }
             impl crate::ToSql for #ty {
                 fn bind(&self, binder: &mut crate::sys::Binder<'_>, index: i32) -> Result<(), crate::Error> {
                     #limit
@@ -365,16 +399,17 @@ fn rows<const SQLITE: bool>(input: proc_macro::TokenStream) -> proc_macro::Token
             desc = quote!((#desc, #field::Description));
             let slots: Vec<_> = (0..width).map(syn::Index::from).collect();
             rows.extend(quote! {
-                unsafe impl<#(#fields: Decode),*> Decode for (#(#fields,)*) {
+                impl<#(#fields: Decode),*> Sealed for (#(#fields,)*) {}
+                impl<#(#fields: Decode),*> Decode for (#(#fields,)*) {
                     const N_COLS: usize = 0 #(+ #fields::N_COLS)*;
                     type Description = #desc;
                     type Borrowed<'row> = (#(#fields::Borrowed<'row>,)*);
-                    fn borrow<'row>(reader: &mut row::raw::Reader<'row>) -> Result<Self::Borrowed<'row>, crate::Error> {
+                    fn borrow<'row>(reader: &mut row::Reader<'row>) -> Result<Self::Borrowed<'row>, crate::Error> {
                         Ok((#(#fields::borrow(reader)?,)*))
                     }
                     fn retain<'source, 'arena, T: Copy + 'arena>(
                         value: Self::Borrowed<'source>,
-                        state: &mut row::raw::Retainer<'arena, T>,
+                        state: &mut row::Retainer<'arena, T>,
                     ) -> Result<Self::Borrowed<'arena>, crate::Error> {
                         Ok((#(#fields::retain::<T>(value.#slots, state)?,)*))
                     }

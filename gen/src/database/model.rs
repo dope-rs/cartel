@@ -1,6 +1,6 @@
 use crate::{
     backend::Names,
-    database::{Dialect, fields::Column, imported},
+    database::{Dialect, fields::Column, reject, sql::Sql},
     ext,
 };
 use proc_macro2::TokenStream;
@@ -16,14 +16,14 @@ pub(super) struct Model {
 }
 
 impl Model {
-    pub(super) fn import(item: &mut syn::ItemUse, index: usize) -> syn::Result<Option<Self>> {
+    pub(super) fn import(item: &mut syn::ItemUse) -> syn::Result<Option<Self>> {
         let mut attrs = item.attrs.extract_if(.., |a| a.path().is_ident("model"));
         let Some(attr) = attrs.next() else {
             return Ok(None);
         };
         attr.meta.require_path_only()?;
         if let Some(other) = attrs.next() {
-            return Err(syn::Error::new_spanned(other, "duplicate model import"));
+            return reject(other, "duplicate model import");
         }
         let mut path = &item.tree;
         while let syn::UseTree::Path(part) = path {
@@ -32,11 +32,11 @@ impl Model {
         let name = match path {
             syn::UseTree::Name(name) => &name.ident,
             syn::UseTree::Rename(name) => &name.rename,
-            _ => return Err(syn::Error::new_spanned(path, "import one model")),
+            _ => return reject(path, "import one model"),
         };
         Ok(Some(Self {
             name: name.clone(),
-            table: index.to_string(),
+            table: String::new(),
             fields: Vec::new(),
             types: Vec::new(),
         }))
@@ -79,7 +79,7 @@ impl Model {
                 #[doc(hidden)] #vis const __CARTEL_COLUMN_SIZE: (usize, usize) = (#bytes, #count);
                 #[doc(hidden)] #vis const fn __cartel_columns<const N: usize>(prefix: &str)
                     -> ::core::result::Result<[u8; N], ::cartel_pg::sql::LengthError> {
-                    ::cartel_pg::sql::Parts(&[#parts]).join()
+                    ::cartel_pg::sql::Parts(&[#parts]).try_join()
                 }
             }
         }]);
@@ -107,10 +107,7 @@ impl Model {
             return Ok(None);
         };
         if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
-            return Err(syn::Error::new_spanned(
-                &item.generics,
-                "database models are concrete",
-            ));
+            return reject(&item.generics, "database models are concrete");
         }
         let mut table = None;
         for attr in item.attrs.extract_if(.., |a| a.path().is_ident("table")) {
@@ -134,10 +131,7 @@ impl Model {
                 if attr.path().is_ident("column") {
                     rename(&mut column, attr)?;
                 } else if pk {
-                    return Err(syn::Error::new_spanned(
-                        attr,
-                        "duplicate primary key marker",
-                    ));
+                    return reject(attr, "duplicate primary key marker");
                 } else {
                     attr.meta.require_path_only()?;
                     pk = true;
@@ -161,10 +155,7 @@ impl Model {
             columns.push((name, sql));
         }
         if count == 0 || count > i16::MAX as usize {
-            return Err(syn::Error::new_spanned(
-                &fields.named,
-                "database row field count",
-            ));
+            return reject(&fields.named, "database row field count");
         }
         let key = (!key.is_empty()).then(|| quote!(const PRIMARY_KEY: &'static str = #key;));
         let meta = quote!(const TABLE: &'static str = #table; #key);
@@ -185,18 +176,12 @@ impl Model {
 
 fn rename(name: &mut Option<String>, attr: syn::Attribute) -> syn::Result<()> {
     if name.is_some() {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "duplicate database attribute",
-        ));
+        return reject(attr, "duplicate database attribute");
     }
     let literal: syn::LitStr = attr.parse_args()?;
     let value = literal.value();
     if value.contains('\0') {
-        return Err(syn::Error::new_spanned(
-            literal,
-            "database identifier contains NUL",
-        ));
+        return reject(literal, "database identifier contains NUL");
     }
     *name = Some(value);
     Ok(())
@@ -220,11 +205,11 @@ fn escaped(name: &str) -> String {
     name.replace('"', "\"\"")
 }
 
-pub(super) fn column(alias: usize, name: &str, qualify: bool) -> String {
-    if qualify {
-        format!("q{alias}.{name}")
+pub(super) fn column(alias: Option<usize>, name: &str) -> Sql {
+    if let Some(alias) = alias {
+        format!("q{alias}.{name}").into()
     } else {
-        name.to_owned()
+        name.into()
     }
 }
 
@@ -262,16 +247,13 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(super) fn outer(&mut self) {
+    pub(super) fn outer(&mut self) -> syn::Result<()> {
         match self {
             Self::Model(_, _, nullable) => *nullable = true,
-            Self::Value(..) => unreachable!("relation"),
-            Self::Pair(pair) => {
-                for side in pair.iter_mut() {
-                    side.outer();
-                }
-            }
+            Self::Value(_, ty) => return reject(ty, "expected a relation"),
+            Self::Pair(pair) => return pair.iter_mut().try_for_each(Self::outer),
         }
+        Ok(())
     }
 
     pub(super) fn row(&self, input: Option<Dialect>) -> TokenStream {
@@ -292,41 +274,48 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(super) fn source(&self) -> String {
+    pub(super) fn source(&self) -> syn::Result<Sql> {
         match self {
-            Self::Model((model, _), alias, _) if model.fields.is_empty() => {
-                format!("\0{}:\0 AS q{alias}", model.table)
+            Self::Model((model, _), alias, _) if model.is_import() => {
+                let name = &model.name;
+                let table = Sql::fragment(quote!(#name::__CARTEL_SQL_TABLE));
+                Ok(table + Sql::from(format!(" AS q{alias}")))
             }
-            Self::Model((model, _), alias, _) => format!("\"{}\" AS q{alias}", model.table),
+            Self::Model((model, _), alias, _) => {
+                Ok(format!("\"{}\" AS q{alias}", model.table).into())
+            }
             Self::Pair(pair) => pair[0].source(),
-            Self::Value(..) => unreachable!("relation"),
+            Self::Value(_, ty) => reject(ty, "expected a relation"),
         }
     }
 
-    pub(super) fn columns(&self, fields: &mut Vec<String>, qualify: bool) {
+    pub(super) fn columns(&self, fields: &mut Vec<Sql>, qualify: bool) {
         match self {
-            Self::Value(slot, _) => fields.push(format!("input.f{slot}")),
-            Self::Model((model, _), alias, _) if model.fields.is_empty() => {
-                fields.push(imported::columns(&model.table, *alias, qualify));
+            Self::Value(slot, _) => fields.push(format!("input.f{slot}").into()),
+            Self::Model((model, _), alias, _) if model.is_import() => {
+                fields.push(Sql::column(&model.name, qualify.then_some(*alias), None));
             }
             Self::Model((model, _), alias, _) => {
-                fields.extend(model.columns().map(|name| column(*alias, name, qualify)));
+                let alias = qualify.then_some(*alias);
+                fields.extend(model.columns().map(|name| column(alias, name)));
             }
             Self::Pair(pair) => pair.iter().for_each(|side| side.columns(fields, qualify)),
         }
     }
 
-    pub(super) fn has_cols(&self, fields: &mut slice::Iter<'_, String>) -> bool {
+    pub(super) fn has_cols(&self, fields: &mut slice::Iter<'_, Sql>) -> bool {
         match self {
-            Self::Model((model, _), alias, _) if model.fields.is_empty() => {
-                fields.next() == Some(&imported::columns(&model.table, *alias, true))
-            }
+            Self::Model((model, _), alias, _) if model.is_import() => fields
+                .next()
+                .is_some_and(|field| field.is_columns(&model.name, Some(*alias))),
             Self::Model((model, _), alias, _) => {
                 let prefix = format!("q{alias}.");
                 model.columns().all(|name| {
                     fields
                         .next()
-                        .is_some_and(|sql| sql.strip_prefix(&prefix) == Some(name))
+                        .and_then(Sql::literal)
+                        .and_then(|sql| sql.strip_prefix(&prefix))
+                        == Some(name)
                 })
             }
             Self::Pair(pair) => pair.iter().all(|side| side.has_cols(fields)),
@@ -336,26 +325,20 @@ impl<'a> Scope<'a> {
 
     pub(super) fn column(&self, field: &syn::ExprField) -> syn::Result<(usize, Column<'a>)> {
         let Self::Model((model, _), alias, _) = self else {
-            return Err(syn::Error::new_spanned(
-                field,
-                "select the joined model first",
-            ));
+            return reject(field, "select the joined model first");
         };
         let syn::Member::Named(name) = &field.member else {
-            return Err(syn::Error::new_spanned(
-                field,
-                "expected a named model field",
-            ));
+            return reject(field, "expected a named model field");
         };
         let key = ext::name(name);
-        let column =
-            if let Some(((_, sql), ty)) = model.fields().find(|((name, _sql), _ty)| *name == key) {
-                Column::Local(sql, ty)
-            } else if model.is_import() {
-                Column::Import(model, key)
-            } else {
-                return Err(syn::Error::new_spanned(name, "unknown model field"));
-            };
+        let column = if model.is_import() {
+            let member = format_ident!("__cartel_column_{key}", span = name.span());
+            Column::Import(model, member)
+        } else if let Some(((_, sql), ty)) = model.fields().find(|(field, _ty)| field.0 == key) {
+            Column::Local(sql, ty)
+        } else {
+            return reject(name, "unknown model field");
+        };
         Ok((*alias, column))
     }
 }
@@ -426,25 +409,29 @@ impl Model {
                 let params: Vec<_> = input.generics.type_params().map(|ty| &ty.ident).collect();
                 let borrowed = names.fresh(&format!("__{stem}View_"));
                 let item = names.fresh("__CartelItem");
-                let shape = shape(&params, &row);
+                let columns = nest(&params, None);
+                let mut values = Vec::with_capacity(params.len());
+                for _ in &params {
+                    values.push(names.fresh("__cartel_value_"));
+                }
+                let pattern = nest(&values, None);
                 let access = input.fields.iter().map(|field| &field.vis);
                 owner.extend([quote! {
                     #vis type #view<'row> = #borrowed<#(<#types as #row>::Borrowed<'row>),*>;
                     #[doc(hidden)]
                     #[derive(Clone, Copy)]
                     #vis struct #borrowed<#(#params),*> { #(#access #ids: #params,)* }
-                    unsafe impl<#(#params: #row),*> #row for #record<#(#params),*> {
-                        const N_COLS: usize = 0 #(+ #params::N_COLS)*;
-                        type Description = #shape;
+                    impl<#(#params: #row),*> #root::row::Record for #record<#(#params),*> {
+                        type Fields = #columns;
                         type Borrowed<'row> = #borrowed<#(#params::Borrowed<'row>),*>;
-                        fn borrow<'row>(reader: &mut #root::row::raw::Reader<'row>)
+                        fn from_fields<'row>(#pattern: <Self::Fields as #row>::Borrowed<'row>)
                             -> ::core::result::Result<Self::Borrowed<'row>, #root::Error>
                         {
-                            ::core::result::Result::Ok(#borrowed { #(#ids: #params::borrow(reader)?,)* })
+                            ::core::result::Result::Ok(#borrowed { #(#ids: #values,)* })
                         }
                         fn retain<'source, 'arena, #item: ::core::marker::Copy + 'arena>(
                             value: Self::Borrowed<'source>,
-                            state: &mut #root::row::raw::Retainer<'arena, #item>,
+                            state: &mut #root::row::Retainer<'arena, #item>,
                         ) -> ::core::result::Result<Self::Borrowed<'arena>, #root::Error> {
                             ::core::result::Result::Ok(#borrowed { #(#ids: #params::retain::<#item>(value.#ids, state)?,)* })
                         }
@@ -462,13 +449,20 @@ impl Model {
 }
 
 pub(super) fn shape(fields: &[impl quote::ToTokens], row: &TokenStream) -> TokenStream {
+    nest(fields, Some(row))
+}
+
+fn nest(fields: &[impl quote::ToTokens], row: Option<&TokenStream>) -> TokenStream {
     match fields {
         [] => quote!(()),
-        [only] => quote!(<#only as #row>::Description),
+        [only] => match row {
+            Some(row) => quote!(<#only as #row>::Description),
+            None => quote!(#only),
+        },
         _ => {
             let middle = fields.len() / 2;
-            let left = shape(&fields[..middle], row);
-            let right = shape(&fields[middle..], row);
+            let left = nest(&fields[..middle], row);
+            let right = nest(&fields[middle..], row);
             quote!((#left, #right))
         }
     }

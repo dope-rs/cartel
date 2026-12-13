@@ -118,7 +118,7 @@ pub(crate) fn emit_query(
             ),
             Mode::All => (quote!(::std::vec::Vec<#row>), all, value),
             Mode::Rows => (
-                quote!(::cartel_pg::api::results::Collection<#port, #driver, #row>),
+                quote!(::cartel_pg::api::results::Collection<#port, #driver, #row, #route_id>),
                 all,
                 quote!(()),
             ),
@@ -179,7 +179,6 @@ pub(crate) fn emit_query(
             impl #bound ::cartel_pg::protocol::value::encode::Parameters<#query> for #params {
                 type Values<#borrow> = #fields where Self: #borrow;
 
-                #[inline(always)]
                 fn bind(#args: &Self) -> Self::Values<'_> {
                     #bindings
                 }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Async Redis driver for the dope runtime"
+readme.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -26,5 +27,6 @@ test = false
 doctest = false
 
 [dev-dependencies]
+cartel-example.workspace = true
 clap.workspace = true
 dope-test.workspace = true

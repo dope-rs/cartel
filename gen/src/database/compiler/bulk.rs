@@ -2,8 +2,9 @@ use crate::database::{
     Dialect,
     compiler::{Compiler, expr, source::Origin},
     model::Scope,
-    one,
+    one, reject,
     select::{Write, append},
+    sql::Sql,
 };
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -38,10 +39,7 @@ pub(super) fn update<'a>(
     }
     let arity = arrays.len();
     if arity == 0 {
-        return Err(syn::Error::new_spanned(
-            args,
-            "filter_each needs at least one array",
-        ));
+        return reject(args, "filter_each needs at least one array");
     }
     let mut captures = Vec::with_capacity(arity);
     for pair in arrays {
@@ -58,15 +56,15 @@ pub(super) fn update<'a>(
     let test = expr::predicate(ctx, origin, body, &bound, None)?;
     let write = one(&call.args, call)?;
     let (bound, body) = ctx.bindings.closure(write, &fields, origin.outer)?;
-    let mut set = String::new();
+    let mut set = Sql::default();
     ctx.bindings.writes::<false>(body, &bound, &mut set, None)?;
-    let mut sql = format!("UPDATE {} SET {set} FROM UNNEST(", row.source());
-    append(&mut sql, "", ",", captures.iter().map(|arg| &arg.1));
-    sql.push_str(") AS input(f0");
+    let mut sql = Sql::from("UPDATE ") + row.source()? + " SET " + set + " FROM UNNEST(";
+    append(&mut sql, "", ",", captures.into_iter().map(|arg| arg.1));
+    sql += ") AS input(f0";
     for index in 1..arity {
-        sql += &format!(",f{index}");
+        sql += format!(",f{index}").as_str();
     }
-    sql.push(')');
+    sql += ")";
     ctx.select.change = Some(Write::Final(sql));
     ctx.select.predicates.push(test);
     Ok((row, quote!(())))

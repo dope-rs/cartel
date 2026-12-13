@@ -2,6 +2,7 @@ use crate::database::{
     bindings::{Bindings, same, ungroup},
     fields::Fields,
     scalar::{base, literal, result},
+    sql::Sql,
 };
 use quote::{quote, quote_spanned};
 use std::num::NonZeroUsize;
@@ -24,7 +25,7 @@ pub(in crate::database) fn construct(
     fields: &Fields<'_>,
     array: &syn::ExprArray,
     binds: &mut Bindings,
-) -> syn::Result<(String, syn::Type)> {
+) -> syn::Result<(Sql, syn::Type)> {
     dimension(fields, array, binds, &mut [None; 6])
 }
 
@@ -33,7 +34,7 @@ fn member(
     expr: &syn::Expr,
     binds: &mut Bindings,
     extents: &mut [Option<NonZeroUsize>],
-) -> syn::Result<(String, syn::Type)> {
+) -> syn::Result<(Sql, syn::Type)> {
     match syntax(expr) {
         Some(array) => dimension(fields, array, binds, extents),
         None => fields.operand(expr, binds),
@@ -45,7 +46,7 @@ fn dimension(
     array: &syn::ExprArray,
     binds: &mut Bindings,
     extents: &mut [Option<NonZeroUsize>],
-) -> syn::Result<(String, syn::Type)> {
+) -> syn::Result<(Sql, syn::Type)> {
     let elements = &array.elems;
     let Some(width) = NonZeroUsize::new(elements.len()) else {
         return Err(syn::Error::new_spanned(
@@ -78,7 +79,7 @@ fn dimension(
     let element: syn::Type = syn::parse_quote!(<#base_ty as #item>::Member);
     let mut anchor = Some(initial);
     let mut types = Vec::with_capacity(elements.len());
-    let mut sql = String::from("ARRAY[");
+    let mut sql = Sql::from("ARRAY[");
     for (index, expr) in elements.iter().enumerate() {
         let (value, ty) = if index == position
             && let Some(value) = anchor.take()
@@ -95,21 +96,20 @@ fn dimension(
             value
         };
         if index != 0 {
-            sql.push(',');
+            sql += ",";
         }
-        sql.push_str(&value);
+        sql += value;
         types.push(ty);
     }
-    sql.push(']');
     let member = result(element, &types, false);
-    Ok((sql, syn::parse_quote!(::std::vec::Vec<#member>)))
+    Ok((sql + "]", syn::parse_quote!(::std::vec::Vec<#member>)))
 }
 
 pub(in crate::database) fn subscript(
     fields: &Fields<'_>,
     index: &syn::ExprIndex,
     binds: &mut Bindings,
-) -> syn::Result<(String, syn::Type)> {
+) -> syn::Result<(Sql, syn::Type)> {
     let (sql, source) = indices(fields, index, binds)?;
     let array = base(&source);
     let ty = syn::parse_quote!(::core::option::Option<<#array as ::cartel_pg::expr::Array>::Item>);
@@ -120,21 +120,23 @@ fn indices(
     fields: &Fields<'_>,
     index: &syn::ExprIndex,
     binds: &mut Bindings,
-) -> syn::Result<(String, syn::Type)> {
-    let (mut sql, source) = match ungroup(&index.expr) {
+) -> syn::Result<(Sql, syn::Type)> {
+    let (sql, source) = match ungroup(&index.expr) {
         syn::Expr::Index(previous) if previous.attrs.is_empty() => {
             indices(fields, previous, binds)?
         }
         expr => {
             let (sql, source) = fields.operand(expr, binds)?;
-            (format!("({sql})"), source)
+            (Sql::from("(") + sql + ")", source)
         }
     };
     let position = match ungroup(&index.index) {
         syn::Expr::Lit(syn::ExprLit {
             attrs,
             lit: syn::Lit::Int(n),
-        }) if attrs.is_empty() && n.suffix() == "usize" => n.base10_parse::<i32>()?.to_string(),
+        }) if attrs.is_empty() && n.suffix() == "usize" => {
+            n.base10_parse::<i32>()?.to_string().into()
+        }
         expr => {
             let (sql, position) = fields.operand(expr, binds)?;
             let ty = base(&position);
@@ -144,8 +146,5 @@ fn indices(
             sql
         }
     };
-    sql.push('[');
-    sql.push_str(&position);
-    sql.push(']');
-    Ok((sql, source))
+    Ok((sql + "[" + position + "]", source))
 }

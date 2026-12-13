@@ -15,7 +15,8 @@ mod input;
 type Method = (TokenStream, TokenStream, TokenStream);
 
 pub(super) fn emit(
-    [pooled, leased, acquired, calls]: &mut [Vec<TokenStream>; 4],
+    [pooled, leased, acquired, calls, sigs, changes]: &mut [TokenStream; 6],
+    mut family: Option<&mut TokenStream>,
     shared: &mut BTreeSet<Vec<String>>,
     method: syn::TraitItemFn,
     opcode: usize,
@@ -73,6 +74,7 @@ pub(super) fn emit(
         };
         direct(
             (pooled, lease, reserved),
+            None,
             (quote!(#name #generics), quote!(#args), encode),
             &quote!(#output),
             scope.as_ref(),
@@ -111,9 +113,9 @@ pub(super) fn emit(
             Some(Item::Word(word, arg)) => {
                 let bytes = wire(word);
                 let optional = arg.is_some();
-                let marker = quote!(#batch::Word::<#opcode,#slot>);
+                let marker = quote!(#batch::Word::<#opcode,#slot,#optional>);
                 let literal = syn::LitByteStr::new(bytes.as_bytes(), name.span());
-                calls.push(quote! { impl #batch::Literal for #marker { const BYTES: &'static [u8] = #literal; const OPTIONAL: bool = #optional; } });
+                calls.extend(quote! { impl ::o3::buffer::write::measured::Literal for #marker { const BYTES: &'static [u8] = #literal; } });
                 let Some(i) = arg else {
                     literals.push(marker.clone());
                     parts.push((marker.clone(), marker));
@@ -149,7 +151,7 @@ pub(super) fn emit(
                 ty,
                 "keyword requires an optional argument",
             ));
-        } else if let Some((element, width)) = argument_list(ty, generics) {
+        } else if let Some((element, width)) = arg_list(ty, generics) {
             if spread.replace((ident, width, field(slot))).is_some() {
                 return Err(syn::Error::new_spanned(ty, "one Redis argument list"));
             }
@@ -174,7 +176,7 @@ pub(super) fn emit(
                 path = checked.clone();
             }
             (
-                quote!(#batch::Bulks<'input,#element,#width,#exact>),
+                quote!(#batch::Bulks<'input,#element,#width>),
                 quote!(#batch::Bulks(#ident)),
             )
         } else if by_value[i] {
@@ -198,7 +200,13 @@ pub(super) fn emit(
     let lit = |bytes: &str| syn::LitByteStr::new(bytes.as_bytes(), name.span());
     let length = quote!(crate::request::encode::Length);
     let writer = quote!(crate::request::encode::Writer);
-    let target = quote!(crate::request::encode::Target);
+    let marker = quote!(#batch::Word::<#opcode, #count>);
+    let tag = quote!(::o3::buffer::write::measured::Fixed::<#marker>);
+    let mut prefix = |bytes: &syn::LitByteStr| {
+        calls.extend(quote! {
+        impl ::o3::buffer::write::measured::Literal for #marker { const BYTES: &'static [u8] = #bytes; }
+    })
+    };
     let unit = quote!(());
     let secret = layout.secret;
     let stride = if extra.iter().any(|(_field, width)| *width == 1) {
@@ -215,30 +223,38 @@ pub(super) fn emit(
     let (base, scratch, init, header, prepare, write) = match &spread {
         Some((_, width, rows)) => {
             let fields = fields(1);
-            let scratch = quote!(::std::fmt::NumBuffer<usize>);
-            let count = quote!(crate::request::encode::sequence_count::<#width>(
+            let scratch = quote!(::core::fmt::NumBuffer<usize>);
+            let count = quote!(crate::request::encode::seq_count::<#width>(
                 #fixed #(+ #fields)*, crate::request::sequence::Spread::rows(&#rows)
             )?);
             let tail = lit(&format!("\r\n{words}"));
-            let write = quote!(_out.header_bytes::<true, _>(b'*', _header, #tail));
+            prefix(&tail);
+            let write = quote!(_out.header_bytes::<true, _>(b'*', _header.1.0, #tail));
             (
                 quote!(#tail.len() - 2),
                 scratch,
-                quote!(::std::fmt::NumBuffer::new()),
-                quote!(&'a [u8]),
-                quote!(len.add_array(#count, _scratch)),
+                quote!(::core::fmt::NumBuffer::new()),
+                quote!((&'a [u8; 1], (&'a [u8], #tag))),
+                quote! {
+                    let (size, count) = #length::array(#count, _scratch)?;
+                    if let Some(len) = _meter.length() {
+                        *len = len.add(size.get())?;
+                    }
+                    Ok((b"*", (count, #tag::VALUE)))
+                },
                 write,
             )
         }
         None if extra.is_empty() => {
-            let prefix = lit(&format!("*{fixed}\r\n{words}"));
+            let fixed = lit(&format!("*{fixed}\r\n{words}"));
+            prefix(&fixed);
             (
-                quote!(#prefix.len()),
-                unit.clone(),
+                quote!(#fixed.len()),
                 unit.clone(),
                 unit,
-                quote!(Ok((len, ()))),
-                quote!(_out.extend(#prefix)),
+                tag.clone(),
+                quote!(Ok(#tag::VALUE)),
+                quote!(_out.extend(#fixed)),
             )
         }
         None => {
@@ -251,11 +267,14 @@ pub(super) fn emit(
                 quote!(#first.len()),
                 unit.clone(),
                 unit,
-                quote!(&'static [u8]),
+                quote!(&'a [u8]),
                 quote! {
                     const PREFIXES: &[&[u8]] = &[#first #(, #rest)*];
                     let prefix = PREFIXES[0 #(+ #fields)*];
-                    Ok((len.add(prefix.len() - #first.len())?, prefix))
+                    if let Some(len) = _meter.length() {
+                        *len = len.add(prefix.len() - #first.len())?;
+                    }
+                    Ok(prefix)
                 },
                 quote!(_out.extend(_header)),
             )
@@ -320,21 +339,25 @@ pub(super) fn emit(
             type PrefixScratch = #scratch;
             const PREFIX_SCRATCH: Self::PrefixScratch = #init;
             type Header<'a> = #header;
-            const BASE: #length = #length::known::<{ #base #(+ <#literals as #batch::Literal>::BYTES.len())* }>();
+            const BASE: #length = #length::known::<{ #base #(+ <#literals as ::o3::buffer::write::measured::Literal>::BYTES.len())* }>();
             const SECRET: bool = #secret;
             type Path = #path;
-            fn prefix<'a>(&self, len: #length, _scratch: &'a mut Self::PrefixScratch) -> Result<(#length, Self::Header<'a>), crate::request::Error> { #prepare }
-            fn write_prefix<W: #target>(_out: &mut #writer<W>, _header: &Self::Header<'_>) -> Result<(), W::Fault> { #write }
+            fn prefix<'a>(&self, _meter: &mut impl #batch::Meter, _scratch: &'a mut Self::PrefixScratch) -> Result<Self::Header<'a>, crate::request::Error> { #prepare }
+            fn write_prefix(_out: &mut #writer, _header: Self::Header<'_>) -> Result<(), crate::request::Error> { #write }
         }
     }).collect::<Vec<_>>();
-    calls.push(quote! {
+    calls.extend(quote! {
         #access mod #name { pub type Output = #kind; }
         #(#impls)*
         #access fn #name #lt (#(#params),*) -> #call { #batch::Call::new(#values) }
     });
     if let Some(target) = session {
-        leased.push(quote! {
-            pub fn #name<'lease>(&'lease mut self, #args) -> impl dope::core::executor::task::Fiber<'d, Output = Result<#result, crate::ReplyFailure<'app,'d,ID>>> + use<'lease,'app,'s,'d,B,ID> {
+        let sig = quote! {
+            fn #name<'lease>(&'lease mut self, #args) -> impl dope_fiber::task::Fiber<'d, Output = Result<#result, crate::ReplyFailure<'app,'d,ID>>>
+        };
+        sigs.extend(quote!(#sig + use<'lease,'app,'s,'d,Self,ID>;));
+        changes.extend(quote! {
+            #sig + use<'lease,'app,'s,'d,B,ID> {
                 let port = *self.as_ref();
                 let target = #target;
                 let frame = match port.requests.frame() {
@@ -362,12 +385,19 @@ pub(super) fn emit(
         .projection
         .map(|(ident, ty)| (call(quote!(#ident), encode.clone()), empty, quote!(#ty)));
     let iterator = iter.map(|input| {
-        calls.push(input.batch);
+        calls.extend(input.batch);
         (input.method, None, result.clone())
     });
     let primary = (call(quote!(#name), encode), empty, result);
     for (method, empty, result) in [Some(primary), iterator, extra].into_iter().flatten() {
-        direct((pooled, Some(leased), None), method, &result, None, empty);
+        direct(
+            (pooled, Some(leased), None),
+            family.as_deref_mut(),
+            method,
+            &result,
+            None,
+            empty,
+        );
     }
     Ok(())
 }
@@ -405,11 +435,8 @@ fn scalar(ty: &syn::Type, value: &TokenStream) -> Option<(TokenStream, TokenStre
     })
 }
 
-fn argument_list<'a>(
-    ty: &'a syn::Type,
-    generics: &syn::Generics,
-) -> Option<(&'a syn::Type, usize)> {
-    let element = slice_element::<false>(ty)?;
+fn arg_list<'a>(ty: &'a syn::Type, generics: &syn::Generics) -> Option<(&'a syn::Type, usize)> {
+    let element = slice_item::<false>(ty)?;
     let width = match element {
         syn::Type::Reference(_) => 1,
         syn::Type::Tuple(pair) => pair.elems.len(),
@@ -419,7 +446,7 @@ fn argument_list<'a>(
     Some((element, width))
 }
 
-fn slice_element<const IMMUTABLE: bool>(ty: &syn::Type) -> Option<&syn::Type> {
+fn slice_item<const IMMUTABLE: bool>(ty: &syn::Type) -> Option<&syn::Type> {
     let syn::Type::Reference(borrow) = ty else {
         return None;
     };
@@ -430,5 +457,5 @@ fn slice_element<const IMMUTABLE: bool>(ty: &syn::Type) -> Option<&syn::Type> {
 }
 
 fn is_bytes(ty: &syn::Type) -> bool {
-    matches!(slice_element::<true>(ty), Some(syn::Type::Path(path)) if path.path.is_ident("u8"))
+    matches!(slice_item::<true>(ty), Some(syn::Type::Path(path)) if path.path.is_ident("u8"))
 }

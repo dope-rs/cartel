@@ -5,6 +5,7 @@ use crate::database::{
     fields::{Fields, function},
     scalar::result,
     select::append,
+    sql::Sql,
 };
 use quote::{ToTokens, quote};
 
@@ -12,7 +13,7 @@ pub(in crate::database) fn native(
     fields: &Fields<'_>,
     expr: &syn::Expr,
     binds: &mut Bindings,
-) -> syn::Result<Option<(String, syn::Type)>> {
+) -> syn::Result<Option<(Sql, syn::Type)>> {
     if !matches!(binds.dialect, Dialect::Postgres) {
         return Ok(None);
     }
@@ -49,15 +50,17 @@ pub(in crate::database) fn native(
             "wrong PostgreSQL expression arity",
         ));
     }
-    let (values, types): (Vec<String>, Vec<_>) = receiver
-        .into_iter()
-        .chain(args)
-        .map(|arg| fields.operand(arg, binds))
-        .collect::<syn::Result<_>>()?;
-    let inputs: Vec<_> = types
-        .iter()
-        .map(|ty| quote!(<#ty as ::cartel_pg::expr::input::Input>::Base))
-        .collect();
+    let mut values = Vec::with_capacity(arity);
+    let mut types = Vec::with_capacity(arity);
+    let mut inputs = Vec::with_capacity(arity);
+    let mut bytes = 0;
+    for arg in receiver.into_iter().chain(args) {
+        let (value, ty) = fields.operand(arg, binds)?;
+        bytes += value.text_len();
+        inputs.push(quote!(<#ty as ::cartel_pg::expr::input::Input>::Base));
+        types.push(ty);
+        values.push(value);
+    }
     let input = inputs.first().cloned().unwrap_or_else(|| quote!(()));
     let dialect = quote!(::cartel_pg::expr::Dialect<#input>);
     let coalesce = matches!(output, Output::Coalesce);
@@ -100,19 +103,17 @@ pub(in crate::database) fn native(
         out
     };
     let sql = if arity == 0 {
-        sep.to_owned()
+        Sql::from(sep)
     } else {
         let prefix = match sep {
             "," => symbol,
             " IN " => "POSITION",
             _ => "",
         };
-        let bytes: usize = values.iter().map(String::len).sum();
-        let mut sql = String::with_capacity(prefix.len() + 2 + bytes + (arity - 1) * sep.len());
-        sql.push_str(prefix);
+        let size = prefix.len() + 2 + bytes + (arity - 1) * sep.len();
+        let mut sql = Sql::from(String::with_capacity(size)) + prefix;
         append(&mut sql, "(", sep, values);
-        sql.push(')');
-        sql
+        sql + ")"
     };
     Ok(Some((sql, result(out, &types, coalesce))))
 }

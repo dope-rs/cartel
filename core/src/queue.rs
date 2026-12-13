@@ -1,21 +1,27 @@
-use crate::{queue::Arena, reply};
+//! Fair, region-owned request queues and their affine transfer guards.
+
 use dope::{
-    core::{
-        driver::{route::KeyTag, schedule::app},
-        executor::task::wait,
-    },
+    core::driver::{route::KeyTag, schedule::app},
     manifold::{
         client::app::request,
         network::conn::egress::{self, NonEmpty, Weight, reserve::exact},
     },
     net::link::egress::data,
 };
+use dope_fiber::task::wait;
 use o3::{
     base::cell::region,
-    depot::{self, queue::pool::fair},
-    mem::{self, credit::fair::Cause, slot},
+    depot::queue::pool::fair,
+    mem::{credit::fair::Cause, slot},
 };
-use std::{ptr, task::Poll};
+use std::{mem::size_of, num::NonZero, task::Poll};
+
+/// The request and reply lane extents differ at binding admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mismatch {
+    pub expected: NonZero<u32>,
+    pub actual: NonZero<u32>,
+}
 
 pub struct Reservation<'lane, 'd, T, W>(fair::raw::Permit<'lane, 'd, NonEmpty<T>, W>);
 
@@ -26,15 +32,11 @@ impl<'q, 'd, T> From<fair::raw::Permit<'q, 'd, NonEmpty<T>>> for Reservation<'q,
 }
 
 impl<'d, T, W: Weight> Reservation<'_, 'd, T, W> {
-    pub fn push(
-        self,
-        token: &mut region::Token<region::Identity<'d>>,
-        item: NonEmpty<impl mem::raw::Convert<T>>,
-    ) {
+    pub fn push(self, token: &mut region::Token<region::Identity<'d>>, item: NonEmpty<T>) {
         if let Some(total) = self.0.state_mut(token).counter() {
             *total = total.wrapping_add(item.geometry().wire().into_nonzero().get() as usize);
         }
-        self.0.insert::<false, 1>(token, item);
+        self.0.insert::<false, 0>(token, item);
     }
 
     fn refund(self, token: &mut region::Token<region::Identity<'d>>, item: &NonEmpty<T>) {
@@ -46,39 +48,27 @@ impl<'d, T> Reservation<'_, 'd, T, ()> {
     pub fn push_first<R>(
         self,
         token: &mut region::Token<region::Identity<'d>>,
-        mut input: mem::raw::Occupied<'_, (NonEmpty<T>, R)>,
+        input: slot::Occupied<'_, (NonEmpty<T>, R), (), slot::Tagged>,
     ) -> R {
-        let pair = ptr::from_mut(input.get_mut()).cast::<(NonEmpty<T>, R)>();
-        // SAFETY: the exclusive initialized pair transfers both destruction rights here.
-        // The frame stays in the original input until the fair pool claims its final node.
-        let pair = unsafe { slot::raw::Adopt::occupied(pair) };
-        let (frame, rest) = pair.split();
+        let ((frame, rest), _) = input.take();
         self.0.insert::<false, 0>(token, frame);
-        let rest = rest.into_inner();
-        // SAFETY: both fields have moved. Clearing the original option drops neither.
-        drop(unsafe { input.into_uninit() });
         rest
     }
 }
 
-/// A zero-cost typed view of one [`Arena`] lane.
-pub struct Lane<'a, 'd, T, W = usize>(pub(super) fair::raw::Binding<'a, 'd, NonEmpty<T>, W>);
+pub struct Lane<'a, 'd, T, W = usize>(fair::raw::Binding<'a, 'd, NonEmpty<T>, W>);
+
+impl<'a, 'd, T, W> From<fair::raw::Binding<'a, 'd, NonEmpty<T>, W>> for Lane<'a, 'd, T, W> {
+    fn from(binding: fair::raw::Binding<'a, 'd, NonEmpty<T>, W>) -> Self {
+        Self(binding)
+    }
+}
 
 impl<T, W> Copy for Lane<'_, '_, T, W> {}
 
 impl<T, W> Clone for Lane<'_, '_, T, W> {
     fn clone(&self) -> Self {
         *self
-    }
-}
-
-impl<'a, 'd, T, W> Lane<'a, 'd, T, W> {
-    /// # Safety
-    /// The index belongs to this arena's admitted connection lanes.
-    pub unsafe fn from_index(arena: &'a Arena<'d, T, W>, index: reply::raw::LaneIndex) -> Self {
-        // SAFETY: admission bounds the physical slot in this exact backing.
-        let source = unsafe { depot::raw::Proof::new((&arena.0, index.get())) };
-        Self(fair::raw::Binding::from_source(source))
     }
 }
 
@@ -134,8 +124,12 @@ impl<'lane, 'd, T, W: Weight> Lane<'lane, 'd, T, W> {
         requests: &mut request::Requests<'_, '_, 'd, T, KeyTag<ID>>,
     ) -> (bool, Result<Poll<()>, exact::Failure>)
     where
-        T: Unpin + data::raw::Payload<'d>,
+        T: Unpin + data::Payload<'d>,
     {
         requests.drain_from(self.0)
     }
 }
+
+const _: [(); 1] = [(); (usize::BITS >= u32::BITS) as usize];
+const _: [(); size_of::<fair::Lanes<'_, NonEmpty<u64>, usize>>()] = [(); 5 * size_of::<usize>()];
+const _: [(); size_of::<Lane<'_, '_, u64>>()] = [(); 2 * size_of::<usize>()];

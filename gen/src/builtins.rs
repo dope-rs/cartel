@@ -24,7 +24,7 @@ const VALUES: &[&str] = &[
     "impl Value<Owned = A0::Owned> + ?Sized",
 ];
 const TEXT_PAIR: &[&str] = &[TEXT, TEXT];
-const DOCUMENT_QUERY: &[&str] = &["impl Document + ?Sized", "TsQuery"];
+const QUERY_DOC: &[&str] = &["impl Document + ?Sized", "TsQuery"];
 const DATE_TIME: &str = "impl DateTime";
 const JSON_KEY: &[&str] = &["Jsonb", "impl JsonKey + ?Sized"];
 const JSON_PATH: &[&str] = &["Jsonb", "impl JsonPath + ?Sized"];
@@ -62,7 +62,7 @@ pub(crate) const FUNCTIONS: &[Operation<'_>] = &[
     ("date_part", &[TEXT, "impl DatePart"], DatePart, ","),
     ("date_trunc", &[TEXT, "impl DateTrunc"], Trunc, ","),
     ("floor", &[NUMBER], Promoted, ","),
-    ("fts_match", DOCUMENT_QUERY, BOOL, " @@ "),
+    ("fts_match", QUERY_DOC, BOOL, " @@ "),
     ("ilike", TEXT_PAIR, BOOL, " ILIKE "),
     ("is_ancestor_of", &["Ltree", "Ltree"], BOOL, " @> "),
     ("is_descendant_of", &["Ltree", "Ltree"], BOOL, " <@ "),

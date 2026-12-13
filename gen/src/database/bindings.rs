@@ -3,8 +3,9 @@ use crate::database::{
     Argument, Dialect, Models,
     fields::Fields,
     model::Scope,
-    one,
+    one, reject,
     scalar::{self, array, literal},
+    sql::Sql,
 };
 use crate::ext;
 use proc_macro2::TokenStream;
@@ -74,7 +75,6 @@ pub(super) struct Bindings<'a> {
     pub(super) params: Parameters,
     pub(super) checks: &'a mut TokenStream,
     pub(super) dialect: Dialect,
-    pub(super) fragments: Vec<TokenStream>,
 }
 
 pub(super) fn same(
@@ -99,12 +99,6 @@ pub(super) fn ungroup(mut expr: &syn::Expr) -> &syn::Expr {
 fn borrow(source: &syn::Type, target: &syn::Type, at: &syn::Expr) -> TokenStream {
     let cast = token::As(at.span());
     quote!(let _ = <#source #cast ::core::borrow::Borrow<#target>>::borrow;)
-}
-
-fn push_fragment(parts: &mut Vec<TokenStream>, part: TokenStream) -> usize {
-    let index = parts.len();
-    parts.push(part);
-    index
 }
 
 impl Bindings<'_> {
@@ -165,10 +159,7 @@ impl Bindings<'_> {
         outer: &'s [Argument<'s>],
     ) -> syn::Result<(Fields<'s>, &'b syn::Expr)> {
         let syn::Expr::Closure(closure) = expr else {
-            return Err(syn::Error::new_spanned(
-                expr,
-                "expected a Rust declaration closure",
-            ));
+            return reject(expr, "expected a Rust declaration closure");
         };
         let arity = closure.inputs.len();
         let mut leaves;
@@ -190,10 +181,7 @@ impl Bindings<'_> {
             || closure.constness.is_some()
             || arity != scopes.len()
         {
-            return Err(syn::Error::new_spanned(
-                closure,
-                "query closure takes its model arguments",
-            ));
+            return reject(closure, "query closure takes its model arguments");
         }
         let mut args: Vec<Argument<'s>> = Vec::with_capacity(arity);
         for (input, scope) in closure.inputs.iter().zip(scopes.iter().copied()) {
@@ -211,7 +199,7 @@ impl Bindings<'_> {
                 }
                 _ => "model argument is an identifier",
             };
-            return Err(syn::Error::new_spanned(input, reason));
+            return reject(input, reason);
         }
         for (name, id, scope) in outer {
             if args[..arity].iter().all(|arg| arg.0 != *name) {
@@ -237,37 +225,24 @@ impl Bindings<'_> {
         ))
     }
 
-    pub(super) fn fragment(&mut self, part: TokenStream) -> String {
-        format!("\0{}\0", push_fragment(&mut self.fragments, part))
-    }
-
     pub(super) fn capture<const SLICE: bool>(
         &mut self,
         expr: &syn::Expr,
-    ) -> syn::Result<(&syn::Type, String)> {
+    ) -> syn::Result<(&syn::Type, Sql)> {
         let (ty, slot) = self.params.capture::<true>(expr)?;
         let element = match (SLICE, ty) {
             (false, _) => ty,
             (true, syn::Type::Slice(slice)) => ext::referent(&slice.elem),
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    expr,
-                    "expected an array slice parameter",
-                ));
-            }
+            _ => return reject(expr, "expected an array slice parameter"),
         };
         let sql = match self.dialect {
-            Dialect::Sqlite => format!("?{slot}"),
-            Dialect::Postgres => {
-                let cast = quote!(<#ty as ::cartel_pg::protocol::value::encode::Param>::SQL_CAST);
-                let index = push_fragment(&mut self.fragments, cast);
-                format!("${slot}\0{index}\0")
-            }
+            Dialect::Sqlite => format!("?{slot}").into(),
+            Dialect::Postgres => Sql::pg_parameter(slot, ty),
         };
         Ok((element, sql))
     }
 
-    pub(super) fn count(&mut self, expr: &syn::Expr, window: bool) -> syn::Result<String> {
+    pub(super) fn count(&mut self, expr: &syn::Expr, window: bool) -> syn::Result<Sql> {
         let narrow = window && matches!(self.dialect, Dialect::Postgres);
         let width = if narrow { "i32" } else { "i64" };
         if let syn::Expr::Lit(syn::ExprLit {
@@ -277,16 +252,14 @@ impl Bindings<'_> {
             && attrs.is_empty()
         {
             if !value.suffix().is_empty() && value.suffix() != width {
-                return Err(syn::Error::new_spanned(
-                    value,
-                    "query bound has the wrong integer width",
-                ));
+                return reject(value, "query bound has the wrong integer width");
             }
-            return if narrow {
-                Ok(value.base10_parse::<i32>()?.to_string())
+            let n = if narrow {
+                i64::from(value.base10_parse::<i32>()?)
             } else {
-                Ok(value.base10_parse::<i64>()?.to_string())
+                value.base10_parse::<i64>()?
             };
+            return Ok(n.to_string().into());
         }
         let (ty, sql) = self.capture::<false>(expr)?;
         let proof = same(
@@ -298,7 +271,7 @@ impl Bindings<'_> {
         Ok(sql)
     }
 
-    pub(super) fn array(&mut self, column: &syn::Type, expr: &syn::Expr) -> syn::Result<String> {
+    pub(super) fn array(&mut self, column: &syn::Type, expr: &syn::Expr) -> syn::Result<Sql> {
         let (item, sql) = self.capture::<true>(expr)?;
         let proof = borrow(column, item, expr);
         self.checks.extend(proof);
@@ -309,15 +282,12 @@ impl Bindings<'_> {
         &mut self,
         expr: &syn::Expr,
         fields: &Fields<'_>,
-        columns: &mut String,
-        mut values: Option<&mut String>,
+        columns: &mut Sql,
+        mut values: Option<&mut Sql>,
     ) -> syn::Result<()> {
         if let syn::Expr::Tuple(tuple) = expr {
             if !tuple.attrs.is_empty() || !(2..=5).contains(&tuple.elems.len()) {
-                return Err(syn::Error::new_spanned(
-                    tuple,
-                    "assignments contain two through five items",
-                ));
+                return reject(tuple, "assignments contain two through five items");
             }
             for item in &tuple.elems {
                 self.writes::<ARRAYS>(item, fields, columns, values.as_deref_mut())?;
@@ -331,7 +301,7 @@ impl Bindings<'_> {
         {
             for stmt in &block.block.stmts {
                 let syn::Stmt::Expr(write, _) = stmt else {
-                    return Err(syn::Error::new_spanned(stmt, "expected a field assignment"));
+                    return reject(stmt, "expected a field assignment");
                 };
                 self.writes::<ARRAYS>(write, fields, columns, values.as_deref_mut())?;
             }
@@ -344,7 +314,7 @@ impl Bindings<'_> {
             {
                 (&*call.receiver, one(&call.args, call)?)
             }
-            _ => return Err(syn::Error::new_spanned(expr, "expected a field assignment")),
+            _ => return reject(expr, "expected a field assignment"),
         };
         let field = fields.field(target)?;
         let ty = field.ty();
@@ -354,19 +324,15 @@ impl Bindings<'_> {
             self.operand::<true>(&ty, operand, fields)?
         };
         let comma = if columns.is_empty() { "" } else { "," };
-        columns.push_str(comma);
-        columns.push_str(&field.name());
-        let target = match values {
-            Some(values) => {
-                values.push_str(comma);
-                values
-            }
-            None => {
-                columns.push_str(" = ");
-                columns
-            }
-        };
-        target.push_str(&value);
+        *columns += comma;
+        *columns += field.name(None);
+        if let Some(values) = values {
+            *values += comma;
+            *values += value;
+        } else {
+            *columns += " = ";
+            *columns += value;
+        }
         Ok(())
     }
 
@@ -375,7 +341,7 @@ impl Bindings<'_> {
         ty: &syn::Type,
         expr: &syn::Expr,
         fields: &Fields<'_>,
-    ) -> syn::Result<String> {
+    ) -> syn::Result<Sql> {
         let (sql, other) = match ungroup(expr) {
             syn::Expr::Field(_)
             | syn::Expr::Call(_)
@@ -394,7 +360,7 @@ impl Bindings<'_> {
         ty: &syn::Type,
         expr: &syn::Expr,
         fields: &Fields<'_>,
-    ) -> syn::Result<String> {
+    ) -> syn::Result<Sql> {
         let expr = ungroup(expr);
         let (sql, actual) = match expr {
             syn::Expr::Path(_) if let Some((sql, item)) = fields.value(expr) => {

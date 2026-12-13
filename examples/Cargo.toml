@@ -1,0 +1,16 @@
+[package]
+name = "cartel-example"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+clap.workspace = true
+dope-core.workspace = true

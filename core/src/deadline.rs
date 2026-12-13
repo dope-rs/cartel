@@ -2,7 +2,7 @@ use std::task::{Poll, ready};
 use std::{borrow::Borrow, time::Duration};
 
 use dope::core::driver::schedule::clock::timer;
-use dope::core::executor::task::context::Context;
+use dope_fiber::task::context::Context;
 use o3::base::time::Positive;
 
 /// The bounded operation phase in which an absolute request deadline elapsed.

@@ -1,4 +1,4 @@
-use dope::core::executor::task::Fiber;
+use dope_fiber::task::Fiber;
 use std::marker::PhantomData;
 
 pub trait Table {
@@ -18,12 +18,16 @@ pub struct Ordinal {
 }
 
 impl Ordinal {
-    pub const fn at((prior, width, index): (usize, usize, usize)) -> Option<Self> {
+    pub const fn try_at((prior, width, index): (usize, usize, usize)) -> Result<Self, LengthError> {
         if index >= width {
-            return None;
+            return Err(LengthError::Missing { index, width });
         }
-        let Some(mut number) = prior.checked_add(index + 1) else {
-            return None;
+        let offset = index + 1;
+        let Some(mut number) = prior.checked_add(offset) else {
+            return Err(LengthError::Overflow {
+                current: prior,
+                additional: offset,
+            });
         };
         let mut digits = [0; usize::MAX.ilog10() as usize + 1];
         let mut start = digits.len();
@@ -32,7 +36,7 @@ impl Ordinal {
             digits[start] = b'0' + (number % 10) as u8;
             number /= 10;
         }
-        Some(Self { digits, start })
+        Ok(Self { digits, start })
     }
 
     pub const fn as_bytes(&self) -> &[u8] {
@@ -43,6 +47,7 @@ impl Ordinal {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum LengthError {
+    Missing { index: usize, width: usize },
     Overflow { current: usize, additional: usize },
     Size(usize),
 }
@@ -62,12 +67,11 @@ impl Parts<'_> {
         i == left.len()
     }
 
-    pub const fn join<const N: usize>(self) -> Result<[u8; N], LengthError> {
-        let mut parts = self.0;
+    pub const fn try_join<const N: usize>(mut self) -> Result<[u8; N], LengthError> {
         let mut bytes = [0; N];
         let mut tail = bytes.as_mut_slice();
         let mut len = 0usize;
-        while let Some((&part, rest)) = parts.split_first() {
+        while let Some((&part, rest)) = self.0.split_first() {
             let Some(next) = len.checked_add(part.len()) else {
                 return Err(LengthError::Overflow {
                     current: len,
@@ -80,7 +84,7 @@ impl Parts<'_> {
                 head.copy_from_slice(part.as_bytes());
                 tail = next;
             }
-            parts = rest;
+            self.0 = rest;
         }
         if len == N {
             Ok(bytes)

@@ -12,15 +12,19 @@ use syn::visit::Visit as _;
 mod bindings;
 mod compiler;
 mod fields;
-mod imported;
 mod model;
 mod scalar;
 mod select;
+mod sql;
 
 use compiler::Compiler;
 use model::{Model, Scope};
 
 type Argument<'a> = (Cow<'a, str>, &'a syn::Ident, &'a Scope<'a>);
+
+fn reject<T>(at: impl ToTokens, reason: &str) -> syn::Result<T> {
+    Err(syn::Error::new_spanned(at, reason))
+}
 
 pub(crate) fn pg_views(
     root: &TokenStream,
@@ -103,7 +107,7 @@ impl Dialect {
     pub(crate) fn row(self) -> TokenStream {
         match self {
             Self::Postgres => quote!(::cartel_pg::schema::Row),
-            Self::Sqlite => quote!(::cartel_sqlite::row::raw::Decode),
+            Self::Sqlite => quote!(::cartel_sqlite::row::Decode),
         }
     }
 }
@@ -124,17 +128,14 @@ fn catalog(
             continue;
         };
         if catalog.is_some() || catalogs.next().is_some() {
-            return Err(syn::Error::new_spanned(attr, "duplicate database catalog"));
+            return reject(attr, "duplicate database catalog");
         }
         drop(catalogs);
         if !matches!(item.fields, syn::Fields::Unit)
             || !item.generics.params.is_empty()
             || item.generics.where_clause.is_some()
         {
-            return Err(syn::Error::new_spanned(
-                item,
-                "a catalog is a concrete unit struct",
-            ));
+            return reject(item, "a catalog is a concrete unit struct");
         }
         let groups = match &attr.meta {
             syn::Meta::Path(_) => None,
@@ -148,12 +149,7 @@ fn catalog(
                 })
             }
             syn::Meta::List(_) => Some(sqlite::schema(&attr)?),
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    attr,
-                    "unexpected catalog arguments",
-                ));
-            }
+            _ => return reject(attr, "unexpected catalog arguments"),
         };
         catalog = Some((item.ident.clone(), groups));
     }
@@ -190,7 +186,7 @@ pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result
             }
         } else if let syn::Item::Use(item) = item
             && matches!(dialect, Dialect::Postgres)
-            && let Some(model) = Model::import(item, entries.len())?
+            && let Some(model) = Model::import(item)?
         {
             let (_, slot) = names.entry(ext::name(&model.name)).or_default();
             slot.get_or_insert(entries.len());
@@ -205,12 +201,7 @@ pub(crate) fn expand(dialect: Dialect, mut items: Vec<syn::Item>) -> syn::Result
     for item in items {
         let mut block = match item {
             syn::Item::Impl(block) => block,
-            syn::Item::Mod(module) => {
-                return Err(syn::Error::new_spanned(
-                    module,
-                    "database items share one module",
-                ));
-            }
+            syn::Item::Mod(module) => return reject(module, "database items share one module"),
             syn::Item::Const(item)
                 if matches!(dialect, Dialect::Sqlite)
                     && matches!(&*item.ty, syn::Type::Path(path)

@@ -2,6 +2,7 @@ use crate::database::{
     Dialect,
     bindings::{Bindings, same},
     fields::{Fields, some_type},
+    sql::Sql,
 };
 use quote::{quote, quote_spanned};
 
@@ -81,7 +82,7 @@ pub(super) fn arithmetic(
     fields: &Fields<'_>,
     binds: &mut Bindings,
     expected: Option<&syn::Type>,
-) -> syn::Result<(String, syn::Type)> {
+) -> syn::Result<(Sql, syn::Type)> {
     let (op, bound) = match binary.op {
         syn::BinOp::Add(_) => ("+", quote!(Add)),
         syn::BinOp::Sub(_) => ("-", quote!(Sub)),
@@ -130,5 +131,5 @@ pub(super) fn arithmetic(
         }
         Dialect::Sqlite => ty,
     };
-    Ok((format!("({left} {op} {right})"), result))
+    Ok((Sql::from("(") + left + " " + op + " " + right + ")", result))
 }
