@@ -1,23 +1,27 @@
 //! Bounded diagnostics for explicitly synchronized PostgreSQL commands.
 
 use crate::{
+    Error::{GroupDisabled, GroupOwnerCapacity, GroupRecordCapacity},
     api::results::group::{Diagnostic, Position},
     port::{
-        self, Build, Orders, Owner, Publisher, Responses, State,
+        self, Build, Orders, Owner, Responses, State,
         config::{Error, Groups},
         replies::{self, Batch, Kind, Tag},
         requests::Boundary,
     },
+    protocol::encode::bind::owned,
     reply::{self, Code, server},
+    schema::TypedQuery,
 };
 use cartel_core::reply::{
     recv::{Accepted, attach},
     usage,
 };
+use dope::manifold::network::conn::egress::NonEmpty;
 use dope_fiber::reply::retain;
 use o3::{
     base::cell::region,
-    buffer::pool::{Frozen, owners::records, state},
+    buffer::pool::{Frozen, Span, owners::records, state},
     depot::{arena::pool, capacity, queue::pool::fair::credit},
 };
 use std::{mem::ManuallyDrop, ops::DerefMut};
@@ -75,16 +79,24 @@ pub(crate) struct Collector<'d, const ID: u8> {
 }
 
 pub(crate) struct Writer<'a, 'd, const N: usize, const ID: u8> {
+    commands: Commands<N>,
     access: &'a Access<'d, ID>,
     owner: pool::raw::Pair<'a, State<'d, ID>>,
     records: Rows,
 }
 
 #[derive(Clone, Copy)]
-struct Commands<const N: usize>(Batch);
+struct Commands<const N: usize>(());
 
-impl<const N: usize, const ID: u8> From<(Commands<N>, usize)> for Tag<'_, ID> {
-    fn from((Commands(batch), index): (Commands<N>, usize)) -> Self {
+impl<const N: usize> Commands<N> {
+    const ADMITTED: Self = {
+        capacity::Limit::<{ u32::MAX as usize - 1 }>::fixed::<N>();
+        Self(())
+    };
+}
+
+impl<const N: usize, const ID: u8> From<((Batch, Commands<N>), usize)> for Tag<'_, ID> {
+    fn from(((batch, _), index): ((Batch, Commands<N>), usize)) -> Self {
         Self {
             batch,
             kind: if index + 1 == N {
@@ -131,7 +143,7 @@ impl<'p, 'd: 'p, const N: usize, const ID: u8> port::Mode<'p, 'd, N, ID> for Wri
         });
         let (observed, owner) = self.owner.commit(state);
         (
-            credit::Members::indexed(Commands::<N>(batch)),
+            credit::Members::indexed((batch, self.commands)),
             Tag {
                 batch,
                 kind: Kind::Sync(ManuallyDrop::new(owner)),
@@ -157,30 +169,26 @@ impl<'d, const ID: u8> Access<'d, ID> {
         })
     }
 
-    pub(in crate::port) fn drain(
-        &self,
-        replies: &mut Responses<'d, ID>,
-        watches: &[Publisher<'d>],
-    ) {
-        let mut tags = replies.drain_tags();
-        while let Some((tag, arena)) = tags.pop() {
-            tag.release(arena, watches);
-        }
-    }
-
-    pub(crate) fn prepare<const N: usize>(&self) -> Result<Writer<'_, 'd, N, ID>, crate::Error> {
-        const { assert!(N > 0 && N < u32::MAX as usize) };
-        let owner = self.owners.take().ok_or(crate::Error::GroupOwnerCapacity)?;
-        let records = self
-            .records
-            .acquire()
-            .ok_or(crate::Error::GroupRecordCapacity)?;
+    fn writer<const N: usize>(&self) -> Result<Writer<'_, 'd, N, ID>, crate::Error> {
+        let owner = self.owners.take().ok_or(GroupOwnerCapacity)?;
+        let records = self.records.acquire().ok_or(GroupRecordCapacity)?;
         Ok(Writer {
+            commands: Commands::ADMITTED,
             access: self,
             owner,
             records,
         })
     }
+}
+
+pub(crate) fn prepare<'p, 'd, Q: TypedQuery, const ID: u8, const N: usize>(
+    port: &'p port::Port<'d, impl port::Instance, ID>,
+    params: [Q::Params<'_>; N],
+    frame: impl crate::api::Frame,
+) -> Result<(NonEmpty<Span>, Writer<'p, 'd, N, ID>), crate::Error> {
+    let writer = port.diagnostics.as_ref().ok_or(GroupDisabled)?.writer()?;
+    let span = frame.try_acquire(&port.requests.frames)?;
+    Ok((owned::<Q, _, true, N>(span, params)?, writer))
 }
 
 impl<'d, const ID: u8> Collector<'d, ID> {

@@ -358,7 +358,7 @@ pub struct Port<'d, I: Instance, const ID: u8 = 0> {
     pub(crate) watches: Box<[Publisher<'d>]>,
     pub(crate) requests: requests::Outbound<'d, I, ID>,
     pub(crate) responses: Responses<'d, ID>,
-    pub(crate) diagnostics: Option<groups::Access<'d, ID>>,
+    diagnostics: Option<groups::Access<'d, ID>>,
 }
 
 impl<'port, 'd, I: Instance + 'port, const ID: u8> client::Provider<'d> for &'port Port<'d, I, ID> {
@@ -385,8 +385,12 @@ impl<'port, 'd, I: Instance + 'port, const ID: u8> client::Provider<'d> for &'po
 
 impl<I: Instance, const ID: u8> Drop for Port<'_, I, ID> {
     fn drop(&mut self) {
-        if let Some(groups) = &self.diagnostics {
-            groups.drain(&mut self.responses, &self.watches);
+        if self.diagnostics.is_some() {
+            let watches = self.watches.as_ref();
+            let mut tags = self.responses.drain_tags();
+            while let Some((tag, arena)) = tags.pop() {
+                tag.release(arena, watches);
+            }
         }
     }
 }

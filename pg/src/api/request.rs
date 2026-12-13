@@ -1,11 +1,9 @@
 use crate::api::{self, sql, tx};
-use crate::port::replies::groups;
-use crate::port::{self, Instance, requests::Storage};
+use crate::port::{Instance, requests::Storage};
 use crate::protocol::encode::{
     self,
-    bind::{BEGIN, EXEC_UNNAMED, owned},
+    bind::{BEGIN, EXEC_UNNAMED},
 };
-use crate::schema::TypedQuery;
 use dope::manifold::network::conn::egress::NonEmpty;
 use o3::buffer::{
     pool::Span,
@@ -161,18 +159,4 @@ impl<'a> Request<'a> {
         out.write_slice(EXEC_UNNAMED)?;
         out.sync()
     }
-}
-
-pub(super) fn group<'port, 'd, Q: TypedQuery, I: Instance, const ID: u8, const N: usize>(
-    port: &'port port::Port<'d, I, ID>,
-    params: [Q::Params<'_>; N],
-    frame: impl api::Frame,
-) -> Result<(NonEmpty<Span>, groups::Writer<'port, 'd, N, ID>), crate::Error> {
-    let collect = port
-        .diagnostics
-        .as_ref()
-        .ok_or(crate::Error::GroupDisabled)?
-        .prepare()?;
-    let span = frame.try_acquire(&port.requests.frames)?;
-    Ok((owned::<Q, _, true, N>(span, params)?, collect))
 }

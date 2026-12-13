@@ -98,13 +98,13 @@ impl<R: Shape> WireDecoder<R> for Map {
 
 impl<A: Field, B: Field> WireDecoder<(A, B)> for Fixed {
     fn read<'a>(bytes: Wire<'a>) -> Result<Views<'a, A, B>, Error> {
-        if const { A::FIXED_BYTES == 0 || A::FIXED_BYTES > i32::MAX as usize } {
-            return <Pair as Decoder<(A, B)>>::view(RowReader::for_row::<(A, B)>(bytes)?);
-        }
-        if let Some((count, cols)) = bytes.split_array::<COUNT_BYTES>()
+        if const { A::FIXED_BYTES != 0 && A::FIXED_BYTES <= i32::MAX as usize }
+            && let Some((fixed, end)) =
+                bytes.split_at(COUNT_BYTES + A::FIXED_BYTES + 2 * LENGTH_BYTES)
+            && let Some((count, cols)) = bytes.split_array::<COUNT_BYTES>()
             && let Some((head, tail)) = cols.split_array::<LENGTH_BYTES>()
-            && let Some((buf, rest)) = tail.split_at(A::FIXED_BYTES)
-            && let Some((next, end)) = rest.split_array::<LENGTH_BYTES>()
+            && let Some((buf, _)) = tail.split_at(A::FIXED_BYTES)
+            && let Some(next) = fixed.as_slice().last_chunk()
         {
             RowReader::check_count(*count, 2)?;
             let length = i32::from_be_bytes(*head);
@@ -114,13 +114,8 @@ impl<A: Field, B: Field> WireDecoder<(A, B)> for Fixed {
             let value = A::read(Column { buf, index: 0 }).map_err(Error::Protocol)?;
             return Ok((value, last::<B>(end, 1, i32::from_be_bytes(*next))?));
         }
-        short::<A, B>(bytes)
+        <() as WireDecoder<(A, B)>>::read(bytes)
     }
-}
-
-#[cold]
-fn short<'a, A: Field, B: Field>(bytes: Wire<'a>) -> Result<Views<'a, A, B>, Error> {
-    <Pair as Decoder<(A, B)>>::view(RowReader::for_row::<(A, B)>(bytes)?)
 }
 
 #[cold]

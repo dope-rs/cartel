@@ -15,7 +15,8 @@ use crate::{
             PickPolicy,
             targets::{Route, Transaction},
         },
-        replies, requests,
+        replies::{ReplyFailure, groups},
+        requests,
     },
     reply::{Error, Notice},
     schema::{self, result},
@@ -37,7 +38,7 @@ type Registration<'p, 'd, const N: usize, const ID: u8> = Pending<&'p Responses<
 
 type Rows<'p, 'd, T, const N: usize> = slot::Packed<
     results::Row<'p, 'd, T>,
-    group::Outcome<results::Row<'p, 'd, T>, replies::ReplyFailure<'d>>,
+    group::Outcome<results::Row<'p, 'd, T>, ReplyFailure<'d>>,
     N,
 >;
 type Output<'p, 'd, T, const N: usize, const ID: u8> =
@@ -170,7 +171,7 @@ where
     {
         let (frame, clock) = self.input.into_parts(self.port.deadline);
         let output = Some(output);
-        match request::group::<Q, _, ID, N>(self.port, params, frame) {
+        match groups::prepare::<Q, ID, N>(self.port, params, frame) {
             Ok((frame, mode)) => {
                 sealed::Operation::encoded(self.port, self.target, frame, mode, clock, output)
             }

@@ -93,7 +93,7 @@ impl<'d, const ID: u8> Tag<'d, ID> {
         &self.kind
     }
 
-    fn release(self, arena: &Responses<'d, ID>, watches: &[Publisher<'d>]) {
+    pub(super) fn release(self, arena: &Responses<'d, ID>, watches: &[Publisher<'d>]) {
         match self.kind {
             Kind::Sync(edge) => {
                 let owner = ManuallyDrop::into_inner(edge).into_unique();
