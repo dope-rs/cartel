@@ -9,7 +9,7 @@ use dope::manifold::client::session::codec::{
 };
 use o3::buffer::{
     self, resident,
-    write::consume::{Run, Series},
+    write::consume::{Replay, scope::Prefix},
 };
 use std::num;
 
@@ -58,8 +58,11 @@ impl Codec {
         Ok(num::NonZero::<u32>::MIN.saturating_add(declared))
     }
 
-    pub fn rows<I: Run>(limit: u32, first: I) -> (Series<I>, num::NonZero<u32>) {
-        first.extend_be32(Be::DATA_ROW, limit)
+    pub fn rows<'a, S: buffer::raw::Source, const MAX: u32>(
+        limit: u32,
+        first: &'a mut buffer::raw::Input<&mut S, Prefix<MAX>>,
+    ) -> (Replay<'a, S>, num::NonZero<u32>) {
+        Replay::extend_be32(first, Be::DATA_ROW, limit)
     }
 }
 

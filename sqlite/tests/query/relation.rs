@@ -1,9 +1,9 @@
 use crate::common::{
-    Probe as _, Sealed as _,
+    Probe as _,
     catalog::{Reading, Readings},
-    plan, schema,
+    plan, schema, sealed,
 };
-use cartel_sqlite::{runtime::Runtime, sql::Table as _};
+use cartel_sqlite::sql::Table as _;
 use dope_fiber::fiber;
 use dope_test::turn;
 
@@ -13,7 +13,7 @@ fn sums_groups() -> Result<(), plan::Error> {
         return Ok(());
     }
     assert_eq!(Reading::PRIMARY_KEY, r#"id,"bucket""key""#);
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     let init = [r#"CREATE TABLE readings (
         id INTEGER NOT NULL, "bucket""key" INTEGER NOT NULL, amount INTEGER NOT NULL,
         PRIMARY KEY (id, "bucket""key"))"#];

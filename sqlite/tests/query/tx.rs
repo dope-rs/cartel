@@ -1,9 +1,10 @@
 use crate::common::{
-    Probe as _, Sealed as _, Shutdown,
+    Probe as _, Shutdown,
     plan::{
         self,
         late::{self, Db},
     },
+    sealed,
 };
 use cartel_sqlite::{First, open, runtime::Runtime};
 use dope_core::executor::{
@@ -19,7 +20,7 @@ fn drains_tail() -> Result<(), plan::Error> {
     if !crate::Child::try_run("query::tx::drains_tail").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     cleanup_stays_failed(rt)?;
     tail_transaction_drains(rt)
 }

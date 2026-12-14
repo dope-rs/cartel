@@ -100,14 +100,13 @@ impl<'a> Fields<'a> {
         Ok(scope.column(field)?.1)
     }
 
-    pub(super) fn expression(
+    pub(super) fn expression<const DESCRIBE: bool>(
         &self,
         expr: &syn::Expr,
         bindings: &mut Bindings,
     ) -> syn::Result<(Sql, syn::Type)> {
-        let expr = ungroup(expr);
         match expr {
-            syn::Expr::Field(field) => self.column_type(expr, field, bindings, false),
+            syn::Expr::Field(field) => self.column_type::<DESCRIBE>(expr, field, bindings),
             syn::Expr::Binary(binary) if binary.attrs.is_empty() => {
                 scalar::arithmetic(binary, self, bindings, None)
             }
@@ -138,24 +137,11 @@ impl<'a> Fields<'a> {
         }
     }
 
-    pub(super) fn operand(
-        &self,
-        expr: &syn::Expr,
-        bindings: &mut Bindings,
-    ) -> syn::Result<(Sql, syn::Type)> {
-        let expr = ungroup(expr);
-        let (Dialect::Postgres, syn::Expr::Field(field)) = (bindings.dialect, expr) else {
-            return self.expression(expr, bindings);
-        };
-        self.column_type(expr, field, bindings, true)
-    }
-
-    pub(super) fn column_type(
+    fn column_type<const DESCRIBE: bool>(
         &self,
         expr: &syn::Expr,
         field: &syn::ExprField,
         bindings: &mut Bindings,
-        describe: bool,
     ) -> syn::Result<(Sql, syn::Type)> {
         let scope = self
             .scope(base(field)?)
@@ -172,7 +158,7 @@ impl<'a> Fields<'a> {
             (Scope::Model(_, _, true), Dialect::Sqlite) if some_type(&declared).is_none() => {
                 syn::parse_quote!(::core::option::Option<#declared>)
             }
-            _ if describe => {
+            (_, Dialect::Postgres) if DESCRIBE => {
                 syn::parse_quote!(<#declared as ::cartel_pg::schema::Row>::Description)
             }
             _ => declared.into_owned(),
@@ -198,7 +184,7 @@ impl<'a> Fields<'a> {
                 (Sql::from(method.to_ascii_uppercase()) + "()", quote!(i64))
             }
             "lag" | "lead" if fun.args.len() == 2 => {
-                let (field, ty) = self.expression(&fun.args[0], bindings)?;
+                let (field, ty) = self.expression::<false>(ungroup(&fun.args[0]), bindings)?;
                 let offset = bindings.count(&fun.args[1], true)?;
                 if let syn::PathArguments::AngleBracketed(types) = &name.arguments {
                     let args = &types.args;
@@ -265,7 +251,7 @@ impl<'a> Fields<'a> {
                     ));
                 }
             };
-            let (sql, _) = self.expression(expr, bindings)?;
+            let (sql, _) = self.expression::<false>(ungroup(expr), bindings)?;
             *target += if target.is_empty() { prefix } else { "," };
             *target += sql;
             *target += suffix;
@@ -283,10 +269,10 @@ impl<'a> Fields<'a> {
         bindings: &mut Bindings,
     ) -> syn::Result<(Sql, TokenStream)> {
         if name == "count" {
-            let (sql, _) = self.expression(expr, bindings)?;
+            let (sql, _) = self.expression::<false>(ungroup(expr), bindings)?;
             return Ok((Sql::from("COUNT(") + sql + ")", quote!(i64)));
         }
-        let (sql, operand) = self.operand(expr, bindings)?;
+        let (sql, operand) = self.expression::<true>(ungroup(expr), bindings)?;
         let operand = scalar::basis(&operand, bindings.dialect);
         let ty = match (name, bindings.dialect) {
             ("min" | "max", Dialect::Postgres) => {

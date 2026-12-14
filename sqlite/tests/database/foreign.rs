@@ -1,5 +1,4 @@
-use crate::common::{self, Probe as _, Sealed as _, plan};
-use cartel_sqlite::runtime::Runtime;
+use crate::common::{self, Probe as _, plan, sealed};
 use cartel_sqlite::{Action, Command, Error, Value};
 use common::{catalog, engine::foreign::*};
 use dope_fiber::fiber;
@@ -11,7 +10,7 @@ fn checks_keys() -> Result<(), plan::Error> {
     if !crate::Child::try_run("database::foreign::checks_keys").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     let db = plan::Plan::try_memory(rt, RELATIONS_COMMANDS, LIMITS, MEMORY)?;
     assert_relations(db, false, 0)?;
 

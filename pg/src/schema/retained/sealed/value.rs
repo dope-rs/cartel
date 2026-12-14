@@ -6,28 +6,21 @@ use std::ops;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Value<S>((S, ThreadBound));
 
-impl From<String> for Value<String> {
-    fn from(text: String) -> Self {
-        Self((text, ThreadBound::NEW))
-    }
-}
-
-impl<'a> From<&'a str> for Value<&'a str> {
-    fn from(text: &'a str) -> Self {
+impl<S: ops::Deref<Target = str>> From<S> for Value<S> {
+    fn from(text: S) -> Self {
         Self((text, ThreadBound::NEW))
     }
 }
 
 impl Value<String> {
     pub(crate) fn try_share(&mut self) -> Result<Value<storage::Str>, alloc::Exhausted> {
-        let bytes = storage::Str::try_from(&mut self.0.0)?;
-        Ok(Value((bytes, ThreadBound::NEW)))
+        Ok(Value::from(storage::Str::try_from(&mut self.0.0)?))
     }
 }
 
 impl Value<storage::Str> {
     pub(crate) fn try_clone(&self) -> Result<Self, rc::Error> {
-        Ok(Self((self.0.0.try_clone()?, ThreadBound::NEW)))
+        Ok(Self::from(self.0.0.try_clone()?))
     }
 }
 
@@ -36,7 +29,7 @@ impl<'p, 'd> Value<Text<'p, 'd>> {
         let Some(field) = input.source.try_text(input.value)? else {
             unreachable!("field")
         };
-        Ok(Self((field, ThreadBound::NEW)))
+        Ok(Self::from(field))
     }
 
     pub(crate) fn try_owned<T: From<Value<storage::Str>>, R: From<Self>>(
@@ -46,8 +39,8 @@ impl<'p, 'd> Value<Text<'p, 'd>> {
             .0
             .0
             .try_own()
-            .map_err(|(source, error)| (R::from(Self((source, ThreadBound::NEW))), error))?;
-        Ok(T::from(Value((bytes, ThreadBound::NEW))))
+            .map_err(|(source, error)| (R::from(Self::from(source)), error))?;
+        Ok(T::from(Value::from(bytes)))
     }
 }
 

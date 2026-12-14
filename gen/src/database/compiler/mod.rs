@@ -254,7 +254,7 @@ impl<'a> Compiler<'a> {
             }
             "group_by" => {
                 let (fields, body) = row(&mut self.bindings)?;
-                let (key, ty) = fields.expression(body, &mut self.bindings)?;
+                let (key, ty) = fields.expression::<false>(body, &mut self.bindings)?;
                 let ty = quote!(#ty);
                 if self.select.group.key.replace((key, ty)).is_some() {
                     return reject(expr, "duplicate group_by");
@@ -331,7 +331,8 @@ impl<'a> Compiler<'a> {
             "order_by" | "order_by_desc" => {
                 let (fields, body) = row(&mut self.bindings)?;
                 let (expr, suffix) = ordering(body, name == "order_by_desc");
-                let (mut sql, _) = fields.expression(expr, &mut self.bindings)?;
+                let (mut sql, _) =
+                    fields.expression::<false>(bindings::ungroup(expr), &mut self.bindings)?;
                 if self.select.source.compound.is_some() {
                     sql = sql::ordinal(&self.select.fields, &sql, body, self.bindings.root)?;
                 }

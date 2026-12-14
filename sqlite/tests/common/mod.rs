@@ -53,8 +53,7 @@ pub const MEMORY: Memory = Memory {
     lookaside: lookaside(NonZero::<u16>::MIN.saturating_add(63)),
 };
 
-mod sealed;
-pub use sealed::Sealed;
+pub(crate) mod sealed;
 
 pub mod catalog;
 

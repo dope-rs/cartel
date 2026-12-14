@@ -1,8 +1,4 @@
-use std::{
-    marker::PhantomData,
-    pin::Pin,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use dope::{
     core::{
@@ -52,32 +48,8 @@ impl Peer {
         let reports = Reports::new(cfg, [Id::fixed::<0>(), Id::fixed::<1>()]);
         Ok(Self(cfg, server::Plan::new(cap), reports))
     }
-}
 
-pub const PASSWORD: &[u8] = b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n";
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'d, C, L> {
-    #[pin]
-    #[app]
-    connector: C,
-    #[pin]
-    #[app]
-    pub listener: L,
-    #[dispatcher(state)]
-    scope: PhantomData<&'d ()>,
-}
-
-type Listening<'scope, 'w, 'd, C, T, F> = Result<
-    App<'d, C, server::Listener<'scope, 'scope, 'w, 'd, KeyTag<1>, T, Identity, F>>,
-    creation::Error,
->;
-
-impl<'d, C> App<'d, C, ()> {
-    pub fn try_listen<'scope, 'w, T, P>(
-        client: C,
+    pub fn try_listen<'scope, 'w, 'd, T, P>(
         port: &'scope server::ListenerPort<'w, 'd, Identity, KeyTag<1>>,
         bound: socket::Listener<P>,
         watch: &'scope listener::Watch<'d>,
@@ -86,14 +58,17 @@ impl<'d, C> App<'d, C, ()> {
             region::Seed<'d, <KeyTag<1> as route::Identity>::Path>,
             &'d mut (),
         ),
-    ) -> Listening<'scope, 'w, 'd, C, T, impl FnMut(open::Error<'w, Identity>) + use<'w, C, T, P>>
+    ) -> Result<
+        Listener<'scope, 'w, 'd, T, impl FnMut(open::Error<'w, Identity>) + use<'w, T, P>>,
+        creation::Error,
+    >
     where
         'd: 'w + 'scope,
         P: quota::Family,
         (): handler::For<P>,
         T: net::Listen<Prepared = P, Addr = P::Local, BoundListener = socket::Listener<P>>,
     {
-        let listener = server::Listener::adopt(
+        server::Listener::adopt(
             port,
             server::Config {
                 direct_flights: 0.into(),
@@ -107,20 +82,14 @@ impl<'d, C> App<'d, C, ()> {
             watch,
             drv,
             grant,
-        )?;
-        Ok(App {
-            connector: client,
-            listener,
-            scope: PhantomData,
-        })
+        )
     }
 }
 
-impl<C, L> App<'_, C, L> {
-    pub fn connector(self: Pin<&Self>) -> Pin<&C> {
-        self.project_ref().connector
-    }
-}
+type Listener<'scope, 'w, 'd, T, F> =
+    server::Listener<'scope, 'scope, 'w, 'd, KeyTag<1>, T, Identity, F>;
+
+pub const PASSWORD: &[u8] = b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n";
 
 pub struct Request<'a>(pub &'a [u8]);
 

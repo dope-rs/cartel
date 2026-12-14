@@ -54,7 +54,7 @@ fn keeps_causes() -> Result<(), topology::Failure> {
                     read_empty(sock, b'S')?;
                 }
                 Database::complete(sock, 3, b"retained")?;
-                sock.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
+                sock.write_all(group::DUPLICATE)?;
                 if let Deadline(idle) = end {
                     if idle {
                         sock.write_all(startup::IDLE)?;
@@ -142,9 +142,8 @@ fn retains_rows() -> Result<(), topology::Failure> {
         Queries::try_groups::<Configured<Database>>(Queries::GROUPS, DEFAULT_OPERATION_WINDOW)
             .expect("bounded group config");
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    peer.try_run(plan, Duration::from_secs(1), |rt| {
-        let peer = rt.inspect().listener().handle();
-        let client = rt.client(topology::App::connector);
+    peer.try_run(plan, Duration::from_secs(1), |rt, peer| {
+        let client = rt.root_client();
         let mut io = turn::TEST
             .try_run(
                 rt,

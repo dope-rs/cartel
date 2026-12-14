@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use syn::spanned::Spanned as _;
 
 pub(in crate::database) fn syntax(expr: &syn::Expr) -> Option<&syn::ExprArray> {
-    let expr = match ungroup(expr) {
+    let expr = match expr {
         syn::Expr::Reference(borrow) if borrow.attrs.is_empty() && borrow.mutability.is_none() => {
             ungroup(&borrow.expr)
         }
@@ -35,9 +35,10 @@ fn member(
     binds: &mut Bindings,
     extents: &mut [Option<NonZeroUsize>],
 ) -> syn::Result<(Sql, syn::Type)> {
+    let expr = ungroup(expr);
     match syntax(expr) {
         Some(array) => dimension(fields, array, binds, extents),
-        None => fields.operand(expr, binds),
+        None => fields.expression::<true>(expr, binds),
     }
 }
 
@@ -126,7 +127,7 @@ fn indices(
             indices(fields, previous, binds)?
         }
         expr => {
-            let (sql, source) = fields.operand(expr, binds)?;
+            let (sql, source) = fields.expression::<true>(expr, binds)?;
             (Sql::from("(") + sql + ")", source)
         }
     };
@@ -138,7 +139,7 @@ fn indices(
             n.base10_parse::<i32>()?.to_string().into()
         }
         expr => {
-            let (sql, position) = fields.operand(expr, binds)?;
+            let (sql, position) = fields.expression::<true>(expr, binds)?;
             let ty = base(&position);
             binds.checks.extend(quote_spanned!(expr.span()=> {
                 fn integer<T: ::cartel_pg::expr::builtin::Integer>() {} let _ = integer::<#ty>;

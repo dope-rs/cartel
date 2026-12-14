@@ -17,19 +17,6 @@ pub trait Read<'port, 'd: 'port, const ID: u8>: Sync + Sized {
     ) -> Poll<Result<Self::Output, Error<'d, ID>>>;
 }
 
-impl<'port, 'd: 'port, T: schema::Row, const ID: u8> Read<'port, 'd, ID> for api::ExtractAll<T> {
-    type Row = T;
-    type Shape = result::Rows;
-    type Output = results::Collection<'port, 'd, T, ID>;
-
-    fn read<D, B, G: Copy, A>(
-        active: Received<'_, 'port, 'd, D, B, Self, G, ID, A>,
-        cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<Self::Output, Error<'d, ID>>> {
-        results::Collection::poll(active, cx).map_err(Into::into)
-    }
-}
-
 impl<'port, 'd: 'port, T: results::First<'port, 'd>, const ID: u8> Read<'port, 'd, ID>
     for api::ExtractFirst<T>
 {

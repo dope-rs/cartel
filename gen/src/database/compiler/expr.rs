@@ -69,7 +69,7 @@ pub(super) fn project(
         }
         _ => {}
     }
-    let (sql, ty) = fields.expression(expr, &mut ctx.bindings)?;
+    let (sql, ty) = fields.expression::<false>(expr, &mut ctx.bindings)?;
     columns.push(sql);
     Ok(quote!(#ty))
 }
@@ -100,7 +100,7 @@ pub(super) fn predicate(
         return Ok(Sql::from(op) + " (" + sql + ")");
     }
     let value = match expr {
-        syn::Expr::Field(_) => Some(fields.operand(expr, &mut ctx.bindings)?),
+        syn::Expr::Field(_) => Some(fields.expression::<true>(expr, &mut ctx.bindings)?),
         _ => builtin::native(fields, expr, &mut ctx.bindings)?,
     };
     if let Some((sql, ty)) = value {
@@ -139,7 +139,8 @@ pub(super) fn predicate(
                 spelling @ ("in_" | "not_in")
                     if matches!(ctx.bindings.dialect, Dialect::Postgres) =>
                 {
-                    let (sql, ty) = fields.operand(&call.receiver, &mut ctx.bindings)?;
+                    let (sql, ty) =
+                        fields.expression::<true>(ungroup(&call.receiver), &mut ctx.bindings)?;
                     let ty = scalar::base(&ty);
                     let slot = ctx.bindings.array(&ty, one(&call.args, call)?)?;
                     let op = if spelling == "in_" { "= ANY" } else { "<> ALL" };
@@ -184,8 +185,9 @@ pub(super) fn predicate(
         }
         ("NOT", _) => Ok(Sql::from("NOT (") + predicate(ctx, origin, left, fields, None)? + ")"),
         (_, right) => {
+            let left = ungroup(left);
             let (column, ty) = if let Some(group) = &fields.group
-                && let syn::Expr::MethodCall(call) = ungroup(left)
+                && let syn::Expr::MethodCall(call) = left
                 && call.method == "count"
                 && call.args.is_empty()
                 && call.turbofish.is_none()
@@ -194,7 +196,7 @@ pub(super) fn predicate(
             {
                 (Sql::from("COUNT(*)"), syn::parse_quote!(i64))
             } else {
-                fields.operand(left, &mut ctx.bindings)?
+                fields.expression::<true>(left, &mut ctx.bindings)?
             };
             let Some(right) = right else {
                 ctx.bindings
@@ -208,7 +210,7 @@ pub(super) fn predicate(
                     .checks
                     .extend(quote! { let _ = <#base as ::core::borrow::Borrow<str>>::borrow; });
             }
-            Ok(column + " " + op + " " + ctx.bindings.comparison(&base, right, fields)?)
+            Ok(column + " " + op + " " + ctx.bindings.operand::<false>(&base, right, fields)?)
         }
     }
 }

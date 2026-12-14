@@ -1,12 +1,11 @@
 use crate::common::{
-    self, Probe as _, Sealed as _,
+    self, Probe as _,
     catalog::{BrokenVault, Item, LIMITS, MEMORY, STABLE_COMMANDS, Stable, Vault, VaultTwo},
     forget::{Forgotten, Stage},
-    plan,
+    plan, sealed,
 };
 use cartel_sqlite::{
-    Action, Busy, Error, Parameters, Progress, TransactionBehavior, open, runtime::Runtime,
-    sql::Table as _,
+    Action, Busy, Error, Parameters, Progress, TransactionBehavior, open, sql::Table as _,
 };
 use dope_core::driver::schedule::LIMIT;
 use dope_fiber::fiber;
@@ -23,7 +22,7 @@ fn installs_ver() -> Result<(), plan::Error> {
     assert_eq!((Item::TABLE, Item::PRIMARY_KEY), ("item", "id"));
     let dir = common::Shutdown::try_dir("cartel-versioned")?;
     let rejected = dir.path().join("unsupported.db");
-    let runtime = Runtime::setup(&[(&rejected, &[], &["PRAGMA user_version=-7"], "fixture")])?;
+    let runtime = sealed::try_setup(&[(&rejected, &[], &[c"PRAGMA user_version=-7"], "fixture")])?;
     let limits = cartel_sqlite::Limits {
         parameters: Parameters {
             items: 2,

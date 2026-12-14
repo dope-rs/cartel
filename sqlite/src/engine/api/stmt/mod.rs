@@ -65,17 +65,13 @@ impl Prepared {
         };
         let actual = match (CURRENT, declared) {
             (true, _) => self.statement.columns() as usize,
-            (false, usize::MAX) => self.columns(),
+            (false, usize::MAX) => self.columns as usize,
             (false, known) => known,
         };
         if actual != expected {
             return Err(crate::Error::ColumnCount { expected, actual });
         }
         Ok(())
-    }
-
-    pub(in crate::engine::api) fn columns(&self) -> usize {
-        self.columns as usize
     }
 
     pub(in crate::engine::api) fn changes(&self) -> u64 {
@@ -86,21 +82,22 @@ impl Prepared {
         self.statement.raw
     }
 
-    fn new<const P: usize, const N: usize>(
+    fn new<const N: usize>(
         db: app::CatalogDb<'_>,
         work: &work::Work,
         sql: sys::Sql<'_>,
-        param: [usize; P],
-        columns: [usize; N],
+        expected: [(usize, usize); N],
     ) -> result::Result<Self, sys::Failure> {
         let compiled = sys::Statement::catalog(db, work, sql, PERSIST);
         let work = work.charge::<1>();
         let stmt = compiled.map_err(|error| sys::Failure::from(error).charged(work))?;
-        match stmt
-            .shape(param, columns)
-            .and_then(|shape| work.output(shape))
-        {
-            Ok((param, columns)) => Ok(Self {
+        const { assert!(N <= 1) };
+        let shape = match expected.first() {
+            Some(&(params, columns)) => stmt.shape(params, columns),
+            None => Ok([(0, 0)]),
+        };
+        match shape.and_then(|shape| work.output(shape)) {
+            Ok([(param, columns)]) => Ok(Self {
                 statement: stmt,
                 parameters: param,
                 columns,
@@ -117,7 +114,14 @@ impl Prepared {
         txn: exec::Tx<'_, N>,
         work: &work::Work,
     ) -> Result<sys::Step, sys::Fault> {
-        step::<I, C, N>(&mut self.statement, txn, work)
+        let stmt = &mut self.statement;
+        let _grant = (C::CONTROL && C::SLOT == 0).then(|| work.grant(work::Permission::Control));
+        let code = if C::CONTROL && C::SLOT != 0 {
+            work.ending.step(stmt)
+        } else {
+            stmt.step()
+        };
+        sys::Step::try_from(code).map_err(|fault| txn.failure::<I, C, true>(stmt, work, fault))
     }
 
     pub(in crate::engine) fn reset<I: catalogs::Catalog, C: Program<I>, const N: usize>(
@@ -142,20 +146,6 @@ impl Prepared {
     }
 }
 
-fn step<I: catalogs::Catalog, C: Program<I>, const N: usize>(
-    stmt: &mut sys::Statement,
-    txn: exec::Tx<'_, N>,
-    work: &work::Work,
-) -> Result<sys::Step, sys::Fault> {
-    let _grant = (C::CONTROL && C::SLOT == 0).then(|| work.grant(work::Permission::Control));
-    let code = if C::CONTROL && C::SLOT != 0 {
-        work.ending.step(stmt)
-    } else {
-        stmt.step()
-    };
-    sys::Step::try_from(code).map_err(|fault| txn.failure::<I, C, true>(stmt, work, fault))
-}
-
 pub(crate) struct Slots<'slot, 'd, I: catalogs::Catalog, const READY: bool = false>(
     array::raw::Slots<'slot, local::Fields<'d, I>, READY>,
 );
@@ -176,7 +166,7 @@ impl<I: catalogs::Catalog> Slots<'_, '_, I> {
         let idx = pos.index();
         let stmt = if let Some(sql) = control::SQL.get(idx) {
             let _grant = work.grant(work::Permission::Control);
-            Prepared::new(db, work, *sql, [], [])?
+            Prepared::new(db, work, *sql, [])?
         } else {
             let slot = idx - control::SQL.len();
             let Some(meta) = I::STATEMENTS.get(slot) else {
@@ -186,8 +176,7 @@ impl<I: catalogs::Catalog> Slots<'_, '_, I> {
                 db,
                 work,
                 CatalogSql(meta.sql).into(),
-                [meta.parameters],
-                [meta.columns],
+                [(meta.parameters, meta.columns)],
             )?;
             if meta.read_first && !stmt.statement.is_readonly() {
                 stmt.statement.retire(work);
@@ -249,9 +238,7 @@ impl Last<'_> {
 }
 
 impl<'slot, 'd, I: catalogs::Catalog, const READY: bool> Slots<'slot, 'd, I, READY> {
-    pub(crate) fn new(
-        src: &'slot array::raw::Partition<local::Fields<'d, I>, app::Retired>,
-    ) -> Self {
+    pub(crate) fn new(src: &'slot crate::Storage<'d, I>) -> Self {
         let Some(slots) = src.try_slots() else {
             unreachable!("catalog")
         };

@@ -1,5 +1,5 @@
 use crate::common::catalog::*;
-use crate::common::{Probe as _, Sealed as _, Shutdown, plan};
+use crate::common::{Probe as _, Shutdown, plan, sealed};
 use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::{
     Access, Action, Catalog, Error, OpenOptions, Progress, RequestPhase, Value, open,
@@ -20,16 +20,16 @@ fn bounds_open() -> Result<(), plan::Error> {
     let utf16 = dir.path().join("utf16.db");
     let busy = dir.path().join("contention.db");
     let analyze = [
-        "ANALYZE",
-        "WITH RECURSIVE copies(n) AS (
+        c"ANALYZE",
+        c"WITH RECURSIVE copies(n) AS (
             VALUES(1) UNION ALL SELECT n + 1 FROM copies WHERE n < 1024
         ) INSERT INTO sqlite_stat1 SELECT 'items', NULL, '1' FROM copies",
     ];
-    let rt = Runtime::setup(&[
+    let rt = sealed::try_setup(&[
         (&stats, &[], &analyze, "statistics fixture"),
         (
             &utf16,
-            &["PRAGMA encoding='UTF-16le'"],
+            &[c"PRAGMA encoding='UTF-16le'"],
             &[],
             "UTF-16 fixture",
         ),

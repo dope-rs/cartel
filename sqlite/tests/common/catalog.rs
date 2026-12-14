@@ -89,12 +89,22 @@ pub const STAGED_COMMANDS: &[&str] = &[
     "INSERT INTO staged (value) VALUES (3)",
 ];
 
-pub const ITEMS_TABLE: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY)";
+pub const STABLE_SQL: &[&std::ffi::CStr; 2] = &[
+    c"CREATE TABLE items (id INTEGER PRIMARY KEY)",
+    c"INSERT INTO items (id) VALUES (1)",
+];
+pub const STABLE_COMMANDS: &[&str] = &{
+    let pair = (STABLE_SQL[0].to_str(), STABLE_SQL[1].to_str());
+    assert!(matches!(pair, (Ok(_), Ok(_))));
+    match pair {
+        (Ok(table), Ok(insert)) => [table, insert],
+        _ => ["", ""],
+    }
+};
+pub const ITEMS_TABLE: &str = STABLE_COMMANDS[0];
 pub const BROKEN_COMMANDS: &[&str] = &[ITEMS_TABLE, "NOT SQL"];
 
 pub const UNICODE_TAIL_COMMANDS: &[&str] = &["SELECT '한'; SELECT 2"];
-
-pub const STABLE_COMMANDS: &[&str] = &[ITEMS_TABLE, "INSERT INTO items (id) VALUES (1)"];
 
 pub const DUPLICATE_COMMANDS: &[&str] =
     &[STABLE_COMMANDS[0], STABLE_COMMANDS[1], STABLE_COMMANDS[1]];

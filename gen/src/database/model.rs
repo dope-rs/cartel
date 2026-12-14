@@ -429,11 +429,7 @@ impl Model {
     }
 }
 
-pub(super) fn shape(fields: &[impl quote::ToTokens], row: &TokenStream) -> TokenStream {
-    nest(fields, Some(row))
-}
-
-fn nest(fields: &[impl quote::ToTokens], row: Option<&TokenStream>) -> TokenStream {
+pub(super) fn nest(fields: &[impl quote::ToTokens], row: Option<&TokenStream>) -> TokenStream {
     match fields {
         [] => quote!(()),
         [only] => match row {

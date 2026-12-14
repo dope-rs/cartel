@@ -52,41 +52,8 @@ use dope_test::{
 use listener::topology::Layout;
 use o3::alloc;
 use std::{
-    cell::Cell, convert::Infallible, fmt::Debug, marker::PhantomData, mem::MaybeUninit,
-    net::SocketAddr, pin::Pin, time::Duration,
+    cell::Cell, convert::Infallible, fmt::Debug, mem::MaybeUninit, net::SocketAddr, time::Duration,
 };
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'d, C, L> {
-    #[pin]
-    #[app]
-    connector: C,
-    #[pin]
-    #[app]
-    listener: L,
-    #[dispatcher(state)]
-    scope: PhantomData<&'d ()>,
-}
-
-impl<C, L> App<'_, C, L> {
-    pub fn new(host: C, listener: L) -> Self {
-        Self {
-            connector: host,
-            listener,
-            scope: PhantomData,
-        }
-    }
-
-    pub fn listener(self: Pin<&Self>) -> Pin<&L> {
-        self.project_ref().listener
-    }
-
-    pub fn connector(self: Pin<&Self>) -> Pin<&C> {
-        self.project_ref().connector
-    }
-}
 
 #[derive(Debug)]
 pub enum Error {
@@ -183,9 +150,10 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
                 'app,
                 'env,
                 'd,
-                App<'d, Host<'pg, 'd, I>, Listener<'scope, 'w, 'd, Tcp, F>>,
+                lending::Pair<'d, Host<'pg, 'd, I>, Listener<'scope, 'w, 'd, Tcp, F>, ()>,
                 Reports<2>,
             >,
+            server::Handle<'scope, 'w, 'd, Identity, KeyTag<1>>,
         ),
     ) -> Result<(), Failure> {
         let opens = Cell::new(0);
@@ -193,9 +161,11 @@ impl<F: for<'w> FnMut(open::Error<'w, Identity>)> Peer<F> {
             let host = pending
                 .bind_wire(&pg, Local::new(&opens), (), stage.driver(), db)
                 .map_err(|error| Build(Setup::Bind(error)))?;
+            let peer = listener.handle();
+            let pair = lending::Pair::alongside(host, listener);
             OBSERVE
-                .run(stage, App::new(host, listener), GUARD, |rt| {
-                    scenario(rt);
+                .run(stage, pair, GUARD, |rt| {
+                    scenario(rt, peer);
                     Ok(())
                 })
                 .map_err(Run)

@@ -15,21 +15,18 @@ impl Attribute<'_> {
     }
 
     fn invalid_byte<const NONCE: bool>(&self) -> Option<(Offset, u8)> {
-        let (relative, byte) =
-            (0u32..)
-                .zip(self.value.as_slice().iter().copied())
-                .find(|entry| {
-                    if NONCE {
-                        !matches!(entry.1, 0x21..=0x2b | 0x2d..=0x7e)
-                    } else {
-                        !matches!(entry.1, 0x01..=0x2b | 0x2d..=0x3c | 0x3e..=0x7f)
-                    }
-                })?;
+        let bytes = self.value.as_slice().iter().copied();
+        let (relative, byte) = (0u32..).zip(bytes).find(|entry| {
+            if NONCE {
+                !matches!(entry.1, 0x21..=0x7e)
+            } else {
+                !matches!(entry.1, 0x01..=0x3c | 0x3e..=0x7f)
+            }
+        })?;
         Some((Offset::from_u32(self.start + relative), byte))
     }
 }
 
-#[derive(Clone, Copy)]
 struct Parser<'a> {
     tail: Option<Wire<'a>>,
     length: Length,
@@ -47,7 +44,7 @@ pub(super) fn server_first<'a>(
     let salt = attrs.required(b's')?;
     let count = attrs.required(b'i')?;
     let count = count.value.try_rounds(count.start)?;
-    attrs.extensions()?;
+    Parser::extensions(attrs.tail, attrs.length)?;
     let end = nonce.start + nonce.value.length().get();
     let Some(first) = bounded::raw::Field::try_new(input.as_slice(), end, count) else {
         return Err(Reason::NonceLength {
@@ -84,7 +81,7 @@ pub(super) fn server_final(input: Wire<'_>) -> Result<ServerFinal<'_>, Reason> {
         b'v' => ServerFinal::Verifier(value),
         actual => return Err(Reason::FinalAttribute { actual }),
     };
-    attrs.extensions()?;
+    Parser::extensions(attrs.tail, attrs.length)?;
     Ok(result)
 }
 
@@ -165,8 +162,8 @@ impl<'a> Parser<'a> {
         Ok(attr)
     }
 
-    fn extensions(&self) -> Result<(), Reason> {
-        let mut parser = *self;
+    fn extensions(tail: Option<Wire<'a>>, length: Length) -> Result<(), Reason> {
+        let mut parser = Self { tail, length };
         let mut names = 0u64;
         while let Some(attr) = parser.next()? {
             let name = attr.name;

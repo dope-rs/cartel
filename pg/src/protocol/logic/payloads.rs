@@ -25,6 +25,9 @@ pub(super) fn empty(tag: u8, bytes: Wire<'_>) -> Result<(), crate::Error> {
 }
 
 pub(super) fn command(tag: u8, bytes: Wire<'_>) -> Result<(), crate::Error> {
+    if tag == messages::Be::EMPTY_QUERY {
+        return empty(tag, bytes);
+    }
     let valid = bytes
         .as_slice()
         .split_last()

@@ -14,12 +14,11 @@ use dope_fiber::{
     fiber,
     task::{PollFn, context::Context},
 };
-use o3::alloc::array;
 use std::task;
 
 #[doc(hidden)]
 pub struct Sql<'s, 'd, I: Catalog, const N: usize> {
-    pub(in crate::engine) source: &'s array::raw::Partition<local::Fields<'d, I>, app::Retired>,
+    pub(in crate::engine) source: &'s crate::Storage<'d, I>,
     pub(in crate::engine) tx: exec::Tx<'s, N>,
 }
 

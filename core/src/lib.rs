@@ -34,13 +34,10 @@ impl ops::Deref for Text<'_, '_> {
 impl Text<'_, '_> {
     pub fn try_own(self) -> Result<Str, (Self, storage::AllocError)> {
         let Self { inner, credit } = self;
-        match Str::try_from(inner) {
-            Ok(text) => Ok(text),
-            Err(cause) => {
-                let (inner, error) = cause.into_parts();
-                Err((Self { inner, credit }, error))
-            }
-        }
+        <Str>::try_from(inner).map_err(|cause| {
+            let (inner, error) = cause.into_parts();
+            (Self { inner, credit }, error)
+        })
     }
 }
 
@@ -103,10 +100,8 @@ impl<'arena, 'region> Bytes<'arena, 'region> {
     }
 
     pub fn try_owned(self) -> Result<storage::Shared, Self> {
-        match self.inner.try_owned() {
-            Ok(bytes) => Ok(bytes),
-            Err(inner) => Err(Self { inner, ..self }),
-        }
+        let Self { inner, credit } = self;
+        inner.try_owned().map_err(|inner| Self { inner, credit })
     }
 
     pub fn try_own(self) -> Result<storage::Shared, (Self, storage::AllocError)> {

@@ -123,7 +123,7 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         Ok(())
     }
 
-    pub(super) fn ready(
+    pub(super) fn command(
         &mut self,
         port: &port::Port<'d, I, ID>,
         token: &mut region::Token<region::Identity<'d>>,
@@ -131,70 +131,52 @@ impl<'p, 'd, I: Instance, const ID: u8> State<'p, 'd, I, ID> {
         data: Wire<'_>,
         entry: Entry<'p, 'd, ID, I::Policy>,
     ) -> Result<(), crate::Error> {
-        if !matches!(self.progress, state::Progress::Running) && typ != Be::PARAM_STATUS {
-            return Err(crate::Error::UnexpectedReadyMessage(typ));
-        }
-        match typ {
-            Be::PARAM_STATUS => payloads::parameter(data)?,
-            Be::PARSE_DONE | Be::BIND_DONE | Be::NO_DATA | Be::SUSPENDED => {
-                payloads::empty(typ, data)?;
-            }
-            Be::COMMAND_DONE | Be::EMPTY_QUERY => {
-                let mut queue = replies::Lane::new(port, entry, token);
-                let selected = queue.ordered();
-                let end = Tag::current(selected.tag(), self.batch).map(|tag| tag.map(Tag::kind));
-                let validate = || match typ {
-                    Be::COMMAND_DONE => payloads::command(typ, data),
-                    _ => payloads::empty(typ, data),
-                };
-                match end {
-                    Ok(Some(kind @ (Kind::Command | Kind::Group(..) | Kind::Last(..)))) => {
-                        let last = matches!(kind, Kind::Last(..));
-                        validate()?;
-                        let depth = Tag::complete(selected, port);
-                        queue.reindex(depth);
-                        if last {
-                            self.progress = Progress::Complete;
-                        }
-                    }
-                    Ok(Some(Kind::Ready | Kind::Each(_) | Kind::Begin)) => {
-                        validate()?;
-                        self.progress = Progress::Complete;
-                    }
-                    Ok(Some(Kind::Required | Kind::EachRequired(_))) if typ == Be::COMMAND_DONE => {
-                        self.progress = if payloads::update(data)? {
-                            Progress::Complete
-                        } else {
-                            Progress::Missing
-                        };
-                    }
-                    Ok(Some(Kind::Commit)) => {
-                        let body = data.as_slice();
-                        self.progress = match typ {
-                            Be::COMMAND_DONE if body == b"COMMIT\0" => Progress::Complete,
-                            Be::COMMAND_DONE if body == b"ROLLBACK\0" => {
-                                let depth =
-                                    Tag::fail(selected, port, &crate::Error::CommitRolledBack);
-                                queue.failed(depth);
-                                Progress::Skipping
-                            }
-                            _ => {
-                                validate()?;
-                                return Err(crate::Error::Protocol(Reason::CommitTag));
-                            }
-                        };
-                    }
-                    Err(_)
-                    | Ok(None | Some(Kind::Required | Kind::EachRequired(_) | Kind::Sync(_))) => {
-                        validate()?;
-                        return Err(match end? {
-                            Some(_) => crate::Error::UnexpectedReadyMessage(typ),
-                            None => crate::Error::Protocol(Reason::CommandEmpty),
-                        });
-                    }
+        let mut queue = replies::Lane::new(port, entry, token);
+        let selected = queue.ordered();
+        let end = Tag::current(selected.tag(), self.batch).map(|tag| tag.map(Tag::kind));
+        match end {
+            Ok(Some(kind @ (Kind::Command | Kind::Group(..) | Kind::Last(..)))) => {
+                let last = matches!(kind, Kind::Last(..));
+                payloads::command(typ, data)?;
+                let depth = Tag::complete(selected, port);
+                queue.reindex(depth);
+                if last {
+                    self.progress = Progress::Complete;
                 }
             }
-            other => return Err(crate::Error::UnexpectedReadyMessage(other)),
+            Ok(Some(Kind::Ready | Kind::Each(_) | Kind::Begin)) => {
+                payloads::command(typ, data)?;
+                self.progress = Progress::Complete;
+            }
+            Ok(Some(Kind::Required | Kind::EachRequired(_))) if typ == Be::COMMAND_DONE => {
+                self.progress = if payloads::update(data)? {
+                    Progress::Complete
+                } else {
+                    Progress::Missing
+                };
+            }
+            Ok(Some(Kind::Commit)) => {
+                let body = data.as_slice();
+                self.progress = match typ {
+                    Be::COMMAND_DONE if body == b"COMMIT\0" => Progress::Complete,
+                    Be::COMMAND_DONE if body == b"ROLLBACK\0" => {
+                        let depth = Tag::fail(selected, port, &crate::Error::CommitRolledBack);
+                        queue.failed(depth);
+                        Progress::Skipping
+                    }
+                    _ => {
+                        payloads::command(typ, data)?;
+                        return Err(crate::Error::Protocol(Reason::CommitTag));
+                    }
+                };
+            }
+            Err(_) | Ok(None | Some(Kind::Required | Kind::EachRequired(_) | Kind::Sync(_))) => {
+                payloads::command(typ, data)?;
+                return Err(match end? {
+                    Some(_) => crate::Error::UnexpectedReadyMessage(typ),
+                    None => crate::Error::Protocol(Reason::CommandEmpty),
+                });
+            }
         }
         Ok(())
     }

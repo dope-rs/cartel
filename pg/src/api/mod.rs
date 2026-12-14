@@ -66,7 +66,7 @@ impl Sealed for Pooled {}
 impl<I> Sealed for Acquired<'_, I> {}
 
 #[doc(hidden)]
-pub struct ExtractAll<T>(marker::PhantomData<fn() -> T>);
+pub use results::ExtractAll;
 #[doc(hidden)]
 pub struct ExtractUnit<const REQUIRED: bool = false>;
 #[doc(hidden)]

@@ -35,7 +35,7 @@ pub(crate) fn pg_views(
     let decode = quote!(#root::protocol::value::decode);
     let row = quote!(#root::schema::Row);
     let plans = quote!(#decode::plans);
-    let desc = model::shape(fields, &row);
+    let desc = model::nest(fields, Some(&row));
     let mut shape = TokenStream::new();
     let mode = match (fields, named) {
         ([_, _], None) => quote!(#plans::Pair),

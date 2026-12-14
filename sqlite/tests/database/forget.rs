@@ -1,16 +1,15 @@
 use crate::common::{
-    Sealed as _,
     forget::{self, Db, LIMITS, MEMORY},
-    plan,
+    plan, sealed,
 };
-use cartel_sqlite::{open, runtime::Runtime};
+use cartel_sqlite::open;
 
 #[test]
 fn retires_app() -> Result<(), plan::Error> {
     if !crate::Child::try_run("database::forget::retires_app").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     for (stage, cmds) in [
         (forget::Stage::Pending, forget::COMMANDS),
         (forget::Stage::Installed, forget::INSTALLED_COMMANDS),

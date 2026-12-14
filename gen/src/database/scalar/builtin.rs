@@ -17,7 +17,7 @@ pub(in crate::database) fn native(
     if !matches!(binds.dialect, Dialect::Postgres) {
         return Ok(None);
     }
-    let (name, receiver, args, written) = match ungroup(expr) {
+    let (name, receiver, args, written) = match expr {
         syn::Expr::Call(call) if call.attrs.is_empty() => {
             let Some(last) = function(&call.func) else {
                 return Ok(None);
@@ -55,7 +55,7 @@ pub(in crate::database) fn native(
     let mut inputs = Vec::with_capacity(arity);
     let mut bytes = 0;
     for arg in receiver.into_iter().chain(args) {
-        let (value, ty) = fields.operand(arg, binds)?;
+        let (value, ty) = fields.expression::<true>(ungroup(arg), binds)?;
         bytes += value.text_len();
         inputs.push(quote!(<#ty as ::cartel_pg::expr::input::Input>::Base));
         types.push(ty);

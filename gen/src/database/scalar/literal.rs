@@ -48,7 +48,7 @@ impl<'a> Literal<'a> {
         if let Some(atom) = self.atom {
             return render(self.expr, atom, binds, ty, divisor);
         }
-        let (sql, ty) = fields.operand(self.expr, binds)?;
+        let (sql, ty) = fields.expression::<true>(self.expr, binds)?;
         Ok((sql, ty, false))
     }
 }

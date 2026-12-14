@@ -342,9 +342,8 @@ fn frees_slot() -> Result<(), topology::Failure> {
         )
         .expect("transaction configuration");
         let peer = topology::Peer::try_bind(Capacity::fixed::<2>()).expect("peer listener");
-        peer.try_run(plan, Duration::from_millis(1_024), |runtime| {
-            let peer = runtime.inspect().listener().handle();
-            let client = runtime.client(topology::App::connector);
+        peer.try_run(plan, Duration::from_millis(1_024), |runtime, peer| {
+            let client = runtime.root_client();
             let mut io = turn::TEST
                 .try_run(runtime, Request::try_accept(peer, startup::IDLE))
                 .expect("startup driver").ok().expect("peer handshake");

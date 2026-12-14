@@ -1,4 +1,4 @@
-use crate::common::{self, Probe as _, Sealed as _, plan};
+use crate::common::{self, Probe as _, plan, sealed};
 use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::sql::Cursor as _;
 use cartel_sqlite::{
@@ -19,7 +19,7 @@ fn retries_lock() -> Result<(), plan::Error> {
     if !crate::Child::try_run("database::busy::retries_lock").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     let mut budget = LIMITS.work.call;
     budget.busy.interval = Duration::ZERO;
     let yielding = Work::uniform(budget);

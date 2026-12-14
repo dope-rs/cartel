@@ -55,38 +55,8 @@ pub(super) fn notification<'d>(
 
 type Selected<'a, S> = buffer::raw::Input<&'a mut S, scope::Prefix<{ MAX_BYTES as u32 }>>;
 
-pub(super) enum Read<'a, S> {
-    Frame(u8, Selected<'a, S>),
-    Wait(usize),
-    Discard(Reason, Selected<'a, S>),
-}
-
-pub(super) fn read<'a, S: buffer::raw::Source>(
-    codec: &frame::Codec,
-    source: &'a mut S,
-) -> Result<Read<'a, S>, scope::Error> {
-    let bytes = source.as_ref();
-    let Some(header) = bytes.first_chunk() else {
-        return Ok(Read::Wait(HEADER_BYTES));
-    };
-    match frame::Codec::length(codec.max_frame_bytes, header, bytes.len()) {
-        Err((reason, discard)) => {
-            let count = NonZero::<usize>::MIN.saturating_add(discard - 1);
-            Ok(Read::Discard(
-                reason,
-                buffer::raw::Input::from(source).try_prefix(0, count)?,
-            ))
-        }
-        Ok(count) => {
-            let tag = header[0];
-            let size = NonZero::<usize>::MIN.saturating_add(count.get() as usize - 1);
-            match buffer::raw::Input::from(source).try_prefix(HEADER_BYTES, size) {
-                Ok(selected) => Ok(Read::Frame(tag, selected)),
-                Err(scope::Error::Range(short)) => Ok(Read::Wait(short.end())),
-                Err(error) => Err(error),
-            }
-        }
-    }
+pub(super) fn wire<'a, S: buffer::raw::Source>(selected: &'a Selected<'_, S>) -> Wire<'a> {
+    Wire::from(&frame::Payload(selected.view()))
 }
 
 struct Frame<'a, 'd, S: hold::raw::Retain<'d>, const RUN: bool> {
@@ -131,16 +101,15 @@ impl<'d, S: buffer::raw::Source + hold::raw::Retain<'d>, const RUN: bool>
     }
 }
 
-pub(super) fn collect<'a, 'd, S: buffer::raw::Source + hold::raw::Retain<'d>>(
+pub(super) fn collect<'d, S: buffer::raw::Source + hold::raw::Retain<'d>>(
     target: input::Collected<'_, '_, 'd, crate::ReplyRow<'d>, usage::Counted>,
-    first: Selected<'a, S>,
+    first: &mut Selected<'_, S>,
     codec: &frame::Codec,
     budget: &resident::Budget<'d, S::Payer>,
     headroom: limits::Bound,
-) -> (Selected<'a, S>, Result<(), crate::Error>) {
-    let (series, rows) = frame::Codec::rows(codec.max_frame_bytes, first);
-    let payload = series.replay();
-    let result = match target.try_record(Frame::<_, true> {
+) -> Result<(), crate::Error> {
+    let (payload, rows) = frame::Codec::rows(codec.max_frame_bytes, first);
+    match target.try_record(Frame::<_, true> {
         payload: &payload,
         budget,
         bytes: payload.view().len() as u32 - rows.get() * HEADER_BYTES as u32,
@@ -152,8 +121,7 @@ pub(super) fn collect<'a, 'd, S: buffer::raw::Source + hold::raw::Retain<'d>>(
             usage::Capacity::Unavailable(cause),
         )),
         Err((_, usage::Acquire::Capacity(cause))) => Err(crate::Error::ReplyCapacity(cause)),
-    };
-    (series.into_inner(), result)
+    }
 }
 
 pub(super) fn single<'d, S: buffer::raw::Source + hold::raw::Retain<'d>>(

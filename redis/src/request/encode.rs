@@ -199,10 +199,7 @@ impl Writer {
         self.header_bytes::<false, _>(b'$', declared.format_into(&mut digits).as_bytes(), b"\r\n")?;
         let mut actual = 0usize;
         for chunk in payload.chunks() {
-            actual = actual.checked_add(chunk.len()).ok_or(request::Error::Add {
-                left: actual,
-                right: chunk.len(),
-            })?;
+            actual = add_count(actual, chunk.len())?;
             if actual > declared {
                 return Err(request::Error::BulkLength { declared, actual });
             }

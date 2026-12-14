@@ -216,7 +216,7 @@ pub(super) fn read<'s, 'd, S: hold::raw::Retain<'d> + buffer::raw::Consume, cons
                             driver.region_token(),
                         );
                     } else {
-                        state.advance_init(step);
+                        state.phase = Phase::Advance(step);
                     }
                 }
                 Phase::Ready(_) => {

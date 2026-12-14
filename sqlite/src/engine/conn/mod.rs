@@ -3,21 +3,16 @@ mod opening;
 
 use crate::{
     api::{Source, exec, stmt},
-    catalogs,
-    runtime::local,
-    sys,
+    catalogs, sys,
 };
 use dope_fiber::{fiber, task::Fiber};
 use exec::task::Task;
-use o3::alloc::array;
 use std::{cell, mem, num::NonZeroU32};
 use stmt::control::{Control, Program};
 
-type Storage<'d, I> = array::raw::Partition<local::Fields<'d, I>, app::Retired>;
-
 /// Statement and retry authority, independent of retained row backing.
 pub struct Native<'call, 'd: 'call, I: catalogs::Catalog + 'd = catalogs::Empty> {
-    pub(crate) source: &'call Storage<'d, I>,
+    pub(crate) source: &'call crate::Storage<'d, I>,
 }
 
 /// A transaction capability whose native calls cannot outlive it.

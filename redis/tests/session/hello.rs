@@ -17,6 +17,7 @@ use cartel_redis::{
 };
 use dope::core::client::provider::{Bind as _, Setup as _};
 use dope::core::executor::session::PROPAGATE;
+use dope::core::topology::lending::Pair;
 use dope::manifold::{client::close, timing::Throughput};
 use dope_fiber::{
     session::Drive as _,
@@ -449,13 +450,13 @@ fn keeps_denial() {
                     .try_build(core.driver().storage())
                     .expect("peer storage");
                 let watch = listener::Watch::new();
-                let app = connect::App::try_listen::<Tcp, _>(
-                    host, &port, bound, &watch, core.driver(), grant,
+                let listener = connect::Peer::try_listen::<Tcp, _>(
+                    &port, bound, &watch, core.driver(), grant,
                 )
                 .expect("install peer");
-                let peer = app.listener.handle();
-                PROPAGATE.run(core, app, GUARD, |rt| {
-                    let redis = rt.client(connect::App::connector);
+                let peer = listener.handle();
+                PROPAGATE.run(core, Pair::alongside(host, listener), GUARD, |rt| {
+                    let redis = rt.root_client();
                     let mut first = TEST
                         .try_run(rt, peer.accept())
                         .expect("first accept driver")

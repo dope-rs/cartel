@@ -1,16 +1,14 @@
 mod open;
-mod start;
 
-pub(in crate::engine) use open::CatalogDb;
 pub(crate) use open::Open;
-pub(in crate::engine) use start::Vacant;
-pub(crate) use start::{Installation, Start};
+pub(in crate::engine) use open::{CatalogDb, Vacant};
 
 use crate::api::work::{self, Debt, Permission};
 use crate::{
+    Storage,
     api::{Source, exec},
     catalogs,
-    conn::{Native, Storage, Transaction},
+    conn::{Native, Transaction},
     row,
     runtime::local,
     sys,

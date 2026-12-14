@@ -1,10 +1,9 @@
 use crate::common::{
-    self, Probe as _, Sealed as _,
+    self, Probe as _,
     database::{COMMANDS, Db, UserQuery, UserQueryPeerIds, WritableRead},
     engine::capacity::Aligned,
-    plan,
+    plan, sealed,
 };
-use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::{
     All, Collect, Command, Error, First, Static, TransactionBehavior, Value, open,
 };
@@ -30,7 +29,7 @@ fn runs_queries() -> Result<(), plan::Error> {
         )
     );
     assert_eq!((entry.parameters, entry.columns), (3, 2));
-    let runtime = Runtime::setup(&[])?;
+    let runtime = sealed::try_setup(&[])?;
     assert!(matches!(
         plan::Plan::<WritableRead>::try_memory(
             runtime,

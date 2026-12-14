@@ -1,8 +1,8 @@
 use crate::common::{
-    self, MEMORY, Probe as _, Sealed as _,
+    self, MEMORY, Probe as _,
     catalog::{Commands, Stable},
     engine::contend::{LIMITS, WAL_COMMANDS},
-    plan,
+    plan, sealed,
 };
 use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::{Checkpoint, Error, Journal, OpenOptions, Value, Wal, open};
@@ -17,7 +17,7 @@ fn sees_commit() -> Result<(), plan::Error> {
     if !crate::Child::try_run("database::wal::sees_commit").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     checkpoint_range(rt)?;
     reader_sees_wal_commit(rt)
 }

@@ -336,48 +336,44 @@ impl Bindings<'_> {
         Ok(())
     }
 
-    pub(super) fn comparison(
+    pub(super) fn operand<const WRITE: bool>(
         &mut self,
         ty: &syn::Type,
-        expr: &syn::Expr,
+        at: &syn::Expr,
         fields: &Fields<'_>,
     ) -> syn::Result<Sql> {
-        let (sql, other) = match ungroup(expr) {
+        let expr = ungroup(at);
+        let (sql, actual) = match expr {
             syn::Expr::Field(_)
             | syn::Expr::Call(_)
             | syn::Expr::MethodCall(_)
             | syn::Expr::Binary(_)
-            | syn::Expr::Index(_) => fields.operand(expr, self)?,
-            _ => return self.operand::<false>(ty, expr, fields),
-        };
-        let base = scalar::basis(&other, self.dialect);
-        self.checks.extend(same(ty, &base, expr));
-        Ok(sql)
-    }
-
-    fn operand<const WRITE: bool>(
-        &mut self,
-        ty: &syn::Type,
-        expr: &syn::Expr,
-        fields: &Fields<'_>,
-    ) -> syn::Result<Sql> {
-        let expr = ungroup(expr);
-        let (sql, actual) = match expr {
+            | syn::Expr::Index(_)
+                if !WRITE =>
+            {
+                let (sql, other) = fields.expression::<true>(expr, self)?;
+                self.checks
+                    .extend(same(ty, &scalar::basis(&other, self.dialect), at));
+                return Ok(sql);
+            }
             syn::Expr::Path(_) if let Some((sql, item)) = fields.value(expr) => {
                 self.checks.extend(borrow(ty, item, expr));
                 return Ok(sql);
             }
-            syn::Expr::Field(field) => fields.column_type(expr, field, self, false)?,
             syn::Expr::Lit(_) | syn::Expr::Unary(_) => {
                 return literal::lower(expr, self, Some(ty)).map(|value| value.0);
             }
             syn::Expr::Binary(binary) if binary.attrs.is_empty() => {
                 scalar::arithmetic(binary, fields, self, Some(ty))?
             }
-            syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Index(_) => {
-                fields.expression(expr, self)?
-            }
-            _ if array::syntax(expr).is_some() => fields.expression(expr, self)?,
+            syn::Expr::Field(_)
+            | syn::Expr::Call(_)
+            | syn::Expr::MethodCall(_)
+            | syn::Expr::Index(_) => fields.expression::<false>(expr, self)?,
+            _ if let Some(array) = array::syntax(expr) => match self.dialect {
+                Dialect::Postgres => array::construct(fields, array, self)?,
+                Dialect::Sqlite => fields.expression::<false>(expr, self)?,
+            },
             _ => {
                 let dialect = self.dialect;
                 let (param, sql) = self.capture::<false>(expr)?;

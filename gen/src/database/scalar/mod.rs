@@ -1,6 +1,6 @@
 use crate::database::{
     Dialect,
-    bindings::{Bindings, same},
+    bindings::{Bindings, same, ungroup},
     fields::{Fields, some_type},
     sql::Sql,
 };
@@ -54,7 +54,7 @@ pub(super) fn rejected(
             _ => None,
         };
         if let Some((recv, dot, name)) = member {
-            let ty = match fields.operand(recv, binds) {
+            let ty = match fields.expression::<true>(ungroup(recv), binds) {
                 Ok((_, ty)) => base(&ty),
                 Err(_) => syn::parse_quote!(_),
             };

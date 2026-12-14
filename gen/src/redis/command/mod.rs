@@ -99,6 +99,8 @@ pub(super) fn emit(
         .unzip();
     let batch = quote!(crate::request::batch);
     let mut extra = Vec::new();
+    let mut stride = 2usize;
+    let mut limit = 0usize;
     let mut literals = Vec::new();
     let mut path = quote!(crate::request::encode::Exact);
     let checked = quote!(crate::request::encode::Checked);
@@ -131,6 +133,8 @@ pub(super) fn emit(
         {
             let field = field(slot);
             let width = if marker.is_some() { 2usize } else { 1 };
+            stride = stride.min(width);
+            limit += width;
             extra.push((field, width));
             let item = quote!(item);
             match (marker, scalar(inner, &item)) {
@@ -209,11 +213,6 @@ pub(super) fn emit(
     };
     let unit = quote!(());
     let secret = layout.secret;
-    let stride = if extra.iter().any(|(_field, width)| *width == 1) {
-        1
-    } else {
-        2
-    };
     let fields = |stride| {
         extra.iter().map(move |(field, width)| {
             let width = width / stride;
@@ -258,7 +257,6 @@ pub(super) fn emit(
             )
         }
         None => {
-            let limit = extra.iter().map(|(_field, width)| width).sum::<usize>();
             let prefix = |count| lit(&format!("*{count}\r\n{words}"));
             let rest = (fixed + stride..=fixed + limit).step_by(stride).map(prefix);
             let first = prefix(fixed);
@@ -340,7 +338,7 @@ pub(super) fn emit(
             fn prefix<'a>(&self, _meter: &mut impl #batch::Meter, _scratch: &'a mut Self::PrefixScratch) -> Result<Self::Header<'a>, crate::request::Error> { #prepare }
             fn write_prefix(_out: &mut #writer, _header: Self::Header<'_>) -> Result<(), crate::request::Error> { #write }
         }
-    }).collect::<Vec<_>>();
+    });
     calls.extend(quote! {
         #access mod #name { pub type Output = #kind; }
         #(#impls)*

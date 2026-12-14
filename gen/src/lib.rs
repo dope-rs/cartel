@@ -221,7 +221,14 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     ))));
     let numeric = quote!(self.to_be_bytes());
     let wrapped = quote!(self.0.to_be_bytes());
-    let binding = |ty: &TokenStream, oid: &TokenStream, payload: &TokenStream, width: usize| {
+    let range = quote!(column.range());
+    let write = quote!(write_range(out, self));
+    fn binding(
+        ty: &TokenStream,
+        oid: impl quote::ToTokens,
+        payload: &TokenStream,
+        width: usize,
+    ) -> TokenStream {
         let maximum = (width != 0).then(|| {
             let wire = width + 4;
             quote! {
@@ -233,9 +240,9 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }
         });
         let value = match width {
-            0 => quote!(#payload),
-            4 => quote!(out.write_words(&[4i32.to_be_bytes(), #payload])),
-            _ => quote!(write_sized::<false>(out, &#payload)),
+            0 => payload,
+            4 => &quote!(out.write_words(&[4i32.to_be_bytes(), #payload])),
+            _ => &quote!(write_sized::<false>(out, &#payload)),
         };
         quote! {
             impl Param for #ty {
@@ -244,7 +251,7 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 fn payload(&self, out: &mut encode::Writer<'_>) -> Result<(), encode::Error> { #value }
             }
         }
-    };
+    }
     let mut items = TokenStream::new();
     let bytes = quote!(write_sized::<false>(out, self.as_ref()));
     for (types, oid) in [
@@ -269,22 +276,8 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         (quote!(i64), 20, Some(1016), 8, &number, &numeric),
         (quote!(f32), 700, Some(1021), 4, &number, &numeric),
         (quote!(f64), 701, Some(1022), 8, &number, &numeric),
-        (
-            quote!(crate::Range<i32>),
-            3904,
-            None,
-            0,
-            &quote!(column.range()),
-            &quote!(write_range(out, self)),
-        ),
-        (
-            quote!(crate::Range<i64>),
-            3926,
-            None,
-            0,
-            &quote!(column.range()),
-            &quote!(write_range(out, self)),
-        ),
+        (quote!(crate::Range<i32>), 3904, None, 0, &range, &write),
+        (quote!(crate::Range<i64>), 3926, None, 0, &range, &write),
         (quote!(crate::Date), 1082, None, 4, &date, &wrapped),
         (quote!(crate::Timestamp), 1114, None, 8, &time, &wrapped),
         (quote!(crate::TimestampTz), 1184, None, 8, &time, &wrapped),
@@ -300,7 +293,7 @@ pub fn pg_scalars(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         if let Some(array) = array {
             items.extend(quote! { impl Element for #ty { const ARRAY_OID: u32 = #array; } });
         }
-        items.extend(binding(&ty, &quote!(#oid), payload, width));
+        items.extend(binding(&ty, oid, payload, width));
         items.extend(quote! {
             impl crate::expr::input::Plain for crate::expr::Dialect<#ty> {}
             impl crate::schema::Scalar for #ty {
@@ -391,16 +384,17 @@ fn rows<const SQLITE: bool>(input: proc_macro::TokenStream) -> proc_macro::Token
     let Some((first, rest)) = fields.split_first() else {
         return rows.into();
     };
-    let mut desc = if SQLITE {
-        quote!(#first::Description)
+    let (mut desc, slots) = if SQLITE && !rest.is_empty() {
+        let slots = (0..fields.len()).map(syn::Index::from).collect();
+        (quote!(#first::Description), slots)
     } else {
-        quote!()
+        (quote!(), Vec::new())
     };
     for (width, field) in (2..).zip(rest) {
         let fields = &fields[..width];
         if SQLITE {
             desc = quote!((#desc, #field::Description));
-            let slots: Vec<_> = (0..width).map(syn::Index::from).collect();
+            let slots = &slots[..width];
             rows.extend(quote! {
                 impl<#(#fields: Decode),*> Sealed for (#(#fields,)*) {}
                 impl<#(#fields: Decode),*> Decode for (#(#fields,)*) {

@@ -261,10 +261,6 @@ impl Config {
         self
     }
 
-    pub(crate) fn password(&self) -> &Password {
-        &self.password
-    }
-
     fn without_nul(field: ConfigField, value: &[u8], start: usize) -> Result<(), ConfigError> {
         match value
             .iter()

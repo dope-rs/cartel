@@ -16,18 +16,20 @@ pub(crate) enum Control {
     Release(NonZeroU32),
 }
 
+const fn digits<const N: usize>(buf: &mut [u8; N], value: NonZeroU32) {
+    let field = buf.split_at_mut(N - 11).1;
+    write::Digits::write_u32(value.get(), &mut field.as_chunks_mut().0[0]);
+}
+
 impl Control {
     pub(super) fn sql(self, buf: &mut [u8; 24]) -> Sql<'_> {
-        let (text, mut depth) = match self {
-            Self::Save(n) => (b"  SAVEPOINT p0000000000\0", n.get()),
-            Self::Rewind(n) => (b"ROLLBACK TO p0000000000\0", n.get()),
-            Self::Release(n) => (b"    RELEASE p0000000000\0", n.get()),
+        let (text, depth) = match self {
+            Self::Save(n) => (b"  SAVEPOINT p0000000000\0", n),
+            Self::Rewind(n) => (b"ROLLBACK TO p0000000000\0", n),
+            Self::Release(n) => (b"    RELEASE p0000000000\0", n),
         };
         *buf = *text;
-        for digit in buf.iter_mut().rev().skip(1).take(10) {
-            *digit = b'0' + (depth % 10) as u8;
-            depth /= 10;
-        }
+        digits(buf, depth);
         Sql { bytes: buf }
     }
 }
@@ -173,14 +175,8 @@ impl<'sql> Schema<'sql> {
             Err(error) => return Err(error),
         };
         let mut stamp = *STAMP;
-        let mut digits = version.get().unsigned_abs();
+        digits(&mut stamp, version.unsigned_abs());
         let length = stamp.len() - 1;
-        let mut end = length;
-        while digits != 0 {
-            end -= 1;
-            stamp[end] = b'0' + (digits % 10) as u8;
-            digits /= 10;
-        }
         if version.get() < 0 {
             stamp[Self::READ.bytes.len()] = b'-';
         }

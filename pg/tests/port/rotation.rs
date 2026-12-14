@@ -3,9 +3,9 @@ use crate::common::{
     external::runtime::Operation,
     port::*,
     postgres::{
-        Frame, SELECT_ONE_IDLE,
+        SELECT_ONE_IDLE,
         accept::Listener as _,
-        group::{CATALOG_READY, COMMAND_ERROR, DUPLICATE_AND_NOTIFY, MIXED_ROW_AND_NOTIFY},
+        group::{CATALOG_READY, DUPLICATE, DUPLICATE_AND_NOTIFY, MIXED_ROW_AND_NOTIFY},
         startup::{IDLE, Request, Stream},
     },
     topology,
@@ -43,9 +43,8 @@ fn wakes_batch() -> Result<(), topology::Failure> {
     )
     .expect("request window");
     let peer = topology::Peer::try_bind(Capacity::fixed::<3>()).expect("listener");
-    peer.try_run(plan, Duration::from_secs(1), |rt| {
-        let client = rt.client(topology::App::connector);
-        let peer = rt.inspect().listener().handle();
+    peer.try_run(plan, Duration::from_secs(1), |rt, peer| {
+        let client = rt.root_client();
         let mut batch = pin!(task::Task::new(MixedRow::all_rows_each(client, &[(); 3])));
         let mut peers = array::from_fn::<_, 3, _>(|index| {
             rt
@@ -110,7 +109,7 @@ fn routes_reply() -> Result<(), topology::Failure> {
                     peer.write_all(&SELECT_ONE_IDLE)?;
                 }
             }
-            peer.write_all(&Frame::new(b'E', COMMAND_ERROR).encode())?;
+            peer.write_all(DUPLICATE)?;
             peer.write_all(IDLE)?;
             if !replace {
                 peer.notify(&[(1, "batch", "early")])?;

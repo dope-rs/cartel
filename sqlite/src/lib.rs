@@ -7,8 +7,13 @@ pub mod row;
 pub mod runtime;
 mod settings;
 
+use conn::app;
 use engine::{api, catalogs, conn, retry, sys};
+use o3::alloc::array;
+use runtime::local;
 use settings::{config, limits, memory, options};
+
+type Storage<'d, I> = array::raw::Partition<local::Fields<'d, I>, app::Retired>;
 
 #[doc(hidden)]
 pub use api::exec::{All, Collect, Command, First, QueryResult, Statement, Value};

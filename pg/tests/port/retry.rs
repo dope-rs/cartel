@@ -33,11 +33,13 @@ use o3::base::time::Positive;
 use crate::common::postgres::{
     self, Error, Frame, PendingGroup, SELECT_ONE_IDLE,
     accept::{Listener as _, Recovery},
-    group::COMMAND_ERROR,
+    group::{DUPLICATE_IDLE, join},
     read_empty,
     startup::{self, Stream as _},
 };
 use dope_test::harness::peer;
+
+const SELECT_TWO: &[u8] = b"C\0\0\0\x0dSELECT 2\0";
 
 #[test]
 fn keeps_conn() -> Result<(), topology::Failure> {
@@ -101,9 +103,11 @@ fn retry_stalls() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |listener| {
             let sock = listener.session()?;
-            read_empty(&sock, b'S')?;
-            let notice = Frame::new(b'N', b"SNOTICE\0VNOTICE\0C00000\0Mpartial\0\0").encode();
-            sock.write_all(&[SELECT_ONE_IDLE.as_slice(), &notice[..8]].concat())?;
+            const NOTICE: &[u8] = retire::ASYNCHRONOUS_PARTIAL[0]
+                .0
+                .split_at(retire::BEGUN.len())
+                .1;
+            sock.sync(const { &join::<28>(&SELECT_ONE_IDLE, NOTICE) })?;
             sock.read_closed()?;
             let sock = listener.try_start(None, None)?;
             sock.recover()?;
@@ -131,9 +135,9 @@ fn reject_tail() -> Result<(), topology::Failure> {
         AcceptScript::with(
             |peer| {
                 let sock = peer.try_start(None, None)?;
-                read_empty(&sock, b'S')?;
-                let (prefix, tail) = SELECT_ONE_IDLE.split_at(8);
-                sock.write_all(&[SELECT_ONE_IDLE.as_slice(), prefix].concat())?;
+                const BOTH: [u8; 40] = join(&SELECT_ONE_IDLE, &SELECT_ONE_IDLE);
+                let (prefix, tail) = BOTH.split_at(SELECT_ONE_IDLE.len() + 8);
+                sock.sync(prefix)?;
                 match read_empty(&sock, b'S') {
                     Ok(()) => sock.write_all(tail).map_err(Error::Io),
                     Err(Error::Io(peer::Error::UnexpectedEof)) => Ok(()),
@@ -190,9 +194,8 @@ fn resumes_pin() -> Result<(), topology::Failure> {
     let plan =
         try_plan::<port::Configured<Empty>>(Queries::REPLY_CAPACITY).expect("PostgreSQL capacity");
     let peer = topology::Peer::try_bind(Capacity::fixed::<1>()).expect("peer listener");
-    peer.try_run(plan, Duration::from_secs(1), |runtime| {
-        let peer = runtime.inspect().listener().handle();
-        let client = runtime.client(topology::App::connector);
+    peer.try_run(plan, Duration::from_secs(1), |runtime, peer| {
+        let client = runtime.root_client();
         let mut io = turn::TEST
             .try_run(runtime, Request::try_accept(peer, startup::IDLE))
             .expect("startup driver")
@@ -230,20 +233,10 @@ fn keeps_queued() -> Result<(), topology::Failure> {
     AcceptScript::with(
         |peer| {
             let sock = peer.session()?;
-            read_empty(&sock, b'S')?;
-            let failed = Frame::new(b'E', COMMAND_ERROR).encode();
-            sock.write_all(&failed[..8])?;
-            read_empty(&sock, b'S')?;
-            let complete = Frame::new(b'C', b"SELECT 2\0").encode();
-            sock.write_all(
-                &[
-                    &failed[8..],
-                    startup::IDLE,
-                    complete.as_slice(),
-                    startup::IDLE,
-                ]
-                .concat(),
-            )?;
+            const BOTH: [u8; 64] = join(DUPLICATE_IDLE, &join::<20>(SELECT_TWO, startup::IDLE));
+            let (prefix, tail) = BOTH.split_at(8);
+            sock.sync(prefix)?;
+            sock.sync(tail)?;
             sock.read_closed()
         },
         |server| {
@@ -417,7 +410,7 @@ fn keeps_rows() -> Result<(), topology::Failure> {
             for row in REPLACEMENT.into_iter().map(wire) {
                 next.write_all(&Frame::new(b'D', &row).encode())?;
             }
-            next.write_all(&Frame::new(b'C', b"SELECT 2\0").encode())?;
+            next.write_all(SELECT_TWO)?;
             next.write_all(startup::IDLE)?;
             next.write_all(&SELECT_ONE_IDLE)?;
             next.read_closed()

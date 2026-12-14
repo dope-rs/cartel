@@ -116,15 +116,12 @@ impl<Owner> Statement<Owner> {
         is_active(self.raw)
     }
 
-    pub(crate) fn shape<const P: usize, const N: usize>(
+    pub(crate) fn shape<const N: usize>(
         &self,
-        param: [usize; P],
-        cols: [usize; N],
-    ) -> Result<(u32, u32), sys::Failure> {
-        const { assert!(N <= P && P <= 1) };
-        let Some(&expected) = param.first() else {
-            return Ok((0, 0));
-        };
+        expected: usize,
+        columns: usize,
+    ) -> Result<[(u32, u32); N], sys::Failure> {
+        const { assert!(N <= 1) };
         let actual =
             unsafe { libsqlite3_sys::sqlite3_bind_parameter_count(self.raw.as_ptr()) } as u32;
         if expected != usize::MAX && actual as usize != expected {
@@ -134,10 +131,8 @@ impl<Owner> Statement<Owner> {
             }
             .into());
         }
-        let width = cols
-            .first()
-            .map_or(Ok(0), |&n| check_cols(self.columns(), n))?;
-        Ok((actual, width))
+        let width = check_cols(self.columns(), columns)?;
+        Ok([(actual, width); N])
     }
 
     pub(crate) fn columns(&self) -> u32 {

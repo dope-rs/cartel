@@ -158,14 +158,6 @@ pub(crate) enum Sideband {
 }
 
 impl<'a, 's, 'd, const ID: u8> ConnState<'a, 's, 'd, ID> {
-    pub(crate) fn begin_init(&mut self, step: Step) {
-        self.phase = Phase::Init(step);
-    }
-
-    pub(crate) fn advance_init(&mut self, step: Step) {
-        self.phase = Phase::Advance(step);
-    }
-
     pub(crate) fn frontier(&self) -> Option<Cutoff<'d, ID>> {
         self.admitted.then_some(self.cutoff)
     }

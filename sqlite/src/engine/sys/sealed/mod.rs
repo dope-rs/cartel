@@ -2,13 +2,10 @@ use crate::{
     api::work,
     conn::app,
     open::journal,
-    runtime::{self, Error, local},
+    runtime::{self, Error},
     sys,
 };
-use o3::{
-    alloc::array,
-    base::{cell, marker::ThreadBound},
-};
+use o3::base::{cell, marker::ThreadBound};
 use std::{cell::Cell, marker::PhantomData, mem, ops, ptr};
 use sys::{Failure, Fault, Sql, Step};
 
@@ -99,8 +96,10 @@ impl Database {
         Ok(())
     }
 
-    pub(in crate::engine) fn install(vacant: app::Vacant<'_>, db: Connection) {
-        vacant.target().0.set(Some(mem::ManuallyDrop::new(db).raw));
+    pub(in crate::engine) fn install<'s>(vacant: app::Vacant<'s>, db: Connection) -> Lease<'s> {
+        let native = mem::ManuallyDrop::new(db);
+        vacant.target().0.set(Some(native.raw));
+        Lease(native, PhantomData)
     }
 
     pub(in crate::engine) fn get(&self) -> Option<Lease<'_>> {
@@ -189,7 +188,7 @@ impl Connection {
 
     pub(crate) fn lookaside<I: crate::catalogs::Catalog>(
         &self,
-        src: &array::raw::Partition<local::Fields<'_, I>, app::Retired>,
+        src: &crate::Storage<'_, I>,
     ) -> Result<(), Failure> {
         let (width, slots) = src.lookaside.sqlite_parts();
         let mem = if slots == 0 {
@@ -250,7 +249,7 @@ impl Connection {
 
     pub(crate) fn execute(&self, work: &work::Work, sql: Sql<'_>) -> Result<(), Failure> {
         let stmt = self.transient::<false>(work, sql)?;
-        let shape = stmt.shape([0], [0]).map(drop);
+        let shape = stmt.shape::<0>(0, 0).map(drop);
         sys::complete::<false, _>(work, stmt, shape)
     }
 

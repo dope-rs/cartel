@@ -21,12 +21,11 @@ use dope::{
     core::{
         client::provider::{Bind as _, Setup as _},
         driver::{
-            life::{creation::Cause, domain::Place},
             route::{Id, KeyTag},
             schedule::clock::timer::{Alarm, Timer},
         },
         executor::{
-            Build as _, drive,
+            drive,
             session::{self, PROPAGATE},
         },
     },
@@ -41,7 +40,7 @@ use dope::{
     net::tcp::Tcp,
 };
 use dope_test::{
-    harness::{GUARD, peer},
+    harness::{Executor, GUARD, peer},
     reclaim::{self, Events, Reports},
 };
 
@@ -102,35 +101,19 @@ impl<I: scripts::Initial + Unpin, const EXPECTED: i64, const COUNT: usize>
             .map_err(plan::Error::Connector)
             .map_err(ReplyError::Topology)?;
         let mut reports = Reports::new(layout, [Id::fixed::<0>()]);
-        let mut place = Place::default();
-        let result = match ().try_build(layout, &mut place) {
-            Err(error) => Err(format!("{:?}", Cause::<Infallible>::Create(error.kind()))),
-            Ok(native) => native
-                .run(
-                    (),
-                    (node, test),
-                    |(node, test), _, core, domains, seed| {
-                        let (_, route) = seed.split().1.split();
-                        let mut parser = storage::Storage::default();
-                        let (port, pending) = node
-                            .prepare(&mut parser, core.driver(), route.rank::<0>())
-                            .map_err(manifold::BuildError::Factory)?;
-                        let host = port.bind((pending, domains), core.driver())?;
-                        let timer = core.driver().driver_ref().timer();
-                        Ok::<_, manifold::BuildError<plan::Error>>(PROPAGATE.run(
-                            core,
-                            host,
-                            GUARD,
-                            |app| {
-                                let redis = app.root_client();
-                                test(app, redis, timer);
-                            },
-                        ))
-                    },
-                    &mut reports,
-                )
-                .map_err(|error| format!("{:?}", Cause::Domain(error.cause()))),
-        };
+        let result = Executor((), layout).try_run(&mut reports, move |core, domains, seed| {
+            let (_, route) = seed.split().1.split();
+            let mut parser = storage::Storage::default();
+            let (port, pending) = node
+                .prepare(&mut parser, core.driver(), route.rank::<0>())
+                .map_err(manifold::BuildError::Factory)?;
+            let host = port.bind((pending, domains), core.driver())?;
+            let timer = core.driver().driver_ref().timer();
+            Ok::<_, manifold::BuildError<plan::Error>>(PROPAGATE.run(core, host, GUARD, |app| {
+                let redis = app.root_client();
+                test(app, redis, timer);
+            }))
+        });
         assert!(matches!(result, Ok(Ok(Ok(())))), "Redis session {result:?}");
         reports
             .into_events()
@@ -156,7 +139,9 @@ impl<E> From<peer::Spawn> for ReplyError<E> {
 }
 
 impl<E> ReplyError<E> {
-    pub(crate) fn finish(server: peer::AcceptScript<'_, Result<(), E>>) -> Result<(), Self> {
+    pub(crate) fn finish(
+        server: peer::Script<'_, Result<(), E>, peer::AcceptScript>,
+    ) -> Result<(), Self> {
         server.finish().map_err(Self::Finish)?.map_err(Self::Peer)
     }
 }
@@ -258,7 +243,7 @@ impl Prepared {
 
     pub fn session<E>(
         cfg: Config,
-        server: peer::AcceptScript<'_, Result<(), E>>,
+        server: peer::Script<'_, Result<(), E>, peer::AcceptScript>,
         test: impl for<'app, 'env, 'port, 'parser, 'd> FnOnce(
             &mut Rt<'app, 'env, 'port, 'd, Sess<'port, 'parser, 'd>>,
             client::Redis<'app, 'parser, 'd, Sess<'port, 'parser, 'd>>,

@@ -65,7 +65,7 @@ impl<'d> Retry<'d> {
             return Err(fault.timeout());
         }
         if let Some(alarm) = &self.alarm
-            && let config::Delay::Sleep(interval) = limits.delay()
+            && let Some(interval) = limits.delay()
         {
             let wake_at = now.clamp_add(interval).min(budget.deadline);
             alarm.arm(wake_at, wake);

@@ -243,7 +243,7 @@ pub(super) fn read(
                         };
                         Node::atom(tag, bits)
                     };
-                    break 'line (end, slot, Some(value));
+                    break 'line (end, slot, value);
                 };
                 let Some(vacant) = grammar.left.vacancy() else {
                     let cause = protocol::Error::Depth {
@@ -288,16 +288,14 @@ pub(super) fn read(
                     Line::Verbatim => Tag::Verbatim,
                     _ => Tag::Bulk,
                 };
-                (end, slot, Some(Node::atom(tag, span.0)))
+                (end, slot, Node::atom(tag, span.0))
             }
         };
-        if let Some(value) = value {
-            if slot == NonZero::<u32>::MIN {
-                return Ok(Packet::Complete(end.count(), Some(value), slot));
-            }
-            if *sideband != Sideband::Ignore {
-                builder.try_append(value)?;
-            }
+        if slot == NonZero::<u32>::MIN {
+            return Ok(Packet::Complete(end.count(), Some(value), slot));
+        }
+        if *sideband != Sideband::Ignore {
+            builder.try_append(value)?;
         }
         loop {
             let Some(left) = grammar.left.last_mut() else {

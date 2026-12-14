@@ -12,7 +12,7 @@ use dope_fiber::{
     session::Drive,
     task::{Fiber, wait},
 };
-use dope_test::{harness::peer::TcpScript, turn};
+use dope_test::{harness::peer, turn};
 use o3::base::time::Positive;
 use std::iter;
 use std::num::NonZero;
@@ -183,7 +183,7 @@ impl Queries {
     }
 
     pub fn startup<Q: QuerySet>(
-        server: TcpScript<'_, Result<(), postgres::Error>>,
+        server: peer::Script<'_, Result<(), postgres::Error>, peer::TcpScript>,
         plan: Plan<Q>,
     ) -> Result<Result<(), Operation>, topology::Failure> {
         let address = server.addr();

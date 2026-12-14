@@ -1,9 +1,9 @@
 use crate::common::{
-    self, Probe as _, Sealed as _,
+    self, Probe as _,
     catalog::{STABLE_COMMANDS, Stable},
-    plan,
+    plan, sealed,
 };
-use cartel_sqlite::{Action, Error, Progress, Value, runtime::Runtime};
+use cartel_sqlite::{Action, Error, Progress, Value};
 use dope_fiber::fiber;
 use dope_test::turn;
 use std::num::NonZero;
@@ -13,7 +13,7 @@ fn keeps_txn() -> Result<(), plan::Error> {
     if !crate::Child::try_run("query::control::keeps_txn").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     let mut limits = common::LIMITS;
     limits.work.call.progress = Progress::new(NonZero::<u64>::MIN);
     plan::Plan::<Stable>::try_memory(rt, STABLE_COMMANDS, limits, common::MEMORY)?.try_run(

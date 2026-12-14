@@ -1,5 +1,5 @@
+use crate::common::postgres::startup;
 use cartel_pg::api::results::group::Position;
-pub const COMMAND_ERROR: &[u8] = b"SERROR\0VERROR\0C23505\0Mduplicate\0\0";
 
 pub const SCOPES: [(&[u8], bool, Position); 3] = [
     (
@@ -43,13 +43,17 @@ pub const CATALOG: [&[u8]; 13] = {
     frames
 };
 
+pub(crate) const fn join<const N: usize>(first: &[u8], second: &[u8]) -> [u8; N] {
+    let mut bytes = [0; N];
+    let (left, right) = bytes.split_at_mut(first.len());
+    left.copy_from_slice(first);
+    right.copy_from_slice(second);
+    bytes
+}
+
 pub const CATALOG_READY: &[u8] = &{
     const TEXT: usize = CATALOG[0].len() + CATALOG[1].len() + CATALOG[2].len();
-    let mut ready = [0; CATALOG_WIRE.len() + TEXT];
-    let (recover, catalog) = ready.split_at_mut(TEXT);
-    recover.copy_from_slice(CATALOG_WIRE.split_at(TEXT).0);
-    catalog.copy_from_slice(CATALOG_WIRE);
-    ready
+    join::<{ TEXT + CATALOG_WIRE.len() }>(CATALOG_WIRE.split_at(TEXT).0, CATALOG_WIRE)
 };
 
 pub(crate) const fn scalar(oid: u32) -> [u8; 26] {
@@ -74,5 +78,7 @@ pub const MIXED_ROW_AND_NOTIFY: &[u8] = b"2\0\0\0\x04D\0\0\0\x32\0\x05\
     \0\0\0\x08\0\0\0\0\0\0\0\x07\0\0\0\x04\0\0\0\0\
     \0\0\0\x01\x01\0\0\0\x03\x01[]\0\0\0\x08\0\0\0\0\0\0\0\0\
     C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05IA\0\0\0\x0c\0\0\0\x01a\0f\0";
-pub const DUPLICATE_AND_NOTIFY: &[u8] = b"E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0\
-    Z\0\0\0\x05IA\0\0\0\x0c\0\0\0\x01a\0f\0";
+pub const DUPLICATE: &[u8] = b"E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0";
+pub const COMMAND_ERROR: &[u8] = DUPLICATE.split_at(5).1;
+pub const DUPLICATE_IDLE: &[u8] = &join::<44>(DUPLICATE, startup::IDLE);
+pub const DUPLICATE_AND_NOTIFY: &[u8] = &join::<57>(DUPLICATE_IDLE, b"A\0\0\0\x0c\0\0\0\x01a\0f\0");

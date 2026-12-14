@@ -1,9 +1,9 @@
 use crate::{
     Path,
-    api::{ExtractAll, results::CollectError, task::sealed::Received},
-    port::replies,
+    api::{results::CollectError, task::sealed::Received},
+    port::{Read, replies},
     protocol::value::decode,
-    schema,
+    schema::{self, result},
 };
 use cartel_core::reply::{self, usage};
 use decode::plans::{Decoder, WireDecoder as _};
@@ -30,21 +30,30 @@ pub struct Collection<'port, 'd, T, const ID: u8 = 0> {
     marker: PhantomData<fn() -> T>,
 }
 
-impl<'port, 'd, T: schema::Row, const ID: u8> Collection<'port, 'd, T, ID> {
-    pub const ROW_OVERHEAD: usize = decode::RowReader::overhead::<T>();
+#[doc(hidden)]
+pub struct ExtractAll<T>(PhantomData<fn() -> T>);
 
-    pub(crate) fn poll<D, B, G: Copy, A>(
-        mut active: Received<'_, 'port, 'd, D, B, ExtractAll<T>, G, ID, A>,
+impl<'port, 'd: 'port, T: schema::Row, const ID: u8> Read<'port, 'd, ID> for ExtractAll<T> {
+    type Row = T;
+    type Shape = result::Rows;
+    type Output = Collection<'port, 'd, T, ID>;
+
+    fn read<D, B, G: Copy, A>(
+        mut active: Received<'_, 'port, 'd, D, B, Self, G, ID, A>,
         cx: &mut Context<'_, 'd>,
-    ) -> Poll<Result<Self, replies::ReplyFailure<'d>>> {
+    ) -> Poll<Result<Self::Output, crate::reply::Error<'d, ID>>> {
         let wake = cx.completion();
         let result = ready!(active.complete().poll_all(cx.region_token(), Some(wake)));
         active.collected();
-        Poll::Ready(Ok(Self {
+        Poll::Ready(Ok(Collection {
             batch: result?,
             marker: PhantomData,
         }))
     }
+}
+
+impl<'port, 'd, T: schema::Row, const ID: u8> Collection<'port, 'd, T, ID> {
+    pub const ROW_OVERHEAD: usize = decode::RowReader::overhead::<T>();
 
     pub fn iter<'rows>(&'rows self) -> impl Iterator<Item = Result<T::View<'rows>, crate::Error>> {
         Self::views(self.batch.iter())
@@ -80,7 +89,7 @@ impl<'port, 'd, T: schema::Row, const ID: u8> Collection<'port, 'd, T, ID> {
         extra: [T::View<'rows>; EXTRA],
     ) -> Result<(usage::Usage, Vec<T::View<'rows>>), CollectError> {
         const { assert!(MAX.checked_add(EXTRA).is_some()) };
-        let (usage, groups) = self.batch.view();
+        let (usage, mut rows) = self.view();
         let count = usage.values();
         let mut values = Vec::new();
         let admit = if count > MAX {
@@ -94,18 +103,14 @@ impl<'port, 'd, T: schema::Row, const ID: u8> Collection<'port, 'd, T, ID> {
                 .map_err(CollectError::Allocation)
         };
         if let Err(cause) = admit {
-            Self::views(groups)
-                .try_for_each(|row| row.map(drop))
+            rows.try_for_each(|row| row.map(drop))
                 .map_err(CollectError::Decode)?;
             return Err(cause);
         }
-        for group in groups {
-            for bytes in group.rows() {
-                let row =
-                    <T::Decoder as Decoder<T>>::Raw::read(bytes).map_err(CollectError::Decode)?;
-                // SAFETY: completed row credits count exactly the frames in this loan.
-                alloc::raw::Vacant::new(&mut values).insert(row);
-            }
+        for row in rows {
+            let row = row.map_err(CollectError::Decode)?;
+            // SAFETY: completed row credits count exactly the frames in this loan.
+            alloc::raw::Vacant::new(&mut values).insert(row);
         }
         for row in extra {
             // SAFETY: the same exclusive allocation also reserved EXTRA slots.

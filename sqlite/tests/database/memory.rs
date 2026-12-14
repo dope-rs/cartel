@@ -1,9 +1,9 @@
 use crate::common::{
-    self, Sealed as _,
+    self,
     catalog::{self, Commands},
-    plan,
+    plan, sealed,
 };
-use cartel_sqlite::runtime::{self, Runtime};
+use cartel_sqlite::runtime;
 use cartel_sqlite::{Action, Error, Lookaside, OpenOptions, database};
 use dope_core::{
     driver::{
@@ -29,7 +29,7 @@ fn checks_prof() -> Result<(), plan::Error> {
     if !crate::Child::try_run("database::memory::checks_prof").expect("child") {
         return Ok(());
     }
-    let Some(runtime) = Runtime::profile()? else {
+    let Some(runtime) = sealed::try_profile()? else {
         return Ok(());
     };
     let (plan, cfg) =

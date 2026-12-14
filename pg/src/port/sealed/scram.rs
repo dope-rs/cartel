@@ -208,7 +208,7 @@ impl<'d, const ID: u8> Scram<'d, ID> {
                 let front = runtime.front(None);
                 let first = front == Some(member.owner);
                 let allowed =
-                    (front.is_none() || first).then_some(shared.database.password().as_bytes());
+                    (front.is_none() || first).then_some(shared.database.password.as_bytes());
                 let Some(index) = state.select(derive.key(), allowed) else {
                     waiter.lane(lane(None)).attach();
                     return Ok(());

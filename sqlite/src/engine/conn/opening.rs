@@ -1,4 +1,4 @@
-use crate::{api::work, catalogs, conn, database, options, sys};
+use crate::{api::work, catalogs, database, options, sys};
 use dope_core::executor::root;
 use std::{mem, task::Poll};
 use sys::{Failure, Sql};
@@ -38,7 +38,7 @@ impl Opening {
     pub(super) fn configure<I: catalogs::Catalog>(
         &mut self,
         db: &sys::Connection,
-        src: &conn::Storage<'_, I>,
+        src: &crate::Storage<'_, I>,
         budget: root::Budget<'_, '_>,
     ) -> Result<Poll<()>, sys::Failure> {
         let work = &src.work;

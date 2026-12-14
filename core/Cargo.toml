@@ -20,7 +20,7 @@ doctest = false
 o3.workspace = true
 dope.workspace = true
 dope-fiber.workspace = true
-zeroize = "1.9.1"
+zeroize.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true

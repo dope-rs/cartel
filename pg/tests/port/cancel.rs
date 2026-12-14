@@ -19,7 +19,10 @@ use dope::{
         driver::route::table::conn::Capacity,
         executor::session::OBSERVE,
         io::socket,
-        topology::lending::Error::{Build, Run},
+        topology::lending::{
+            Error::{Build, Run},
+            Pair,
+        },
     },
     manifold::network::wire::Identity,
     net::unix::Unix,
@@ -52,8 +55,8 @@ fn reuses_slot() -> Result<(), topology::Failure> {
                 .map_err(|error| Build(topology::Setup::Bind(error)))?;
             let peer = listener.handle();
             OBSERVE
-                .run(stage, topology::App::new(host, listener), GUARD, |runtime| {
-                    let client = runtime.client(topology::App::connector);
+                .run(stage, Pair::alongside(host, listener), GUARD, |runtime| {
+                    let client = runtime.root_client();
                     let xchg = dope_fiber::fiber!('_ => async move {
                         let mut io = peer.accept().await.ok().expect("primary");
                         assert!(Request::Startup.try_reply(&mut io, AUTH_OK).await.is_ok());

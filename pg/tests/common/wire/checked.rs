@@ -334,7 +334,7 @@ impl Database {
             postgres::read_empty(sock, b'S')?;
             sock.write_all(&Frame::header(b'2', 0))?;
             rows(9, &nine)?;
-            sock.write_all(&Frame::new(b'E', group::COMMAND_ERROR).encode())?;
+            sock.write_all(group::DUPLICATE)?;
             sock.write_all(startup::IDLE)?;
         }
         Ok(())
@@ -499,7 +499,7 @@ impl Database {
 
     pub const DETACHED_RESPONSES: [&[u8]; 2] = [
         &postgres::SELECT_ONE_IDLE,
-        b"D\0\0\0\x0b\0\x01\0\0\0\x011E\0\0\0\x25SERROR\0VERROR\0C23505\0Mduplicate\0\0Z\0\0\0\x05I",
+        &group::join::<56>(b"D\0\0\0\x0b\0\x01\0\0\0\x011", group::DUPLICATE_IDLE),
     ];
 
     /// BEGIN must follow the stream's Sync without waiting for its response.
@@ -517,14 +517,8 @@ impl Database {
                 return Err(Error::NonemptyFrame);
             }
         }
-        sock.write_all(&Frame::batch([
-            Frame::new(b'E', group::COMMAND_ERROR),
-            Frame::new(b'Z', b"I"),
-            Frame::new(b'C', b"BEGIN\0"),
-            Frame::new(b'Z', b"T"),
-        ]))?;
-        postgres::read_empty(&sock, b'S')?;
-        sock.write_all(retire::ROLLED_BACK)?;
+        sock.write_all(const { &group::join::<61>(group::DUPLICATE_IDLE, retire::BEGUN) })?;
+        sock.sync(retire::ROLLED_BACK)?;
         sock.read_closed()
     }
 

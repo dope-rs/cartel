@@ -1,5 +1,4 @@
-use crate::common::{self, Probe as _, Sealed as _, plan};
-use cartel_sqlite::runtime::Runtime;
+use crate::common::{self, Probe as _, plan, sealed};
 use cartel_sqlite::{Action, Error, OpenOptions, Value, open};
 use common::catalog::*;
 use dope_test::{reclaim::Events, turn};
@@ -10,7 +9,7 @@ fn orders_sql() -> Result<(), plan::Error> {
     if !crate::Child::try_run("database::commands::orders_sql").expect("child") {
         return Ok(());
     }
-    let runtime = Runtime::setup(&[])?;
+    let runtime = sealed::try_setup(&[])?;
     for error in [
         plan::Plan::<InvalidText<false>>::try_memory(runtime, &[], LIMITS, MEMORY).err(),
         plan::Plan::<InvalidText<true>>::try_memory(runtime, &[], LIMITS, MEMORY).err(),

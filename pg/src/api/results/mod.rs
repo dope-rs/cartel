@@ -13,7 +13,7 @@ pub mod owned;
 mod sealed;
 use crate::{port::replies, protocol::value::decode, schema};
 use decode::plans::{Decoder, WireDecoder as _};
-pub use sealed::rows::Collection;
+pub use sealed::rows::{Collection, ExtractAll};
 
 /// One row retaining its original immutable payload and reply credits.
 pub struct Row<'port, 'd, T, const SCALAR: bool = false> {

@@ -2,7 +2,7 @@ use crate::{
     database::{self, Operation},
     runtime,
 };
-use o3::base::num::bounded;
+use o3::base::{num::bounded, time::Positive};
 use std::{mem, num, time};
 
 #[derive(PartialEq, Eq)]
@@ -57,38 +57,19 @@ impl Budget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Contention {
     pub(crate) window: time::Duration,
-    delay: Delay,
+    delay: Option<Positive>,
     pub(crate) retries: num::NonZero<u32>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Delay {
-    Yield,
-    Sleep(time::Duration),
-}
-
-impl Delay {
-    const fn new(interval: time::Duration) -> Self {
-        if interval.is_zero() {
-            Self::Yield
-        } else {
-            Self::Sleep(interval)
-        }
-    }
-}
-
 impl Contention {
-    pub(crate) const fn delay(self) -> Delay {
+    pub(crate) const fn delay(&self) -> Option<Positive> {
         self.delay
     }
 }
 
 impl Work {
     pub(crate) const fn is_timed(&self) -> bool {
-        !matches!(
-            (self.open.contention.delay, self.call.contention.delay),
-            (Delay::Yield, Delay::Yield)
-        )
+        self.open.contention.delay.is_some() || self.call.contention.delay.is_some()
     }
 }
 
@@ -221,7 +202,7 @@ fn budget(src: crate::limits::Budget, op: Operation) -> Result<Budget, database:
         progress: src.progress,
         contention: Contention {
             window: src.busy.window,
-            delay: Delay::new(src.busy.interval),
+            delay: Positive::try_new(src.busy.interval).ok(),
             retries: src.busy.retries,
         },
     })
@@ -231,7 +212,7 @@ const _: () = {
     let word = mem::size_of::<usize>();
     assert!(mem::size_of::<Capacity>() == word);
     assert!(mem::size_of::<num::NonZero<i32>>() == mem::size_of::<i32>());
-    assert!(mem::size_of::<Delay>() == 2 * word);
+    assert!(mem::size_of::<Option<Positive>>() == 2 * word);
     assert!(mem::size_of::<Contention>() == 5 * word);
     assert!(mem::size_of::<Budget>() == 6 * word);
     assert!(mem::size_of::<Work>() == 13 * word);

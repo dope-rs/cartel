@@ -6,8 +6,9 @@ use crate::protocol::{
 };
 use crate::schema::{self, TypedQuery};
 use dope::manifold::network::conn::egress::NonEmpty;
+use o3::buffer::pool::pattern::{Bound, Template};
 use o3::buffer::{
-    pool::{self, pattern},
+    pool,
     write::{self, Sink as _},
 };
 use std::{borrow::Borrow, marker::PhantomData};
@@ -16,7 +17,7 @@ type Fields<'p, Q> = Values<<<Q as TypedQuery>::Params<'p> as Parameters<Q>>::Va
 
 struct Bind<Q, const CLOSE: bool>(PhantomData<Q>);
 
-impl<Q: TypedQuery, const CLOSE: bool> pattern::Template for Bind<Q, CLOSE> {
+impl<Q: TypedQuery, const CLOSE: bool> Template for Bind<Q, CLOSE> {
     const PREFIX: &'static [u8] = &[messages::Fe::BIND];
     const BEFORE: &'static [u8] = Q::BIND
         .wire::<false>()
@@ -40,7 +41,7 @@ pub(crate) fn owned<'p, Q: TypedQuery, I, const CLOSE: bool, const N: usize>(
     params: [impl Borrow<Q::Params<'p>>; N],
 ) -> Result<NonEmpty<pool::Span>, crate::Error>
 where
-    Capacity<I>: pattern::Bound,
+    Capacity<I>: Bound,
 {
     let span = if Q::PARAM_OIDS.is_empty() {
         let mut span = slot.into_span();
@@ -155,17 +156,14 @@ fn write<'p, Q: TypedQuery, const CLOSE: bool, const N: usize>(
     out: &mut Writer<'_>,
     params: [impl Borrow<Q::Params<'p>>; N],
 ) -> Result<(), Error> {
-    let wire = Q::BIND.wire::<false>();
-    let start = schema::Bind::<Q>::VALUES;
-    let end = wire.len() - EXECUTE.len();
     for param in params {
         out.write_byte(messages::Fe::BIND)?;
         let mut head = out.header()?;
         let mut values = Writer::new(head.spare());
         let result = (|| {
-            values.write_slice(&wire[5..start])?;
+            values.write_slice(Bind::<Q, CLOSE>::BEFORE)?;
             bind::<Q>(param.borrow()).write::<Q>(&mut values)?;
-            values.write_slice(&wire[start..end])
+            values.write_slice(Bind::<Q, CLOSE>::AFTER)
         })();
         let (_, len) = values.complete::<4, _>(result)?;
         head.commit(len);

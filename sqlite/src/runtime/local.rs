@@ -9,9 +9,8 @@ use o3::alloc::array;
 use std::{cell, marker, pin};
 
 /// Pinned SQLite resources owned by one generative driver domain.
-pub struct State<'d, I: catalogs::Catalog + 'd>(pub(crate) Src<'d, I>);
+pub struct State<'d, I: catalogs::Catalog + 'd>(pub(crate) crate::Storage<'d, I>);
 
-type Src<'d, I> = array::raw::Partition<Fields<'d, I>, app::Retired>;
 pub(crate) struct Fields<'d, I: catalogs::Catalog> {
     pub(crate) config: config::Config,
     pub(crate) work: Work,
@@ -61,10 +60,10 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         self: pin::Pin<&'local Self>,
         report: &'local mut open::Completion,
     ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>> {
-        app::Open::<I, true>::Starting(app::Start::Input {
+        app::Open::<I, true>::Input {
             local: self,
             report,
-        })
+        }
     }
 
     /// Prepares this catalog on an externally provisioned database.
@@ -72,10 +71,10 @@ impl<'d, I: catalogs::Catalog> State<'d, I> {
         self: pin::Pin<&'local Self>,
         report: &'local mut open::Completion,
     ) -> impl boot::Root<'d, Output = Result<crate::Installed<'local, 'd, I>, open::Error>> {
-        app::Open::<I, false>::Starting(app::Start::Input {
+        app::Open::<I, false>::Input {
             local: self,
             report,
-        })
+        }
     }
 
     pub fn config(self: pin::Pin<&Self>) -> &config::Config {

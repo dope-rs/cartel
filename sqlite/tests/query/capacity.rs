@@ -1,5 +1,5 @@
 use crate::common::engine::capacity::*;
-use crate::common::{Probe as _, Sealed as _, plan};
+use crate::common::{Probe as _, plan, sealed};
 use cartel_sqlite::runtime::Runtime;
 use cartel_sqlite::sql::Cursor as _;
 use cartel_sqlite::{Action, Collect, Command, Error, First, Progress, Static, Value};
@@ -12,7 +12,7 @@ fn checks_sizes() -> Result<(), plan::Error> {
     if !crate::Child::try_run("query::capacity::checks_sizes").expect("child") {
         return Ok(());
     }
-    let rt = Runtime::setup(&[])?;
+    let rt = sealed::try_setup(&[])?;
     row_limits(rt)?;
     param_limits(rt)?;
     row_layout_and_payload(rt)?;

@@ -77,7 +77,7 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
 ) {
     let frame = match command {
         Some(Either::Left(command)) => {
-            state.begin_init(match &command {
+            state.phase = protocol::Phase::Init(match &command {
                 Command::Authenticate(_) => Step::Authenticate,
                 Command::Hello(_) => Step::Hello,
                 Command::Select(_) => Step::Select,
@@ -104,7 +104,7 @@ pub(super) fn begin<'a, 's, 'd, I: Initial, const ID: u8>(
             }
         }
         Some(Either::Right(call)) => {
-            state.begin_init(Step::Eval);
+            state.phase = protocol::Phase::Init(Step::Eval);
             let call = match call.prepared() {
                 Ok(call) => call,
                 Err(cause) => return request_err(port, cause, id, close, driver),

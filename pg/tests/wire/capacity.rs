@@ -100,12 +100,12 @@ fn bounds_rows() {
     ]);
     let len = Codec::required(12, &wire).expect("complete first row") as usize;
     let total = wire.len();
-    let frame = buffer::raw::Input::from(&mut wire)
+    let mut frame = buffer::raw::Input::from(&mut wire)
         .try_prefix::<{ u32::MAX }>(5, NonZero::new(len).expect("length"))
         .expect("bounded first row");
-    let (run, rows) = Codec::rows(12, frame);
-    assert_eq!((total - run.left(), rows.get()), (22, 2));
-    assert_eq!(run.view().as_slice().first(), Some(&b'D'));
+    let (replay, rows) = Codec::rows(12, &mut frame);
+    assert_eq!(replay.view().as_slice().first(), Some(&b'D'));
+    assert_eq!((total - frame.left(), rows.get()), (22, 2));
 }
 
 #[test]

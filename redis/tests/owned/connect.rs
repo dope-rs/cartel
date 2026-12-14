@@ -1,6 +1,6 @@
 use crate::common::{
     Probe as _,
-    connect::{App, Peer, Request},
+    connect::{Peer, Request},
     session,
     topology::Prepared,
 };
@@ -209,11 +209,11 @@ fn exchange<T, P>(
                 .expect("connector");
             let port = peer.try_build(core.driver().storage()).expect("peer storage");
             let watch = listener::Watch::new();
-            let app = App::try_listen::<T, _>(host, &port, bound, &watch, core.driver(), grant)
+            let listener = Peer::try_listen::<T, _>(&port, bound, &watch, core.driver(), grant)
                 .expect("install peer");
-            let peer = app.listener.handle();
-            PROPAGATE.run(core, app, GUARD, |rt| {
-                let contact = rt.client(App::connector);
+            let peer = listener.handle();
+            PROPAGATE.run(core, Pair::alongside(host, listener), GUARD, |rt| {
+                let contact = rt.root_client();
                 let client = dope_fiber::fiber!('_ => async move {
                     let result = contact.connect(target).await;
                     match auth {

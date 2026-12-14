@@ -14,7 +14,6 @@ use crate::{
         messages::Be,
         scram::Scram,
     },
-    reply::server,
     schema,
 };
 use cartel_core::frame::Sensitivity;
@@ -104,9 +103,6 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
 
     let phase = &mut state.phase;
     match (typ, &mut *phase) {
-        (Be::NOTICE, _) => {
-            server::Fields::try_classify(data).map_err(crate::Error::Protocol)?;
-        }
         (Be::READY, Phase::Preparing { remaining: None }) => {
             if !matches!(payloads::ready_status(data)?, Status::Idle) {
                 return Err(crate::Error::Protocol(Reason::ReadyUnknown));
@@ -119,10 +115,6 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
             *phase = Phase::Ready(entry);
         }
         (_, Phase::Preparing { remaining: rest }) => return Startup::receive(rest, typ, data),
-        (_, Phase::Ready(entry)) => {
-            let entry = *entry;
-            return state.ready(port, region, typ, data, entry);
-        }
         (Be::AUTH, Phase::Startup | Phase::Sasl { .. }) => {
             match (AuthRequest::decode(data)?, &mut *phase) {
                 (AuthRequest::Ok, phase) => {
@@ -150,7 +142,7 @@ pub(super) fn control<'p, 'd, I: Instance, const ID: u8>(
                 }
                 (_, Phase::Startup) => return Err(crate::Error::Auth(Reason::SaslContinue)),
                 (AuthRequest::SaslContinue { data }, Phase::Sasl { scram }) => {
-                    scram.begin(port.shared.database.password().as_bytes(), data)?;
+                    scram.begin(port.shared.database.password.as_bytes(), data)?;
                     port::Scram::drive(port, &sink, region, scram)?;
                 }
                 (AuthRequest::SaslFinal { data }, Phase::Sasl { scram }) => {

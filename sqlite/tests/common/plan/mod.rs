@@ -9,7 +9,7 @@ use dope_core::{
     dope_sys::io::reactor::event,
     driver::{
         life::{Core, domain},
-        settings::{self, demands::slots},
+        settings::{self, Profile as _, demands::slots},
         storage::Loan,
     },
     executor::{Build as _, boot, root, session},
@@ -55,7 +55,7 @@ type App<'app, 'env, 'local, 'd, I, Report> =
 
 pub struct Plan<'sql, I: Catalog> {
     storage: runtime::Layout<'sql, I>,
-    base: settings::Config,
+    timers: slots::Slots,
 }
 
 pub struct Polls<'a, R> {
@@ -91,12 +91,6 @@ impl<'d, R: boot::Root<'d>> boot::Root<'d> for Polls<'_, R> {
     }
 }
 
-impl<I: Catalog> Plan<'_, I> {
-    pub fn try_schema(rt: runtime::Runtime) -> Result<Self, Error> {
-        Self::try_memory(rt, COMMANDS, schema::LIMITS, schema::MEMORY)
-    }
-}
-
 impl Plan<'_, contend::Db> {
     pub fn try_pair(
         rt: runtime::Runtime,
@@ -114,6 +108,10 @@ impl Plan<'_, contend::Db> {
 }
 
 impl<'sql, I: Catalog> Plan<'sql, I> {
+    pub fn try_schema(rt: runtime::Runtime) -> Result<Self, Error> {
+        Self::try_memory(rt, COMMANDS, schema::LIMITS, schema::MEMORY)
+    }
+
     pub fn try_file(
         rt: runtime::Runtime,
         path: &path::Path,
@@ -141,23 +139,21 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
     }
 
     pub fn try_new(db: database::Target<'sql>, limits: Limits, mem: Memory) -> Result<Self, Error> {
-        let layout = settings::Config::for_profile::<Throughput>();
-        Self::prepare(db, limits, mem, layout)
+        Self::try_with(db, limits, mem, Throughput::SCHEDULER.timers())
     }
 
     pub fn try_with(
         db: database::Target<'sql>,
         limits: Limits,
         mem: Memory,
-        cap: slots::Slots,
+        timers: slots::Slots,
     ) -> Result<Self, Error> {
-        let base = settings::Config::for_profile::<Throughput>();
-        let layout = base.set_schedule(settings::Schedule::new(base.schedule().ready(), cap));
-        Self::prepare(db, limits, mem, layout)
+        let storage = db.plan::<I>(limits, mem).map_err(Error::Plan)?;
+        Ok(Self { storage, timers })
     }
 
     pub const fn layout(&self) -> settings::Config {
-        self.storage.config(self.base)
+        self.storage.config(Self::base(self.timers))
     }
 
     pub fn stored<R>(
@@ -229,7 +225,7 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         let mut place = domain::Place::default();
         let (result, cleanup) = self
             .storage
-            .run(self.base, &mut place, report, op)
+            .run(Self::base(self.timers), &mut place, report, op)
             .map_err(|error| Error::Create(format!("{:?}", error.kind())))?;
         match result {
             Ok(out) => Ok((out, cleanup)),
@@ -262,13 +258,8 @@ impl<'sql, I: Catalog> Plan<'sql, I> {
         })
     }
 
-    fn prepare(
-        db: database::Target<'sql>,
-        limits: Limits,
-        mem: Memory,
-        base: settings::Config,
-    ) -> Result<Self, Error> {
-        let storage = db.plan::<I>(limits, mem).map_err(Error::Plan)?;
-        Ok(Self { storage, base })
+    const fn base(timers: slots::Slots) -> settings::Config {
+        let schedule = settings::Schedule::new(Throughput::SCHEDULER.ready(), timers);
+        settings::Config::for_profile::<Throughput>().set_schedule(schedule)
     }
 }
