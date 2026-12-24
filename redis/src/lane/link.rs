@@ -1,42 +1,55 @@
 use crate::lane;
 use dope::timer;
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use dope_sys::socket::addr;
 use std::{marker, ops};
 
 /// one connection for questions; on that of the caches Redis tells what has changed as well
-pub struct Link<'d, H, I> {
+pub struct Link<'d, H, I, T> {
     /// until it is open
     start: Option<lane::Start>,
     asks: lane::Asks<'d>,
     /// the peer, and when the log may hear of a trouble again
     told: Option<(Option<addr::Internet>, timer::Due)>,
-    host: marker::PhantomData<fn(&mut H, I)>,
+    host: marker::PhantomData<fn(&mut H, I, T)>,
 }
 
-impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> conn::Kind<'d> for Link<'d, H, I> {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+impl<'d, H, I, T: layer::Client> conn::Kind<'d> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, lane::Redis, T, I>,
+{
+    type Protocol = T::Wire<'d, lane::Redis, Self>;
     type Intake = conn::Own<{ desk::LANES }>;
     type Door = desk::Dial<'d, lane::Redis, I>;
     type Pace = cartel_core::defaults::Pace;
     const BESIDE: bool = true;
 }
 
-impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> dope_tls::Secure<'d, dope_tls::Client>
-    for Link<'d, H, I>
+impl<'d, H, I, T: layer::Client> layer::Secure<'d, T::Side> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, lane::Redis, T, I>,
 {
-    fn tls(host: &mut H, _: &mut desk::Lane<'d, lane::Redis>, _: u8) -> Option<dope_tls::Client> {
-        host.desk().own.login.tls.clone()
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
     }
 }
 
-impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> desk::Carry<'d, lane::Redis> for Link<'d, H, I> {
+impl<'d, H, I, T: layer::Client> desk::Carry<'d, lane::Redis> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, lane::Redis, T, I>,
+{
     fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
         cause.into()
     }
 }
 
-impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> io::Protocol<'d> for Link<'d, H, I> {
+impl<'d, H, I, T: layer::Client> io::Protocol<'d> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, lane::Redis, T, I>,
+{
     type Host = H;
     type Hold = desk::Lane<'d, lane::Redis>;
     type Work = ();

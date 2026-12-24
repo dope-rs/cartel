@@ -1,10 +1,13 @@
 use crate::config;
 use dope_fiber::resource;
+use dope_manifold::{io::layer, log};
 use std::{convert, num, path};
 
+/// from `Require` on the pool has to name a TLS, as in `fiber::Over<pg::Database<Catalog>, dope_tls::Rustls>`
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SslMode {
     Disable,
+    /// TLS if the server has it; a pool that names none does not ask, and speaks in the clear
     Prefer,
     Require,
     VerifyCa,
@@ -57,7 +60,7 @@ impl Config {
     pub fn run<S, T>(&self, service: T) -> Result<T::Output, resource::Error<config::Error>>
     where
         S: crate::Catalog,
-        T: dope_fiber::Service<Input = crate::Database<S>>,
+        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Database<S>>>,
     {
         use crate::defaults::PLACES;
         use dope::native::Engine;
@@ -133,24 +136,40 @@ impl Config {
     ) -> Result<(dope_dns::Target, crate::login::State), config::Error> {
         let address = self.address.clone().map_err(config::Error::Invalid)?;
         let peer = address.peer.clone();
-        let tls = self.tls(&peer)?;
-        let login = crate::login::State::new(address, tls, self.channel_binding, count)
-            .map_err(config::Error::Login)?;
+        let login = crate::login::State::new(address, self.channel_binding, count);
         Ok((peer, login))
     }
 
-    fn tls(&self, peer: &dope_dns::Target) -> Result<Option<dope_tls::Client>, config::Error> {
+    /// said once a start and pool: its server is elsewhere, and it is reached in the clear because no TLS is named
+    pub(crate) fn warn<T: layer::Client, L: log::Log>(&self) {
+        let Ok(config::Address { peer, .. }) = &self.address else {
+            return;
+        };
+        let is_quiet = self.sslmode != SslMode::Prefer || is_here(&peer.host());
+        if !is_quiet && matches!(self.tls::<T>(peer), Ok(None)) {
+            L::warn(format_args!(
+                "{peer}: PostgreSQL goes in the clear, its pool names no TLS: \
+                 write fiber::Over<.., dope_tls::Rustls>, or sslmode=disable if it is meant so"
+            ));
+        }
+    }
+
+    /// `None`: in the clear, for so it is wanted, or preferred at a pool that names no TLS
+    pub(crate) fn tls<T: layer::Client>(
+        &self,
+        peer: &dope_dns::Target,
+    ) -> Result<Option<T::Side>, config::Error> {
         use crate::wire::TLS;
-        use dope_tls::{Trust, rustls::pki_types::ServerName};
+        use dope_manifold::io::layer::peer::{Ask, Peer, Roots, Trust};
         let ca = self.sslrootcert.as_deref();
-        let trust = match self.sslmode {
+        let roots = ca.map_or(Roots::Public(None), Roots::Own);
+        let (trust, wants) = match self.sslmode {
             SslMode::Disable => return Ok(None),
-            SslMode::Prefer => Trust::Any,
-            SslMode::Require if ca.is_none() => Trust::Any,
-            SslMode::Require | SslMode::VerifyCa => {
-                Trust::Chain(Trust::roots(ca).map_err(config::Error::Tls)?)
-            }
-            SslMode::VerifyFull => Trust::Full(Trust::roots(ca).map_err(config::Error::Tls)?),
+            SslMode::Prefer => (Trust::Any, None),
+            SslMode::Require if ca.is_none() => (Trust::Any, Some("require")),
+            SslMode::Require => (Trust::Chain(roots), Some("require")),
+            SslMode::VerifyCa => (Trust::Chain(roots), Some("verify-ca")),
+            SslMode::VerifyFull => (Trust::Full(roots), Some("verify-full")),
         };
         let identity = match (&self.sslcert, &self.sslkey) {
             (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
@@ -159,10 +178,31 @@ impl Config {
                 return Err(config::Error::Invalid(config::Invalid::Identity));
             }
         };
-        let own = dope_tls::Client::config(trust, &[], identity).map_err(config::Error::Tls)?;
-        let name = ServerName::try_from(peer.host()).map_err(|_bad| config::Error::Host)?;
-        let no = (self.sslmode == SslMode::Prefer).then_some(b'N');
-        Ok(Some(dope_tls::Client::new(own, name).after(TLS, b'S', no)))
+        let ask = Ask {
+            words: TLS,
+            yes: b'S',
+            no: wants.is_none().then_some(b'N'),
+        };
+        let to = Peer {
+            name: &peer.host(),
+            trust,
+            identity,
+            alpn: &[],
+            ask: Some(ask),
+        };
+        match (T::side(&to).map_err(config::Error::Tls)?, wants) {
+            (None, Some(mode)) => Err(config::Error::Bare(mode)),
+            (side, _) => Ok(side),
+        }
+    }
+}
+
+/// loopback, or the one name that means it everywhere
+fn is_here(host: &str) -> bool {
+    use std::net::IpAddr;
+    match host.parse::<IpAddr>() {
+        Ok(ip) => ip.to_canonical().is_loopback(),
+        Err(_name) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 

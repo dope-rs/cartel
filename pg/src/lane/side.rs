@@ -1,5 +1,9 @@
 use crate::{login, stmt::plan};
-use dope_manifold::{conn, desk, io, log};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+    log,
+};
 use dope_sys::socket::addr;
 use std::{marker, net, ops};
 
@@ -25,35 +29,45 @@ enum Phase<T> {
     Then(T),
 }
 
-pub struct Side<T, H, I> {
+pub struct Side<T, H, I, C> {
     phase: Phase<T>,
     peer: Option<addr::Internet>,
-    host: marker::PhantomData<fn(&mut H, I)>,
+    host: marker::PhantomData<fn(&mut H, I, C)>,
 }
 
-impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> conn::Kind<'d> for Side<T, H, I> {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+impl<'d, T: Then<'d>, H, I, C: layer::Client> conn::Kind<'d> for Side<T, H, I, C>
+where
+    H: layer::Lend<'d, T::Pool, C, I>,
+{
+    type Protocol = C::Wire<'d, T::Pool, Self>;
     type Intake = conn::Own<1>;
     type Door = desk::Dial<'d, T::Pool, I>;
     type Pace = cartel_core::defaults::Pace;
     const BESIDE: bool = true;
 }
 
-impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> dope_tls::Secure<'d, dope_tls::Client>
-    for Side<T, H, I>
+impl<'d, T: Then<'d>, H, I, C: layer::Client> layer::Secure<'d, C::Side> for Side<T, H, I, C>
+where
+    H: layer::Lend<'d, T::Pool, C, I>,
 {
-    fn tls(host: &mut H, _: &mut desk::Lane<'d, T::Pool>, _: u8) -> Option<dope_tls::Client> {
-        T::login(&mut host.desk().own).tls.clone()
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<C::Side> {
+        host.side()
     }
 }
 
-impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> desk::Carry<'d, T::Pool> for Side<T, H, I> {
+impl<'d, T: Then<'d>, H, I, C: layer::Client> desk::Carry<'d, T::Pool> for Side<T, H, I, C>
+where
+    H: layer::Lend<'d, T::Pool, C, I>,
+{
     fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
         cause.into()
     }
 }
 
-impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> io::Protocol<'d> for Side<T, H, I> {
+impl<'d, T: Then<'d>, H, I, C: layer::Client> io::Protocol<'d> for Side<T, H, I, C>
+where
+    H: layer::Lend<'d, T::Pool, C, I>,
+{
     type Host = H;
     type Hold = desk::Lane<'d, T::Pool>;
     type Work = ();

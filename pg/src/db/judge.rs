@@ -1,6 +1,10 @@
 use crate::{defaults, lane, login, stmt::plan};
 use dope_fiber::{ask, resource};
-use dope_manifold::{desk, io, log};
+use dope_manifold::{
+    desk,
+    io::{self, layer},
+    log,
+};
 use std::{marker, net, num};
 
 pub(super) struct Check<S>(marker::PhantomData<S>);
@@ -10,7 +14,9 @@ pub(super) struct Judge<S: crate::Catalog>(ask::Handle<Check<S>>);
 type Wrong = Vec<(u16, &'static crate::Error)>;
 
 impl<S: crate::Catalog> Judge<S> {
-    pub(super) fn boot<L: log::Log>(config: &crate::Config) -> Result<(), crate::config::Error> {
+    pub(super) fn boot<T: layer::Client, L: log::Log>(
+        config: &crate::Config,
+    ) -> Result<(), crate::config::Error> {
         use crate::config::Address;
         use dope::native::Engine;
         use dope_fiber::{Service as _, resource::Error};
@@ -18,7 +24,7 @@ impl<S: crate::Catalog> Judge<S> {
             .address
             .as_ref()
             .map_err(|cause| crate::config::Error::Invalid(cause.clone()))?;
-        let boot = Boot::<S>(marker::PhantomData);
+        let boot = Boot::<S, T>(marker::PhantomData);
         let error = match boot.run::<Engine, (), 1>(config) {
             Ok(Ok(wrong)) => return Self::judge::<L>(peer, wrong),
             Ok(Err(error)) => error,
@@ -102,15 +108,18 @@ impl<S: crate::Catalog> resource::Remote for Judge<S> {
     type Config = crate::Config;
     type Error = crate::config::Error;
     type Pool = Check<S>;
-    type Link<'d, H, I> = lane::Side<Link<S>, H, I>;
+    type Link<'d, H, I, T: layer::Client> = lane::Side<Link<S>, H, I, T>;
 
     fn most(_: &crate::Config) -> Option<num::NonZeroU32> {
         None
     }
 
-    fn open(config: &crate::Config) -> Result<resource::Address<Check<S>>, crate::config::Error> {
+    fn open<T: layer::Client>(
+        config: &crate::Config,
+    ) -> Result<resource::Address<Check<S>, T>, crate::config::Error> {
         let (peer, own) = config.open(0)?;
-        Ok(resource::Address { peer, own })
+        let tls = config.tls::<T>(&peer)?;
+        Ok(resource::Address { peer, tls, own })
     }
 }
 
@@ -174,11 +183,11 @@ impl<S: crate::Catalog> ask::Shape<Check<S>> for Read {
     }
 }
 
-struct Boot<S>(marker::PhantomData<S>);
+struct Boot<S, T>(marker::PhantomData<(S, T)>);
 
 #[dope_fiber::service]
-impl<S: crate::Catalog> Boot<S> {
-    async fn serve(&mut self, judge: Judge<S>) -> Result<Wrong, crate::Error> {
+impl<S: crate::Catalog, T: layer::Client> Boot<S, T> {
+    async fn serve(&mut self, judge: resource::Over<Judge<S>, T>) -> Result<Wrong, crate::Error> {
         use crate::defaults::BOOT;
         judge.0.ask((), Read).timeout(BOOT).await
     }

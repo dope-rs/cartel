@@ -1,7 +1,8 @@
 use crate::{command, config, lane, words};
 use cartel_core::url;
 use dope_fiber::resource;
-use std::{convert, num};
+use dope_manifold::io::layer;
+use std::{convert, num, path};
 
 static MORE: crate::Error = crate::Error::Form {
     wanted: "a login",
@@ -14,11 +15,15 @@ pub struct Login {
     pub password: zeroize::Zeroizing<Vec<u8>>,
 }
 
+/// `rediss://` wants a TLS that the pool names, as in `fiber::Over<redis::Database, dope_tls::Rustls>`
 #[derive(Clone)]
 pub struct Config {
     pub max_connections: Option<num::NonZeroU32>,
     pub name: Option<String>,
-    pub tls: Option<dope_tls::Client>,
+    /// whom to trust beside those that browsers know
+    pub ca: Option<path::PathBuf>,
+    /// our own certificate and its key, for a peer that asks for one
+    pub identity: Option<(path::PathBuf, path::PathBuf)>,
     pub address: Result<config::Address, url::Error>,
     secure: bool,
     after: Vec<lane::Check>,
@@ -37,7 +42,8 @@ impl Config {
         Self {
             max_connections: None,
             name: None,
-            tls: None,
+            ca: None,
+            identity: None,
             address,
             secure: false,
             after: Vec::new(),
@@ -67,10 +73,10 @@ impl Config {
         Ok(())
     }
 
-    pub fn run<T: dope_fiber::Service<Input = crate::Database>>(
-        &self,
-        service: T,
-    ) -> Result<T::Output, resource::Error<config::Error>> {
+    pub fn run<T>(&self, service: T) -> Result<T::Output, resource::Error<config::Error>>
+    where
+        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Database>>,
+    {
         use crate::defaults::FLIGHT;
         use dope::native::Engine;
         use dope_manifold::log::Stderr;
@@ -83,7 +89,6 @@ impl Config {
         let address = self.address.clone().map_err(config::Error::Invalid)?;
         let peer = address.peer.clone();
         let hello = lane::Hello {
-            tls: self.tls(&peer)?,
             name: self.name.clone(),
             address,
             after: self.after.clone(),
@@ -92,15 +97,23 @@ impl Config {
         Ok((peer, hello))
     }
 
-    fn tls(&self, peer: &dope_dns::Target) -> Result<Option<dope_tls::Client>, config::Error> {
-        use dope_tls::{Trust, rustls::pki_types::ServerName};
-        if self.tls.is_some() || !self.secure {
-            return Ok(self.tls.clone());
+    pub(crate) fn tls<T: layer::Client>(
+        &self,
+        peer: &dope_dns::Target,
+    ) -> Result<Option<T::Side>, config::Error> {
+        use dope_manifold::io::layer::peer::{Peer, Roots, Trust};
+        if !self.secure {
+            return Ok(None);
         }
-        let roots = Trust::public(None).map_err(config::Error::Tls)?;
-        let own = dope_tls::Client::config(roots, &[], None).map_err(config::Error::Tls)?;
-        let name = ServerName::try_from(peer.host()).map_err(|_bad| config::Error::Host)?;
-        Ok(Some(dope_tls::Client::new(own, name)))
+        let to = Peer {
+            name: &peer.host(),
+            trust: Trust::Full(Roots::Public(self.ca.as_deref())),
+            identity: self.identity.as_ref().map(|(cert, key)| (&**cert, &**key)),
+            alpn: &[],
+            ask: None,
+        };
+        let side = T::side(&to).map_err(config::Error::Tls)?;
+        side.ok_or(config::Error::Bare).map(Some)
     }
 }
 

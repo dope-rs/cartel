@@ -1,10 +1,6 @@
-use crate::login;
-use dope_tls::{
-    aws_lc_rs::{constant_time, error},
-    crypto,
-};
-use o3::{data::bytes::write, proof::range, store::slot};
-use std::num;
+use crate::login::{self, rounds};
+use aws_lc_rs::{constant_time, hmac};
+use o3::data::bytes::write;
 
 pub(super) fn offer(data: &[u8]) -> Result<(bool, bool), login::Fault> {
     let Some(names) = data.strip_suffix(&[0, 0]) else {
@@ -30,22 +26,23 @@ pub(super) fn offer(data: &[u8]) -> Result<(bool, bool), login::Fault> {
     Ok((found, plus))
 }
 
+/// the first round over a salt, and how many there are
 pub(super) struct Seed {
-    pub(super) first: zeroize::Zeroizing<[u8; 32]>,
-    pub(super) count: range::Fitted<num::NonZeroU32, range::Between<4096, 100_000>>,
+    first: hmac::Tag,
+    count: rounds::Count,
 }
 
 impl PartialEq for Seed {
     fn eq(&self, other: &Self) -> bool {
         self.count == other.count.get()
-            && constant_time::verify_slices_are_equal(self.first.as_slice(), other.first.as_slice())
+            && constant_time::verify_slices_are_equal(self.first.as_ref(), other.first.as_ref())
                 .is_ok()
     }
 }
 
 impl Seed {
     pub(super) fn read(
-        key: &crypto::Key,
+        key: &hmac::Key,
         nonce: &[u8],
         data: &[u8],
     ) -> Result<(Self, usize), login::Fault> {
@@ -83,13 +80,12 @@ impl Seed {
         let n = number
             .finish()
             .map_err(|_bad| login::Fault::Broken(login::Part::Count))?;
-        let count = range::Fitted::try_new(n).map_err(|_limit| login::Fault::Rounds(n))?;
+        let count = rounds::Count::try_new(n).map_err(|_limit| login::Fault::Rounds(n))?;
         extra(parts)?;
-        let mut slot = crypto::Slot::EMPTY;
-        let mut mac = key.start(&mut slot);
+        let mut mac = hmac::Context::with_key(key);
         mac.update(salt);
-        let mut first = zeroize::Zeroizing::new([0; 32]);
-        mac.first(&mut first);
+        mac.update(&1u32.to_be_bytes());
+        let first = mac.sign();
         Ok((Self { first, count }, both.len() + 2))
     }
 }
@@ -111,85 +107,91 @@ fn extra<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Result<(), login::Fault> 
     Ok(())
 }
 
+/// one derivation, and what came of it
 pub(super) struct Scram {
     pub(super) seed: Seed,
-    pub(super) rounds: crypto::Rounds,
-    pub(super) client: zeroize::Zeroizing<[u8; 32]>,
-    pub(super) keys: Option<[crypto::Key; 2]>,
+    pub(super) rounds: rounds::Rounds,
+    pub(super) signer: Option<Signer>,
 }
 
 impl Scram {
     pub(super) fn new(seed: Seed) -> Self {
         Self {
-            rounds: crypto::Rounds::new(&seed.first, seed.count),
+            rounds: rounds::Rounds::new(seed.first, seed.count),
             seed,
-            client: zeroize::Zeroizing::new([0; 32]),
-            keys: None,
+            signer: None,
         }
-    }
-
-    pub(super) fn derive<'a>(
-        mac: &crypto::Method,
-        hash: &crypto::Sha256,
-        salted: &[u8; 32],
-        client: &mut zeroize::Zeroizing<[u8; 32]>,
-        place: slot::Vacant<'a, [crypto::Key; 2]>,
-    ) -> Result<&'a [crypto::Key; 2], error::Unspecified> {
-        let mut server = zeroize::Zeroizing::new([0; 32]);
-        mac.try_sign(
-            salted,
-            [(b"Client Key", client), (b"Server Key", &mut server)],
-        )?;
-        let mut stored = zeroize::Zeroizing::new([0; 32]);
-        hash.write(**client, &mut stored);
-        mac.install(place, [&*stored, &*server])
-    }
-
-    pub(super) fn send(
-        [stored, server]: &[crypto::Key; 2],
-        client: &[u8; 32],
-        (bind, data): (&[u8], &[u8]),
-        end: usize,
-        out: &mut write::Window<'_>,
-    ) -> Result<zeroize::Zeroizing<[u8; 32]>, login::Fault> {
-        use crate::login::proof::FIRST;
-        use std::iter::zip;
-        let nonce = &data[FIRST + 1..][..end];
-        let mut slot = crypto::Slot::EMPTY;
-        let mut proof = zeroize::Zeroizing::new([0; 32]);
-        let mut tag = zeroize::Zeroizing::new([0; 32]);
-        for (key, dest) in [(stored, &mut proof), (server, &mut tag)] {
-            let mut mac = key.start(&mut slot);
-            mac.update(data);
-            mac.update(bind);
-            mac.update(nonce);
-            mac.finish(dest);
-        }
-        for (byte, key) in zip(proof.iter_mut(), client) {
-            *byte ^= key;
-        }
-        use o3::data::bytes::write::{Phrase as _, Scribe as _};
-        let answer = o3::data::bytes::text::Base64::<true>(proof.as_slice());
-        let text = (&bind[1..], (nonce, (b",p=", answer)));
-        let size = (4 + text.size() as u32).to_be_bytes();
-        out.put((b"p", (size, text)))?;
-        Ok(tag)
     }
 }
 
-pub(super) fn verify(tag: &[u8; 32], data: &[u8]) -> Result<(), login::Fault> {
+/// the keys of RFC 5802 (3) under one salted password
+pub(super) struct Signer {
+    client: hmac::Tag,
+    stored: hmac::Key,
+    server: hmac::Key,
+}
+
+impl Signer {
+    pub(super) fn new(salted: &[u8; 32]) -> Self {
+        use aws_lc_rs::{
+            digest::{SHA256, digest},
+            hmac::{HMAC_SHA256, sign},
+        };
+        let salted = hmac::Key::new(HMAC_SHA256, salted);
+        let client = sign(&salted, b"Client Key");
+        let server = sign(&salted, b"Server Key");
+        let stored = digest(&SHA256, client.as_ref());
+        Self {
+            client,
+            stored: hmac::Key::new(HMAC_SHA256, stored.as_ref()),
+            server: hmac::Key::new(HMAC_SHA256, server.as_ref()),
+        }
+    }
+
+    /// writes our proof; the signature that the server owes for it
+    pub(super) fn send(
+        &self,
+        (bind, data): (&[u8], &[u8]),
+        end: usize,
+        out: &mut write::Window<'_>,
+    ) -> Result<hmac::Tag, login::Fault> {
+        use crate::login::proof::FIRST;
+        use std::iter::zip;
+        let nonce = &data[FIRST + 1..][..end];
+        let [ours, theirs] = [&self.stored, &self.server].map(|key| {
+            let mut mac = hmac::Context::with_key(key);
+            mac.update(data);
+            mac.update(bind);
+            mac.update(nonce);
+            mac.sign()
+        });
+        let mut proof = [0; 32];
+        for (byte, (key, sign)) in zip(&mut proof, zip(self.client.as_ref(), ours.as_ref())) {
+            *byte = key ^ sign;
+        }
+        use o3::data::bytes::write::{Phrase as _, Scribe as _};
+        let answer = o3::data::bytes::text::Base64::<true>(&proof);
+        let text = (&bind[1..], (nonce, (b",p=", answer)));
+        let size = (4 + text.size() as u32).to_be_bytes();
+        out.put((b"p", (size, text)))?;
+        Ok(theirs)
+    }
+}
+
+pub(super) fn verify(tag: &hmac::Tag, data: &[u8]) -> Result<(), login::Fault> {
     let mut parts = data.split(|&b| b == b',');
     let answer = parts.next();
     extra(parts)?;
     match answer {
         Some([b'v', b'=', signed @ ..]) => {
-            let mut bytes = zeroize::Zeroizing::new([0; 32]);
-            let sign = o3::data::bytes::text::Base64::decode(signed, &mut *bytes)
+            let mut bytes = [0; 32];
+            let sign = o3::data::bytes::text::Base64::decode(signed, &mut bytes)
                 .map_err(|_bad| login::Fault::Broken(login::Part::Sign))?;
-            if sign.len() != tag.len() {
+            if sign.len() != tag.as_ref().len() {
                 return Err(login::Fault::Broken(login::Part::Sign));
             }
-            constant_time::verify_slices_are_equal(tag, sign).map_err(|_wrong| login::Fault::Signer)
+            constant_time::verify_slices_are_equal(tag.as_ref(), sign)
+                .map_err(|_wrong| login::Fault::Signer)
         }
         Some([b'e', b'=', reason @ ..]) => {
             const REASONS: [&str; 11] = [

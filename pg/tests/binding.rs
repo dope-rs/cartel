@@ -1,11 +1,16 @@
 pub mod common;
 
+use dope_fiber::resource;
+
 struct Ask;
 
 #[dope_fiber::service]
 impl Ask {
-    async fn serve(&mut self, db: pg::Database<common::Ssl>) -> Result<bool, pg::Error> {
-        common::Ssl::is_on().run(db).await
+    async fn serve(
+        &mut self,
+        db: resource::Over<pg::Database<common::Ssl>, dope_tls::Rustls>,
+    ) -> Result<bool, pg::Error> {
+        common::Ssl::is_on().run(*db).await
     }
 }
 

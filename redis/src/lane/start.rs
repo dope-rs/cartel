@@ -4,7 +4,6 @@ use dope_manifold::io;
 use o3::data::bytes::write;
 
 pub struct Hello {
-    pub(crate) tls: Option<dope_tls::Client>,
     pub(crate) name: Option<String>,
     pub(crate) address: config::Address,
     pub(crate) after: Vec<lane::Check>,

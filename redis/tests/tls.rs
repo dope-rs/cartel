@@ -1,5 +1,7 @@
 pub mod common;
 
+use dope_fiber::resource;
+
 /// what begins an item, and within a text means nothing
 const HEADS: [u8; 15] = *b">|_#$*%~,(=!:+-";
 
@@ -20,7 +22,10 @@ struct Private;
 
 #[dope_fiber::service]
 impl Private {
-    async fn serve(&mut self, db: redis::Database) -> Result<(), redis::Error> {
+    async fn serve(
+        &mut self,
+        db: resource::Over<redis::Database, dope_tls::Rustls>,
+    ) -> Result<(), redis::Error> {
         for size in [70_000, 100, 200_000, 1_000_000] {
             let value = vec![b'>'; size];
             let (set, len) = (db.set("big", &value), db.strlen("big")).join().await;
@@ -28,19 +33,56 @@ impl Private {
             let back: Vec<u8> = db.most(2 << 20).get("big").await?;
             assert!(back == value, "{size}");
         }
-        for end in HEADS.map(|head| ask(db, head)).join().await {
+        for end in HEADS.map(|head| ask(*db, head)).join().await {
             end?;
         }
         Ok(())
     }
 }
 
+/// one that wants to know who asks
+#[test]
+fn known() {
+    use std::str::FromStr as _;
+    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "known");
+    let dope_test::Cert { cert, key } = dope_test::Cert::new(&dir).expect("pair");
+    let files = [&cert, &key].map(|file| file.to_str().expect("a plain path"));
+    let [addr] = dope_test::Server::free().expect("port");
+    let number = addr.port().to_string();
+    let _server = common::Server::on(
+        addr.port(),
+        &[
+            &["--port", "0", "--tls-port", &number][..],
+            &["--tls-cert-file", files[0], "--tls-key-file", files[1]],
+            &["--tls-ca-cert-file", files[0], "--tls-auth-clients", "yes"],
+        ]
+        .concat(),
+    )
+    .expect("Redis");
+    let url = common::Server::url(addr.port()).replace("redis:", "rediss:");
+    let Ok(mut db) = redis::Config::from_str(&url);
+    db.ca = Some(cert.clone());
+    refused(&db, "certificate");
+    db.identity = Some((cert, key));
+    db.run(Private).expect("worker").expect("commands");
+}
+
+struct Clear;
+
+#[dope_fiber::service]
+impl Clear {
+    async fn serve(&mut self, _db: redis::Database) {}
+}
+
 struct Overheard;
 
 #[dope_fiber::service]
 impl Overheard {
-    async fn serve(&mut self, both: (redis::PubSub, redis::Database)) -> Result<(), redis::Error> {
-        let (news, db) = both;
+    async fn serve(
+        &mut self,
+        news: resource::Over<redis::PubSub, dope_tls::Rustls>,
+        db: resource::Over<redis::Database, dope_tls::Rustls>,
+    ) -> Result<(), redis::Error> {
         let mut big = news.subscribe("big").await?;
         for size in [10, 200_000, 0] {
             let value = vec![b'>'; size];
@@ -68,11 +110,9 @@ fn tls() {
     use dope::native::Engine;
     use dope_fiber::Service as _;
     use dope_manifold::log::Stderr;
-    use dope_test::{Cert, Dir};
-    use dope_tls::{Client, Trust};
     use std::{num::NonZeroU32, str::FromStr as _};
-    let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), "certs");
-    let Cert { cert, key } = Cert::new(&dir).expect("pair");
+    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "certs");
+    let dope_test::Cert { cert, key } = dope_test::Cert::new(&dir).expect("pair");
     let [cert, key] = [&cert, &key].map(|file| file.to_str().expect("a plain path"));
     let [addr] = dope_test::Server::free().expect("port");
     let port = addr.port();
@@ -80,35 +120,38 @@ fn tls() {
     let _server = common::Server::on(
         port,
         &[
-            &["--port", "0", "--tls-port", &number][..],
+            &["--bind", "127.0.0.1", "127.0.0.2"][..],
+            &["--port", "0", "--tls-port", &number],
             &["--tls-cert-file", cert, "--tls-key-file", key],
             &["--tls-ca-cert-file", cert, "--tls-auth-clients", "no"],
         ]
         .concat(),
     )
     .expect("Redis");
-    let url = common::Server::url(port);
-    let Ok(mut db) = redis::Config::from_str(&url.replace("redis:", "rediss:"));
+    let url = common::Server::url(port).replace("redis:", "rediss:");
+    let Ok(mut db) = redis::Config::from_str(&url);
+    let Ok(mut other) = redis::Config::from_str(&url.replace("127.0.0.1", "127.0.0.2"));
     refused(&db, "signed by nobody we trust");
-    let trust = Trust::public(Some(cert.as_ref())).expect("roots");
-    let trust = Client::config(trust, &[], None).expect("trust");
-    let named = |name: &'static str| Client::new(trust.clone(), name.try_into().expect("name"));
-    db.tls = Some(named("127.0.0.1"));
+    let Err(why) = db.run(Clear) else {
+        panic!("a pool in the clear")
+    };
+    assert!(why.to_string().contains("rediss:// needs a TLS"), "{why}");
+    db.ca = Some(cert.into());
     db.run(Private).expect("worker").expect("commands");
     // many small records at once, so that the parts of a text lie apart
     let behind = common::Server::start(&[]).expect("Redis");
     let (_small, port) = common::Server::small(&behind, cert, key).expect("openssl");
     let url = common::Server::url(port).replace("redis:", "rediss:");
     let Ok(mut small) = redis::Config::from_str(&url);
-    small.tls = Some(named("127.0.0.1"));
+    small.ca = Some(cert.into());
     small.max_connections = Some(NonZeroU32::MIN);
     small.run(Private).expect("worker").expect("small records");
     Overheard
         .run::<Engine, Stderr, 8>((&db, &db))
         .expect("worker")
         .expect("messages");
-    db.tls = Some(named("elsewhere.test"));
-    refused(&db, "for another name");
+    other.ca = Some(cert.into());
+    refused(&other, "for another name");
     let plain = common::Server::config(port);
     let end = plain.run(Private).expect("worker");
     assert!(matches!(&end, Err(error) if error.is_away()), "{end:?}");

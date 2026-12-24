@@ -1,6 +1,7 @@
 use crate::{config, defaults, lane, words};
 use dope::timer;
 use dope_fiber::{ask::hold, resource};
+use dope_manifold::io::layer;
 use std::{fmt, num};
 
 const _: () = assert!(size_of::<Database>() <= 16);
@@ -23,7 +24,7 @@ impl resource::Remote for Database {
     type Config = crate::Config;
     type Error = config::Error;
     type Pool = lane::Redis;
-    type Link<'d, H, I> = lane::Link<'d, H, I>;
+    type Link<'d, H, I, T: layer::Client> = lane::Link<'d, H, I, T>;
     const EACH: num::NonZeroU32 = defaults::EACH;
     const GROUPS: num::NonZeroU32 = lane::Redis::GROUPS;
 
@@ -31,11 +32,16 @@ impl resource::Remote for Database {
         config.max_connections
     }
 
-    fn open(config: &crate::Config) -> Result<resource::Address<lane::Redis>, Self::Error> {
+    fn open<T: layer::Client>(
+        config: &crate::Config,
+    ) -> Result<resource::Address<lane::Redis, T>, Self::Error> {
         use crate::lane::Own;
         let (peer, hello) = config.open()?;
-        let own = Own::new(hello);
-        Ok(resource::Address { peer, own })
+        Ok(resource::Address {
+            tls: config.tls::<T>(&peer)?,
+            peer,
+            own: Own::new(hello),
+        })
     }
 }
 

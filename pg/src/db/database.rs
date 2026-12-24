@@ -1,6 +1,6 @@
 use crate::{config, defaults, lane};
 use dope_fiber::{ask, resource};
-use dope_manifold::log;
+use dope_manifold::{io::layer, log};
 use std::num;
 
 pub struct Database<S: crate::Catalog>(pub(crate) ask::Handle<lane::Pg<S>>);
@@ -29,7 +29,7 @@ impl<S: crate::Catalog> resource::Remote for Database<S> {
     type Config = crate::Config;
     type Error = config::Error;
     type Pool = lane::Pg<S>;
-    type Link<'d, H, I> = lane::Link<'d, S, H, I>;
+    type Link<'d, H, I, T: layer::Client> = lane::Link<'d, S, H, I, T>;
     const EACH: num::NonZeroU32 = defaults::EACH;
     const GROUPS: num::NonZeroU32 = lane::Pg::<S>::GROUPS;
 
@@ -37,15 +37,19 @@ impl<S: crate::Catalog> resource::Remote for Database<S> {
         config.max_connections
     }
 
-    fn open(config: &crate::Config) -> Result<resource::Address<lane::Pg<S>>, Self::Error> {
+    fn open<T: layer::Client>(
+        config: &crate::Config,
+    ) -> Result<resource::Address<lane::Pg<S>, T>, Self::Error> {
         use crate::stmt::plan::Plan;
         let (peer, own) = config.open(Plan::of::<S>().count)?;
-        Ok(resource::Address { peer, own })
+        let tls = config.tls::<T>(&peer)?;
+        Ok(resource::Address { peer, tls, own })
     }
 
-    fn judge<L: log::Log>(config: &crate::Config, faults: &mut resource::Faults) {
+    fn judge<T: layer::Client, L: log::Log>(config: &crate::Config, faults: &mut resource::Faults) {
         use crate::db::judge::Judge;
-        if let Err(cause) = Judge::<S>::boot::<L>(config) {
+        config.warn::<T, L>();
+        if let Err(cause) = Judge::<S>::boot::<T, L>(config) {
             faults.add(cause);
         }
     }

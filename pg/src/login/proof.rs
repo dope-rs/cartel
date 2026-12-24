@@ -1,4 +1,5 @@
 use crate::login::{self, keys, scram};
+use aws_lc_rs::hmac;
 use o3::data::bytes::write;
 use std::{num, rc};
 
@@ -16,7 +17,7 @@ pub(super) enum Phase {
     First,
     Wait(scram::Seed, usize),
     Busy(rc::Rc<keys::Job>, usize, num::NonZeroU32),
-    Check(zeroize::Zeroizing<[u8; 32]>),
+    Check(hmac::Tag),
     End,
 }
 

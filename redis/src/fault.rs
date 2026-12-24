@@ -1,18 +1,21 @@
-use dope_manifold::{desk, io};
+use dope_manifold::{
+    desk,
+    io::{self, layer},
+};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
     Miss(desk::Miss),
     Name(dope_dns::Fault),
-    Tls(dope_tls::Fault),
+    Tls(layer::Fault),
     Denied(&'static crate::Error),
     Broken(usize),
     Late,
 }
 
-impl From<dope_tls::Fault> for Fault {
-    fn from(cause: dope_tls::Fault) -> Self {
+impl From<layer::Fault> for Fault {
+    fn from(cause: layer::Fault) -> Self {
         Self::Tls(cause)
     }
 }

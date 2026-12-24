@@ -1,10 +1,13 @@
 use crate::{lane, login};
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use std::{marker, ops};
 
-pub struct Link<'d, S: crate::Catalog, H, I> {
+pub struct Link<'d, S: crate::Catalog, H, I, T> {
     phase: Phase<'d, S>,
-    host: marker::PhantomData<fn(&mut H, S, I)>,
+    host: marker::PhantomData<fn(&mut H, S, I, T)>,
 }
 
 enum Phase<'d, S: crate::Catalog> {
@@ -13,34 +16,40 @@ enum Phase<'d, S: crate::Catalog> {
     Cancel(Option<desk::Tag<'d, lane::Pg<S>>>),
 }
 
-impl<'d, S: crate::Catalog, H: desk::Lend<'d, lane::Pg<S>, I>, I> conn::Kind<'d>
-    for Link<'d, S, H, I>
+impl<'d, S: crate::Catalog, H, I, T: layer::Client> conn::Kind<'d> for Link<'d, S, H, I, T>
+where
+    H: layer::Lend<'d, lane::Pg<S>, T, I>,
 {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Protocol = T::Wire<'d, lane::Pg<S>, Self>;
     type Intake = conn::Own<{ desk::LANES }>;
     type Door = desk::Dial<'d, lane::Pg<S>, I>;
     type Pace = cartel_core::defaults::Pace;
     const BESIDE: bool = true;
 }
 
-impl<'d, S: crate::Catalog, H: desk::Lend<'d, lane::Pg<S>, I>, I>
-    dope_tls::Secure<'d, dope_tls::Client> for Link<'d, S, H, I>
+impl<'d, S: crate::Catalog, H, I, T: layer::Client> layer::Secure<'d, T::Side>
+    for Link<'d, S, H, I, T>
+where
+    H: layer::Lend<'d, lane::Pg<S>, T, I>,
 {
-    fn tls(host: &mut H, _: &mut desk::Lane<'d, lane::Pg<S>>, _: u8) -> Option<dope_tls::Client> {
-        host.desk().own.tls.clone()
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
     }
 }
 
-impl<'d, S: crate::Catalog, H: desk::Lend<'d, lane::Pg<S>, I>, I> desk::Carry<'d, lane::Pg<S>>
-    for Link<'d, S, H, I>
+impl<'d, S: crate::Catalog, H, I, T: layer::Client> desk::Carry<'d, lane::Pg<S>>
+    for Link<'d, S, H, I, T>
+where
+    H: layer::Lend<'d, lane::Pg<S>, T, I>,
 {
     fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
         cause.into()
     }
 }
 
-impl<'d, S: crate::Catalog, H: desk::Lend<'d, lane::Pg<S>, I>, I> io::Protocol<'d>
-    for Link<'d, S, H, I>
+impl<'d, S: crate::Catalog, H, I, T: layer::Client> io::Protocol<'d> for Link<'d, S, H, I, T>
+where
+    H: layer::Lend<'d, lane::Pg<S>, T, I>,
 {
     type Host = H;
     type Hold = desk::Lane<'d, lane::Pg<S>>;

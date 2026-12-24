@@ -1,5 +1,4 @@
 use dope_sys::kernel;
-use dope_tls::aws_lc_rs::error;
 use o3::proof::outcome;
 use std::fmt;
 
@@ -8,6 +7,7 @@ mod keys;
 mod known;
 pub(crate) mod prep;
 mod proof;
+mod rounds;
 mod scram;
 mod start;
 mod state;
@@ -64,7 +64,6 @@ pub enum Fault {
     Rounds(u32),
     Broken(Part),
     Order,
-    Crypto(error::Unspecified),
     Random(kernel::Error),
     Room { need: usize, spare: usize },
 }
@@ -100,7 +99,6 @@ impl fmt::Display for Fault {
             ),
             Self::Broken(part) => write!(f, "the server breaks SCRAM: {part}"),
             Self::Order => f.write_str("unexpected SCRAM step"),
-            Self::Crypto(cause) => write!(f, "SCRAM key setup failed with {cause}"),
             Self::Random(cause) => write!(f, "the kernel gives no randomness for SCRAM: {cause}"),
             Self::Room { need, spare } => {
                 write!(f, "SCRAM needs {need} bytes with {spare} available")

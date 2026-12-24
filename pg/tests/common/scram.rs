@@ -1,4 +1,4 @@
-use dope_tls::aws_lc_rs::hmac;
+use aws_lc_rs::hmac;
 
 pub struct Scram {
     client: hmac::Tag,
@@ -7,7 +7,7 @@ pub struct Scram {
 
 impl Scram {
     pub fn new(password: &str, salt: &[u8], count: u32) -> Self {
-        use dope_tls::aws_lc_rs::pbkdf2::{PBKDF2_HMAC_SHA256, derive};
+        use aws_lc_rs::pbkdf2::{PBKDF2_HMAC_SHA256, derive};
         use std::num::NonZeroU32;
         let count = NonZeroU32::new(count).expect("rounds");
         let mut salted = [0; 32];
@@ -28,7 +28,7 @@ impl Scram {
     }
 
     pub fn proof(&self, text: &str) -> String {
-        use dope_tls::aws_lc_rs::digest::{SHA256, digest};
+        use aws_lc_rs::digest::{SHA256, digest};
         let stored = digest(&SHA256, self.client.as_ref());
         let key = hmac::Key::new(hmac::HMAC_SHA256, stored.as_ref());
         let sign = hmac::sign(&key, text.as_bytes());

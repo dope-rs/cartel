@@ -2,13 +2,13 @@ pub mod common;
 
 use dope::{queue, timer, wake};
 use dope_fiber::resource;
-use dope_manifold::{chore, conn, desk, worker};
+use dope_manifold::{chore, conn, desk, io::layer, worker};
 use dope_test::play;
 use o3::proof::region;
 use std::{cell, convert, ops};
 
 type Pool = <redis::Database as resource::Remote>::Pool;
-type Link<'d> = <redis::Database as resource::Remote>::Link<'d, Host<'d>, ()>;
+type Link<'d> = <redis::Database as resource::Remote>::Link<'d, Host<'d>, (), ()>;
 type End = Result<(), redis::Error>;
 
 const SECOND: timer::Span = timer::Span::ms(1_000);
@@ -22,6 +22,12 @@ impl worker::Host for Host<'_> {
 impl<'d> desk::Lend<'d, Pool> for Host<'d> {
     fn desk(&mut self) -> &mut desk::Desk<'d, Pool> {
         &mut self.0
+    }
+}
+
+impl<'d> layer::Lend<'d, Pool, ()> for Host<'d> {
+    fn side(&self) -> Option<convert::Infallible> {
+        None
     }
 }
 
@@ -137,7 +143,8 @@ impl queue::Start<play::Engine> for Hand {
         use std::{net::SocketAddr, str::FromStr as _};
         let Self(net, case) = self;
         let Ok(config) = Config::from_str("redis://127.0.0.1");
-        let own = redis::Database::open(&config).expect("an address").own;
+        let own = redis::Database::open::<()>(&config);
+        let own = own.expect("an address").own;
         let salt = Salt::from_seed(&Seed::from_bytes([7; 16]), Domain::new(*b"redishnd", 0));
         let groups = redis::Database::GROUPS.get() as usize;
         let (mut pool, door) = desk::Desk::open(seed, groups, salt, own);

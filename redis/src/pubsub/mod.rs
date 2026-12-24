@@ -4,6 +4,7 @@ use dope_fiber::{
     ask::{self, part},
     resource,
 };
+use dope_manifold::io::layer;
 use std::num;
 
 pub(super) mod listener;
@@ -45,17 +46,22 @@ impl resource::Remote for PubSub {
     type Config = crate::Config;
     type Error = config::Error;
     type Pool = Feed;
-    type Link<'d, H, I> = lane::Push<'d, H, I>;
+    type Link<'d, H, I, T: layer::Client> = lane::Push<'d, H, I, T>;
 
     fn most(_: &crate::Config) -> Option<num::NonZeroU32> {
         None
     }
 
-    fn open(config: &crate::Config) -> Result<resource::Address<Feed>, config::Error> {
+    fn open<T: layer::Client>(
+        config: &crate::Config,
+    ) -> Result<resource::Address<Feed, T>, config::Error> {
         use cartel_core::feed::Own;
         let (peer, hello) = config.open()?;
-        let own = Own::new(hello);
-        Ok(resource::Address { peer, own })
+        Ok(resource::Address {
+            tls: config.tls::<T>(&peer)?,
+            peer,
+            own: Own::new(hello),
+        })
     }
 }
 

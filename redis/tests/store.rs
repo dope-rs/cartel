@@ -135,7 +135,8 @@ impl Marks {
         db.set("item:3", "for ever").await?;
         let (text, left) = found(&one, 3).await;
         assert_eq!((text.as_str(), left), ("for ever", timer::Span::NEVER));
-        dope_fiber::time::sleep(std::time::Duration::from_millis(LIFE.get())).await;
+        // Redis counts whole milliseconds, and a key lives through its last one
+        dope_fiber::time::sleep(std::time::Duration::from_millis(LIFE.get() + 1)).await;
         vacant(&one, 7).await;
 
         let big = "7".repeat(1 << 20);

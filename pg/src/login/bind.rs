@@ -1,8 +1,5 @@
 use crate::login;
-use dope_tls::{
-    aws_lc_rs,
-    rustls::pki_types::{self, alg_id},
-};
+use rustls_pki_types::alg_id;
 
 const NONE: &[u8] = b"p\0\0\0\x36SCRAM-SHA-256\0\0\0\0\x20n,,";
 const COULD: &[u8] = b"p\0\0\0\x36SCRAM-SHA-256\0\0\0\0\x20y,,";
@@ -16,7 +13,7 @@ const WEAK: [&[u8]; 3] = [
 ];
 
 const HASHES: [(
-    pki_types::AlgorithmIdentifier,
+    rustls_pki_types::AlgorithmIdentifier,
     &aws_lc_rs::digest::Algorithm,
 ); 9] = [
     (alg_id::ECDSA_SHA256, &aws_lc_rs::digest::SHA256),
@@ -75,7 +72,7 @@ impl Bind {
         };
         match leaf {
             Some(leaf) if is_plus => {
-                use dope_tls::aws_lc_rs::digest;
+                use aws_lc_rs::digest;
                 let hash = signer(leaf).ok_or(login::Fault::Leaf)?;
                 Ok(Self::new(PLUS, 24, digest::digest(hash, leaf).as_ref()))
             }

@@ -4,7 +4,10 @@ use crate::{
 };
 use cartel_core::feed;
 use dope::queue;
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use dope_sys::socket::addr;
 use std::{marker, ops};
 
@@ -177,36 +180,46 @@ fn say(
     }
 }
 
-pub struct Push<'d, H, I> {
+pub struct Push<'d, H, I, T> {
     start: lane::Start,
     line: Option<(pubsub::Line<'d>, Reader)>,
     peer: Option<addr::Internet>,
-    host: marker::PhantomData<fn(&mut H, I)>,
+    host: marker::PhantomData<fn(&mut H, I, T)>,
 }
 
-impl<'d, H: desk::Lend<'d, pubsub::Feed, I>, I> conn::Kind<'d> for Push<'d, H, I> {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+impl<'d, H, I, T: layer::Client> conn::Kind<'d> for Push<'d, H, I, T>
+where
+    H: layer::Lend<'d, pubsub::Feed, T, I>,
+{
+    type Protocol = T::Wire<'d, pubsub::Feed, Self>;
     type Intake = conn::Own<1>;
     type Door = desk::Dial<'d, pubsub::Feed, I>;
     type Pace = cartel_core::defaults::Pace;
     const BESIDE: bool = true;
 }
 
-impl<'d, H: desk::Lend<'d, pubsub::Feed, I>, I> dope_tls::Secure<'d, dope_tls::Client>
-    for Push<'d, H, I>
+impl<'d, H, I, T: layer::Client> layer::Secure<'d, T::Side> for Push<'d, H, I, T>
+where
+    H: layer::Lend<'d, pubsub::Feed, T, I>,
 {
-    fn tls(host: &mut H, _: &mut desk::Lane<'d, pubsub::Feed>, _: u8) -> Option<dope_tls::Client> {
-        host.desk().own.login.tls.clone()
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
     }
 }
 
-impl<'d, H: desk::Lend<'d, pubsub::Feed, I>, I> desk::Carry<'d, pubsub::Feed> for Push<'d, H, I> {
+impl<'d, H, I, T: layer::Client> desk::Carry<'d, pubsub::Feed> for Push<'d, H, I, T>
+where
+    H: layer::Lend<'d, pubsub::Feed, T, I>,
+{
     fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
         cause.into()
     }
 }
 
-impl<'d, H: desk::Lend<'d, pubsub::Feed, I>, I> io::Protocol<'d> for Push<'d, H, I> {
+impl<'d, H, I, T: layer::Client> io::Protocol<'d> for Push<'d, H, I, T>
+where
+    H: layer::Lend<'d, pubsub::Feed, T, I>,
+{
     type Host = H;
     type Hold = desk::Lane<'d, pubsub::Feed>;
     type Work = ();

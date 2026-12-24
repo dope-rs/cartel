@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope_fiber::resource;
 use std::{io, path};
 
 /// `ReadyForQuery`, and a row of one NULL
@@ -9,11 +10,14 @@ struct Ask;
 
 #[dope_fiber::service]
 impl Ask {
-    async fn serve(&mut self, db: pg::Database<common::Ssl>) -> Result<bool, pg::Error> {
-        let ssl = common::Ssl::is_on().run(db).await?;
+    async fn serve(
+        &mut self,
+        db: resource::Over<pg::Database<common::Ssl>, dope_tls::Rustls>,
+    ) -> Result<bool, pg::Error> {
+        let ssl = common::Ssl::is_on().run(*db).await?;
         let data = vec![7; 1_000_000];
-        assert_eq!(common::Ssl::size(&data).run(db).await?, 1_000_000);
-        let rows = common::Ssl::list().run(db).await?;
+        assert_eq!(common::Ssl::size(&data).run(*db).await?, 1_000_000);
+        let rows = common::Ssl::list().run(*db).await?;
         assert!(rows == [60, 1_000, 5_000, 20_000, 1, 4_000].map(|n| WITHIN.repeat(n)));
         Ok(ssl)
     }
@@ -93,6 +97,45 @@ fn modes() -> Result<(), common::Error> {
     };
     assert!(plain.contains("does not speak TLS"), "{plain}");
     Ok(())
+}
+
+/// a server elsewhere that is reached in the clear is told of once a pool, unless it is meant so
+#[test]
+fn bare() {
+    use crate::common::Told;
+    use dope_fiber::resource::Faults;
+    use pg::{Config, Listen};
+    use std::str::FromStr as _;
+    type Rows<T> = resource::Over<pg::Database<common::Ssl>, T>;
+    /// nobody is there, and nobody has to wait to hear so
+    const FAR: &str = "255.255.255.255";
+    let url = |server: &str, mode: &str| format!("postgres://bob@{server}:1{mode}");
+    let told = |server: &str| {
+        let mut told = Told::take();
+        told.retain(|line| line.starts_with(&format!("{server}:1: PostgreSQL goes in the clear")));
+        told.len()
+    };
+    for (server, mode, count) in [
+        (FAR, "", 1),
+        (FAR, "?sslmode=prefer", 1),
+        (FAR, "?sslmode=disable", 0),
+        ("db.example", "", 1),
+        ("[2001:db8::1]", "", 1),
+        ("127.0.0.1", "", 0),
+        ("[::1]", "", 0),
+        ("[::ffff:127.0.0.1]", "", 0),
+        ("localhost", "", 0),
+    ] {
+        let Ok(config) = Config::from_str(&url(server, mode));
+        Faults::of::<Listen, Told>(&config).expect("no fault");
+        assert_eq!(told(server), count, "{server} {mode}");
+    }
+    let Ok(config) = Config::from_str(&url(FAR, ""));
+    let two = (&config, &config);
+    Faults::of::<(Rows<()>, Listen), Told>(two).expect("nobody to judge it");
+    assert_eq!(told(FAR), 2);
+    Faults::of::<Rows<dope_tls::Rustls>, Told>(&config).expect("nobody to judge it");
+    assert_eq!(told(FAR), 0);
 }
 
 #[test]

@@ -1,5 +1,5 @@
-use crate::login;
 use cartel_core::url;
+use dope_manifold::io::layer;
 use o3::data::bytes::text;
 use std::{error, fmt};
 
@@ -26,10 +26,10 @@ pub enum Invalid {
 #[derive(Debug)]
 pub enum Error {
     Invalid(Invalid),
-    Host,
     Resolve(dope::Parse),
-    Login(login::Fault),
-    Tls(dope_tls::Invalid),
+    Tls(layer::Refused),
+    /// this `sslmode` at a pool that names no TLS
+    Bare(&'static str),
     Denied(Box<str>),
     Refused(cartel_core::Refusals),
 }
@@ -53,13 +53,15 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(cause) => cause.fmt(f),
-            Self::Host => f.write_str("the host is no name that a certificate can have"),
             Self::Resolve(dope::Parse::Resolve(cause)) => {
                 write!(f, "cannot resolve the PostgreSQL host: {cause}")
             }
             Self::Resolve(_) => f.write_str("the PostgreSQL host has no address"),
-            Self::Login(fault) => fault.fmt(f),
             Self::Tls(cause) => cause.fmt(f),
+            Self::Bare(mode) => write!(
+                f,
+                "sslmode={mode} needs a TLS at its pool, as in fiber::Over<pg::Database<Catalog>, dope_tls::Rustls>"
+            ),
             Self::Denied(why) => f.write_str(why),
             Self::Refused(list) => list.fmt(f),
         }

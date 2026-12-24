@@ -1,4 +1,5 @@
 use cartel_core::url;
+use dope_manifold::io::layer;
 use std::{error, fmt};
 
 #[derive(Clone)]
@@ -49,9 +50,10 @@ impl Address {
 #[derive(Debug)]
 pub enum Error {
     Invalid(url::Error),
-    Host,
     Resolve(dope::Parse),
-    Tls(dope_tls::Invalid),
+    Tls(layer::Refused),
+    /// `rediss://` at a pool that names no TLS
+    Bare,
 }
 
 impl From<dope::Parse> for Error {
@@ -64,12 +66,14 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(cause) => cause.fmt(f),
-            Self::Host => f.write_str("the host is no name that a certificate can have"),
             Self::Resolve(dope::Parse::Resolve(cause)) => {
                 write!(f, "cannot resolve the Redis host: {cause}")
             }
             Self::Resolve(_) => f.write_str("the Redis host has no address"),
             Self::Tls(cause) => cause.fmt(f),
+            Self::Bare => f.write_str(
+                "rediss:// needs a TLS at its pool, as in fiber::Over<redis::Database, dope_tls::Rustls>",
+            ),
         }
     }
 }
