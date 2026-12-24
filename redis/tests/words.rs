@@ -1,10 +1,10 @@
 use o3::data::bytes::write;
-use redis::{command, words};
+use redis::words;
 
 fn word(value: impl words::Argument, expected: &[u8]) -> Result<(), redis::Error> {
     let mut bytes = [0; 64];
     let mut out = write::Window::new(&mut bytes);
-    command::raw::<()>("W", words::One(value)).write(&mut out)?;
+    redis::Command::raw::<()>("W", words::One(value)).write(&mut out)?;
     let count = out.count();
     let wanted = [b"*2\r\n$1\r\nW\r\n", expected].concat();
     assert_eq!(bytes[..count], wanted);
@@ -86,7 +86,7 @@ fn pieces() -> Result<(), redis::Error> {
 
 #[test]
 fn partial() {
-    let parts = command::raw::<()>("W", words::One(Parts(3)));
+    let parts = redis::Command::raw::<()>("W", words::One(Parts(3)));
     let mut bytes = [0; 19];
     for (size, need, spare) in [
         (3, 4, 3),

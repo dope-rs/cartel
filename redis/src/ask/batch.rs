@@ -1,4 +1,4 @@
-use crate::{ask, command, wire, words};
+use crate::{ask, wire, words};
 use o3::data::bytes::write;
 
 /// a command that holds its connection is no part of a batch
@@ -47,7 +47,7 @@ fn apart(text: &[u8], reply: &mut wire::Reply<'_>) -> crate::Error {
     crate::Error::refused(text)
 }
 
-impl<W: words::Sequence, T: crate::Shape> Batch for &[command::Command<W, T>] {
+impl<W: words::Sequence, T: crate::Shape> Batch for &[crate::Command<W, T>] {
     type Own = Vec<T>;
 
     fn count(&self) -> u32 {
@@ -55,7 +55,7 @@ impl<W: words::Sequence, T: crate::Shape> Batch for &[command::Command<W, T>] {
     }
 
     fn is_kept(&self) -> bool {
-        self.iter().any(command::Command::is_kept)
+        self.iter().any(crate::Command::is_kept)
     }
 
     fn write(&self, out: &mut write::Window<'_>) -> Result<(), crate::Error> {

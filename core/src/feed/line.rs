@@ -85,9 +85,13 @@ impl<'d, P: feed::Post> Line<'d, P> {
         feed::Word::next(self.hub.borrow_mut())
     }
 
-    pub fn rest<I: io::Io<'d>>(&mut self, io: I, is_begun: bool) -> io::Answer<I> {
+    pub fn rest(&mut self, is_begun: bool) -> io::Step {
         self.rests = !is_begun && self.hub.borrow().is_quiet();
-        if self.rests { io.rest() } else { io.read() }
+        if self.rests {
+            io::Step::Rest
+        } else {
+            io::Step::Read
+        }
     }
 
     pub fn is_late(&self) -> bool {

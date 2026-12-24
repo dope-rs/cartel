@@ -1,6 +1,6 @@
 use crate::{lane, row, sql, value};
+use dope::queue;
 use dope_fiber::ask::{self, flow};
-use dope_manifold::io;
 use o3::data::bytes::write;
 
 pub struct Bound<'a, Q: crate::Query, const HELD: bool>(Q::Params<'a>, cartel_core::Long);
@@ -43,7 +43,7 @@ where
     fn note(
         &self,
         from: usize,
-        space: &mut io::Space<'_, io::Apart>,
+        space: &mut queue::Space<'_>,
     ) -> Result<Option<usize>, crate::Error> {
         self.1.note(self, from, space)
     }

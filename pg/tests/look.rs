@@ -141,7 +141,7 @@ impl Look {
         self.0.step(LIST, &Self::end(1, ROW)[..20]);
         self.0.eof = true;
         let lost = self.list(db).await;
-        assert!(lost.is_err_and(|error| error.is_unavailable()));
+        assert!(lost.is_err_and(|error| error.is_away()));
     }
 }
 

@@ -215,8 +215,9 @@ fn connect() {
         ("MULTI", redis::Error::Multi),
         ("SUBSCRIBE", redis::Error::Stream),
     ] {
-        use redis::command::raw;
-        assert_eq!(db.after_connect(raw::<()>(name, ()), "OK"), Err(error));
+        use redis::Command;
+        let own = Command::raw::<()>(name, ());
+        assert_eq!(db.after_connect(own, "OK"), Err(error));
     }
     db.after_connect(dbsize(), "0").expect("size");
     db.after_connect(client_setname("x"), "OK").expect("name");

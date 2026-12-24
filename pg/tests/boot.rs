@@ -124,10 +124,10 @@ impl Ask {
     async fn serve(&mut self, db: pg::Database<Task>) -> Result<Option<Task>, pg::Error> {
         for _ in 0..500 {
             match Task::find(1).run(db).await {
-                Err(error) if error.is_unavailable() => {}
+                Err(error) if error.is_away() => {}
                 end => {
                     let error = Task::named().run(db).await.err().expect("refused");
-                    assert!(!error.is_unavailable(), "{error}");
+                    assert!(!error.is_away(), "{error}");
                     assert!(error.to_string().contains("titel"), "{error}");
                     return end;
                 }
@@ -213,7 +213,7 @@ impl Alone<'_> {
                     Ok(got) => assert_eq!((got, reason), (n, "")),
                     Err(error) => {
                         assert_eq!(error.to_string(), reason);
-                        assert!(!error.is_unavailable());
+                        assert!(!error.is_away());
                     }
                 }
             }
@@ -287,10 +287,10 @@ impl Lock {
             let jobs = Job::all().run(db).into_owned();
             let rooms = Room::all().run(db).into_owned();
             let (jobs, rooms) = (jobs, rooms).join().await;
-            let Err(held @ pg::Error::Statement { .. }) = &jobs else {
+            let Err(held @ pg::Error::Stmt { .. }) = &jobs else {
                 panic!("{jobs:?} of a table that is locked")
             };
-            assert!(held.is_unavailable(), "{held}");
+            assert!(held.is_away(), "{held}");
             assert!(held.to_string().contains("55P03"), "{held}");
             assert_eq!(rooms?, [1]);
             dope_fiber::time::sleep(timer::Span::ms(400)).await;
@@ -299,7 +299,7 @@ impl Lock {
         let free = std::time::Instant::now();
         loop {
             match Job::all().run(db).await {
-                Err(error) if error.is_unavailable() => {}
+                Err(error) if error.is_away() => {}
                 end => {
                     assert_eq!(end?, [0; 0]);
                     return Job::add(1).run(db).await.map(|()| free.elapsed().into());

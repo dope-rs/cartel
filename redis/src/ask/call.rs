@@ -1,5 +1,5 @@
 use crate::{defaults, lane};
-use dope_manifold::io;
+use dope::queue;
 use o3::data::bytes::write;
 
 pub(crate) struct Call<Q>(Q, cartel_core::Long);
@@ -39,7 +39,7 @@ impl<Q: crate::ask::Question> dope_fiber::ask::Note<crate::Error> for Call<Q> {
     fn note(
         &self,
         from: usize,
-        space: &mut io::Space<'_, io::Apart>,
+        space: &mut queue::Space<'_>,
     ) -> Result<Option<usize>, crate::Error> {
         self.1.note(self, from, space)
     }

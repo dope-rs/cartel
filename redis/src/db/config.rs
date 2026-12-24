@@ -45,9 +45,9 @@ impl Config {
     }
 
     /// asked on every new connection, any other answer refuses it
-    pub fn after_connect<W: words::Sequence, R: crate::Shape, const HELD: bool>(
+    pub fn after_connect<W: words::Sequence, R: crate::Shape>(
         &mut self,
-        command: command::Command<W, R, HELD>,
+        command: impl Into<command::Held<W, R>>,
         answer: &str,
     ) -> Result<(), crate::Error> {
         use crate::defaults::QUESTION;
@@ -55,7 +55,7 @@ impl Config {
         let size = {
             use o3::data::bytes::write::Window;
             let mut out = Window::new(&mut bytes);
-            command.admit::<false>(&mut out)?;
+            command.into().0.admit::<false>(&mut out)?;
             out.count()
         };
         bytes.truncate(size);

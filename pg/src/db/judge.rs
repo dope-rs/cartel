@@ -29,7 +29,7 @@ impl<S: crate::Catalog> Judge<S> {
             crate::Error::Fault(crate::Fault::Denied(cause)) => {
                 matches!(cause, crate::Error::Database(report) if report.is_away())
             }
-            error => error.is_unavailable(),
+            error => error.is_away(),
         };
         if !is_away {
             return Err(crate::config::Error::Denied(error.to_string().into()));
@@ -53,7 +53,7 @@ impl<S: crate::Catalog> Judge<S> {
             use cartel_core::Refusal;
             match wrong.next_if(|one| one.0 == place.at) {
                 None => {}
-                Some((_, cause)) if cause.is_unavailable() => L::warn(format_args!(
+                Some((_, cause)) if cause.is_away() => L::warn(format_args!(
                     "{peer}: {cause}: this statement could not be judged now, the next login does it"
                 )),
                 Some((_, cause)) => list.push(Refusal {
@@ -130,20 +130,20 @@ impl<'d, S: crate::Catalog> lane::Then<'d> for Link<S> {
         Self(known.wrong, marker::PhantomData)
     }
 
-    fn turn<I: io::Io<'d, Peer = ()>>(
+    fn turn<'w, O: io::Out<'w, &'d [u8]>>(
         &mut self,
         desk: &mut desk::Desk<'d, Check<S>>,
         hold: &mut desk::Lane<'d, Check<S>>,
-        io: I,
-    ) -> Result<io::Answer<I>, crate::Error> {
-        use dope_manifold::desk::Next;
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, crate::Error> {
+        use dope_manifold::{desk::Next, io::Step};
         use std::mem::take;
-        let Some(Next::Query(pull)) = hold.pull(desk, io.wake()) else {
-            return Ok(io.rest());
+        let Some(Next::Query(pull)) = hold.pull(desk, wire.seen.wake()) else {
+            return Ok(Step::Rest.into());
         };
         let (tag, ()) = pull.mark(usize::MAX);
         tag.done(desk, take(&mut self.0));
-        Ok(io.close())
+        Ok(Step::Close.into())
     }
 
     fn is_quiet(&self) -> bool {

@@ -87,7 +87,7 @@ fn heads() {
 
 #[test]
 fn bare() {
-    use redis::command::Command;
+    use redis::Command;
     let all = [b"-\r\n".as_slice(), b"!0\r\n\r\n", b"+\r\n", b"$0\r\n\r\n"];
     for bytes in all {
         let text = match wire::Reply::new(bytes).next() {
@@ -96,7 +96,7 @@ fn bare() {
         };
         assert_eq!(text, b"");
     }
-    let end = Command::<(), i64, false>::read(b"-\r\n");
+    let end = Command::<(), i64>::read(b"-\r\n");
     assert!(matches!(end, Err(redis::Error::Database(report)) if report.message().is_empty()));
     ends(&all.map(|bytes| (bytes.to_vec(), 1)));
 }

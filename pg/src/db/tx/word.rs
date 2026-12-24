@@ -1,6 +1,6 @@
 use crate::{lane, value, wire};
+use dope::queue;
 use dope_fiber::ask;
-use dope_manifold::io;
 use o3::data::bytes::write;
 use std::num;
 
@@ -44,11 +44,7 @@ impl Word {
 }
 
 impl ask::Note<crate::Error> for Word {
-    fn note(
-        &self,
-        _: usize,
-        space: &mut io::Space<'_, io::Apart>,
-    ) -> Result<Option<usize>, crate::Error> {
+    fn note(&self, _: usize, space: &mut queue::Space<'_>) -> Result<Option<usize>, crate::Error> {
         let mut out = space.lend().window();
         self.write(&mut out).map_err(crate::Error::Send)?;
         out.keep();

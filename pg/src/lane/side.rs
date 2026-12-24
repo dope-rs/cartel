@@ -10,12 +10,12 @@ pub trait Then<'d>: Sized {
 
     fn login(own: &mut <Self::Pool as desk::Pool>::Own) -> &mut login::State;
     fn begin(desk: &desk::Desk<'d, Self::Pool>, known: login::Known) -> Self;
-    fn turn<I: io::Io<'d, Peer = ()>>(
+    fn turn<'w, O: io::Out<'w, &'d [u8]>>(
         &mut self,
         desk: &mut desk::Desk<'d, Self::Pool>,
         hold: &mut desk::Lane<'d, Self::Pool>,
-        io: I,
-    ) -> Result<io::Answer<I>, crate::Error>;
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, crate::Error>;
     fn is_quiet(&self) -> bool;
     fn end<L: log::Log>(self, peer: Option<net::SocketAddr>, cause: io::Cause<crate::Error>);
 }
@@ -72,23 +72,25 @@ impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> io::Protocol<'d> for Sid
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, crate::Error> {
+            hold,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, crate::Error> {
         let desk = host.desk();
         loop {
             let start = match &mut self.phase {
-                Phase::Then(then) => return then.turn(desk, hold, io),
+                Phase::Then(then) => return then.turn(desk, hold, wire),
                 Phase::Start(start) => start,
             };
-            let login = T::login(&mut desk.own);
-            let known;
-            (io, known) = match start.turn::<H::Log, P>(T::PLAN, login, io)? {
-                Ok(ready) => ready,
-                Err(answer) => return Ok(answer),
+            let (login, out) = (T::login(&mut desk.own), &mut wire.out.space());
+            let known = match start.turn::<H::Log>(T::PLAN, login, &mut wire.input, out)? {
+                Ok(known) => known,
+                Err(step) => return Ok(step.into()),
             };
             self.phase = Phase::Then(T::begin(desk, known));
         }

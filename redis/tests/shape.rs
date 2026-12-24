@@ -1,5 +1,4 @@
-use redis::command;
-type Reply<T> = command::Command<(), T>;
+type Reply<T> = redis::Command<(), T>;
 
 #[test]
 fn refusal() {

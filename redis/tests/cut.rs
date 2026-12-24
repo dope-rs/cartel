@@ -163,7 +163,7 @@ impl Stage {
         let (end, ran) = self.run(what, cut)?;
         match end {
             Ok(()) => assert_eq!(ran, what.is_kept(), "{what:?} {cut:?}"),
-            Err(error) if error.is_unavailable() => {
+            Err(error) if error.is_away() => {
                 assert!(!ran, "{what:?} {cut:?}: {error}");
             }
             Err(redis::Error::Unknown { name, .. }) => {

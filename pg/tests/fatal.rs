@@ -273,7 +273,7 @@ impl Lives {
             panic!("a function has raised this")
         };
         assert_eq!(report.code(), "57P01");
-        assert!(!pg::Error::Database(report).is_unavailable());
+        assert!(!pg::Error::Database(report).is_away());
         let warned = said(b'N', "WARNING", "57P01");
         let (bound, rest) = wire::OK.split_at(wire::BOUND.len());
         peer.step(&common::Item::reads(1), &[bound, &warned, rest].concat());

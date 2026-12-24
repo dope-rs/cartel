@@ -1,5 +1,5 @@
 use crate::wire;
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::io;
 use std::ops;
 
@@ -39,19 +39,14 @@ impl Pulse {
         ops::ControlFlow::Continue(())
     }
 
-    pub(super) fn send<B>(
-        &mut self,
-        out: &mut io::Space<'_, B>,
-        now: timer::Tick,
-    ) -> Result<(), io::Stall<B>> {
+    pub(super) fn send(&mut self, out: queue::Space<'_>, now: timer::Tick) -> Result<(), io::Step> {
         use crate::command::ping;
         if !matches!(self.ping, Ping::Due) {
             return Ok(());
         }
-        let mut text = out.lend().window();
+        let mut text = out.window();
         if ping().write(&mut text).is_err() {
-            use dope_manifold::io::Why;
-            return Err(io::Stall::new(Why::Room));
+            return Err(io::Step::Room);
         }
         text.keep();
         *self = Self {

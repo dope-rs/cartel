@@ -269,7 +269,7 @@ impl Stage {
             Err(error) => error,
         };
         let text = error.to_string();
-        if error.is_unavailable() {
+        if error.is_away() {
             assert!(!is_there, "{what:?} {cut:?}: {text}");
             assert!(!error.is_transaction_resolution_unknown());
             return None;

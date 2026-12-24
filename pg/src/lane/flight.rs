@@ -39,57 +39,55 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
         }
     }
 
-    pub(super) fn turn<I, J>(
+    pub(super) fn turn<'w, O: io::Out<'w, &'d [u8]>, J>(
         &mut self,
         desk: &mut desk::Desk<'d, lane::Pg<S>>,
         hold: &mut desk::Lane<'d, lane::Pg<S>>,
         mut work: keep::Work<'_, desk::Wait<'d, lane::Pg<S>, J>>,
-        mut io: I,
-    ) -> Result<io::Answer<I>, crate::Error>
-    where
-        I: io::Io<'d, Peer = ()>,
-    {
+        peer: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, crate::Error> {
         use crate::lane::inbox::Heard;
-        let now = io.now();
+        let now = peer.seen.now;
         if let cancel::Slow::Asked { ended } = self.inbox.cancel.slow {
             let (work, open) = (work.lend().keep(), self.inbox.sent.len());
             let next = self.inbox.cancel.answered(desk, work, (ended, open), now);
             let Some(slow) = next else {
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             };
             self.inbox.cancel.slow = slow;
         }
-        let heard = self.inbox.hear(desk, hold, &mut io.input())?;
+        let heard = self.inbox.hear(desk, hold, &mut peer.input)?;
         let is_stuck = matches!(heard, Heard::Stuck);
         let gone = if is_stuck {
             Ok(())
         } else if self.goes != 0 {
-            match self.go_on(desk, hold, &mut io.space()) {
+            match self.go_on(desk, hold, &mut peer.out) {
                 Some(went) => went,
-                None => return Ok(io.close()),
+                None => return Ok(io::Step::Close.into()),
             }
         } else if self.inbox.is_open(&self.alone) {
-            self.send(desk, hold, &mut io)
+            self.send(desk, hold, peer)
         } else if self.inbox.is_owed() {
-            self.word(desk, &mut io.space())
+            self.word(desk, &mut peer.out)
         } else {
             Ok(())
         };
-        if let Err(stall) = gone {
+        if let Err(step) = gone {
             self.waits = false;
-            return Ok(io.again(stall));
+            return Ok(step.into());
         }
         let inbox = &mut self.inbox;
         if inbox.sent.is_empty() && !matches!(inbox.cancel.slow, cancel::Slow::Asked { .. }) {
             if inbox.stale && inbox.open.is_none() {
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             }
             inbox.cancel.slow = cancel::Slow::Not;
             self.waits = inbox.open.is_some() && matches!(heard, Heard::Clear);
-            return Ok(match heard {
-                Heard::Amid => io.read(),
-                _ => io.rest(),
-            });
+            let step = match heard {
+                Heard::Amid => io::Step::Read,
+                _ => io::Step::Rest,
+            };
+            return Ok(step.into());
         }
         let due = match inbox.cancel.slow {
             cancel::Slow::Not => {
@@ -103,15 +101,23 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
             {
                 due
             }
-            _ => match self.linger(desk, hold, work, (io.wake(), now)) {
+            _ => match self.linger(desk, hold, work, (peer.seen.wake(), now)) {
                 Some(due) => due,
-                None => return Ok(io.close()),
+                None => return Ok(io::Step::Close.into()),
             },
         };
         self.waits = matches!(heard, Heard::Clear)
             || !matches!(self.inbox.cancel.slow, cancel::Slow::Late(_));
-        let answer = if is_stuck { io.wait() } else { io.read() };
-        Ok(if self.waits { answer.by(due) } else { answer })
+        let step = if is_stuck {
+            io::Step::Wait
+        } else {
+            io::Step::Read
+        };
+        Ok(if self.waits {
+            step.by(due)
+        } else {
+            step.into()
+        })
     }
 
     #[cold]
@@ -143,12 +149,12 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
     }
 
     #[cold]
-    fn go_on<B>(
+    fn go_on<'w>(
         &mut self,
         desk: &mut desk::Desk<'d, lane::Pg<S>>,
         hold: &desk::Lane<'d, lane::Pg<S>>,
-        out: &mut io::Space<'_, B>,
-    ) -> Option<Result<(), io::Stall<B>>> {
+        out: &mut impl io::Out<'w, &'d [u8]>,
+    ) -> Option<Result<(), io::Step>> {
         let is_heard = self.inbox.sent.len() == 1;
         let last = self.inbox.sent.back()?;
         let mut order = last.tag.as_ref()?.open(desk);
@@ -156,42 +162,47 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
             hold.late(desk);
             return (!is_heard).then_some(Ok(()));
         }
+        let mut space = out.space();
         let bytes = order.bytes();
         let left = bytes.len();
-        let count = left.min(out.left().saturating_sub(wire::SYNC.len()));
-        let piece = out.put(&bytes[..count]);
+        let count = left.min(space.spare().saturating_sub(wire::SYNC.len()));
+        let piece = space.put(&bytes[..count]);
         self.goes = self.goes.saturating_sub(count);
         let is_look = last.ask.what == lane::What::Look;
         order.taken(count - usize::from(is_look && self.goes == 0));
-        if piece.is_err() || self.goes != 0 && count == left {
-            return Some(piece);
-        }
-        if count < left {
-            return Some(Err(io::Stall::new(io::Why::Room)));
-        }
-        let tail = if is_look { wire::FLUSH } else { wire::SYNC };
-        Some(out.put(tail))
+        let end = match piece {
+            Ok(()) if count < left => return Some(Err(io::Step::Room)),
+            Ok(()) if self.goes == 0 && is_look => space.put(wire::FLUSH),
+            Ok(()) if self.goes == 0 => space.put(wire::SYNC),
+            piece => piece,
+        };
+        Some(end.map_err(|_full| out.tide().full()))
     }
 
     #[cold]
-    fn word<B>(
+    fn word<'w>(
         &mut self,
         desk: &mut desk::Desk<'d, lane::Pg<S>>,
-        out: &mut io::Space<'_, B>,
-    ) -> Result<(), io::Stall<B>> {
+        out: &mut impl io::Out<'w, &'d [u8]>,
+    ) -> Result<(), io::Step> {
         let Some(last) = self.inbox.sent.back_mut() else {
             return Ok(());
         };
         use crate::lane::sent::Stage;
         let order = last.tag.as_ref().map(|tag| tag.open(desk));
-        match (&self.inbox.stage, order.filter(|order| !order.is_left())) {
+        let mut space = out.space();
+        let said = match (&self.inbox.stage, order.filter(|order| !order.is_left())) {
             (Stage::Done(_), Some(mut order)) => {
-                out.put(wire::SYNC)?;
-                order.taken(usize::MAX);
+                let said = space.put(wire::SYNC);
+                if said.is_ok() {
+                    order.taken(usize::MAX);
+                }
+                said
             }
-            (Stage::Failed, _) => out.put(wire::SYNC)?,
-            _ => out.put(wire::Simple::ROLLBACK)?,
-        }
+            (Stage::Failed, _) => space.put(wire::SYNC),
+            _ => space.put(wire::Simple::ROLLBACK),
+        };
+        said.map_err(|_full| out.tide().full())?;
         last.sync = true;
         Ok(())
     }
@@ -217,20 +228,20 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
         line.room()
     }
 
-    fn send<I: io::Io<'d, Peer = ()>>(
+    fn send<'w, O: io::Out<'w, &'d [u8]>>(
         &mut self,
         desk: &mut desk::Desk<'d, lane::Pg<S>>,
         hold: &mut desk::Lane<'d, lane::Pg<S>>,
-        peer: &mut I,
-    ) -> Result<(), io::Stall<I::Brand>> {
-        let (wake, now) = (peer.wake(), peer.now());
+        peer: &mut io::Io<'w, 'd, O>,
+    ) -> Result<(), io::Step> {
+        let (wake, now) = (peer.seen.wake(), peer.seen.now);
         let mut next = hold.pull(desk, wake);
         if next.is_none() {
             return Ok(());
         }
-        let mut out = peer.space();
-        let Some(room) = out.left().checked_sub(wire::SYNC.len()) else {
-            return Err(io::Stall::new(io::Why::Room));
+        let mut out = peer.out.space();
+        let Some(room) = out.spare().checked_sub(wire::SYNC.len()) else {
+            return Err(io::Step::Room);
         };
         let mut fill = out.lend().most(room).window();
         let mut is_owed = false;
@@ -250,7 +261,7 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
                 }
                 Next::Reset(Pin::Tx) => {
                     place.push(sent::Sent::own(lane::What::Clean, 0));
-                    return self.word(desk, &mut out);
+                    return self.word(desk, &mut peer.out);
                 }
             };
             let asked = pull.ask();
@@ -320,18 +331,20 @@ impl<'d, S: crate::Catalog> Flight<'d, S> {
         }
         if is_owed && let Some(last) = self.inbox.sent.back_mut() {
             last.sync = true;
-            out.put(wire::SYNC)?;
+            if out.put(wire::SYNC).is_err() {
+                return Err(peer.out.tide().full());
+            }
         }
         match went {
-            Went::Cut(_) => Err(io::Stall::new(io::Why::Room)),
-            Went::Not if self.inbox.sent.is_empty() => Err(io::Stall::new(io::Why::Room)),
+            Went::Cut(_) => Err(io::Step::Room),
+            Went::Not if self.inbox.sent.is_empty() => Err(io::Step::Room),
             _ => Ok(()),
         }
     }
 
     #[cold]
     fn is_due(&self, cause: &crate::Error, now: timer::Tick) -> bool {
-        if cause.is_unavailable() {
+        if cause.is_away() {
             now.since(self.begun) >= defaults::PATIENCE
         } else {
             use crate::defaults::RETRY;

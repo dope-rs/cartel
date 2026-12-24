@@ -95,7 +95,7 @@ impl Error {
         Self::Database(crate::Report::new(text))
     }
 
-    pub fn is_unavailable(&self) -> bool {
+    pub fn is_away(&self) -> bool {
         use crate::report::LATER;
         match self {
             Self::Database(report) => LATER.contains(&report.code()),
@@ -182,7 +182,7 @@ impl error::Error for Error {
         use dope::{Away, Unsure};
         match self {
             Self::Unknown { .. } | Self::Apart(_) => Some(&Unsure),
-            _ if self.is_unavailable() => Some(&Away),
+            _ if self.is_away() => Some(&Away),
             _ => None,
         }
     }

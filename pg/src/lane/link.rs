@@ -63,49 +63,48 @@ impl<'d, S: crate::Catalog, H: desk::Lend<'d, lane::Pg<S>, I>, I> io::Protocol<'
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             hold,
             work,
             host,
-            mut io,
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, crate::Error> {
+            io: wire,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, crate::Error> {
         let desk = host.desk();
         loop {
             use crate::stmt::plan::Plan;
             let start = match &mut self.phase {
-                Phase::Ready(flight) => return flight.turn(desk, hold, work, io),
+                Phase::Ready(flight) => return flight.turn(desk, hold, work, wire),
                 Phase::Start(start) => start,
                 Phase::Cancel(tag) => {
-                    use dope_manifold::desk::Next;
-                    if io.is_ended() {
+                    use dope_manifold::{desk::Next, io::Step};
+                    if wire.seen.ended {
                         if let Some(tag) = tag.take() {
                             use crate::lane::Reply;
                             tag.done(desk, Reply::Done(0));
                         }
-                        return Ok(io.close());
+                        return Ok(Step::Close.into());
                     }
                     if tag.is_none()
-                        && let Some(Next::Query(pull)) = hold.pull(desk, io.wake())
+                        && let Some(Next::Query(pull)) = hold.pull(desk, wire.seen.wake())
                     {
-                        io.space()
-                            .put(pull.ask().bytes)
-                            .map_err(|_stall| crate::Error::Broken("no room for a cancel"))?;
+                        let said = wire.out.space().put(pull.ask().bytes);
+                        said.map_err(|_full| crate::Error::Broken("no room for a cancel"))?;
                         *tag = Some(pull.mark(usize::MAX).0);
                     }
-                    return Ok(io.read());
+                    return Ok(Step::Read.into());
                 }
             };
-            let known;
-            (io, known) = match start.turn::<H::Log, P>(Plan::of::<S>(), &mut desk.own, io)? {
-                Ok(ready) => ready,
-                Err(answer) => return Ok(answer),
+            let (login, out) = (&mut desk.own, &mut wire.out.space());
+            let known = match start.turn::<H::Log>(Plan::of::<S>(), login, &mut wire.input, out)? {
+                Ok(known) => known,
+                Err(step) => return Ok(step.into()),
             };
             hold.clean(desk);
             let alone = desk.own.alone.clone();
-            let flight = lane::flight::Flight::new(alone, known, io.now());
+            let flight = lane::flight::Flight::new(alone, known, wire.seen.now);
             self.phase = Phase::Ready(flight);
         }
     }

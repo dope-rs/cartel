@@ -24,7 +24,7 @@ pub enum Error {
     /// the answer is longer than `most`
     Long,
     Database(crate::Report),
-    Statement {
+    Stmt {
         name: &'static str,
         sql: &'static str,
         report: crate::Report,
@@ -64,14 +64,14 @@ pub enum Error {
 impl Error {
     fn code(&self) -> Option<&str> {
         match self {
-            Self::Database(report) | Self::Statement { report, .. } => Some(report.code()),
+            Self::Database(report) | Self::Stmt { report, .. } => Some(report.code()),
             _ => None,
         }
     }
 
     pub(crate) fn why(&self) -> String {
         match self {
-            Self::Statement { report, .. } => match report.hint() {
+            Self::Stmt { report, .. } => match report.hint() {
                 Some(hint) => format!("{report}, {hint}"),
                 None => report.to_string(),
             },
@@ -100,7 +100,7 @@ impl Error {
 
     pub(crate) fn statement(&self) -> Option<&'static str> {
         match self {
-            Self::Statement { name, .. }
+            Self::Stmt { name, .. }
             | Self::Params { name, .. }
             | Self::Columns { name, .. }
             | Self::Type { name, .. }
@@ -129,9 +129,9 @@ impl Error {
         matches!(self, Self::Unknown { .. }) || self.code() == Some("08007")
     }
 
-    pub fn is_unavailable(&self) -> bool {
+    pub fn is_away(&self) -> bool {
         match self {
-            Self::Statement { report, .. } => report.is_passing(),
+            Self::Stmt { report, .. } => report.is_passing(),
             Self::Fault(fault) => !matches!(fault, crate::Fault::Tls(_) | crate::Fault::Broken(_)),
             Self::Late(_) => true,
             _ => false,
@@ -141,7 +141,7 @@ impl Error {
 
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        if self.is_unavailable() {
+        if self.is_away() {
             use dope::Away;
             Some(&Away)
         } else if self.is_transaction_resolution_unknown() {
@@ -192,7 +192,7 @@ impl fmt::Display for Error {
                 )
             }
             Self::Database(report) => report.fmt(f),
-            Self::Statement { name, sql, report } => {
+            Self::Stmt { name, sql, report } => {
                 write!(f, "{name} is refused, {report}: {sql}")
             }
             Self::Broken(why) => write!(f, "cannot go on with PostgreSQL: {why}"),

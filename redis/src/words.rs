@@ -303,3 +303,33 @@ impl<K: Sequence> Sequence for Count<K> {
         check(told, words.count - start)
     }
 }
+
+pub(super) struct Frame<W, const N: usize, const FIXED: usize, const LIST: bool> {
+    pub head: &'static [u8; N],
+    pub words: W,
+}
+
+impl<W: Sequence, const N: usize, const FIXED: usize, const LIST: bool> Sequence
+    for Frame<W, N, FIXED, LIST>
+{
+    fn len(&self) -> usize {
+        FIXED.wrapping_add(self.words.len())
+    }
+
+    fn write(&self, sink: &mut Words<'_, '_>) -> Result<(), crate::Error> {
+        let told = if LIST { self.len() } else { 0 };
+        let start = sink.count;
+        if LIST {
+            let count = decimal::Printer::new(told);
+            sink.out.put((b"*", (count, (b"\r\n", self.head))))?;
+        } else {
+            sink.out.put(self.head)?;
+        }
+        sink.count += FIXED;
+        self.words.write(sink)?;
+        if LIST {
+            check(told, sink.count - start)?;
+        }
+        Ok(())
+    }
+}

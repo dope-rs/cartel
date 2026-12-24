@@ -1,150 +1,19 @@
-use crate::{ask, lane, wire, words};
-use o3::data::bytes::write::{self, Scribe as _};
-use std::{marker, num, time};
+use crate::{ask, words};
+use o3::data::bytes::write;
+use std::{num, time};
 
-pub struct Command<W, R, const HELD: bool = false> {
-    words: W,
-    reply: marker::PhantomData<fn() -> R>,
-    act: ask::Act,
-}
+/// a command that keeps its connection, so no part of a batch
+pub struct Held<W, R>(pub(crate) crate::Command<W, R>);
 
-struct Frame<W, const N: usize, const FIXED: usize, const LIST: bool> {
-    head: &'static [u8; N],
-    words: W,
-}
-
-impl<W: words::Sequence, const N: usize, const FIXED: usize, const LIST: bool> words::Sequence
-    for Frame<W, N, FIXED, LIST>
-{
-    fn len(&self) -> usize {
-        FIXED.wrapping_add(self.words.len())
-    }
-
-    fn write(&self, sink: &mut words::Words<'_, '_>) -> Result<(), crate::Error> {
-        let told = if LIST { self.len() } else { 0 };
-        let start = sink.count;
-        if LIST {
-            use o3::proof::decimal::Printer;
-            let count = Printer::new(told);
-            sink.out.put((b"*", (count, (b"\r\n", self.head))))?;
-        } else {
-            sink.out.put(self.head)?;
-        }
-        sink.count += FIXED;
-        self.words.write(sink)?;
-        if LIST {
-            use crate::words::check;
-            check(told, sink.count - start)?;
-        }
-        Ok(())
+impl<W, R> From<crate::Command<W, R>> for Held<W, R> {
+    fn from(command: crate::Command<W, R>) -> Self {
+        Self(command)
     }
 }
 
-pub(crate) fn one<R: crate::Shape>(
-    mut reply: wire::Reply<'_>,
-    bytes: &[u8],
-) -> Result<R, crate::Error> {
-    let value = R::read(&mut reply);
-    if value.is_ok() && reply.is_done() {
-        return value;
-    }
-    Err(refusal(value.err(), bytes))
-}
-
-#[cold]
-fn refusal(error: Option<crate::Error>, bytes: &[u8]) -> crate::Error {
-    let Some(error) = error else {
-        return crate::Error::Form {
-            wanted: "one reply",
-            found: "trailing bytes",
-        };
-    };
-    match (&error, wire::Reply::new(bytes).pass(1)) {
-        (crate::Error::Database(_), _) | (_, Ok(None)) => error,
-        (_, Ok(Some(text))) => crate::Error::refused(text),
-        (_, Err(broken)) => broken.into(),
-    }
-}
-
-impl<W: words::Sequence, R: crate::Shape, const HELD: bool> ask::Question for Command<W, R, HELD> {
-    type Own = R;
-
-    fn kind(&self) -> lane::Kind {
-        self.act.kind()
-    }
-
-    fn is_kept(&self) -> bool {
-        self.act.keeps
-    }
-
-    fn write(&self, out: &mut write::Window<'_>) -> Result<(), crate::Error> {
-        Self::write(self, out)
-    }
-
-    fn answer(first: lane::First, bytes: &[u8]) -> Result<R, crate::Error> {
-        one(first.reply(bytes), bytes)
-    }
-}
-
-impl<W, R, const HELD: bool> Command<W, R, HELD> {
-    /// a refusal becomes a value and the rest of the batch is read
-    pub fn checked(self) -> Command<W, Result<R, crate::Report>, HELD> {
-        Command {
-            words: self.words,
-            reply: marker::PhantomData,
-            act: self.act,
-        }
-    }
-
-    pub(crate) const fn is_kept(&self) -> bool {
-        self.act.keeps
-    }
-}
-
-impl<W: words::Sequence, R: crate::Shape, const HELD: bool> Command<W, R, HELD> {
+impl<W: words::Sequence, R: crate::Shape> Held<W, R> {
     pub fn write(&self, out: &mut write::Window<'_>) -> Result<(), crate::Error> {
-        self.words.write(&mut words::Words { out, count: 0 })
-    }
-
-    pub fn read(bytes: &[u8]) -> Result<R, crate::Error> {
-        one(wire::Reply::new(bytes), bytes)
-    }
-
-    pub(crate) fn admit<const SHARED: bool>(
-        &self,
-        out: &mut write::Window<'_>,
-    ) -> Result<(), crate::Error> {
-        use crate::ask::Scope;
-        match self.act.scope {
-            Scope::Multi => Err(crate::Error::Multi),
-            Scope::Stream => Err(crate::Error::Stream),
-            Scope::Held(_) if SHARED => Err(crate::Error::Held),
-            Scope::Block if SHARED => {
-                let mut text = out.trial();
-                self.write(&mut text)?;
-                let count = text.count();
-                if ask::Act::is_late(out.room(count)?) {
-                    return Err(crate::Error::Held);
-                }
-                Ok(())
-            }
-            Scope::Any | Scope::Block | Scope::Held(_) => self.write(out),
-        }
-    }
-}
-
-pub fn raw<T: crate::Shape>(
-    name: &str,
-    args: impl words::Sequence,
-) -> Command<impl words::Sequence, T> {
-    use crate::words::One;
-    Command {
-        act: ask::Act::raw(name, &args),
-        words: Frame::<_, _, 0, true> {
-            head: b"",
-            words: (One(name), args),
-        },
-        reply: marker::PhantomData,
+        self.0.write(out)
     }
 }
 

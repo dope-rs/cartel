@@ -74,7 +74,7 @@ fn told<T>(what: &str, end: Result<T, pg::Error>) -> Option<T> {
         Ok(value) => Some(value),
         Err(pg::Error::Unknown { .. }) if matches!(what, "put" | "pair" | "kill" | "stop") => None,
         Err(pg::Error::Fault(_)) => None,
-        Err(pg::Error::Database(report) | pg::Error::Statement { report, .. })
+        Err(pg::Error::Database(report) | pg::Error::Stmt { report, .. })
             if matches!(report.code(), "57014" | "25P02") =>
         {
             None

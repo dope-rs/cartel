@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope::queue;
 use o3::data::bytes::write;
 
 const fn asks(ms: u64) -> write::Fixed<96> {
@@ -32,7 +32,7 @@ impl Lock {
         ahead: b"",
     };
 
-    pub(super) fn send<B>(&mut self, out: &mut io::Space<'_, B>) {
+    pub(super) fn send(&mut self, out: &mut queue::Space<'_>) {
         const TOLD: &[u8] = b"12DC";
         if let Some(bytes) = self.ask
             && out.put(bytes).is_ok()

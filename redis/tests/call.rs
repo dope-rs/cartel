@@ -1,13 +1,13 @@
 use o3::data::bytes::write;
 use redis::{command, words};
 
-fn exact<W: words::Sequence, R: redis::Shape, const HELD: bool, const N: usize>(
-    call: command::Command<W, R, HELD>,
+fn exact<W: words::Sequence, R: redis::Shape, const N: usize>(
+    call: impl Into<command::Held<W, R>>,
     expected: &[u8; N],
 ) -> Result<(), redis::Error> {
     let mut bytes = [0; N];
     let mut out = write::Window::new(&mut bytes);
-    call.write(&mut out)?;
+    call.into().write(&mut out)?;
     assert_eq!(out.spare(), 0);
     assert_eq!(&bytes, expected);
     Ok(())
@@ -30,7 +30,7 @@ fn simple() -> Result<(), redis::Error> {
         b"*4\r\n$13\r\nZRANGEBYSCORE\r\n$1\r\nz\r\n$4\r\n1.25\r\n$3\r\ninf\r\n",
     )?;
     exact(
-        command::raw::<()>("RAW", ["a", "b"]),
+        redis::Command::raw::<()>("RAW", ["a", "b"]),
         b"*3\r\n$3\r\nRAW\r\n$1\r\na\r\n$1\r\nb\r\n",
     )
 }
@@ -106,7 +106,7 @@ fn lies() -> Result<(), redis::Error> {
         let mut bytes = [0; 64];
         let mut out = write::Window::new(&mut bytes);
         assert_eq!(
-            command::raw::<()>("X", Lies(told)).write(&mut out),
+            redis::Command::raw::<()>("X", Lies(told)).write(&mut out),
             Err(redis::Error::Words {
                 told: told + 1,
                 written: 3
@@ -147,7 +147,7 @@ fn overflow() {
 #[test]
 fn trailing() {
     assert_eq!(
-        command::Command::<(), i64>::read(b":7\r\n:8\r\n"),
+        redis::Command::<(), i64>::read(b":7\r\n:8\r\n"),
         Err(redis::Error::Form {
             wanted: "one reply",
             found: "trailing bytes"

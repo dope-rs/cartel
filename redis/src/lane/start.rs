@@ -1,4 +1,5 @@
 use crate::{config, lane, wire};
+use dope::queue;
 use dope_manifold::io;
 use o3::data::bytes::write;
 
@@ -174,31 +175,31 @@ impl Start {
         })
     }
 
-    pub(crate) fn turn<'d, I: io::Io<'d, Peer = ()>>(
+    pub(crate) fn turn(
         &mut self,
         hello: &mut lane::Hello,
-        io: &mut I,
+        input: &mut io::Input<'_>,
+        out: &mut queue::Space<'_>,
     ) -> Result<bool, crate::Error> {
         use crate::Fault;
-        self.drive(hello, io)
+        self.drive(hello, input, out)
             .map_err(|cause| Fault::Denied(hello.causes.keep(cause)).into())
     }
 
-    fn drive<'d, I: io::Io<'d, Peer = ()>>(
+    fn drive(
         &mut self,
         hello: &lane::Hello,
-        io: &mut I,
+        input: &mut io::Input<'_>,
+        out: &mut queue::Space<'_>,
     ) -> Result<bool, crate::Error> {
         if let Self::Send { is_told } = *self {
-            let mut space = io.space();
-            let mut out = space.lend().window();
+            let mut out = out.lend().window();
             *self = Self::write(hello, is_told, &mut out)?;
             out.keep();
         }
-        let (mut input, mut out) = io.split(());
         if let Self::Wait { is_met, left, half } = self {
             while *left != 0 {
-                let Some((first, bytes)) = half.read(&mut input)? else {
+                let Some((first, bytes)) = half.read(input)? else {
                     return Ok(false);
                 };
                 if *is_met {
@@ -211,7 +212,7 @@ impl Start {
             }
         }
         let next = if let Self::After { index, half } = self {
-            let Some((first, bytes)) = half.read(&mut input)? else {
+            let Some((first, bytes)) = half.read(input)? else {
                 return Ok(false);
             };
             hello.after[*index].parse(first, bytes)?;
@@ -223,7 +224,7 @@ impl Start {
             if out.put(&check.bytes).is_err() {
                 return Err(crate::Error::Room {
                     need: check.bytes.len(),
-                    spare: out.left(),
+                    spare: out.spare(),
                 });
             }
             *self = Self::After {

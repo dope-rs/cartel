@@ -18,7 +18,10 @@ struct Values;
 #[dope_fiber::service]
 impl Values {
     async fn serve(&mut self, db: redis::Database) -> Result<(), redis::Error> {
-        use redis::command::{decr, del, get, incr, raw};
+        use redis::{
+            Command,
+            command::{decr, del, get, incr},
+        };
         use std::time::Duration;
         assert_eq!(db.client_getname::<String>().await?, "first");
         assert_eq!(db.get::<Option<i64>>("n").await?, None);
@@ -40,7 +43,10 @@ impl Values {
         let (err, n) = db.multi((get::<i64>("list").checked(), decr("n"))).await?;
         assert!(matches!(err, Err(e) if e.code() == "WRONGTYPE"));
         assert_eq!(n, 42);
-        let calls = [raw::<i64>("INCR", ["n"]), raw::<i64>("DECR", ["n"])];
+        let calls = [
+            Command::raw::<i64>("INCR", ["n"]),
+            Command::raw::<i64>("DECR", ["n"]),
+        ];
         assert_eq!(db.multi(&calls[..]).await?, [43, 42]);
         assert!(matches!(db.multi((del(&[] as &[&str]),)).await,
             Err(redis::Error::Database(e)) if e.code() == "ERR"));

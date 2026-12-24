@@ -1,7 +1,7 @@
-use crate::{ask, command, lane, words};
+use crate::{ask, lane, words};
 use o3::data::bytes::write;
 
-pub(crate) struct Admit<W, R, const SHARED: bool>(pub(crate) command::Command<W, R>);
+pub(crate) struct Admit<W, R, const SHARED: bool>(pub(crate) crate::Command<W, R>);
 
 impl<W: words::Sequence, R: crate::Shape, const SHARED: bool> ask::Question
     for Admit<W, R, SHARED>
@@ -21,6 +21,6 @@ impl<W: words::Sequence, R: crate::Shape, const SHARED: bool> ask::Question
     }
 
     fn answer(first: lane::First, bytes: &[u8]) -> Result<R, crate::Error> {
-        command::Command::<W, R>::answer(first, bytes)
+        crate::Command::<W, R>::answer(first, bytes)
     }
 }

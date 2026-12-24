@@ -15,9 +15,9 @@ pub(super) fn batches() -> proc_macro2::TokenStream {
         types.push(format_ident!("T{n}"));
         let at = (0..n as usize).map(Index::from).collect::<Vec<_>>();
         items.extend(quote::quote! {
-            impl<#(#words, #types),*> ask::Sealed for (#(command::Command<#words, #types>,)*) {}
+            impl<#(#words, #types),*> ask::Sealed for (#(crate::Command<#words, #types>,)*) {}
             impl<#(#words: words::Sequence, #types: crate::Shape),*> Batch
-                for (#(command::Command<#words, #types>,)*) {
+                for (#(crate::Command<#words, #types>,)*) {
                 type Own = (#(#types,)*);
                 fn count(&self) -> u32 { #n }
                 fn is_kept(&self) -> bool { false #(|| self.#at.is_kept())* }

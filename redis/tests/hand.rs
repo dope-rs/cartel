@@ -39,12 +39,12 @@ struct Asker<'a> {
 
 impl Asker<'_> {
     fn end(&self, fault: Option<redis::Fault>, done: desk::Busy<'_, '_, '_, Pool>) {
-        use redis::{Batch, command::Command, wire::Reply};
+        use redis::{Batch, wire::Reply};
         let bytes = done.bytes();
         let end = match fault {
             Some(why) => Err(why.into()),
-            None if bytes == b"+PONG\r\n" => Command::<(), ()>::read(bytes),
-            None => <&[Command<(), ()>]>::read(&mut Reply::new(bytes)).map(drop),
+            None if bytes == b"+PONG\r\n" => redis::Command::<(), ()>::read(bytes),
+            None => <&[redis::Command<(), ()>]>::read(&mut Reply::new(bytes)).map(drop),
         };
         self.ends.borrow_mut().push(end);
         done.end();
@@ -85,11 +85,11 @@ impl<'d> chore::Chore<'d> for Asker<'_> {
                     use redis::command::ping;
                     ping().write(&mut out)
                 } else {
-                    use redis::command::{publish, raw};
-                    let begin = raw::<()>("MULTI", ()).write(&mut out);
+                    use redis::command::publish;
+                    let begin = redis::Command::raw::<()>("MULTI", ()).write(&mut out);
                     begin
                         .and_then(|()| publish("a", b"b").write(&mut out))
-                        .and_then(|()| raw::<()>("EXEC", ()).write(&mut out))
+                        .and_then(|()| redis::Command::raw::<()>("EXEC", ()).write(&mut out))
                 };
                 end.expect("room");
                 out.keep();

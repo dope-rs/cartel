@@ -112,7 +112,7 @@ impl Life {
         assert_eq!(Todo::text(2).run(db).await?.as_deref(), Some("b"));
         self.0.stop().expect("stop PostgreSQL");
         let gone = Todo::group().run(db).await;
-        assert!(gone.is_err_and(|error| error.is_unavailable()));
+        assert!(gone.is_err_and(|error| error.is_away()));
         self.0.run().expect("run PostgreSQL again");
         assert_eq!(
             Todo::text(1)

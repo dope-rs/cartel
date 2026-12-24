@@ -57,17 +57,22 @@ impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> io::Protocol<'d> for Link<'d, H, 
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, crate::Error> {
+            hold,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, crate::Error> {
         let pool = host.desk();
-        let now = io.now();
+        let now = wire.seen.now;
         if let Some(start) = &mut self.start {
-            if !start.turn(&mut pool.own.login, &mut io)? {
-                return Ok(io.read());
+            let (login, out) = (&mut pool.own.login, &mut wire.out.space());
+            if !start.turn(login, &mut wire.input, out)? {
+                use dope_manifold::io::Step;
+                return Ok(Step::Read.into());
             }
             self.start = None;
             if self.told.is_some() {
@@ -87,7 +92,7 @@ impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> io::Protocol<'d> for Link<'d, H, 
             }
             *due = now.after(AGAIN);
         }
-        self.asks.turn(pool, hold, io)
+        self.asks.turn(pool, hold, wire)
     }
 
     fn late(&mut self, _: Option<&mut ()>) -> ops::ControlFlow<()> {

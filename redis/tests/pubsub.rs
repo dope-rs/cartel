@@ -14,7 +14,7 @@ fn missed(count: u64) -> redis::Error {
 }
 
 #[dope_fiber::fiber]
-async fn after(news: &mut redis::Subscriber) -> Result<(usize, Vec<u8>), redis::Error> {
+async fn after(news: &mut redis::Listener) -> Result<(usize, Vec<u8>), redis::Error> {
     let mut count = 0;
     loop {
         match news.next().timeout(LONG).await {
@@ -241,10 +241,7 @@ impl Restart {
         assert_eq!(orders.next().timeout(LONG).await, Err(LOST));
         assert_eq!(orders.next().timeout(SHORT).await, Err(redis::Error::Late));
         let end = news.subscribe("late").timeout(LONG).await.err();
-        assert!(
-            matches!(&end, Some(error) if error.is_unavailable()),
-            "{end:?}"
-        );
+        assert!(matches!(&end, Some(error) if error.is_away()), "{end:?}");
 
         self.0 = Some(common::Server::on(port, &[]).expect("Redis"));
         assert_eq!(orders.next().timeout(LONG).await, Err(LOST));

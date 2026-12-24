@@ -1,4 +1,4 @@
-use crate::{command, config, defaults, lane, words};
+use crate::{config, defaults, lane, words};
 use dope::timer;
 use dope_fiber::{ask::hold, resource};
 use std::{fmt, num};
@@ -121,7 +121,7 @@ impl Database {
         name: &str,
         args: impl words::Sequence,
     ) -> impl dope_fiber::Op<Output = Result<T, crate::Error>> {
-        let call = command::raw::<T>(name, args);
+        let call = crate::Command::raw::<T>(name, args);
         self.ask(crate::ask::Admit::<_, _, true>(call))
     }
 
@@ -133,8 +133,8 @@ impl Database {
     }
 
     pub fn connection(self) -> impl dope_fiber::Op<Output = Result<Connection, crate::Error>> {
-        use crate::{db::open::Open, lane::Ask};
-        let ping = crate::ask::Call::new(command::ping());
+        use crate::{command::ping, db::open::Open, lane::Ask};
+        let ping = crate::ask::Call::new(ping());
         let keep = self.handle.hold(Ask::keep(defaults::ANSWER), (), ping);
         let most = self.most;
         Open { keep, most }
@@ -167,7 +167,7 @@ impl Connection {
         name: &str,
         args: impl words::Sequence,
     ) -> impl dope_fiber::Op<Output = Result<T, crate::Error>> {
-        let call = command::raw::<T>(name, args);
+        let call = crate::Command::raw::<T>(name, args);
         self.ask(crate::ask::Admit::<_, _, false>(call))
     }
 

@@ -2,9 +2,9 @@ use crate::pubsub;
 use cartel_core::feed;
 use dope_fiber::ask::{self, part};
 
-pub struct Subscriber(pub(super) feed::Ear<pubsub::Post>);
+pub struct Listener(pub(super) feed::Ear<pubsub::Post>);
 
-impl Subscriber {
+impl Listener {
     pub fn subscribe(
         &mut self,
         channel: impl AsRef<[u8]>,

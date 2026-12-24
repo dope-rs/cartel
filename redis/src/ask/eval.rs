@@ -45,7 +45,7 @@ impl<K: words::Sequence, A: words::Sequence, T: crate::Shape> ask::Question for 
     }
 
     fn answer(first: lane::First, bytes: &[u8]) -> Result<T, crate::Error> {
-        use crate::command::one;
+        use crate::ask::command::one;
         one(first.reply(bytes), bytes)
     }
 

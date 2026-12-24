@@ -1,5 +1,6 @@
 use crate::{db::listen, lane, login, stmt::plan};
 use cartel_core::feed;
+use dope::queue;
 use dope_manifold::{desk, io, log};
 use o3::data::bytes::write::{self, swap};
 use std::net;
@@ -12,11 +13,10 @@ impl swap::Words<QUOTE> for Twice {
     const LIST: &'static [(u8, &'static str)] = &[(b'"', "\"\"")];
 }
 
-fn say<B>(mut space: io::Space<'_, B>, text: impl write::Phrase) -> Result<(), io::Stall<B>> {
-    use dope_manifold::io::Why;
+fn say(space: queue::Space<'_>, text: impl write::Phrase) -> Result<(), io::Step> {
     use o3::data::bytes::write::Scribe as _;
-    let mut out = space.lend().window();
-    out.put(text).map_err(|_full| io::Stall::new(Why::Room))?;
+    let mut out = space.window();
+    out.put(text).map_err(|_full| io::Step::Room)?;
     out.keep();
     Ok(())
 }
@@ -86,15 +86,15 @@ impl<'d> lane::Then<'d> for Link<'d> {
         Self(feed::Line::up(desk))
     }
 
-    fn turn<I: io::Io<'d, Peer = ()>>(
+    fn turn<'w, O: io::Out<'w, &'d [u8]>>(
         &mut self,
         desk: &mut desk::Desk<'d, listen::Feed>,
         hold: &mut desk::Lane<'d, listen::Feed>,
-        mut io: I,
-    ) -> Result<io::Answer<I>, crate::Error> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, crate::Error> {
         let line = &mut self.0;
-        hear(line, desk, hold, &mut io.input())?;
-        line.serve(desk, hold, io.wake());
+        hear(line, desk, hold, &mut wire.input)?;
+        line.serve(desk, hold, wire.seen.wake());
         while let Some(word) = line.word() {
             use crate::wire::Simple;
             use o3::data::bytes::write::swap::Text;
@@ -105,13 +105,12 @@ impl<'d> lane::Then<'d> for Link<'d> {
             };
             let name = Text::<Twice, QUOTE>::new(&word.name().text);
             let text = Simple::query((verb, (name, "\""))).map_err(crate::Error::Send)?;
-            if let Err(stall) = say(io.space(), text) {
-                return Ok(io.again(stall));
+            if let Err(step) = say(wire.out.space(), text) {
+                return Ok(step.into());
             }
             word.sent();
         }
-        let is_begun = !io.input().is_empty();
-        Ok(line.rest(io, is_begun))
+        Ok(line.rest(!wire.input.is_empty()).into())
     }
 
     fn is_quiet(&self) -> bool {

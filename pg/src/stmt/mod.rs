@@ -59,7 +59,7 @@ impl Stmt {
     }
 
     pub(crate) fn refused(&self, report: crate::Report) -> crate::Error {
-        crate::Error::Statement {
+        crate::Error::Stmt {
             name: self.name,
             sql: self.sql,
             report,

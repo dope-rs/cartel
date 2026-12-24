@@ -4,6 +4,7 @@ use crate::{
     stmt::{look, plan},
     wire,
 };
+use dope::queue;
 use dope_manifold::{io, log};
 use o3::data::bytes::write;
 use std::{collections, mem};
@@ -60,8 +61,8 @@ pub(crate) struct Prepare {
 }
 
 /// all that is left but the room for a Sync
-fn rest<'o, B>(out: &'o mut io::Space<'_, B>) -> write::Window<'o> {
-    let most = out.left().saturating_sub(wire::SYNC.len());
+fn rest<'o>(out: &'o mut queue::Space<'_>) -> write::Window<'o> {
+    let most = out.spare().saturating_sub(wire::SYNC.len());
     out.lend().most(most).window()
 }
 
@@ -109,11 +110,12 @@ impl Prepare {
         self.check.left + self.asks.left + self.shut.left == 0 && self.lock.ahead.is_empty()
     }
 
-    pub(crate) fn send<L: log::Log, B>(
+    /// once all is known, or what is waited for until then
+    pub(crate) fn send<L: log::Log>(
         &mut self,
-        out: &mut io::Space<'_, B>,
+        out: &mut queue::Space<'_>,
         login: &mut login::State,
-    ) -> Result<crate::login::Step, crate::Error> {
+    ) -> Result<Result<login::Known, io::Step>, crate::Error> {
         if !self.shut.wrong.is_empty() {
             let mut out = out.lend().window();
             self.shut.left = self.shut.wrong.len();
@@ -142,18 +144,18 @@ impl Prepare {
             next = list.next();
         }
         if is_whole {
-            self.ask::<L, B>(out, login);
+            self.ask::<L>(out, login);
         }
         if self.is_over() {
-            return Ok(crate::login::Step::Ready(mem::take(&mut self.known)));
+            return Ok(Ok(mem::take(&mut self.known)));
         }
         self.expect = if self.check.left == 0 { b'2' } else { b'1' };
         out.put(wire::SYNC)
-            .map_err(|_stall| crate::Error::Broken("missing Sync space"))?;
-        Ok(crate::login::Step::Read)
+            .map_err(|_full| crate::Error::Broken("missing Sync space"))?;
+        Ok(Err(io::Step::Read))
     }
 
-    fn ask<L: log::Log, B>(&mut self, out: &mut io::Space<'_, B>, login: &mut login::State) {
+    fn ask<L: log::Log>(&mut self, out: &mut queue::Space<'_>, login: &mut login::State) {
         while let Some(asked) = self.asks.list.get(self.asks.left) {
             let mut text = rest(out);
             let bound = match asked {

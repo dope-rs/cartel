@@ -132,7 +132,7 @@ impl News {
             panic!("more than one connection for all")
         };
         let end = other.next().timeout(LONG).await;
-        assert!(matches!(&end, Err(error) if error.is_unavailable()));
+        assert!(matches!(&end, Err(error) if error.is_away()));
         until(db, "LISTEN", gone).await?;
         Work::tell("second", "again").run(db).await?;
         assert_eq!(after(&mut other).await?, (1, "again".into()));

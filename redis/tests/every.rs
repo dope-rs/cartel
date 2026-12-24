@@ -3,7 +3,6 @@ pub mod common;
 use redis::{command, words};
 use std::{fmt, io, net, time};
 
-type Command<W, R, const HELD: bool> = command::Command<W, R, HELD>;
 type Texts = Vec<String>;
 type Pairs<T> = Vec<(String, T)>;
 type Entries = Pairs<Pairs<String>>;
@@ -88,10 +87,7 @@ struct Table {
 
 impl Table {
     /// what each word of the server is read to, each asked of the same state
-    fn both<W, R, const HELD: bool>(
-        &mut self,
-        call: &Command<W, R, HELD>,
-    ) -> [Result<R, redis::Error>; 2]
+    fn both<W, R>(&mut self, call: impl Into<command::Held<W, R>>) -> [Result<R, redis::Error>; 2]
     where
         W: words::Sequence,
         R: redis::Shape,
@@ -99,7 +95,7 @@ impl Table {
         use o3::data::bytes::write::Window;
         let mut text = [0; 1 << 10];
         let mut out = Window::new(&mut text);
-        call.write(&mut out).expect("words");
+        call.into().write(&mut out).expect("words");
         let count = out.count();
         [&mut self.two, &mut self.three].map(|peer| {
             for words in STATE {
@@ -114,18 +110,18 @@ impl Table {
                     reply.splice(at..at + 5, *b"_\r\n");
                 }
             }
-            Command::<W, R, HELD>::read(&reply)
+            redis::Command::<W, R>::read(&reply)
         })
     }
 
     #[track_caller]
-    fn is<W, R, const HELD: bool>(&mut self, call: Command<W, R, HELD>, want: R)
+    fn is<W, R>(&mut self, call: impl Into<command::Held<W, R>>, want: R)
     where
         W: words::Sequence,
         R: redis::Shape + fmt::Debug + PartialEq,
     {
         let want = Ok(want);
-        for (word, found) in ["RESP2", "RESP3"].iter().zip(self.both(&call)) {
+        for (word, found) in ["RESP2", "RESP3"].iter().zip(self.both(call)) {
             if found != want {
                 use std::panic::Location;
                 let line = Location::caller().line();
@@ -137,7 +133,7 @@ impl Table {
 
     /// a statement that says no more than that it is done
     #[track_caller]
-    fn done<W: words::Sequence, const HELD: bool>(&mut self, call: Command<W, (), HELD>) {
+    fn done<W: words::Sequence>(&mut self, call: impl Into<command::Held<W, ()>>) {
         self.is(call, ());
     }
 }
@@ -233,7 +229,7 @@ fn keys(table: &mut Table) {
     table.is(scan(0, Some(b"s"), Some(1_000)), (0, texts(&["s"])));
     table.is(scan(0, Some(b"no*"), Some(1_000)), (0, texts(&[])));
     table.is(dump::<Option<Vec<u8>>>("none"), None);
-    for text in table.both(&dump::<Vec<u8>>("n")) {
+    for text in table.both(dump::<Vec<u8>>("n")) {
         assert_ne!(text, Ok(vec![]));
     }
 }
@@ -273,16 +269,22 @@ fn hashes(table: &mut Table) {
     table.is(hgetall("none"), texts(&[]));
     let names = texts(&["a", "b"]);
     table.is(hscan_novalues("h", 0, None, Some(9)), (0, names));
-    table.is(command::raw("HSCAN", ["h", "0"]), (0_u64, named(&all)));
+    table.is(
+        redis::Command::raw("HSCAN", ["h", "0"]),
+        (0_u64, named(&all)),
+    );
     let words = ["deep", "2", "WITHVALUES"];
-    for rows in table.both(&command::raw::<Pairs<u64>>("HRANDFIELD", words)) {
+    for rows in table.both(redis::Command::raw::<Pairs<u64>>("HRANDFIELD", words)) {
         let mut rows = rows.expect("in any order");
         rows.sort();
         assert_eq!(rows, pairs(&[("a", 1), ("b", 2)]));
     }
-    table.is(command::raw("HRANDFIELD", words), Both { a: 1, b: 2 });
+    table.is(
+        redis::Command::raw("HRANDFIELD", words),
+        Both { a: 1, b: 2 },
+    );
     let later = time::Duration::from_secs(9);
-    match table.both(&hpexpire_xx("h", later, &["a", "none"])) {
+    match table.both(hpexpire_xx("h", later, &["a", "none"])) {
         [Ok(two), Ok(three)] => assert_eq!([two, three], [[0, -2]; 2]),
         [Err(redis::Error::Database(why)), Err(_)] => {
             let why = why.message();
@@ -373,11 +375,14 @@ fn sorted(table: &mut Table) {
     table.is(zrevrange_withscores::<Vec<Row>>("none", 0, -1), vec![]);
 
     table.is(zscan("z", 0, None, Some(9)), (0, pairs(&up)));
-    table.is(command::raw("ZSCORE", ["z", "bob"]), "-7".to_owned());
-    table.is(command::raw("ZPOPMIN", ["z"]), ("bob".to_owned(), -7.0));
-    table.is(command::raw("ZPOPMIN", ["z", "2"]), pairs(&up[..2]));
+    table.is(redis::Command::raw("ZSCORE", ["z", "bob"]), "-7".to_owned());
     table.is(
-        command::raw("ZMSCORE", ["z", "ada", "none"]),
+        redis::Command::raw("ZPOPMIN", ["z"]),
+        ("bob".to_owned(), -7.0),
+    );
+    table.is(redis::Command::raw("ZPOPMIN", ["z", "2"]), pairs(&up[..2]));
+    table.is(
+        redis::Command::raw("ZMSCORE", ["z", "ada", "none"]),
         [Some(1.5), None],
     );
 }
@@ -484,10 +489,10 @@ fn host(table: &mut Table) {
     table.is(client_getname::<Option<String>>(), None);
     table.done(client_setname("me"));
     table.is(client_getname(), "me".to_owned());
-    for list in table.both(&client_list()) {
+    for list in table.both(client_list()) {
         assert!(list.expect("clients").starts_with(b"id="));
     }
-    for id in table.both(&client_id()) {
+    for id in table.both(client_id()) {
         assert_ne!(id.expect("a number"), 0);
     }
     let limits = named(&[("maxmemory", "0")]);
@@ -497,15 +502,15 @@ fn host(table: &mut Table) {
     table.is(client_kill_addr("127.0.0.1:1"), 0);
     table.done(config_set(&[("maxmemory", "0")]));
     table.done(config_resetstat());
-    for text in table.both(&debug_object("n")) {
+    for text in table.both(debug_object("n")) {
         assert!(text.expect("a line").contains("encoding:int"));
     }
     table.is(info(Some(b"server")), Lines { arch_bits: 64 });
-    for text in table.both(&info::<String>(None)) {
+    for text in table.both(info::<String>(None)) {
         assert!(text.expect("lines").starts_with("# Server\r\n"));
     }
     table.done(acl_setuser("bob", &["on", ">pw", "~*", "+@all"]));
-    for user in table.both(&acl_getuser::<User>("bob")) {
+    for user in table.both(acl_getuser::<User>("bob")) {
         let user = user.expect("bob");
         assert!(user.flags.contains(&"on".into()), "{user:?}");
         assert_eq!(user.commands, "+@all");
@@ -543,7 +548,7 @@ fn scripts(table: &mut Table) {
     let all = named(&[("a", "1"), ("b", "x")]);
     table.is(eval(&hash, One("h"), ()), all);
     let words = ["z", "0", "1", "WITHSCORES"];
-    table.is(command::raw("ZRANGE", words), rows);
+    table.is(redis::Command::raw("ZRANGE", words), rows);
 }
 
 /// each command stands in this table: what it says, what the server answers in both of its words, the type, the value

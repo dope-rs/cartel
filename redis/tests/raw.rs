@@ -1,6 +1,5 @@
 pub mod common;
 
-use redis::command;
 use std::time;
 
 const SHORT: time::Duration = time::Duration::from_millis(500);
@@ -38,7 +37,7 @@ impl Blocks {
         ] {
             let one = db.raw::<()>(name, args).timeout(SHORT).await;
             assert_eq!(one, Err(redis::Error::Held), "{:?}", args.last());
-            let batch = db.multi((command::raw::<()>(name, args),));
+            let batch = db.multi((redis::Command::raw::<()>(name, args),));
             let batch = batch.timeout(SHORT).await;
             assert_eq!(batch, Err(redis::Error::Held), "{:?}", args.last());
         }
@@ -159,7 +158,7 @@ impl Refused {
             let error = Err(&error);
             let one = db.raw::<()>(word, ["2"]).timeout(SHORT).await;
             assert_eq!(one.as_ref(), error, "{word}");
-            let batch = db.multi((command::raw::<()>(word, ["2"]),));
+            let batch = db.multi((redis::Command::raw::<()>(word, ["2"]),));
             let batch = batch.timeout(SHORT).await.map(drop);
             assert_eq!(batch.as_ref(), error, "{word}");
             if is_held {

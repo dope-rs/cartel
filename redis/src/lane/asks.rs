@@ -1,17 +1,12 @@
 use crate::{
     defaults,
     lane::{self, pulse},
-    wire,
+    store, wire,
 };
 use dope::{timer, wake};
 use dope_manifold::{desk, io};
 use o3::data::queue;
 use std::ops;
-
-const fn full<B>() -> io::Stall<B> {
-    use dope_manifold::io::Why;
-    io::Stall::new(Why::Room)
-}
 
 enum State {
     Free,
@@ -54,11 +49,11 @@ enum Look {
     Over,
 }
 
-enum Step<B> {
+/// what a lane that is not open does next
+enum Stand {
     Open,
     Stop,
-    Again(io::Stall<B>),
-    Close,
+    Over(io::Step),
 }
 
 pub(crate) struct Asks<'d> {
@@ -97,6 +92,35 @@ impl<'d> Asks<'d> {
         }
     }
 
+    /// one word of Redis, that it lives or which keys have changed, and how long it is
+    fn word(
+        bytes: &[u8],
+        pulse: &mut pulse::Pulse,
+        told: &store::Told,
+    ) -> Result<usize, crate::Error> {
+        use crate::wire::{Item, Reply};
+        let mut reply = Reply::new(bytes);
+        match reply.next()? {
+            Item::Text(b"PONG") => pulse.pong()?,
+            Item::List(2) if reply.text()? == b"invalidate" => match reply.next()? {
+                Item::Nil => told.change(None),
+                Item::List(count) => {
+                    for _ in 0..count {
+                        told.change(Some(reply.text()?));
+                    }
+                }
+                other => return other.wrong("the keys that have changed"),
+            },
+            // a word of a later Redis that says nothing of keys
+            Item::List(_) if bytes.first() == Some(&b'>') => {
+                reply = Reply::new(bytes);
+                reply.skip()?;
+            }
+            _ => return Err(wire::Broken::ODD.into()),
+        }
+        Ok(bytes.len() - reply.left())
+    }
+
     /// what Redis says of its own accord, or that it lives; whether it has come whole
     #[cold]
     fn hear(
@@ -104,31 +128,19 @@ impl<'d> Asks<'d> {
         pool: &mut desk::Desk<'d, lane::Redis>,
         input: &mut io::Input<'_>,
     ) -> Result<bool, crate::Error> {
-        use crate::wire::{Item, Reply};
         let Some(pulse) = &mut self.pulse else {
             return Err(wire::Broken::ODD.into());
         };
-        let seen = lane::Skim::one(lane::End::Push).feed(input.bytes())?;
-        let lane::Seen::End(count, ..) = seen else {
-            return Ok(false);
+        match Self::word(input.bytes(), pulse, &pool.own.told) {
+            Ok(count) => input.take(count).ok_or(wire::Broken::ODD)?,
+            Err(error) => {
+                let seen = lane::Skim::one(lane::End::Push).feed(input.bytes())?;
+                return match seen {
+                    lane::Seen::End(..) => Err(error),
+                    _ => Ok(false),
+                };
+            }
         };
-        let bytes = input.take(count).ok_or(wire::Broken::ODD)?;
-        let mut reply = Reply::new(bytes);
-        match reply.next()? {
-            Item::Text(b"PONG") => pulse.pong()?,
-            Item::List(2) if reply.text()? == b"invalidate" => match reply.next()? {
-                Item::Nil => pool.own.told.change(None),
-                Item::List(count) => {
-                    for _ in 0..count {
-                        pool.own.told.change(Some(reply.text()?));
-                    }
-                }
-                other => return other.wrong("the keys that have changed"),
-            },
-            // a word of a later Redis that says nothing of keys
-            Item::List(_) if bytes.first() == Some(&b'>') => {}
-            _ => return Err(wire::Broken::ODD.into()),
-        }
         Ok(true)
     }
 
@@ -250,50 +262,53 @@ impl<'d> Asks<'d> {
     }
 
     #[cold]
-    fn stand<B>(
+    fn stand<'w>(
         &mut self,
         pool: &mut desk::Desk<'d, lane::Redis>,
         hold: &mut desk::Lane<'d, lane::Redis>,
         wake: wake::Wake<'d>,
-        out: &mut io::Space<'_, B>,
-    ) -> Result<Step<B>, crate::Error> {
+        out: &mut impl io::Out<'w, &'d [u8]>,
+    ) -> Stand {
         loop {
             match self.phase {
-                Phase::Open => return Ok(Step::Open),
+                Phase::Open => return Stand::Open,
                 Phase::Half => {
                     let Some((tag, _)) = self.flight.back() else {
-                        return Ok(Step::Close);
+                        return Stand::Over(io::Step::Close);
                     };
                     let mut order = tag.open(pool);
                     if order.is_left() {
-                        return Ok(Step::Close);
+                        return Stand::Over(io::Step::Close);
                     }
+                    let mut space = out.space();
                     let text = order.bytes();
-                    let is_cut = out.left() < text.len();
-                    let count = match out.pour(text) {
-                        Ok(count) => count,
-                        Err(stall) => return Ok(Step::Again(stall)),
-                    };
+                    let is_cut = space.spare() < text.len();
+                    let count = space.pour(text);
+                    if is_cut && count == 0 {
+                        return Stand::Over(out.tide().full());
+                    }
                     order.taken(count);
                     if order.is_fin() {
                         self.phase = Phase::Open;
                     }
                     if is_cut {
-                        return Ok(Step::Again(full()));
+                        return Stand::Over(io::Step::Room);
                     }
                     if let Phase::Half = self.phase {
-                        return Ok(Step::Stop);
+                        return Stand::Stop;
                     }
                 }
                 Phase::Replica => match hold.pull(pool, wake) {
                     Some(desk::Next::Query(pull)) => pull.refuse(desk::Miss::Lost.into()),
                     Some(desk::Next::Reset(())) => self.phase = Phase::Reset,
-                    None => return Ok(Step::Stop),
+                    None => return Stand::Stop,
                 },
                 Phase::Reset if !self.flight.is_empty() || self.part.is_some() => {
-                    return Ok(Step::Stop);
+                    return Stand::Stop;
                 }
-                Phase::Reset if !matches!(self.state, State::Clean) => return Ok(Step::Close),
+                Phase::Reset if !matches!(self.state, State::Clean) => {
+                    return Stand::Over(io::Step::Close);
+                }
                 Phase::Reset => {
                     self.phase = Phase::Open;
                     self.state = State::Free;
@@ -303,108 +318,105 @@ impl<'d> Asks<'d> {
         }
     }
 
-    pub(crate) fn turn<P: io::Io<'d, Peer = ()>>(
+    pub(crate) fn turn<'w, O: io::Out<'w, &'d [u8]>>(
         &mut self,
         pool: &mut desk::Desk<'d, lane::Redis>,
         hold: &mut desk::Lane<'d, lane::Redis>,
-        mut io: P,
-    ) -> Result<io::Answer<P>, crate::Error> {
-        let wake = io.wake();
-        let now = io.now();
-        let (mut input, mut out) = io.split(());
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, crate::Error> {
+        let (wake, now) = (wire.seen.wake(), wire.seen.now);
         if let Some(pulse) = &mut self.pulse
-            && !input.is_empty()
+            && !wire.input.is_empty()
         {
             pulse.heard = now;
         }
-        while !input.is_empty() {
+        while !wire.input.is_empty() {
             if self.part.is_none()
                 && let Some((tag, kind)) = self.flight.get(0)
-                && let Some((count, first)) = lane::First::whole(kind.kind(), input.bytes())
-                && tag.open(pool).part(&mut input, count).is_ok()
+                && let Some((count, first)) = lane::First::whole(kind.kind(), wire.input.bytes())
+                && tag.open(pool).part(&mut wire.input, count).is_ok()
             {
                 if let Look::Over = self.leave(pool, first, lane::End::Plain, None)? {
-                    return Ok(io.close());
+                    return Ok(io::Step::Close.into());
                 }
                 continue;
             }
             use crate::defaults::MESSAGE;
-            match self.look(pool, &mut input, now.after(MESSAGE))? {
+            match self.look(pool, &mut wire.input, now.after(MESSAGE))? {
                 Look::Told => {}
                 Look::Stop => break,
-                Look::Held => return Ok(io.wait()),
-                Look::Over => return Ok(io.close()),
+                Look::Held => return Ok(io::Step::Wait.into()),
+                Look::Over => return Ok(io::Step::Close.into()),
             }
         }
-        loop {
-            use crate::lane::Ask;
+        'lane: loop {
             if !matches!(self.phase, Phase::Open) {
-                match self.stand(pool, hold, wake, &mut out)? {
-                    Step::Open => {}
-                    Step::Stop => break,
-                    Step::Again(stall) => return Ok(io.again(stall)),
-                    Step::Close => return Ok(io.close()),
+                match self.stand(pool, hold, wake, &mut wire.out) {
+                    Stand::Open => {}
+                    Stand::Stop => break,
+                    Stand::Over(step) => return Ok(step.into()),
                 }
             }
-            let is_first = self.flight.is_empty();
-            let Some(room) = self.flight.room() else {
-                break;
-            };
-            let pull = match hold.pull(pool, wake) {
-                Some(desk::Next::Query(pull)) => pull,
-                Some(desk::Next::Reset(())) => {
-                    self.phase = Phase::Reset;
-                    continue;
+            let mut out = wire.out.space();
+            loop {
+                use crate::lane::Ask;
+                let is_first = self.flight.is_empty();
+                let Some(room) = self.flight.room() else {
+                    break 'lane;
+                };
+                let pull = match hold.pull(pool, wake) {
+                    Some(desk::Next::Query(pull)) => pull,
+                    Some(desk::Next::Reset(())) => {
+                        self.phase = Phase::Reset;
+                        continue 'lane;
+                    }
+                    None => break 'lane,
+                };
+                let asked = pull.ask();
+                let text = asked.bytes;
+                if text.is_empty() || out.spare() == 0 {
+                    return Ok(io::Step::Room.into());
                 }
-                None => break,
-            };
-            let asked = pull.ask();
-            let text = asked.bytes;
-            if text.is_empty() || out.left() == 0 {
-                return Ok(io.again(full()));
-            }
-            let is_cut = out.left() < text.len();
-            let is_part = is_cut || !asked.is_fin;
-            if is_part && !is_first {
-                break;
-            }
-            let count = match out.pour(text) {
-                Ok(count) => count,
-                Err(stall) => return Ok(io.again(stall)),
-            };
-            let (tag, Ask { kind, .. }) = pull.mark(count);
-            room.push((tag, kind));
-            if is_first && let Some(pulse) = &mut self.pulse {
-                pulse.heard = now;
-            }
-            if matches!(kind.kind(), lane::Kind::Keep) {
-                self.state = State::Clean;
-            }
-            if is_part {
-                self.phase = Phase::Half;
-                if is_cut {
-                    return Ok(io.again(full()));
+                let is_cut = out.spare() < text.len();
+                let is_part = is_cut || !asked.is_fin;
+                if is_part && !is_first {
+                    break 'lane;
                 }
-                break;
+                let count = out.pour(text);
+                let (tag, Ask { kind, .. }) = pull.mark(count);
+                room.push((tag, kind));
+                if is_first && let Some(pulse) = &mut self.pulse {
+                    pulse.heard = now;
+                }
+                if matches!(kind.kind(), lane::Kind::Keep) {
+                    self.state = State::Clean;
+                }
+                if is_part {
+                    self.phase = Phase::Half;
+                    if is_cut {
+                        return Ok(io::Step::Room.into());
+                    }
+                    break 'lane;
+                }
             }
         }
         if let Some(pulse) = &mut self.pulse {
             if self.flight.is_empty()
-                && let Err(stall) = pulse.send(&mut out, now)
+                && let Err(step) = pulse.send(wire.out.space(), now)
             {
-                return Ok(io.again(stall));
+                return Ok(step.into());
             }
             return Ok(match &self.part {
-                Some(Part::Held(..)) => io.wait(),
-                _ => io.read().by(pulse.until()),
+                Some(Part::Held(..)) => io::Step::Wait.into(),
+                _ => io::Step::Read.by(pulse.until()),
             });
         }
         use crate::defaults::PATIENCE;
         Ok(match &self.part {
-            Some(Part::Half(_, _, until) | Part::Rest(_, _, _, until)) => io.read().by(*until),
-            Some(Part::Held(..)) => io.wait(),
-            None if self.flight.is_empty() => io.rest(),
-            None => io.read().by(now.after(PATIENCE)),
+            Some(Part::Half(_, _, until) | Part::Rest(_, _, _, until)) => io::Step::Read.by(*until),
+            Some(Part::Held(..)) => io::Step::Wait.into(),
+            None if self.flight.is_empty() => io::Step::Rest.into(),
+            None => io::Step::Read.by(now.after(PATIENCE)),
         })
     }
 

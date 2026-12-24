@@ -41,6 +41,8 @@ pub(super) fn emit(
     let args = layout.params.iter().map(|(id, _ty)| id);
     let send = if is_text {
         quote::quote!(self.ask(ask::Eval::new(#(#args),*)))
+    } else if stays {
+        quote::quote!(self.ask(#name(#(#args),*).0))
     } else {
         quote::quote!(self.ask(#name(#(#args),*)))
     };
@@ -53,7 +55,7 @@ pub(super) fn emit(
         let empty = if generics.params.is_empty() {
             quote::quote!(Ok(<#reply>::default()))
         } else {
-            quote::quote!(Command::<(), #reply, false>::read(b"*0\r\n"))
+            quote::quote!(crate::Command::<(), #reply>::read(b"*0\r\n"))
         };
         quote::quote! {
             if #list.is_empty() {
@@ -90,10 +92,15 @@ pub(super) fn emit(
         }
     }
     let (first, names, words) = layout.finish(name)?;
+    let act = quote::quote!(const { ask::Act::typed(#first, &[#(#names),*], #stays) });
+    let mut kind = quote::quote!(crate::Command);
+    let mut call = quote::quote!(crate::Command::new(#words, #act));
+    if stays {
+        kind = quote::quote!(Held);
+        call = quote::quote!(Held(#call));
+    }
     calls.extend(quote::quote! {
-        #vis fn #name #generics(#inputs) -> Command<impl words::Sequence, #reply, #stays> {
-            Command { words: #words, reply: marker::PhantomData, act: const { ask::Act::typed(#first, &[#(#names),*], #stays) } }
-        }
+        #vis fn #name #generics(#inputs) -> #kind<impl words::Sequence, #reply> { #call }
     });
     Ok(())
 }

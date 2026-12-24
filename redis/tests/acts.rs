@@ -25,7 +25,7 @@ impl Acts<'_> {
             for some in all.as_chunks::<16>().0 {
                 let ends = loop {
                     self.0.open();
-                    while db.ping().await.is_err_and(|error| error.is_unavailable()) {}
+                    while db.ping().await.is_err_and(|error| error.is_away()) {}
                     self.0.hold(0);
                     let asked = some.each_ref();
                     let asked = asked.map(|name| db.raw::<()>(name, ()).timeout(limit));
@@ -53,7 +53,7 @@ impl Acts<'_> {
             let held = loop {
                 match db.connection().await {
                     Ok(held) => break held,
-                    Err(error) => assert!(error.is_unavailable(), "{error}"),
+                    Err(error) => assert!(error.is_away(), "{error}"),
                 }
             };
             self.0.hold(0);

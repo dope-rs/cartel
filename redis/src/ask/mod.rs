@@ -2,6 +2,7 @@ mod act;
 mod admit;
 pub(super) mod batch;
 mod call;
+pub(super) mod command;
 mod eval;
 mod fill;
 mod look;

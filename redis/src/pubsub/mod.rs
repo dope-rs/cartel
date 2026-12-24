@@ -6,9 +6,9 @@ use dope_fiber::{
 };
 use std::num;
 
+pub(super) mod listener;
 pub(super) mod message;
 mod post;
-pub(super) mod sub;
 
 pub(crate) use post::Post;
 
@@ -70,20 +70,20 @@ impl PubSub {
     pub fn subscribe(
         self,
         channel: impl AsRef<[u8]>,
-    ) -> impl dope_fiber::Op<Output = Result<sub::Subscriber, crate::Error>> {
+    ) -> impl dope_fiber::Op<Output = Result<listener::Listener, crate::Error>> {
         part::Safe(dope_fiber::block! {
             let name = name(channel.as_ref(), false)?;
-            feed::Ear::open(self.handle, self.most, name).await.map(sub::Subscriber)
+            feed::Ear::open(self.handle, self.most, name).await.map(listener::Listener)
         })
     }
 
     pub fn psubscribe(
         self,
         pattern: impl AsRef<[u8]>,
-    ) -> impl dope_fiber::Op<Output = Result<sub::Subscriber, crate::Error>> {
+    ) -> impl dope_fiber::Op<Output = Result<listener::Listener, crate::Error>> {
         part::Safe(dope_fiber::block! {
             let name = name(pattern.as_ref(), true)?;
-            feed::Ear::open(self.handle, self.most, name).await.map(sub::Subscriber)
+            feed::Ear::open(self.handle, self.most, name).await.map(listener::Listener)
         })
     }
 }

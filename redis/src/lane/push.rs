@@ -1,9 +1,9 @@
 use crate::{
-    command,
     lane::{self, pulse},
     pubsub, wire, words,
 };
 use cartel_core::feed;
+use dope::queue;
 use dope_manifold::{conn, desk, io};
 use dope_sys::socket::addr;
 use std::{marker, ops};
@@ -162,18 +162,17 @@ impl Reader {
     }
 }
 
-fn say<B>(
-    mut space: io::Space<'_, B>,
-    call: &command::Command<impl words::Sequence, ()>,
-) -> Result<Result<(), io::Stall<B>>, crate::Error> {
-    use dope_manifold::io::Why;
-    let mut out = space.lend().window();
+fn say(
+    space: queue::Space<'_>,
+    call: &crate::Command<impl words::Sequence, ()>,
+) -> Result<Result<(), io::Step>, crate::Error> {
+    let mut out = space.window();
     match call.write(&mut out) {
         Ok(()) => {
             out.keep();
             Ok(Ok(()))
         }
-        Err(crate::Error::Room { .. }) => Ok(Err(io::Stall::new(Why::Room))),
+        Err(crate::Error::Room { .. }) => Ok(Err(io::Step::Room)),
         Err(error) => Err(error),
     }
 }
@@ -227,20 +226,24 @@ impl<'d, H: desk::Lend<'d, pubsub::Feed, I>, I> io::Protocol<'d> for Push<'d, H,
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, crate::Error> {
+            hold,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, crate::Error> {
         let desk = host.desk();
-        let now = io.now();
+        let now = wire.seen.now;
         let (line, reader) = match &mut self.line {
             Some(line) => line,
             None => {
                 use cartel_core::feed::Line;
-                if !self.start.turn(&mut desk.own.login, &mut io)? {
-                    return Ok(io.read());
+                let (login, out) = (&mut desk.own.login, &mut wire.out.space());
+                if !self.start.turn(login, &mut wire.input, out)? {
+                    return Ok(io::Step::Read.into());
                 }
                 let reader = Reader {
                     skim: Reader::PUSHED,
@@ -252,31 +255,30 @@ impl<'d, H: desk::Lend<'d, pubsub::Feed, I>, I> io::Protocol<'d> for Push<'d, H,
             }
         };
         reader.pulse.heard = now;
-        reader.hear(line, desk, hold, &mut io.input())?;
-        line.serve(desk, hold, io.wake());
+        reader.hear(line, desk, hold, &mut wire.input)?;
+        line.serve(desk, hold, wire.seen.wake());
         while let Some(word) = line.word() {
             use crate::command::{psubscribe, punsubscribe, subscribe, unsubscribe};
             let (text, is_glob) = (&*word.name().text, word.name().is_glob);
             let end = match (word.is_on, is_glob) {
-                (true, false) => say(io.space(), &subscribe(text)),
-                (true, true) => say(io.space(), &psubscribe(text)),
-                (false, false) => say(io.space(), &unsubscribe(text)),
-                (false, true) => say(io.space(), &punsubscribe(text)),
+                (true, false) => say(wire.out.space(), &subscribe(text)),
+                (true, true) => say(wire.out.space(), &psubscribe(text)),
+                (false, false) => say(wire.out.space(), &unsubscribe(text)),
+                (false, true) => say(wire.out.space(), &punsubscribe(text)),
             };
-            if let Err(stall) = end? {
-                return Ok(io.again(stall));
+            if let Err(step) = end? {
+                return Ok(step.into());
             }
             word.sent();
         }
-        if let Err(stall) = reader.pulse.send(&mut io.space(), now) {
-            return Ok(io.again(stall));
+        if let Err(step) = reader.pulse.send(wire.out.space(), now) {
+            return Ok(step.into());
         }
-        let is_begun = reader.size != 0 || !io.input().is_empty();
-        let answer = line.rest(io, is_begun);
+        let step = line.rest(reader.size != 0 || !wire.input.is_empty());
         Ok(if line.is_late() {
-            answer
+            step.into()
         } else {
-            answer.by(reader.pulse.until())
+            step.by(reader.pulse.until())
         })
     }
 

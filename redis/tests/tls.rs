@@ -60,7 +60,7 @@ fn refused(config: &redis::Config, text: &str) {
         panic!("{error:?}")
     };
     assert!(cause.to_string().contains(text), "{cause}");
-    assert!(!error.is_unavailable());
+    assert!(!error.is_away());
 }
 
 #[test]
@@ -111,8 +111,5 @@ fn tls() {
     refused(&db, "for another name");
     let plain = common::Server::config(port);
     let end = plain.run(Private).expect("worker");
-    assert!(
-        matches!(&end, Err(error) if error.is_unavailable()),
-        "{end:?}"
-    );
+    assert!(matches!(&end, Err(error) if error.is_away()), "{end:?}");
 }

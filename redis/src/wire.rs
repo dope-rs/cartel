@@ -290,13 +290,6 @@ impl<'l> Reply<'l> {
         }
     }
 
-    pub(crate) const fn whole(item: Item<'l>) -> Self {
-        Self {
-            rest: &[],
-            first: Some(item),
-        }
-    }
-
     pub(crate) fn seen(head: Head, bytes: &'l [u8]) -> Self {
         match head.cut(bytes, bytes.len()) {
             Ok((Part::Item(item), rest)) => Self {
@@ -309,12 +302,16 @@ impl<'l> Reply<'l> {
 
     pub fn lines(&mut self) -> Result<impl Iterator<Item = (&'l [u8], Self)>, crate::Error> {
         Ok(self.text()?.split(|&b| b == b'\n').filter_map(|line| {
-            let (key, _, value) = scan::Hit::find(line, b":").ok()?.parts();
-            let rest = match value.strip_suffix(b"\r") {
+            let (key, _, rest) = scan::Hit::find(line, b":").ok()?.parts();
+            let text = match rest.strip_suffix(b"\r") {
                 Some(trimmed) => trimmed,
-                None => value,
+                None => rest,
             };
-            Some((key, Self::whole(Item::Text(rest))))
+            let value = Self {
+                rest: &[],
+                first: Some(Item::Text(text)),
+            };
+            Some((key, value))
         }))
     }
 

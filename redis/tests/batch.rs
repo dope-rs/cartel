@@ -8,7 +8,7 @@ struct Batch(common::Peer);
 impl Batch {
     async fn serve(&mut self, db: redis::Database) {
         use dope_fiber::{Op, several::Either};
-        use redis::command::raw;
+        use redis::Command;
         let peer = &self.0;
         let get = common::Play::wire("GET", &["n"]);
         let incr = common::Play::wire("INCR", &["n"]);
@@ -36,7 +36,10 @@ impl Batch {
         assert!(
             matches!(refused, Err(redis::Error::Database(e)) if e.message() == "NOPERM incr denied")
         );
-        let calls = [raw::<i64>("GET", ["n"]), raw::<i64>("INCR", ["n"])];
+        let calls = [
+            Command::raw::<i64>("GET", ["n"]),
+            Command::raw::<i64>("INCR", ["n"]),
+        ];
         let (refused, ()) = (
             db.multi(&calls[..]),
             peer.reply(
@@ -92,7 +95,7 @@ impl Batch {
             let cause = error.source();
             let is_open = cause.is_some_and(|cause| cause.is::<Unsure>());
             assert_eq!(is_open, is_done, "{error}");
-            assert!(!error.is_unavailable());
+            assert!(!error.is_away());
         }
         let (nil, ()) = (
             db.multi(&calls[..]),

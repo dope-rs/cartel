@@ -15,7 +15,7 @@ mod store;
 pub mod wire;
 pub mod words;
 
-pub use ask::batch::Batch;
+pub use ask::{batch::Batch, command::Command};
 pub use cartel_gen::Shape;
 pub use db::{
     config::{Config, Login},
@@ -23,7 +23,7 @@ pub use db::{
 };
 pub use error::Error;
 pub use fault::Fault;
-pub use pubsub::{PubSub, message::Message, sub::Subscriber};
+pub use pubsub::{PubSub, listener::Listener, message::Message};
 pub use report::Report;
 pub use script::Script;
 pub use shape::Shape;

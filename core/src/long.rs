@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope::queue;
 use o3::data::bytes::write;
 use std::cell;
 
@@ -30,7 +30,7 @@ impl Long {
         &self,
         item: &W,
         from: usize,
-        space: &mut io::Space<'_, io::Apart>,
+        space: &mut queue::Space<'_>,
     ) -> Result<Option<usize>, W::Error> {
         let bytes = match self.0.get() {
             Some(bytes) => bytes,
@@ -43,7 +43,7 @@ impl Long {
             },
         };
         let rest = bytes.get(from..).unwrap_or_default();
-        let count = space.pour(rest).unwrap_or(0);
+        let count = space.pour(rest);
         Ok((count < rest.len()).then_some(from + count))
     }
 

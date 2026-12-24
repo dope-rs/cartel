@@ -16,7 +16,7 @@ pub(crate) use bind::Bind;
 pub(crate) use keys::{Keys, Round};
 pub(crate) use known::Known;
 pub(crate) use proof::Proof;
-pub(crate) use start::{Start, Step};
+pub(crate) use start::Start;
 pub(crate) use state::State;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

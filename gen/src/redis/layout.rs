@@ -150,7 +150,7 @@ fn frame(
 ) -> proc_macro2::TokenStream {
     let head = syn::LitByteStr::new(head.as_bytes(), name.span());
     let words = words.unwrap_or_else(|| quote::quote!(()));
-    quote::quote!(Frame::<_, _, #fixed, #list> { head: #head, words: #words })
+    quote::quote!(words::Frame::<_, _, #fixed, #list> { head: #head, words: #words })
 }
 
 fn part(id: &syn::Ident, ty: &syn::Type, list: &mut bool) -> proc_macro2::TokenStream {
