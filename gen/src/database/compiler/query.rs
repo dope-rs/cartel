@@ -1,7 +1,7 @@
 use crate::{
     database::{
         self, bindings,
-        compiler::{self, expr, model, scope},
+        compiler::{self, model, scope},
     },
     ext,
 };
@@ -114,7 +114,7 @@ fn project(
     columns: &mut Vec<database::sql::Sql>,
 ) -> syn::Result<(proc_macro2::TokenStream, Option<model::Row<model::Model>>)> {
     if let Some(arg) = arg {
-        use crate::database::compiler::expr::Level;
+        use crate::database::compiler::expr::{self, Level};
         let (mut fields, body) = bindings::closure(ctx, arg, sides, outer)?;
         fields.scoped = scoped;
         return expr::project(ctx, &fields, body, columns, Level::Output);
