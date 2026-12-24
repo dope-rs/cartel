@@ -81,7 +81,6 @@ impl Batch {
                 false,
             ),
         ] {
-            use dope::Unsure;
             use std::error::Error as _;
             let (out, ()) = (
                 db.multi((command::get::<i64>("n"), command::incr("n"))),
@@ -93,7 +92,7 @@ impl Batch {
                 panic!("Redis refuses")
             };
             let cause = error.source();
-            let is_open = cause.is_some_and(|cause| cause.is::<Unsure>());
+            let is_open = cause.is_some_and(|cause| cause.is::<dope::Unsure>());
             assert_eq!(is_open, is_done, "{error}");
             assert!(!error.is_away());
         }
@@ -183,4 +182,25 @@ impl Refused {
 #[test]
 fn refused() {
     common::Play::run(Refused(common::Peer::default()));
+}
+
+/// a reply finds no room here: a read may be asked again, of a write nobody knows
+#[test]
+fn room() {
+    use dope::Away;
+    use dope_manifold::desk::Miss;
+    use redis::Fault;
+    use std::error::Error as _;
+    let full = Fault::Miss(Miss::Full);
+    let read = redis::Error::from(full);
+    assert!(read.source().is_some_and(|cause| cause.is::<Away>()));
+    let write = redis::Error::Unknown {
+        name: "INCR".into(),
+        why: Some(full),
+    };
+    assert!(
+        write
+            .source()
+            .is_some_and(|cause| cause.is::<dope::Unsure>())
+    );
 }

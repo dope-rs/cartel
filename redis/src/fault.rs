@@ -47,6 +47,7 @@ impl fmt::Display for Fault {
             Self::Miss(desk::Miss::Refused(code)) => write!(f, "Redis connection failed: {code}"),
             Self::Miss(desk::Miss::Lost) => f.write_str("Redis connection lost"),
             Self::Miss(desk::Miss::Long) => crate::Error::Long.fmt(f),
+            Self::Miss(miss @ desk::Miss::Full) => miss.fmt(f),
             Self::Denied(reason) => reason.fmt(f),
             Self::Broken(at) => write!(f, "invalid Redis reply at byte {at}"),
             Self::Name(cause) => write!(f, "Redis host: {cause}"),

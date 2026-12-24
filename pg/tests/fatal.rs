@@ -286,3 +286,18 @@ impl Lives {
 fn lives() {
     common::Play(1).run(Lives(common::Peer::open(256)));
 }
+
+/// an answer finds no room here: a read may be asked again, of a write nobody knows
+#[test]
+fn room() {
+    use dope::{Away, Unsure};
+    use std::error::Error as _;
+    let full = pg::Fault::Miss(desk::Miss::Full);
+    let read = pg::Error::from(full);
+    assert!(read.source().is_some_and(|cause| cause.is::<Away>()));
+    let write = pg::Error::Unknown {
+        name: "Item.put",
+        why: Some(full),
+    };
+    assert!(write.source().is_some_and(|cause| cause.is::<Unsure>()));
+}

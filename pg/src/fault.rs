@@ -54,6 +54,7 @@ impl fmt::Display for Fault {
             }
             Self::Miss(desk::Miss::Lost) => f.write_str("PostgreSQL connection lost"),
             Self::Miss(desk::Miss::Long) => crate::Error::Long.fmt(f),
+            Self::Miss(miss @ desk::Miss::Full) => miss.fmt(f),
             Self::Name(cause) => write!(f, "PostgreSQL host: {cause}"),
             Self::Tls(cause) => write!(f, "PostgreSQL over TLS: {cause}"),
             Self::Late => f.write_str("PostgreSQL connection timed out"),
