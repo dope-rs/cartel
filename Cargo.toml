@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["core", "gen", "pg", "redis", "sqlite"]
+
+[workspace.package]
+version = "0.50.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://github.com/dope-rs/cartel"
+license = "MIT"
+authors = ["inq <gofiri@gmail.com>"]
+exclude = ["tests"]
+
+[workspace.dependencies]
+cartel-core = { path = "core", version = "0.50.0" }
+cartel-gen = { path = "gen", version = "0.50.0" }
+dope = { path = "../dope/layer0/core", version = "0.81.0" }
+dope-dns = { path = "../dope/layer2/dns", version = "0.81.0" }
+dope-fiber = { path = "../dope/layer2/fiber", version = "0.81.0" }
+dope-manifold = { path = "../dope/layer1/manifold", version = "0.81.0" }
+dope-sys = { path = "../dope/layer0/sys", version = "0.81.0" }
+dope-test = { path = "../dope/layer2/test", version = "0.81.0" }
+dope-tls = { path = "../dope/layer2/tls", version = "0.81.0" }
+o3 = { path = "../o3", version = "0.70.0" }
+
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive"] }
+libsqlite3-sys = { version = "0.41.0", features = ["bundled"] }
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+stringprep = "0.1.5"
+syn = { version = "3.0.10", features = ["full", "extra-traits", "visit", "visit-mut"] }
+unicode-normalization = "0.1.26"
+zeroize = "1.9.2"
+
+[profile.release]
+panic = "abort"

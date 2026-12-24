@@ -1,0 +1,105 @@
+use crate::lane;
+use dope::timer;
+use dope_manifold::{conn, desk, io};
+use dope_sys::socket::addr;
+use std::{marker, ops};
+
+/// one connection for questions; on that of the caches Redis tells what has changed as well
+pub struct Link<'d, H, I> {
+    /// until it is open
+    start: Option<lane::Start>,
+    asks: lane::Asks<'d>,
+    /// the peer, and when the log may hear of a trouble again
+    told: Option<(Option<addr::Internet>, timer::Due)>,
+    host: marker::PhantomData<fn(&mut H, I)>,
+}
+
+impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> conn::Kind<'d> for Link<'d, H, I> {
+    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Intake = conn::Own<{ desk::LANES }>;
+    type Door = desk::Dial<'d, lane::Redis, I>;
+    type Pace = cartel_core::defaults::Pace;
+    const BESIDE: bool = true;
+}
+
+impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> dope_tls::Secure<'d, dope_tls::Client>
+    for Link<'d, H, I>
+{
+    fn tls(host: &mut H, _: &mut desk::Lane<'d, lane::Redis>, _: u8) -> Option<dope_tls::Client> {
+        host.desk().own.login.tls.clone()
+    }
+}
+
+impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> desk::Carry<'d, lane::Redis> for Link<'d, H, I> {
+    fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
+        cause.into()
+    }
+}
+
+impl<'d, H: desk::Lend<'d, lane::Redis, I>, I> io::Protocol<'d> for Link<'d, H, I> {
+    type Host = H;
+    type Hold = desk::Lane<'d, lane::Redis>;
+    type Work = ();
+    type Load = &'d [u8];
+    type Error = crate::Error;
+    const RX: usize = crate::defaults::WINDOW;
+    const TX: usize = <lane::Redis as desk::Pool>::UP;
+    const DUPLEX: bool = true;
+    const FIRST: bool = true;
+
+    fn open(host: &mut H, hold: &mut Self::Hold, from: io::Origin) -> Self {
+        let is_told = hold.serves(host.desk()) == lane::Redis::TOLD;
+        Self {
+            start: Some(lane::Start::Send { is_told }),
+            asks: lane::Asks::new(),
+            told: is_told.then_some((from.peer, timer::Due::PAST)),
+            host: marker::PhantomData,
+        }
+    }
+
+    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+        &mut self,
+        io::Turn {
+            hold, host, mut io, ..
+        }: io::Turn<'_, 'd, Self, P>,
+    ) -> Result<io::Answer<P>, crate::Error> {
+        let pool = host.desk();
+        let now = io.now();
+        if let Some(start) = &mut self.start {
+            if !start.turn(&mut pool.own.login, &mut io)? {
+                return Ok(io.read());
+            }
+            self.start = None;
+            if self.told.is_some() {
+                pool.own.told.stands();
+                hold.clean(pool);
+                self.asks.watch(now);
+            }
+        }
+        if let Some((peer, due)) = &mut self.told
+            && due.is_past(now)
+            && let Some(error) = pool.own.told.trouble()
+        {
+            use crate::defaults::AGAIN;
+            use dope_manifold::log::Log as _;
+            if let Some(peer) = peer {
+                H::Log::warn(format_args!("{}: {error}", peer.into_std()));
+            }
+            *due = now.after(AGAIN);
+        }
+        self.asks.turn(pool, hold, io)
+    }
+
+    fn late(&mut self, _: Option<&mut ()>) -> ops::ControlFlow<()> {
+        match &self.start {
+            None => self.asks.late(),
+            Some(_) => ops::ControlFlow::Break(()),
+        }
+    }
+
+    fn end(self, host: &mut H, _: io::Cause<crate::Error>) {
+        if self.told.is_some() {
+            host.desk().own.told.lost();
+        }
+    }
+}

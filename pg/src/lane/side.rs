@@ -1,0 +1,110 @@
+use crate::{login, stmt::plan};
+use dope_manifold::{conn, desk, io, log};
+use dope_sys::socket::addr;
+use std::{marker, net, ops};
+
+pub trait Then<'d>: Sized {
+    type Pool: desk::Pool<Fault = crate::Fault>;
+    const PLAN: plan::Plan;
+    const TX: usize;
+
+    fn login(own: &mut <Self::Pool as desk::Pool>::Own) -> &mut login::State;
+    fn begin(desk: &desk::Desk<'d, Self::Pool>, known: login::Known) -> Self;
+    fn turn<I: io::Io<'d, Peer = ()>>(
+        &mut self,
+        desk: &mut desk::Desk<'d, Self::Pool>,
+        hold: &mut desk::Lane<'d, Self::Pool>,
+        io: I,
+    ) -> Result<io::Answer<I>, crate::Error>;
+    fn is_quiet(&self) -> bool;
+    fn end<L: log::Log>(self, peer: Option<net::SocketAddr>, cause: io::Cause<crate::Error>);
+}
+
+enum Phase<T> {
+    Start(Box<login::Start>),
+    Then(T),
+}
+
+pub struct Side<T, H, I> {
+    phase: Phase<T>,
+    peer: Option<addr::Internet>,
+    host: marker::PhantomData<fn(&mut H, I)>,
+}
+
+impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> conn::Kind<'d> for Side<T, H, I> {
+    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+    type Intake = conn::Own<1>;
+    type Door = desk::Dial<'d, T::Pool, I>;
+    type Pace = cartel_core::defaults::Pace;
+    const BESIDE: bool = true;
+}
+
+impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> dope_tls::Secure<'d, dope_tls::Client>
+    for Side<T, H, I>
+{
+    fn tls(host: &mut H, _: &mut desk::Lane<'d, T::Pool>, _: u8) -> Option<dope_tls::Client> {
+        T::login(&mut host.desk().own).tls.clone()
+    }
+}
+
+impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> desk::Carry<'d, T::Pool> for Side<T, H, I> {
+    fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
+        cause.into()
+    }
+}
+
+impl<'d, T: Then<'d>, H: desk::Lend<'d, T::Pool, I>, I> io::Protocol<'d> for Side<T, H, I> {
+    type Host = H;
+    type Hold = desk::Lane<'d, T::Pool>;
+    type Work = ();
+    type Load = &'d [u8];
+    type Error = crate::Error;
+    const RX: usize = crate::defaults::WINDOW;
+    const TX: usize = T::TX;
+    const DUPLEX: bool = true;
+    const FIRST: bool = true;
+
+    fn open(_: &mut H, _: &mut Self::Hold, from: io::Origin) -> Self {
+        Self {
+            phase: Phase::Start(Box::new(login::Start::Send(from.leaf.map(Box::from)))),
+            peer: from.peer,
+            host: marker::PhantomData,
+        }
+    }
+
+    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+        &mut self,
+        io::Turn {
+            hold, host, mut io, ..
+        }: io::Turn<'_, 'd, Self, P>,
+    ) -> Result<io::Answer<P>, crate::Error> {
+        let desk = host.desk();
+        loop {
+            let start = match &mut self.phase {
+                Phase::Then(then) => return then.turn(desk, hold, io),
+                Phase::Start(start) => start,
+            };
+            let login = T::login(&mut desk.own);
+            let known;
+            (io, known) = match start.turn::<H::Log, P>(T::PLAN, login, io)? {
+                Ok(ready) => ready,
+                Err(answer) => return Ok(answer),
+            };
+            self.phase = Phase::Then(T::begin(desk, known));
+        }
+    }
+
+    fn late(&mut self, _: Option<&mut ()>) -> ops::ControlFlow<()> {
+        match &self.phase {
+            Phase::Then(then) if then.is_quiet() => ops::ControlFlow::Continue(()),
+            _ => ops::ControlFlow::Break(()),
+        }
+    }
+
+    fn end(self, _: &mut H, cause: io::Cause<crate::Error>) {
+        if let Phase::Then(then) = self.phase {
+            let peer = self.peer.map(addr::Internet::into_std);
+            then.end::<H::Log>(peer, cause);
+        }
+    }
+}

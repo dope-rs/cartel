@@ -1,0 +1,30 @@
+[package]
+name = "cartel-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Async PostgreSQL driver"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude.workspace = true
+
+[lib]
+name = "pg"
+
+[dependencies]
+cartel-core.workspace = true
+cartel-gen.workspace = true
+dope.workspace = true
+dope-dns.workspace = true
+dope-fiber.workspace = true
+dope-manifold.workspace = true
+dope-sys.workspace = true
+dope-tls.workspace = true
+o3.workspace = true
+stringprep.workspace = true
+unicode-normalization.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+dope-test.workspace = true
