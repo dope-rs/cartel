@@ -3,7 +3,7 @@
 use crate::common::shop;
 use dope_test::alloc;
 use sqlite::value;
-use std::time;
+use std::{io, time};
 
 pub mod common;
 
@@ -47,9 +47,13 @@ impl Answers {
         assert!(matches!(torn.next().await, Err(sqlite::Error::Closed)));
         // in a transaction one waits for the other, and a read that is given up changes nothing
         let mut tx = db.begin().await?;
-        let mut flow = shop::Number::flow(9).run(&mut tx);
-        assert_eq!(flow.next().await?, Some(1));
-        drop(flow);
+        for _ in 0..2 {
+            let mut flow = shop::Number::flow(9).run(&mut tx);
+            assert_eq!(flow.next().await?, Some(1));
+            drop(flow);
+            let mut rows = shop::Number::each(9).run(&tx).await?;
+            assert_eq!(rows.next().transpose()?, Some(1));
+        }
         let two = (
             shop::Number::sum(100_000).run(&tx),
             shop::Number::upto(3).run(&tx),
@@ -64,10 +68,10 @@ impl Answers {
 }
 
 #[test]
-fn answers() -> Result<(), sqlite::Error> {
+fn answers() -> Result<(), dope_fiber::Exit> {
     let (_dir, mut config) = common::file("answers");
     config.limits.hold = time::Duration::from_secs(10);
-    config.run(Answers).expect("a worker")
+    config.run(Answers)
 }
 
 struct Limits(sqlite::Limits);
@@ -107,7 +111,7 @@ impl Limits {
 }
 
 #[test]
-fn limits() -> Result<(), sqlite::Error> {
+fn limits() -> Result<(), dope_fiber::Exit> {
     for (rows, bytes, ms) in [(256, 512, 100), (257, 513, 100), (257, 514, 100), (1, 1, 0)] {
         let (_dir, mut config) = common::file("limits");
         config.limits = sqlite::Limits {
@@ -116,35 +120,9 @@ fn limits() -> Result<(), sqlite::Error> {
             hold: time::Duration::from_millis(ms),
             ..config.limits
         };
-        config.run(Limits(config.limits)).expect("a worker")?;
+        config.run(Limits(config.limits))?;
     }
     Ok(())
-}
-
-struct Turns;
-
-#[dope_fiber::service]
-impl Turns {
-    async fn serve(&mut self, db: sqlite::Database<shop::All>) -> Result<(), sqlite::Error> {
-        use dope_fiber::several::Join;
-        use std::cell::Cell;
-        let ran = &Cell::new(false);
-        let long = block! {
-            let rows = shop::Number::upto(100_000).run(db).await?;
-            assert!(ran.get(), "nobody else had a turn");
-            assert!(rows.into_iter().eq(1..=100_000));
-            Ok(())
-        };
-        let (end, ()) = (long, block! { ran.set(true) }).join().await;
-        end
-    }
-}
-
-#[test]
-fn turns() -> Result<(), sqlite::Error> {
-    let (_dir, mut config) = common::file("turns");
-    config.limits.rows = 100_000;
-    config.run(Turns).expect("a worker")
 }
 
 struct Walk;
@@ -176,11 +154,33 @@ impl dope_fiber::Service for Walk {
     }
 }
 
+struct Wrong;
+
+#[dope_fiber::service]
+impl Wrong {
+    async fn serve(&mut self, _db: sqlite::Database<shop::All>) -> io::Result<()> {
+        use std::io::Error;
+        Err(Error::other("no such shop"))
+    }
+}
+
+/// a start that failed and a program that failed end a `main` alike, each in its own words
+#[test]
+fn exit() {
+    use sqlite::Config;
+    let (dir, config) = common::file("exit");
+    let end = config.run(Wrong);
+    assert_eq!(format!("{:?}", end.err()), "Some(no such shop)");
+    let nowhere = Config::from(dir.join("none/exit.db"));
+    let end = format!("{:?}", nowhere.run(Wrong).err());
+    assert!(end.contains("unable to open database file"), "{end}");
+}
+
 /// a walk through lent rows takes no memory
 #[test]
-fn walk() -> Result<(), sqlite::Error> {
+fn walk() -> Result<(), dope_fiber::Exit> {
     let (_dir, config) = common::file("walk");
-    config.run(Walk).expect("a worker")
+    config.run(Walk)
 }
 
 #[derive(sqlite::Table)]
@@ -258,7 +258,7 @@ impl Changed {
 
 /// what the opening has found is looked at again when the schema has changed
 #[test]
-fn changed() -> Result<(), sqlite::Error> {
+fn changed() -> Result<(), dope_fiber::Exit> {
     let (_dir, config) = common::file("changed");
-    config.run(Changed).expect("a worker")
+    config.run(Changed)
 }

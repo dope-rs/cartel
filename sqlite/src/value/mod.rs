@@ -1,3 +1,4 @@
+use o3::proof::range;
 use std::fmt;
 
 mod param;
@@ -140,6 +141,24 @@ cartel_gen::each! {
     impl Param for Each {
         fn bind(&self, to: crate::Slot<'_>) -> Result<crate::Bound, crate::Error> {
             to.whole(*self as i128)
+        }
+    }
+
+    impl<C: range::Clause> Value for range::Fitted<Each, C> {
+        type View<'l> = Self;
+        const CLASS: crate::Class = crate::Class::Integer;
+        fn read(field: crate::Field<'_>) -> Result<Self, Cause> {
+            let n = field.integer()?;
+            Self::try_new(n).map_err(|_away| Cause::Range(n))
+        }
+        fn own(view: Self) -> Result<Self, Cause> {
+            Ok(view)
+        }
+    }
+
+    impl<C: range::Clause> Param for range::Fitted<Each, C> {
+        fn bind(&self, to: crate::Slot<'_>) -> Result<crate::Bound, crate::Error> {
+            self.get().bind(to)
         }
     }
 }

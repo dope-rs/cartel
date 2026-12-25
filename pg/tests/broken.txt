@@ -1,0 +1,93 @@
+bool | 02 | invalid boolean 2
+bool | 0101 | invalid length 2
+i32 | 01 | invalid length 1
+String | 6162ff | invalid UTF-8 at byte 2
+Range<i64> | 03 | invalid range flags 3
+Range<i64> | 0a | invalid range flags 10
+Range<i64> | 14 | invalid range flags 20
+Range<i64> | 20 | invalid range flags 32
+Range<i64> | 40 | invalid range flags 64
+Range<i64> | 80 | invalid range flags 128
+Range<i64> | 01 78 | trailing data
+Range<i64> |  | truncated data
+Range<i64> | 00 ffffffff | unexpected NULL
+Range<i64> | 00 00000004 00000001 | invalid length 4
+Range<i64> | 02 00000008 0000000000000003 00000008 0000000000000009 00 | trailing data
+Range<i64> | 18 | Bounds(Unbounded, Unbounded)
+Vec<i32> | 00000002 00000000 00000017 | unsupported array dimension count 2
+Vec<i32> | 00000000 00000000 00000010 | unexpected elements of boolean
+Vec<i32> | 00000000 00000002 00000017 | invalid array flags 2
+Vec<i32> | 00000001 00000000 00000017 7fffffff 00000001 | truncated data
+Vec<i32> | 00000000 00000000 00000017 78 | trailing data
+Vec<i32> | 00000000 00000000 00 | truncated data
+Vec<i32> | 00000001 00000000 00000017 00000001 00000001 ffffffff | unexpected NULL
+Vec<bool> | 00000001 00000000 00000010 00000001 00000001 00000001 01 78 | trailing data
+Vec<bool> | 00000001 00000000 00000010 00000001 00000001 00000001 02 | invalid boolean 2
+Jsonb | 01 7b7d | {}
+Jsonb | 02 7b7d | invalid JSONB at byte 0
+Jsonb | 7b7d | invalid JSONB at byte 0
+Jsonb |  | invalid JSONB at byte 0
+Jsonb | 01 22ff22 | invalid UTF-8 at byte 1
+Strings | 01 5b226f6b225d | strings
+Strings | 01 5b325d | invalid JSONB at byte 1
+Strings | 01 5b22ff225d | invalid UTF-8 at byte 2
+Strings | 5b5d | invalid JSONB at byte 0
+Date |  | invalid input syntax for type date
+Date | 2000-01-01 | Date(0)
+Date | 0001-01-01 BC | Date(-730485)
+Date | infinity | Date(2147483647)
+Date | 0000-01-01 | invalid input syntax for type date
+Date | 02000-01-01 | invalid input syntax for type date
+Date | 001-01-01 | invalid input syntax for type date
+Date | 2000-02-30 | invalid input syntax for type date
+Date | 1900-02-29 | invalid input syntax for type date
+Date | 2000-13-01 | invalid input syntax for type date
+Date | 2000-1-01 | invalid input syntax for type date
+Date | 2000-01-1 | invalid input syntax for type date
+Date | 2000-01-01  | invalid input syntax for type date
+Date |  2000-01-01 | invalid input syntax for type date
+Date | 4714-11-23 BC | invalid input syntax for type date
+Date | 5874898-01-01 | invalid input syntax for type date
+Date | 2000-01-01x | invalid input syntax for type date
+Time | 24:00:00 | Time(86400000000)
+Time | 25:00:00 | invalid input syntax for type time
+Time | 24:00:00.000001 | invalid input syntax for type time
+Time | 01:60:00 | invalid input syntax for type time
+Time | 01:00:60 | invalid input syntax for type time
+Time | 12:00 | invalid input syntax for type time
+Time | 1:01:01 | invalid input syntax for type time
+Time | 10:1:01 | invalid input syntax for type time
+Time | 11:11:1 | invalid input syntax for type time
+Time | 11:11:11. | invalid input syntax for type time
+Time | 11:11:11.1234567890 | invalid input syntax for type time
+Time | 11:11:11Z | invalid input syntax for type time
+Time | infinity | invalid input syntax for type time
+Timestamp | 2000-01-01 00:00:00 | Timestamp(0)
+Timestamp | -infinity | Timestamp(-9223372036854775808)
+Timestamp | 2000-01-01 | invalid input syntax for type timestamp
+Timestamp | 2000-01-01T00:00:00Z | invalid input syntax for type timestamp
+Timestamp | 2000-01-01x00:00:00 | invalid input syntax for type timestamp
+Timestamp | 294276-12-31T23:59:59.9999995 | invalid input syntax for type timestamp
+Timestamp | 4714-11-23T23:59:59 BC | invalid input syntax for type timestamp
+Timestamptz | 2000-01-01t00:00:00Z | Timestamptz(0)
+Timestamptz | 2000-01-01 00:00:00z | Timestamptz(0)
+Timestamptz | 2000-01-01T07:00:00+07 | Timestamptz(0)
+Timestamptz | 2000-01-01T05:30:00+05:30 | Timestamptz(0)
+Timestamptz | 1999-12-31T20:30:00-03:30 | Timestamptz(0)
+Timestamptz | 1999-12-31T16:07:02-07:52:58 | Timestamptz(0)
+Timestamptz | 1999-12-31T23:59:59.9999995Z | Timestamptz(0)
+Timestamptz | 2000-01-01T00:00:00 | invalid input syntax for type timestamptz
+Timestamptz | 2000-01-01T00:00:00+16 | invalid input syntax for type timestamptz
+Timestamptz | 2000-01-01T00:00:00+01:60 | invalid input syntax for type timestamptz
+Timestamptz | 2000-01-01T00:00:00+0100 | invalid input syntax for type timestamptz
+Timestamptz | 2000-01-01T00:00:00Z  | invalid input syntax for type timestamptz
+Timestamptz | 2000-01-01T00:00:00-1 | invalid input syntax for type timestamptz
+Timestamptz | 294276-12-31T23:59:59-01:00 | invalid input syntax for type timestamptz
+Timestamptz | 4714-11-24T00:00:00+01 BC | invalid input syntax for type timestamptz
+Uuid | 00112233-4455-6677-8899-AABBCCDDEEFF | Uuid([0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255])
+Uuid | 00112233445566778899aabbccddeeff | Uuid([0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255])
+Uuid | 00112233-445566778899aabbccddeeff | invalid input syntax for type uuid
+Uuid | 00112233445566778899aabbccddeefg | invalid input syntax for type uuid
+Uuid | 00112233445566778899aabbccddeef | invalid input syntax for type uuid
+Uuid | 00112233-4455-6677-8899-aabbccddeeff  | invalid input syntax for type uuid
+Uuid | 00112233_4455-6677-8899-aabbccddeeff | invalid input syntax for type uuid

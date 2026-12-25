@@ -23,14 +23,14 @@ impl Play {
         use std::{num::NonZeroU32, str::FromStr as _};
         let Ok(mut config) = pg::Config::from_str(url);
         config.max_connections = NonZeroU32::new(self.0);
-        let end = service.run::<play::Engine, (), { defaults::PLACES }>(&config);
+        let end = service.run::<play::Engine, dope_test::Told, { defaults::PLACES }>(&config);
         end.expect("worker")
     }
 
     pub fn listen<T: dope_fiber::Service<Input = pg::Listen>>(service: T) -> T::Output {
         use std::str::FromStr as _;
         let Ok(config) = pg::Config::from_str(URL);
-        let end = service.run::<play::Engine, (), { defaults::PLACES }>(&config);
+        let end = service.run::<play::Engine, dope_test::Told, { defaults::PLACES }>(&config);
         end.expect("worker")
     }
 }

@@ -1,0 +1,34 @@
+offer | PLAIN\0\0 | enable SCRAM-SHA-256 on the PostgreSQL server
+offer | SCRAM-SHA-256-PLUS\0\0 | enable SCRAM-SHA-256 on the PostgreSQL server
+offer | SCRAM-SHA-256\0\0\0 | the server breaks SCRAM: a mechanism has no name that SASL allows
+offer | SCRAM-SHA-256\0???\0\0 | the server breaks SCRAM: a mechanism has no name that SASL allows
+offer | SCRAM-SHA-256\0A-NAME-THAT-IS-TOO-LONG\0\0 | the server breaks SCRAM: a mechanism has no name that SASL allows
+offer | OTHER_1\0SCRAM-SHA-256\0\0 | asked for more
+offer | SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0 | asked for more
+bound | SCRAM-SHA-256\0SCRAM-SHA-256-PLUS\0\0 | channel_binding=require needs TLS and a server that offers SCRAM-SHA-256-PLUS
+trust |  | channel_binding=require needs TLS and a server that offers SCRAM-SHA-256-PLUS
+early | v=AA== | unexpected SCRAM step
+first | r=x,s=AA==,i=4096 | the server breaks SCRAM: its nonce does not begin with ours
+first | r={},s=AA==,i=4096 | the server breaks SCRAM: it adds nothing to our nonce
+first | r={}x,s=,i=4096 | the server breaks SCRAM: its salt is no Base64
+first | r={}x,s=AA==,i=04096 | the server breaks SCRAM: its iteration count is no number
+first | r={}x,s=AA==,i=0 | set SCRAM iterations to 4096 through 100000, received 0
+first | r={}x,s=AA==,i=4095 | set SCRAM iterations to 4096 through 100000, received 4095
+first | r={}x,s=AA==,i=100001 | set SCRAM iterations to 4096 through 100000, received 100001
+first | r={}x,s=AA==,i=4096,m=must | the server breaks SCRAM: it sends an attribute that must not stand there
+first | r={}x,s=AA==,i=4096,r=twice | the server breaks SCRAM: it sends an attribute that must not stand there
+first | r={}x,s=AA==,i=4096, | the server breaks SCRAM: it sends an attribute that must not stand there
+first | r={}x,s=AA==,i=4096,1=x | the server breaks SCRAM: it sends an attribute that must not stand there
+first | r={}x,s=AA==,i=4096,x= | the server breaks SCRAM: it sends an attribute that must not stand there
+first | r={}xxxx,s={246},i=4096 | asked for more
+first | r={}x,s=AA==,i=4096,x=y | asked for more
+first | r={}xxxxx,s={246},i=4096 | the server breaks SCRAM: its first message is longer than 1,024 bytes
+twice | r={}x,s=AA==,i=4096 | unexpected SCRAM step
+last | v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4= | wrong SCRAM signature, the server does not know the password
+last | v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=,x=y | wrong SCRAM signature, the server does not know the password
+last | v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=,v=y | the server breaks SCRAM: it sends an attribute that must not stand there
+last | v=AAAA | the server breaks SCRAM: its signature is no Base64 of 32 bytes
+last | e=invalid-proof | PostgreSQL rejected SCRAM (invalid-proof), check the password
+last | e=other-error | PostgreSQL rejected SCRAM (other-error)
+last | e=mine | the server breaks SCRAM: it refuses with a reason that SCRAM does not know
+last | x=y | the server breaks SCRAM: its last message has neither a signature nor a reason

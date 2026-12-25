@@ -1,0 +1,114 @@
+items | |1\r\n+k\r\n*1\r\n_\r\n*2\r\n~1\r\n%1\r\n=7\r\ntxt:abc\r\n(99999999999999999999\r\n | List(2) List(1) Map(1) +abc (99999999999999999999
+items | _\r\n#t\r\n#f\r\n:+7\r\n,-1.5\r\n,inf\r\n+x\r\n-ERR\r\n!3\r\na\0b\r\n$007\r\n1234567\r\n | Nil Boolean(true) Boolean(false) Integer(7) -1.5,-1.5 inf,inf +x -ERR -a\x00b +1234567
+items | -\r\n!0\r\n\r\n+\r\n$0\r\n\r\n | - - + +
+items | . | invalid Redis reply at byte 0
+items | +a\n | invalid Redis reply at byte 2
+items | +x\rz | invalid Redis reply at byte 3
+items | _x\r\n | invalid Redis reply at byte 1
+items | #1\r\n | invalid Redis reply at byte 1
+items | :\r\n | invalid Redis reply at byte 1
+items | :9223372036854775808\r\n | invalid Redis reply at byte 19
+items | *2\r\n:12x\r\n | invalid Redis reply at byte 7
+items | ,\f\r\n | invalid Redis reply at byte 1
+items | ,1.2x\r\n | invalid Redis reply at byte 1
+items | (+\r\n | invalid Redis reply at byte 1
+items | (-1a\r\n | invalid Redis reply at byte 1
+items | *-1\r\n | invalid Redis reply at byte 1
+items | *+1\r\n | invalid Redis reply at byte 1
+items | $-1\r\n | invalid Redis reply at byte 1
+items | =3\r\nabc\r\n | invalid Redis reply at byte 1
+items | =4\r\nxxxx\r\n | invalid Redis reply at byte 7
+items | $2\r\nabX\n | invalid Redis reply at byte 6
+items | $2\r\nab\rX | invalid Redis reply at byte 7
+items | $18446744073709551614\r\n | invalid Redis reply at byte 23
+items | *1\r\n%9223372036854775808\r\n | List(1) Map(9223372036854775808)
+items | |9223372036854775808\r\n | invalid Redis reply at byte 1
+items | +x\r | invalid Redis reply at byte 3
+items | $3\r\nxx | invalid Redis reply at byte 6
+items | |1\r\n+k\r\n | invalid Redis reply at byte 8
+() | %1\r\n+k\r\n*1\r\n_\r\n | ()
+() | _\r\n | expected a value from Redis but received nil
+() | -OOM\r\n | Redis refused the command with OOM
+() | *1\r\n%1\r\n+a\r\n!3\r\nERR\r\n | Redis refused the command with ERR
+() | *2\r\n*18446744073709551615\r\n | invalid Redis reply at byte 4
+() | *2\r\n:0\r\n | invalid Redis reply at byte 8
+() | +OK\r\n+OK\r\n | expected one reply from Redis but received trailing bytes
+bool | :1\r\n | true
+bool | #t\r\n | true
+bool | +OK\r\n | true
+bool | :0\r\n | false
+bool | #f\r\n | false
+bool | :2\r\n | expected a boolean from Redis but received integer
+bool | *1\r\n-ERR bad\r\n | Redis refused the command with ERR bad
+i64 | :-9223372036854775808\r\n | -9223372036854775808
+i64 | $2\r\n-1\r\n | -1
+i64 | #t\r\n | 1
+i64 | +x\r\n | expected an integer from Redis but received text
+i64 | _\r\n | expected an integer from Redis but received nil
+i64 | -\r\n | Redis refused the command with 
+i64 | *1\r\n:1\r\n | expected an integer from Redis but received list
+u64 | (18446744073709551615\r\n | 18446744073709551615
+u64 | +18446744073709551616\r\n | expected an unsigned integer from Redis but received text
+u64 | :12\r\n | 12
+u64 | :-1\r\n | expected an unsigned integer from Redis but received a negative integer
+f64 | ,inf\r\n | inf
+f64 | +1.25\r\n | 1.25
+f64 | +1.2x\r\n | expected an exact double from Redis but received text
+f64 | :9007199254740992\r\n | 9007199254740992.0
+f64 | :-9223372036854775808\r\n | -9.223372036854776e18
+f64 | :9007199254740993\r\n | expected an exact double from Redis but received integer
+f64 | (9007199254740993\r\n | expected an exact double from Redis but received big number
+count | _\r\n | None
+count | :0\r\n | None
+count | :3\r\n | Some(3)
+String | (-98765432101234567890\r\n | "-98765432101234567890"
+String | =29\r\ntxt:# Stats\r\nkey:1:2\r\nk:abc\r\n\r\n | "# Stats\r\nkey:1:2\r\nk:abc\r\n"
+String | ,1.5\r\n | "1.5"
+String | $1\r\n\f\r\n | expected UTF-8 from Redis but received binary data
+bytes | $2\r\n\0\f\r\n | [0, 255]
+bytes | _\r\n | expected text from Redis but received nil
+Option<String> | |0\r\n+yes\r\n | Some("yes")
+Option<String> | _\r\n | None
+Result<u64> | :-1\r\n | expected an unsigned integer from Redis but received a negative integer
+Result<u64> | -ERR bad\r\n | Err(Report("ERR bad"))
+Vec<Result<u64>> | *2\r\n-ERR bad\r\n:1\r\n | [Err(Report("ERR bad")), Ok(1)]
+Vec<i64> | *2\r\n:1\r\n-WRONGTYPE key\r\n | Redis refused the command with WRONGTYPE key
+Vec<i64> | *2\r\n+bad\r\n-ERR later\r\n | Redis refused the command with ERR later
+Vec<i64> | :1\r\n | expected a list from Redis but received integer
+Vec<i64> | *18446744073709551615\r\n | invalid Redis reply at byte 23
+Vec<Option<bool>> | *3\r\n_\r\n_\r\n|1\r\n+a\r\n+b\r\n_\r\n | [None, None, None]
+Vec<(String,f64)> | *4\r\n+a\r\n+1.25\r\n+b\r\n:-7\r\n | [("a", 1.25), ("b", -7.0)]
+Vec<(String,f64)> | %2\r\n+a\r\n,1.25\r\n+b\r\n,-7\r\n | [("a", 1.25), ("b", -7.0)]
+Vec<(String,f64)> | *2\r\n|0\r\n*2\r\n+a\r\n,1.25\r\n*2\r\n+b\r\n,-7\r\n | [("a", 1.25), ("b", -7.0)]
+Vec<(String,f64)> | *3\r\n+a\r\n,1.25\r\n+b\r\n | expected whole rows from Redis but received list
+Vec<(String,f64)> | *0\r\n | []
+Vec<[u64;2]> | *4\r\n:1\r\n:2\r\n:3\r\n:4\r\n | [[1, 2], [3, 4]]
+Vec<[i64;0]> | *1\r\n*0\r\n | [[]]
+[i64;0] | *0\r\n | []
+[i64;2] | *1\r\n:1\r\n | expected a list of the declared width from Redis but received list
+[i64;2] | *1\r\n*2\r\n:1\r\n:2\r\n | [1, 2]
+(u64,bool,String) | *3\r\n:5\r\n+OK\r\n+s\r\n | (5, true, "s")
+(u64,bool,String) | *3\r\n:-1\r\n_\r\n-ERR later\r\n | Redis refused the command with ERR later
+(u64,bool,String) | +x\r\n | expected a list of the declared width from Redis but received text
+(u64,Vec<Option<(f64,f64)>>) | *2\r\n$20\r\n18446744073709551615\r\n*2\r\n*2\r\n+1.25\r\n+2.5\r\n_\r\n | (18446744073709551615, [Some((1.25, 2.5)), None])
+Pair | *2\r\n+a\r\n:2\r\n | Pair("a", 2)
+Pair | *3\r\n+a\r\n:1\r\n:2\r\n | expected a list of the declared width from Redis but received list
+Pair | %1\r\n+a\r\n:2\r\n | Pair("a", 2)
+Vec<Row> | *4\r\n+a\r\n:2\r\n+b\r\n:3\r\n | [Row { key: "a", num: 2 }, Row { key: "b", num: 3 }]
+Vec<Entry> | *2\r\n*1\r\n:3\r\n+a\r\n | [Entry([3], "a")]
+Map | %2\r\n+x\r\n*1\r\n:0\r\n+name\r\n+abc\r\n | Map { name: "abc", id: None }
+Map | *4\r\n+id\r\n:7\r\n+name\r\n+a\r\n | Map { name: "a", id: Some(7) }
+Map | *2\r\n*2\r\n+id\r\n:7\r\n*2\r\n+name\r\n+a\r\n | Map { name: "a", id: Some(7) }
+Map | %0\r\n | expected name from Redis but received missing field
+Map | *1\r\n+name\r\n | expected name and value pairs from Redis but received list
+Lines | $15\r\nurl:a:b\r\nn:42\r\n\r\n | Lines { n: 42, url: Some("a:b") }
+Lines | +n:bad\r\n | expected an unsigned integer from Redis but received text
+Lines | +x:1\r\n | expected n from Redis but received missing field
+Kind | :7\r\n | Done(7)
+Kind | *2\r\n+1\r\n:9\r\n | Full { n: 9 }
+Kind | *2\r\n:1\r\n+x\r\n | Miss("x")
+Kind | *1\r\n+bye\r\n | End
+Kind | *0\r\n | expected a tagged list from Redis but received list
+Kind | *1\r\n+1\r\n | expected a known tag and its fields from Redis but received text
+Kind | *1\r\n+other\r\n | expected a known tag and its fields from Redis but received text
+() | %9223372036854775808\r\n | invalid Redis reply at byte 1

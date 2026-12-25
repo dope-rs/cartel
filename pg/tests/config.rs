@@ -1,129 +1,94 @@
-use pg::config;
+//! what an address says: where the server is, what is said to it, and why there is none
+
+use crate::common::post::ask;
+use dope_test::play;
 use std::str::FromStr as _;
 
-fn read(url: &str) -> Result<config::Address, config::Invalid> {
-    let Ok(config) = pg::Config::from_str(url);
-    config.address
-}
+pub mod common;
 
-#[test]
-fn address() -> Result<(), config::Invalid> {
-    let addr = read("postgres://user@host/")?;
-    assert_eq!(addr.peer.to_string(), "host:5432");
-    let addr = read("postgresql://bob:p%40ss@[::1]:6543/a%20b?sslmode=disable&search_path=a%2Cb")?;
-    assert_eq!(addr.peer.to_string(), "[::1]:6543");
-    Ok(())
-}
+/// the first that a client says on the wire
+struct First(play::Net);
 
-#[test]
-fn refuse() {
-    use cartel_core::url::Error;
-    for (url, cause) in [
-        ("mysql://bob@host", Error::Scheme),
-        ("bob:secret@host", Error::Path),
-        ("postgres://bob@host/db#x", Error::Fragment),
-        ("postgres://bob@host/%ff", Error::Utf8("database")),
-        (
-            "postgres://bob@host?search_path=%",
-            Error::Escape("search_path"),
-        ),
-        (
-            "postgres://bob@host?sslmode=disable&nope=value",
-            Error::Option(1),
-        ),
-        ("postgres://bob:secret%xy@host", Error::Escape("password")),
-        ("postgres://bob:secret%ff@host", Error::Utf8("password")),
-    ] {
-        assert_eq!(read(url).err(), Some(config::Invalid::Url(cause)), "{url}");
+#[dope_fiber::service]
+impl First {
+    async fn serve(&mut self, db: pg::Database<ask::Ask>) -> Vec<u8> {
+        use dope::timer::Span;
+        use dope_fiber::{several::Either, time::sleep};
+        use dope_test::play::What;
+        let one = ask::Ask::read(0).run(db).into_owned();
+        let server = block! {
+            let at = self.0.at(1);
+            sleep(Span::ms(10)).await;
+            at.done(What::Connect);
+            sleep(Span::ms(10)).await;
+            at.sent(usize::MAX)
+        };
+        let Either::Right(bytes) = one.select(server).await else {
+            panic!("an answer from nobody")
+        };
+        bytes
     }
-    assert_eq!(read("postgres://host").err(), Some(config::Invalid::User));
-    assert!(matches!(
-        read("postgres://bob@host:0"),
-        Err(config::Invalid::Url(Error::Address(_)))
-    ));
-    for mode in ["", "allow", "true", "VERIFY-FULL"] {
-        let url = format!("postgres://bob:secret@host?sslmode={mode}");
-        assert_eq!(read(&url).err(), Some(config::Invalid::Ssl), "{mode}");
-    }
-    let end = read("postgres://bob@host?channel_binding=on");
-    assert_eq!(end.err(), Some(config::Invalid::Binding));
-    for (part, field) in [
-        ("a%00@h", "user"),
-        ("u:secret%00@h", "password"),
-        ("u@h/db%00", "database"),
-        ("u@h?search_path=a%00", "search_path"),
-        ("u@h?application_name=a%00", "application_name"),
-    ] {
-        let url = format!("postgres://{part}");
-        assert_eq!(read(&url).err(), Some(config::Invalid::Nul(field)));
-    }
-}
-
-#[test]
-fn words() {
-    use pg::{ChannelBinding, SslMode};
-    use std::path::Path;
-    let read = |word: &str| {
-        let Ok(config) = pg::Config::from_str(&format!("postgres://bob@host?{word}"));
-        assert!(config.address.is_ok(), "{word}");
-        config
-    };
-    for (word, wanted) in [
-        ("", ChannelBinding::Prefer),
-        ("channel_binding=disable", ChannelBinding::Disable),
-        ("channel_binding=prefer", ChannelBinding::Prefer),
-        ("channel_binding=require", ChannelBinding::Require),
-    ] {
-        assert_eq!(read(word).channel_binding, wanted, "{word}");
-    }
-    for (word, wanted) in [
-        ("", SslMode::Prefer),
-        ("sslmode=disable", SslMode::Disable),
-        ("sslmode=prefer", SslMode::Prefer),
-        ("sslmode=require", SslMode::Require),
-        ("sslmode=verify-ca", SslMode::VerifyCa),
-        ("sslmode=verify-full", SslMode::VerifyFull),
-    ] {
-        assert_eq!(read(word).sslmode, wanted, "{word}");
-    }
-    let files = read("sslrootcert=/etc/ca.pem&sslcert=a&sslkey=b");
-    let files = [files.sslrootcert, files.sslcert, files.sslkey];
-    let wanted = ["/etc/ca.pem", "a", "b"].map(Path::new);
-    assert_eq!(files.each_ref().map(Option::as_deref), wanted.map(Some));
 }
 
 struct Never;
 
 #[dope_fiber::service]
 impl Never {
-    async fn serve(&mut self, _db: pg::Database<Empty>) {}
+    async fn serve(&mut self, _db: pg::Database<ask::Ask>) {}
 }
 
-#[pg::catalog]
-struct Empty;
-
-#[test]
-fn secret() {
-    for (url, part) in [
-        ("postgres://bob:secret@host:54x2/shop", "a port is a number"),
-        ("postgres://bob:secret/shop", "a port is a number"),
-        ("postgres://bob:secret@/shop", "an empty part of a name"),
-        ("postgres://bob:secret%xy@host/shop", "password"),
-        ("postgre://bob:secret@host/shop", "scheme"),
-        ("bob:secret@host/shop", "address"),
-        ("postgres://bob:secret@host/shop?sslmod=disable", "option 1"),
-        ("postgres://bob:secret#1@host/shop", "%23"),
-    ] {
-        let Ok(config) = pg::Config::from_str(url);
-        use dope_fiber::resource::Error;
-        let Err(error) = config.run(Never) else {
-            panic!("no program")
-        };
-        let Error::Judged(cause) = &error else {
-            panic!("{error:?}")
-        };
-        let text = format!("{cause} {error:?}");
-        assert!(text.contains(part), "{text}");
-        assert!(!text.contains("secret"), "{text}");
+fn read(url: &str) -> String {
+    use pg::{Config, SslMode};
+    let Ok(config) = Config::from_str(url);
+    let address = match &config.address {
+        Ok(address) => address,
+        Err(why) => {
+            use dope::native::Engine;
+            use dope_fiber::{Service as _, resource::Error};
+            use dope_manifold::log::Stderr;
+            let end = Never.run::<Engine, Stderr, 1>(&config);
+            let Err(Error::Judged(cause)) = end else {
+                panic!("a program without a server")
+            };
+            assert!(!format!("{cause:?}").contains("secret"));
+            assert_eq!(cause.to_string(), why.to_string());
+            return cause.to_string();
+        }
+    };
+    let mut told = format!(
+        "{} {:?} {:?}",
+        address.peer, config.sslmode, config.channel_binding
+    );
+    let files = [&config.sslrootcert, &config.sslcert, &config.sslkey];
+    for file in files.into_iter().flatten() {
+        told += &format!(" {}", file.display());
     }
+    if config.sslmode == SslMode::Disable {
+        use dope_fiber::Service as _;
+        use dope_test::play::Engine;
+        let first = First(play::Net::new()).run::<Engine, (), 8>(&config);
+        let first = first.expect("a worker");
+        let head = [
+            &(first.len() as u32).to_be_bytes(),
+            b"\0\x03\0\0".as_slice(),
+        ];
+        assert_eq!(first[..8], head.concat());
+        for word in first[8..].split(|&b| b == 0) {
+            told += " ";
+            told += &String::from_utf8_lossy(word);
+        }
+    }
+    told.trim_end().into()
+}
+
+/// a password stands in no line
+#[test]
+fn lines() {
+    let wrong = include_str!("config.txt").lines().filter_map(|line| {
+        let (url, want) = line.split_once(" | ").expect("two parts");
+        let told = read(url);
+        (told != want || told.contains("secret")).then(|| format!("{url} | {told}"))
+    });
+    let wrong = wrong.collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

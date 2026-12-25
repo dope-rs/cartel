@@ -162,18 +162,6 @@ impl User {
     }
 }
 
-struct Keys;
-
-#[dope_fiber::service]
-impl Keys {
-    async fn serve(&mut self, db: sqlite::Database<User>) -> Result<(), sqlite::Error> {
-        assert_eq!(User::orders().run(db).await?, 3, "the rows of a child");
-        let end = User::order(9).run(db).await;
-        assert!(end.is_err_and(|end| end.is_foreign_key_violation()));
-        Ok(())
-    }
-}
-
 /// has the file for itself while another one opens it
 struct Alone(mpsc::Sender<()>);
 
@@ -191,7 +179,6 @@ impl Alone {
 /// a table that others point to is made anew, by one of two programs that come at once
 #[test]
 fn both() -> Result<(), sqlite::Error> {
-    use crate::common::Side;
     use std::{sync::mpsc::channel, thread::scope};
     let (_dir, config) = old("both")?;
     // who only reads takes the file as it is, and writes nothing
@@ -199,7 +186,21 @@ fn both() -> Result<(), sqlite::Error> {
     reader.options.access = sqlite::Access::ReadOnly;
     let end = reader.stage::<User>().map(drop);
     assert!(matches!(end, Err(sqlite::Error::Version(1))), "{end:?}");
-    Side(config.clone(), Keys).beside(Side(config.clone(), Keys))?;
+    // who has seen the old version while another one makes the new one finds that once he has the lock
+    let first = config.stage::<User>()?;
+    scope(|scope| {
+        use std::thread::sleep;
+        let second = scope.spawn(|| -> Result<(), sqlite::Error> {
+            let stage = config.stage::<User>()?;
+            assert_eq!(User::orders().run(&stage)?, 3, "the rows of a child");
+            let end = User::order(9).run(&stage);
+            assert!(end.is_err_and(|end| end.is_foreign_key_violation()));
+            Ok(())
+        });
+        sleep(time::Duration::from_millis(50));
+        first.commit()?;
+        second.join().expect("a thread")
+    })?;
     let (held, is_held) = channel();
     let stage = scope(|scope| {
         scope.spawn(|| config.run(Alone(held)).expect("a worker"));

@@ -61,10 +61,6 @@ impl Door {
         "SELECT id FROM doors ORDER BY id"
     }
 
-    fn state(id: i64) -> String {
-        "SELECT state FROM doors WHERE id = $1"
-    }
-
     fn index() {
         "CREATE UNIQUE INDEX one ON doors(state)"
     }
@@ -106,7 +102,7 @@ impl Torn {
 }
 
 #[test]
-fn torn() -> Result<(), sqlite::Error> {
+fn torn() -> Result<(), dope_fiber::Exit> {
     for (table, left) in [
         (
             c"CREATE TABLE doors(id INTEGER NOT NULL UNIQUE ON CONFLICT FAIL, state TEXT); INSERT INTO doors VALUES(4,''),(5,'')",
@@ -117,29 +113,10 @@ fn torn() -> Result<(), sqlite::Error> {
             &[4, 5],
         ),
     ] {
-        let (_dir, config) = common::file("torn");
+        use crate::common::file;
+        let (_dir, config) = file("torn");
         File::open(&config.path).run(table);
-        config.run(Torn(left)).expect("a worker")?;
+        config.run(Torn(left))?;
     }
     Ok(())
-}
-
-/// names in quotes that are texts stand in its schema, and it can be written and read
-#[test]
-fn quotes() -> Result<(), sqlite::Error> {
-    let (_dir, config) = common::file("quotes");
-    File::open(&config.path).run(
-        c"CREATE TABLE doors(id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT \"open\" CHECK(state IN (\"open\",\"shut\")));
-          CREATE INDEX part ON doors(id) WHERE state = \"open\";
-          INSERT INTO doors(id) VALUES(1)",
-    );
-    let stage = config.stage::<Door>()?;
-    assert_eq!(Door::put(2, "shut").run(&stage)?, 1);
-    let end = Door::put(3, "ajar").run(&stage);
-    assert!(
-        matches!(&end, Err(sqlite::Error::Database(e)) if e.message.starts_with("CHECK")),
-        "{end:?}"
-    );
-    assert_eq!(Door::state(1).run(&stage)?, "open");
-    stage.commit()
 }

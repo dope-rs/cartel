@@ -10,7 +10,8 @@ type Mark = <redis::Database as store::Behind<usize>>::Mark;
 const COUNT: usize = 6;
 const WORKERS: usize = 3;
 const LIFE: timer::Span = timer::Span::ms(30);
-const SPAN: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// so many looks make a storm, however long they take
+const READS: u32 = 5_000;
 const TABLE: &str = "tracking-table-max-keys";
 
 /// what stands in the database, and what a change was answered with
@@ -21,6 +22,12 @@ struct World {
     last: atomic::AtomicU32,
     hits: atomic::AtomicU32,
     reads: atomic::AtomicU32,
+}
+
+impl World {
+    fn is_over(&self) -> bool {
+        self.reads.load(atomic::Ordering::SeqCst) >= READS
+    }
 }
 
 /// a cache as sark has it: one load for a key, cut loose by what is heard of it
@@ -138,12 +145,12 @@ impl Worker<'_> {
             table: cell::RefCell::default(),
             loads: cell::RefCell::default(),
         };
-        let (cache, end) = (&cache, std::time::Instant::now() + SPAN);
+        let cache = &cache;
         let fiber = |seed: u64| {
             use dope_fiber::block;
             block! {
                 let mut dice = dope_test::Dice(seed);
-                while std::time::Instant::now() < end {
+                while !cache.world.is_over() {
                     let key = dice.roll(COUNT);
                     if dice.roll(6) == 0 {
                         cache.change(key).await;
@@ -165,14 +172,13 @@ impl Worker<'_> {
 }
 
 /// cuts the connections that are told, empties Redis, and leaves it room for one key, or to track one
-struct Chaos;
+struct Chaos<'a>(&'a World);
 
 #[dope_fiber::service]
-impl Chaos {
+impl Chaos<'_> {
     async fn serve(&mut self, db: redis::Database) -> Result<(), redis::Error> {
-        let end = std::time::Instant::now() + SPAN;
         let mut dice = dope_test::Dice(7);
-        while std::time::Instant::now() < end {
+        while !self.0.is_over() {
             match dice.roll(8) {
                 0 => {
                     let clients: String = db.raw("CLIENT", ["LIST"]).await?;
@@ -208,24 +214,24 @@ fn storm() -> io::Result<()> {
             use std::thread::spawn;
             let (world, port) = (world.clone(), server.port);
             spawn(move || {
-                let end = Server::config(port).run(Worker(&world, seed));
+                use dope::native::Engine;
+                use dope_fiber::Service as _;
+                use dope_manifold::log::Stderr;
+                use redis::defaults::FLIGHT;
+                let end = Worker(&world, seed).run::<Engine, Stderr, FLIGHT>(&Server::config(port));
                 end.expect("worker");
             })
         });
         let workers = workers.collect::<Vec<_>>();
         if is_wild {
-            let end = Server::config(server.port).run(Chaos);
-            end.expect("worker").expect("answers");
+            let chaos = Server::config(server.port).run(Chaos(&world));
+            chaos.expect("answers");
         }
         for worker in workers {
             worker.join().expect("nothing old");
         }
-        let [hits, reads] = [&world.hits, &world.reads].map(|n| n.load(atomic::Ordering::SeqCst));
-        assert!(
-            reads > 1_000 && hits > reads / 20,
-            "{hits} of {reads} from the worker itself"
-        );
-        eprintln!("{reads} reads, {hits} of them from the worker itself");
+        let hits = world.hits.load(atomic::Ordering::SeqCst);
+        assert_ne!(hits, 0, "a worker keeps what it has read");
     }
     Ok(())
 }

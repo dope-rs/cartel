@@ -8,6 +8,7 @@ pub enum Cause {
     Text(usize),
     Json(json::Fault),
     Bool(u8),
+    Range(i64),
     Flags(u8),
     Header(u32),
     Axes(i32),
@@ -15,6 +16,13 @@ pub enum Cause {
     Short,
     Left,
     Columns(u16),
+}
+
+impl Cause {
+    /// a number that its range does not hold
+    pub(crate) fn away(n: impl Into<i64>) -> Self {
+        Self::Range(n.into())
+    }
 }
 
 impl fmt::Display for Cause {
@@ -28,6 +36,7 @@ impl fmt::Display for Cause {
                 _ => write!(f, "invalid JSONB at byte {at}"),
             },
             Self::Bool(n) => write!(f, "invalid boolean {n}"),
+            Self::Range(n) => write!(f, "integer {n} does not fit the requested type"),
             Self::Flags(n) => write!(f, "invalid range flags {n}"),
             Self::Header(n) => write!(f, "invalid array flags {n}"),
             Self::Axes(n) => write!(f, "unsupported array dimension count {n}"),

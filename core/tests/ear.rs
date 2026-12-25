@@ -207,10 +207,21 @@ impl Peer {
         self.net.at(1).say(text.as_bytes());
     }
 
+    /// refuses the next dial
+    #[dope_fiber::fiber]
+    async fn refuses(&self) {
+        while !self.net.at(1).is_flying(play::What::Connect) {
+            time::sleep(timer::Span::ms(1)).await;
+        }
+        // any number of the system does
+        self.net.at(1).fail(play::What::Connect, 111);
+    }
+
     fn dials(&self) -> usize {
-        use dope_test::play::What;
         let log = self.net.log();
-        log.iter().filter(|&&what| what == What::Connect).count()
+        log.iter()
+            .filter(|&&what| what == play::What::Connect)
+            .count()
     }
 }
 
@@ -294,6 +305,7 @@ impl Talk {
         peer.says(("+c", "+c"), ear.join(post::Post::at(2))).await?;
         peer.says(("-c", ""), ear.leave(post::Post::at(2))).await?;
         assert_eq!(heard(&mut ear).await, gap(feed::Gap::Lost));
+        peer.refuses().await;
         let again = peer.says(("+a", "+a"), heard(&mut ear)).await;
         assert_eq!(again, gap(feed::Gap::Lost));
         let mute = peer.says(("+d", ""), ear.join(post::Post::at(3))).await;
@@ -306,9 +318,9 @@ impl Talk {
         peer.tells("a");
         assert_eq!(heard(&mut ear).await, gap(feed::Gap::Refused(0)));
         // with the last channel the connection is let go
-        assert_eq!(peer.dials(), 6);
+        assert_eq!(peer.dials(), 7);
         peer.says(("", ""), time::sleep(HOUR)).await;
-        assert_eq!(peer.dials(), 6);
+        assert_eq!(peer.dials(), 7);
         Ok(())
     }
 }
@@ -331,11 +343,9 @@ fn talk() {
     let talk = Talk(Peer { net, script });
     let end = talk.run::<Engine, Told, 8>(&());
     assert_eq!(end.expect("a worker"), Ok(()));
-    let lost = "warn 127.0.0.1:1: Miss(Lost), its listeners are told";
     let told = Told::said();
-    assert_eq!(
-        told.iter().filter(|&line| line == lost).count(),
-        5,
-        "{told:?}"
-    );
+    for (said, count) in [("its listeners are told", 5), ("answers again", 1)] {
+        let lines = told.iter().filter(|line| line.ends_with(said));
+        assert_eq!(lines.count(), count, "{said}: {told:?}");
+    }
 }

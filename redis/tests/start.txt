@@ -1,0 +1,20 @@
+{7.0.0}+OK\r\n+OK\r\n; :0\r\n | opened
+{10.0.0}+OK\r\n+OK\r\n; $1\r\n0\r\n | opened
+-NOAUTH required\r\n | Redis refused the command with NOAUTH required
+-LOADING data\r\n | Redis refused the command with LOADING data
+-NOPROTO unsupported protocol version\r\n | Redis startup expected "Redis 7 or later, or Valkey" but received "NOPROTO unsupported protocol version"
+-ERR unknown command `HELLO`, with args\r\n | Redis startup expected "Redis 7 or later, or Valkey" but received "ERR unknown command `HELLO`, with args"
+-ERR max number of clients reached\r\n | Redis refused the command with ERR max number of clients reached
+{6.2.14} | Redis startup expected "Redis 7 or later, or Valkey" but received "6.2.14"
+{7a} | Redis startup expected "Redis 7 or later, or Valkey" but received "7a"
+%1\r\n+proto\r\n:3\r\n | invalid Redis reply at byte 0
++NO\r\n | invalid Redis reply at byte 0
+{7.4.0}-ERR DB index is out of range\r\n | Redis refused the command with ERR DB index is out of range
+{7.4.0}$2\r\nOK\r\n | invalid Redis reply at byte 0
+{7.4.0}+NO\r\n | invalid Redis reply at byte 0
+{7.4.0}+OK\r\n-NOPERM denied\r\n | Redis refused the command with NOPERM denied
+{7.4.0}+OK\r\n+OK\r\n; :1\r\n | Redis startup expected "0" but received "1"
+{7.4.0}+OK\r\n+OK\r\n; -ERR busy\r\n | Redis startup expected "0" but received "ERR busy"
+{7.4.0}+OK\r\n+OK\r\n; -0\r\n | Redis startup expected "0" but received "0"
+{7.4.0}+OK\r\n+OK\r\n; *1\r\n:0\r\n | Redis startup expected "0" but received "*1\r\n:0\r\n"
+{8.2.1}+OK\r\n+OK\r\n; :0\r\n | opened

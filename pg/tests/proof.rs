@@ -352,11 +352,11 @@ fn blind() -> Result<(), common::Error> {
         server.sql(ddl)?;
         let Ok(config) = Config::from_str(&url);
         let end = Blind
-            .run::<native::Engine, common::Told, 8>(&config)
+            .run::<native::Engine, dope_test::Told, 8>(&config)
             .expect("worker")?;
         assert_eq!(end, Some(7));
-        let told = format!("{place}: Seat.take asks a second round trip, because {why}");
-        assert_eq!(common::Told::take(), [told]);
+        let told = format!("info {place}: Seat.take asks a second round trip, because {why}");
+        assert_eq!(dope_test::Told::said(), [told]);
     }
     Ok(())
 }
@@ -396,14 +396,14 @@ fn proof() -> Result<(), common::Error> {
          CREATE FUNCTION aside.lower(n int) RETURNS int LANGUAGE sql AS 'SELECT n'",
     )?;
     Proof
-        .run::<native::Engine, common::Told, 8>(&server.config())
+        .run::<native::Engine, dope_test::Told, 8>(&server.config())
         .expect("worker")?;
     let port = server.port;
-    let told = common::Told::take();
+    let told = dope_test::Told::said();
     let mut wanted = Vec::new();
     for (name, why) in TOLD_BY {
         wanted.push(format!(
-            "127.0.0.1:{port}: {name} asks a second round trip, because {why}"
+            "info 127.0.0.1:{port}: {name} asks a second round trip, because {why}"
         ));
     }
     let mut left = told.clone();

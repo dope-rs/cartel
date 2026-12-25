@@ -1,0 +1,69 @@
+BEGIN | a transaction is no query
+start transaction | a transaction is no query
+/* now */ COMMIT | a transaction is no query
+ROLLBACK TO SAVEPOINT s | a transaction is no query
+SAVEPOINT s | a savepoint is no query
+PREPARE TRANSACTION 'x' | PREPARE TRANSACTION ends a transaction that `tx` still believes to be open
+COMMIT PREPARED 'x' | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+PREPARE q AS SELECT 1 | every query of a model is prepared on each connection by itself
+EXECUTE q(1) | every query of a model is prepared on each connection by itself
+DEALLOCATE q | every query of a model is prepared on each connection by itself
+LISTEN orders | LISTEN is no query
+UNLISTEN * | LISTEN is no query
+COPY t FROM STDIN | COPY with STDIN or STDOUT leaves the protocol of queries
+COPY (SELECT 1) TO STDOUT | COPY with STDIN or STDOUT leaves the protocol of queries
+COPY t FROM '/tmp/rows' | - | this SQL writes | this SQL writes by itself | -
+SELECT pg_advisory_lock($1) | this lock stays in the connection after you
+SELECT pg_catalog.Pg_Try_Advisory_Lock (1, 2) | this lock stays in the connection after you
+SELECT pg_advisory_unlock_all() | this lock stays in the connection after you
+SELECT pg_advisory_xact_lock($1) | - | this SQL writes | this SQL writes by itself | -
+SELECT 'pg_advisory_lock(1)', set_config FROM t | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+SELECT set_config('app.user', $1, false) | this stays in the connection and meets who uses it after you
+SELECT set_config('a', 'b', true), set_config('a', 'b', false) | this stays in the connection and meets who uses it after you
+SELECT set_config($1, $2, $3) | this stays in the connection and meets who uses it after you
+SELECT set_config('a', coalesce($1, true), NOT true) | this stays in the connection and meets who uses it after you
+SELECT set_config('app.user', $1, true) | - | this SQL writes | this SQL writes by itself | -
+SELECT set_config('app.user', left('a', 1), is_local => true) | - | this SQL writes | this SQL writes by itself | -
+CREATE TEMP TABLE t (id int) | a temporary table stays in the connection and meets who uses it after you
+CREATE LOCAL TEMPORARY VIEW v AS SELECT 1 | a temporary table stays in the connection and meets who uses it after you
+SELECT * INTO TEMP t FROM u | a temporary table stays in the connection and meets who uses it after you
+CREATE TEMP TABLE t (id int) ON COMMIT DROP | - | this SQL writes | this SQL writes by itself | -
+CREATE TABLE temp (id int) | - | this SQL writes | this SQL writes by itself | -
+CREATE UNLOGGED TABLE t (id int) | - | this SQL writes | this SQL writes by itself | -
+UPDATE t SET temp = 1 | - | this SQL writes | this SQL writes by itself | -
+SELECT prepare, copy, stdin FROM t | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+SET TIME ZONE 'UTC' | this stays in the connection and meets who uses it after you
+SET LOCAL statement_timeout = 100 | - | this SQL writes | this SQL writes by itself | -
+RESET ALL | this stays in the connection and meets who uses it after you
+DECLARE c CURSOR WITH HOLD FOR SELECT 1 | this stays in the connection and meets who uses it after you
+LOAD 'auto_explain' | this stays in the connection and meets who uses it after you
+SELECT pay($1) | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT * FROM pay($1) AS p(id, sum) | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT id FROM t WHERE Pay (id) | Pay() is no function that we know | - | - | Pay() is no function that we know
+SELECT id FROM t WHERE NOT pay(id) | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT CASE WHEN pay(id) THEN 1 END FROM t | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT my.lower('A') | my.lower() is no function that we know | - | - | my.lower() is no function that we know
+SELECT "Lower"('A') | "Lower"() is no function that we know | - | - | "Lower"() is no function that we know
+WITH a AS (SELECT pay(1)) SELECT 1 | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT query_to_xml('DELETE FROM t', true, true, '') | query_to_xml() is no function that we know | - | - | query_to_xml() is no function that we know
+SELECT x FROM t ORDER BY pay(x) | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT a AT TIME ZONE pay(1) FROM t | pay() is no function that we know | - | - | pay() is no function that we know
+SELECT lower(name), COUNT(*), pg_catalog.upper(name), "lower"('a') FROM t | - | - | - | a SELECT gives rows
+SELECT * FROM unnest($1::int[], $2::text[]) AS u(id, name) | - | - | - | a SELECT gives rows
+SELECT * FROM generate_series(1, 3) g(n), jobs j (id, room) WHERE n IN (1, 2) | - | - | - | a SELECT gives rows
+SELECT row_number() OVER (PARTITION BY a ORDER BY b), sum(a) FILTER (WHERE b) FROM t | - | - | - | a SELECT gives rows
+SELECT lower(name), nextval('s') FROM t | - | - | - | a SELECT gives rows
+SELECT 'pay(1)', $$ pay(1) $$ FROM t -- pay(1) | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+SELECT a || (b) FROM t WHERE (a, b) = ANY (SELECT 1, 2) AND (NOT (c)) | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+SELECT pg_catalog.lower(name) FROM t WHERE id IN (1, 2) | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+WITH RECURSIVE a(n) AS (VALUES (1)), b (n) AS (SELECT n FROM a) SELECT EXISTS (SELECT 1) | - | this SQL calls no function that can be one of yours | this SQL calls no function that can be one of yours | a SELECT gives rows
+SELECT now(), gen_random_uuid(), CAST(b AS numeric(10, 2)) FROM t | - | - | - | a SELECT gives rows
+SELECT pg_notify('a', 'b') | - | this SQL writes | this SQL writes by itself | -
+SELECT setval('s', 1) | - | this SQL writes | this SQL writes by itself | -
+INSERT INTO t SELECT pay(1) | - | this SQL writes | this SQL writes by itself | -
+WITH a AS (DELETE FROM t RETURNING id) SELECT pay(id) FROM a | - | this SQL writes | this SQL writes by itself | a SELECT gives rows
+WITH a AS (DELETE FROM t RETURNING id) SELECT id FROM a | - | this SQL writes | this SQL writes by itself | a SELECT gives rows
+SELECT count(*) FROM t | - | - | - | a SELECT gives rows
+DELETE FROM t | - | this SQL writes | this SQL writes by itself | -
+SELECT abs(1), acos(1), acosd(1), acosh(1), asin(1), asind(1), asinh(1), atan(1), atand(1), atanh(1), cbrt(1), ceil(1), ceiling(1), cos(1), cosd(1), cosh(1), cot(1), cotd(1), degrees(1), erf(1), erfc(1), exp(1), factorial(1), floor(1), ln(1), log(1), log10(1), radians(1), round(1), sign(1), sin(1), sind(1), sinh(1) | it calls more functions than a login asks for | - | - | it calls more functions than a login asks for
+INSERT INTO t SELECT abs(1), acos(1), acosd(1), acosh(1), asin(1), asind(1), asinh(1), atan(1), atand(1), atanh(1), cbrt(1), ceil(1), ceiling(1), cos(1), cosd(1), cosh(1), cot(1), cotd(1), degrees(1), erf(1), erfc(1), exp(1), factorial(1), floor(1), ln(1), log(1), log10(1), radians(1), round(1), sign(1), sin(1), sind(1), sinh(1) | - | this SQL writes | this SQL writes by itself | -

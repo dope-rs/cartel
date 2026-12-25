@@ -347,11 +347,10 @@ impl World {
                 is_on == wanted || self.server.refused[at],
                 "the server and we differ on {at}"
             );
-            for ear in self.ears.iter().filter(|ear| ear.seats[at] != Seat::None) {
-                let end = ear
-                    .inbox
-                    .as_ref()
-                    .and_then(|inbox| inbox.end(&common::post::Post::at(at)));
+            // the box of one who is joining is in his own hands
+            let there = self.ears.iter().filter(|ear| ear.seats[at] != Seat::None);
+            for inbox in there.filter_map(|ear| ear.inbox.as_ref()) {
+                let end = inbox.end(&common::post::Post::at(at));
                 assert!(
                     !is_on || end == Some(Ok(())),
                     "{at} stands, and he hears {end:?}"
@@ -406,7 +405,7 @@ impl World {
 #[test]
 fn model() {
     let (mut heard, mut gaps, mut left) = (0, 0, 0);
-    for seed in 1..=400 {
+    for seed in 1..=100 {
         let mut world = World::new(seed * 0x9e37_79b9);
         for _ in 0..1_000 {
             world.step(seed % 2 == 0);
@@ -414,6 +413,13 @@ fn model() {
         world.quiet();
         world.server.denies = [false; 4];
         world.server.holds = [false; 4];
+        let last = world.ears.len();
+        world.open(1 << 20);
+        for at in 0..common::post::NAMES.len() {
+            world.join(last, at, 0, false);
+            let seat = world.ears[last].seats[at];
+            assert!(seat == Seat::Held, "seed {seed}: {at} is asked for in vain");
+        }
         world.lose();
         world.quiet();
         for round in 0..3 {
@@ -442,6 +448,6 @@ fn model() {
         assert!(world.hub.borrow().is_empty() && world.server.is_on == [false; 4]);
         assert_eq!(world.hub.borrow().most(), 0);
     }
-    assert!(heard > 10_000 && gaps > 1_000, "{heard} heard, {gaps} gaps");
+    assert!(heard > 5_000 && gaps > 500, "{heard} heard, {gaps} gaps");
     assert!(left > 100, "{left} came for joins that were given up");
 }

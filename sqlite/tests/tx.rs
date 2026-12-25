@@ -46,9 +46,9 @@ impl Points {
 }
 
 #[test]
-fn points() -> Result<(), sqlite::Error> {
+fn points() -> Result<(), dope_fiber::Exit> {
     let (_dir, config) = common::file("points");
-    config.run(Points).expect("a worker")
+    config.run(Points)
 }
 
 struct Refused;
@@ -58,7 +58,7 @@ impl Refused {
     async fn serve(&mut self, db: sqlite::Database<shop::All>) -> Result<(), sqlite::Error> {
         let tx = db.begin().immediate().await?;
         let end = shop::Item::both(4, 3).run(&tx).await;
-        assert!(end.is_err_and(|end| end.is_unique_violation()));
+        assert!(end.is_err_and(|end| end.is_unique_violation() && !end.is_foreign_key_violation()));
         assert_eq!(shop::Item::ids().run(&tx).await?, [1, 2, 3], "one of two");
         shop::Item::put(4).run(&tx).await?;
         shop::Item::part(9).run(&tx).await?;
@@ -66,16 +66,16 @@ impl Refused {
         assert!(end.is_err_and(|end| end.is_foreign_key_violation()));
         assert_eq!(shop::Item::ids().run(db).await?, [1, 2, 3]);
         let end = shop::Item::part(9).run(db).await;
-        assert!(end.is_err_and(|end| end.is_foreign_key_violation()));
+        assert!(end.is_err_and(|end| end.is_foreign_key_violation() && !end.is_unique_violation()));
         Ok(())
     }
 }
 
 /// SQLite refuses a statement, or the whole at its end
 #[test]
-fn refused() -> Result<(), sqlite::Error> {
+fn refused() -> Result<(), dope_fiber::Exit> {
     let (_dir, config) = common::file("refused");
-    config.run(Refused).expect("a worker")
+    config.run(Refused)
 }
 
 struct Undone;
@@ -138,21 +138,28 @@ impl Undone {
 
 /// a write whose answer cannot be given, or that nobody waits for any longer, has not been
 #[test]
-fn undone() -> Result<(), sqlite::Error> {
+fn undone() -> Result<(), dope_fiber::Exit> {
     let (_dir, mut config) = common::file("undone");
     config.limits.rows = 2;
     config.limits.hold = time::Duration::from_secs(10);
-    config.run(Undone).expect("a worker")
+    config.run(Undone)
 }
 
 struct Late;
 
-/// of one whose time is over: it may still have been
+/// of one whose time is over: it may still have been, and his error says so
 fn is_sent<T>(end: Result<T, sqlite::Error>) -> bool {
-    match end.err() {
-        Some(sqlite::Error::Elapsed(late)) => late.sent,
-        end => panic!("{end:?}"),
-    }
+    use dope::{Away, Unsure};
+    use std::error::Error as _;
+    let Some(error @ sqlite::Error::Elapsed(late)) = end.err() else {
+        panic!("nobody was too late")
+    };
+    let cause = error.source().expect("a cause");
+    assert_eq!(
+        (cause.is::<Unsure>(), cause.is::<Away>()),
+        (late.sent, !late.sent)
+    );
+    late.sent
 }
 
 #[dope_fiber::service]
@@ -186,8 +193,8 @@ impl Late {
 }
 
 #[test]
-fn late() -> Result<(), sqlite::Error> {
+fn late() -> Result<(), dope_fiber::Exit> {
     let (_dir, mut config) = common::file("late");
     config.limits.hold = time::Duration::from_secs(10);
-    config.run(Late).expect("a worker")
+    config.run(Late)
 }

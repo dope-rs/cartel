@@ -73,14 +73,20 @@ impl Config {
         Ok(())
     }
 
-    pub fn run<T>(&self, service: T) -> Result<T::Output, resource::Error<config::Error>>
+    /// runs it for a `main`: a start that failed and a program that failed are one `Exit`
+    pub fn run<S, T, E>(&self, service: S) -> Result<T, dope_fiber::Exit>
     where
-        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Database>>,
+        S: dope_fiber::Service<
+                Input: resource::Reach<Pool = crate::Database>,
+                Output = Result<T, E>,
+            >,
+        E: Into<dope_fiber::Exit>,
     {
         use crate::defaults::FLIGHT;
         use dope::native::Engine;
         use dope_manifold::log::Stderr;
-        service.run::<Engine, Stderr, FLIGHT>(self)
+        let end = service.run::<Engine, Stderr, FLIGHT>(self)?;
+        end.map_err(Into::into)
     }
 
     /// where it is, and how a connection to it begins

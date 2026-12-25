@@ -2,9 +2,15 @@
 
 use crate::common::shop;
 use dope::timer;
-use std::{array, pin, task};
+use dope_fiber::Service as _;
+use dope_manifold::log;
+use dope_test::play;
+use std::{pin, task};
 
 pub mod common;
+
+/// how long one waits for a lock, or for the connection of his own worker
+const BUSY: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct Line;
 
@@ -40,39 +46,36 @@ impl Line {
 #[test]
 fn line() -> Result<(), sqlite::Error> {
     let (_dir, config) = common::file("line");
-    config.run(Line).expect("a worker")
+    let _net = play::Net::new();
+    Line.run::<play::Engine, log::Stderr, 0>(&config)
+        .expect("a worker")
 }
 
-/// looks no sooner than after these pauses
-struct Again {
-    begin: sqlite::Begin<shop::All, sqlite::Exclusive>,
-    pauses: array::IntoIter<u64, 7>,
-    last: Option<(timer::Tick, u64)>,
+/// when each look at a lock was, in milliseconds after the one before
+struct Looks<T>(T, Option<timer::Tick>, Vec<u64>);
+
+impl<T> Looks<T> {
+    const fn of(op: T) -> Self {
+        Self(op, None, Vec::new())
+    }
 }
 
-impl dope_fiber::Op for Again {
-    type Output = Result<sqlite::Transaction<shop::All>, sqlite::Error>;
+impl<T: dope_fiber::Op + Unpin> dope_fiber::Op for Looks<T> {
+    type Output = (T::Output, Vec<u64>);
 
     fn poll(
         mut self: pin::Pin<&mut Self>,
         turn: &mut dope_fiber::Turn<'_>,
     ) -> task::Poll<Self::Output> {
+        use std::mem::take;
         let now = turn.now();
-        if let Some((last, ms)) = self.last.take() {
-            use dope::timer::Span;
-            assert!(now.since(last) >= Span::ms(ms), "{ms}");
+        if let Some(last) = self.1.replace(now) {
+            self.2.push(now.since(last).get());
         }
-        let end = pin::Pin::new(&mut self.begin).poll(turn);
-        if end.is_pending() {
-            self.last = self.pauses.next().map(|ms| (now, ms));
-        } else {
-            assert_eq!(self.pauses.len(), 0);
-        }
-        end
+        let end = pin::Pin::new(&mut self.0).poll(turn);
+        end.map(|end| (end, take(&mut self.2)))
     }
 }
-
-const BUSY: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct Locks;
 
@@ -85,18 +88,16 @@ impl Locks {
     ) -> Result<(), sqlite::Error> {
         use dope::Away;
         use dope_fiber::{Op, several::Join};
-        use std::{error::Error as _, time::Instant};
+        use std::error::Error as _;
         let tx = a.begin().immediate().await?;
-        let start = Instant::now();
-        let begin = Again {
-            begin: b.begin().exclusive(),
-            pauses: [1, 2, 4, 8, 16, 32, 50].into_iter(),
-            last: None,
-        };
-        let Err(end) = begin.await else {
+        let (end, looks) = Looks::of(b.begin().exclusive()).await;
+        // the last pause ends with the wait, and no alarm of dope rings before its millisecond is over
+        let pauses = [1, 2, 4, 8, 16, 32, 50, 50, 29].map(|ms| ms + 1);
+        assert_eq!(looks, pauses);
+        let Err(end) = end else {
             panic!("two have one lock");
         };
-        assert!(matches!(end, sqlite::Error::Busy) && start.elapsed() >= BUSY);
+        assert!(matches!(end, sqlite::Error::Busy));
         assert!(end.source().is_some_and(|why| why.is::<Away>()));
         assert!(sqlite::Error::Held.source().is_none());
         // a statement waits for the lock as well, and so does the first one of a transaction
@@ -135,41 +136,67 @@ impl Locks {
 
 #[test]
 fn locks() -> Result<(), sqlite::Error> {
-    use dope::native::Engine;
-    use dope_fiber::Service as _;
-    use dope_manifold::log::Stderr;
     let (_dir, mut config) = common::file("locks");
     config.limits.busy_timeout = BUSY;
-    let end = Locks.run::<Engine, Stderr, 0>((&config, &config));
+    let _net = play::Net::new();
+    let end = Locks.run::<play::Engine, log::Stderr, 0>((&config, &config));
     end.expect("a worker")
+}
+
+/// is over in the turn after this one
+struct Next(bool);
+
+impl dope_fiber::Op for Next {
+    type Output = ();
+
+    fn poll(
+        mut self: pin::Pin<&mut Self>,
+        turn: &mut dope_fiber::Turn<'_>,
+    ) -> task::Poll<Self::Output> {
+        use dope::timer::Due;
+        use std::mem::replace;
+        if replace(&mut self.0, true) {
+            return task::Poll::Ready(());
+        }
+        turn.by(Due::PAST);
+        task::Poll::Pending
+    }
 }
 
 struct Late;
 
 #[dope_fiber::service]
 impl Late {
-    async fn serve(&mut self, db: sqlite::Database<shop::All>) -> Result<(), sqlite::Error> {
+    async fn serve(
+        &mut self,
+        a: sqlite::Database<shop::All>,
+        b: sqlite::Database<shop::All>,
+    ) -> Result<(), sqlite::Error> {
         use dope_fiber::several::Join;
         use std::thread::sleep;
-        let tx = db.begin().await?;
+        let tx = a.begin().immediate().await?;
+        let end = block! {
+            Next(false).await;
+            tx.commit().await
+        };
         sleep(BUSY);
-        let both = (
-            shop::Number::sum(100_000).run(&tx),
-            shop::Item::count().run(&tx),
-        );
-        let (sum, count) = both.join().await;
-        assert_eq!((sum?, count?), (5_000_050_000, 3));
-        Ok(())
+        // both look once more in the next turn, before the lock goes
+        let ends = (shop::Item::put(9).run(b), shop::Item::count().run(a), end);
+        let (put, count, end) = ends.join().await;
+        put?;
+        assert!((3..=4).contains(&count?));
+        end
     }
 }
 
-/// a wait counts from its own beginning, not from that of the turn
+/// a wait counts from its own beginning, however long the turn has lasted before it
 #[test]
 fn late() -> Result<(), sqlite::Error> {
+    use dope::native::Engine;
     let (_dir, mut config) = common::file("late");
-    config.limits.hold = std::time::Duration::from_secs(10);
     config.limits.busy_timeout = BUSY;
-    config.run(Late).expect("a worker")
+    let end = Late.run::<Engine, log::Stderr, 0>((&config, &config));
+    end.expect("a worker")
 }
 
 /// polls once
@@ -199,10 +226,7 @@ enum Gone {
 #[dope_fiber::service]
 impl Gone {
     async fn serve(&mut self, db: sqlite::Database<shop::All>) -> Result<(), sqlite::Error> {
-        use dope_fiber::Op;
         use std::mem::forget;
-        // without an end of its own the wait would be for ever
-        let limit = std::time::Duration::from_secs(5);
         match self {
             Self::Transaction => forget(db.begin().await?),
             Self::Stream => {
@@ -220,15 +244,18 @@ impl Gone {
                 let mut slow = shop::Item::flood().run(&tx);
                 assert!(!Once(&mut slow).await);
                 forget(slow);
-                let end = shop::Item::count().run(&tx).timeout(limit).await;
+                let (end, looks) = Looks::of(shop::Item::count().run(&tx)).await;
                 assert!(matches!(end, Err(sqlite::Error::Busy)), "{end:?}");
+                assert!((200..=201).contains(&looks.iter().sum::<u64>()));
             }
         }
         for _ in 0..2 {
-            let end = shop::Item::count().run(db).timeout(limit).await;
+            let (end, looks) = Looks::of(shop::Item::count().run(db)).await;
             assert!(matches!(end, Err(sqlite::Error::Busy)), "{end:?}");
-            let end = db.begin().timeout(limit).await;
+            assert!((200..=201).contains(&looks.iter().sum::<u64>()));
+            let (end, looks) = Looks::of(db.begin()).await;
             assert!(matches!(end.err(), Some(sqlite::Error::Busy)));
+            assert!((200..=201).contains(&looks.iter().sum::<u64>()));
         }
         Ok(())
     }
@@ -239,9 +266,11 @@ impl Gone {
 fn gone() -> Result<(), sqlite::Error> {
     for what in [Gone::Transaction, Gone::Stream, Gone::Answer, Gone::Within] {
         let (_dir, mut config) = common::file("gone");
-        config.limits.busy_timeout = std::time::Duration::from_millis(20);
+        config.limits.busy_timeout = BUSY;
         config.limits.hold = std::time::Duration::from_secs(10);
-        config.run(what).expect("a worker")?;
+        let _net = play::Net::new();
+        what.run::<play::Engine, log::Stderr, 0>(&config)
+            .expect("a worker")?;
     }
     Ok(())
 }

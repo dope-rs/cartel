@@ -1,5 +1,5 @@
 use crate::row;
-use o3::data::bytes::json;
+use o3::{data::bytes::json, proof::range};
 
 mod array;
 mod even;
@@ -50,6 +50,37 @@ impl<T: Fixed> Value for T {
             Ok(bytes) => T::load(bytes),
             Err(_) => Err(Cause::Size(bytes.len())),
         }
+    }
+    fn own(view: Self) -> Result<Self, Cause> {
+        Ok(view)
+    }
+}
+
+cartel_gen::each! {
+    [i16, i32, i64]
+    impl<C: range::Clause> Value for range::Fitted<Each, C> {
+        type View<'l> = Self;
+        const TYPES: &[u32] = <Each as Value>::TYPES;
+        const ARRAYS: &[u32] = <Each as Value>::ARRAYS;
+        const SIZE: Option<usize> = <Each as Value>::SIZE;
+        fn read(field: Field<'_>) -> Result<Self, Cause> {
+            let n = <Each as Value>::read(field)?;
+            Self::try_new(n).map_err(|_diverge| Cause::away(n))
+        }
+        fn own(view: Self) -> Result<Self, Cause> {
+            Ok(view)
+        }
+    }
+}
+
+impl<C: range::Clause> Value for range::Fitted<u32, C> {
+    type View<'l> = Self;
+    const TYPES: &[u32] = <i64 as Value>::TYPES;
+    const ARRAYS: &[u32] = <i64 as Value>::ARRAYS;
+    const SIZE: Option<usize> = <i64 as Value>::SIZE;
+    fn read(field: Field<'_>) -> Result<Self, Cause> {
+        let n = <i64 as Value>::read(field)?;
+        Self::try_new(n).map_err(|_diverge| Cause::away(n))
     }
     fn own(view: Self) -> Result<Self, Cause> {
         Ok(view)

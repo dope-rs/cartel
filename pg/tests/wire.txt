@@ -1,0 +1,142 @@
+read | E"SERROR\0VERROR\0C23505\0Mno second one\0Dit exists\0spublic\0tusers\0nusers_key\0Fx.c\0L666\0Rcheck\0\0" Z"I" | 23505: no second one (users_key) severity=ERROR detail=it exists schema=public table=users (unique)
+read | E"?future\0C23503\0Mbad\0Hfix\0cid\0P27\0\0" Z"I" | 23503: bad hint=fix column=id at=27 (foreign)
+read | E"C40001\0Mx\0\0" Z"I" | 40001: x (serial)
+read | E"C40P01\0Mx\0\0" Z"I" | 40P01: x (deadlock)
+put | 2"" C"DELETE 1\0" E"C08007\0Mx\0\0" Z"I" | 08007: x (unknown)
+read | E"C28P01\0Mmot \xe9\0nkey\0\0" Z"I" | 28P01: mot � (key)
+read | E"SFEHLER\0C22012\0Mx\0\0" Z"I" | 22012: x severity=FEHLER
+read | E"" Z"I" | cannot go on with PostgreSQL: missing or invalid SQLSTATE
+read | E"\0" Z"I" | cannot go on with PostgreSQL: missing or invalid SQLSTATE
+read | E"Mbad\0\0" Z"I" | cannot go on with PostgreSQL: missing or invalid SQLSTATE
+read | E"C1234\0Mx\0\0" Z"I" | cannot go on with PostgreSQL: missing or invalid SQLSTATE
+read | E"C23505\0\0" Z"I" | cannot go on with PostgreSQL: missing error message
+read | E"C23505\0M\0\0" Z"I" | cannot go on with PostgreSQL: missing error message
+read | E"C23505\0Mx\0\0x" Z"I" | cannot go on with PostgreSQL: trailing ErrorResponse data
+read | E"C23505\0Mx\0P0\0\0" Z"I" | cannot go on with PostgreSQL: invalid error position
+read | E"C23505\0Mx\0Pbad\0\0" Z"I" | cannot go on with PostgreSQL: invalid error position
+read | E"C23505\0Mx\0" Z"I" | cannot go on with PostgreSQL: unterminated ErrorResponse
+read | E"C23505\0Mx" Z"I" | cannot go on with PostgreSQL: unterminated string
+put | 2"" C"SELECT 5\0" Z"I" | ok 5
+put | 2"" C"INSERT 0 3\0" Z"I" | ok 3
+put | 2"" C"CREATE TABLE\0" Z"I" | ok 0
+put | 2"" C"BEGIN\0" Z"I" | ok 0
+put | 2"" C"UPDATE 18446744073709551615\0" Z"I" | ok 18446744073709551615
+put | 2"" C"\0" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" C"5\0" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid command tag: it may have been done (unknown)
+put | 2"" C"UPDATE \0" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid command count: it may have been done (unknown)
+put | 2"" C"UPDATE -1\0" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid command count: it may have been done (unknown)
+put | 2"" C"SELECT 4x\0" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid command count: it may have been done (unknown)
+put | 2"" C"COPY 18446744073709551616\0" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid command count: it may have been done (unknown)
+put | 2"" C"UPDATE 1" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unterminated command tag: it may have been done (unknown)
+read | 2"" D"" C"SELECT 1\0" Z"I" | cannot go on with PostgreSQL: short DataRow
+read | 2"" D"\0\0" C"SELECT 1\0" Z"I" | column 1 has unexpected field count 0
+read | 2"" D"\0\2" C"SELECT 1\0" Z"I" | column 2 has unexpected field count 2
+read | 2"" D"\0\1\xff\xff\xff\xff" C"SELECT 1\0" Z"I" | column 1 has unexpected NULL
+read | 2"" D"\0\1\0\0\0\1x" C"SELECT 1\0" Z"I" | ok x
+flow | 2"" D"" C"SELECT 1\0" Z"I" | cannot go on with PostgreSQL: short DataRow
+flow | 2"" D"\0\0" C"SELECT 1\0" Z"I" | column 1 has unexpected field count 0
+flow | 2"" D"\0\2" C"SELECT 1\0" Z"I" | column 2 has unexpected field count 2
+flow | 2"" D"\0\1\xff\xff\xff\xff" C"SELECT 1\0" Z"I" | column 1 has unexpected NULL
+flow | 2"" D"\0\1\0\0\0\1x" C"SELECT 1\0" Z"I" | ok x
+one | 2"" C"SELECT 0\0" Z"I" | expected a matching row
+one | 2"" D"\0\1\0\0\0\1x" D"\0\1\0\0\0\1y" C"SELECT 2\0" Z"I" | more than one row where one is declared, LIMIT 1 takes the first
+read | 2"" D"\0\1\0\0\0\1x" N"\0" D"\0\1\0\0\0\1y" S"a\0b\0" A"\0\0\0\0\0\0" C"SELECT 2\0" Z"I" | ok x,y
+one | 2"" D"\0\1\0\0\0\1x" D"\0\1\0\0\0\1y" | more than one row where one is declared, LIMIT 1 takes the first
+read | 2"" D"\0\1\0\0\0\1x" C"SELECT 1\0" E"C22012\0Mx\0\0" Z"I" | ok x
+put | Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | X"" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | !"D\0\0\0\3" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid message length: it may have been done (unknown)
+put | !"D\x80\0\0\0" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid message length: it may have been done (unknown)
+put | C"XX" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unterminated command tag: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" D"\0\0" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" 2"" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" C"DELETE 1\0" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" 2"" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | D"\0\0" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | C"DELETE 1\0" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" Z"X" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: invalid ReadyForQuery status: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" Z"" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" Z"IX" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" Z"I" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"x" | Ask.put: transaction resolution unknown, cannot go on with PostgreSQL: unexpected message: it may have been done (unknown)
+put | 2"" | Ask.put: transaction resolution unknown, PostgreSQL connection lost: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" | Ask.put: transaction resolution unknown, PostgreSQL connection lost: it may have been done (unknown)
+put |  | Ask.put: transaction resolution unknown, PostgreSQL connection lost: it may have been done (unknown)
+put | 2"" C"DELETE 1\0" E"C22012\0Mx\0\0" Z"I" | 22012: x
+put | E"SFATAL\0C57P05\0Mx\0\0" | Ask.put: transaction resolution unknown, 57P05: x: it may have been done (unknown)
+put | E"VFATAL\0C57P01\0Mx\0RProcessInterrupts\0\0" | 57P01: x (away)
+put | E"VPANIC\0C57P02\0Mx\0RMain\0\0" | 57P02: x (away)
+put | E"SERROR\0VERROR\0C57P01\0Mx\0RProcessInterrupts\0\0" Z"I" | 57P01: x severity=ERROR
+put | 2"" C"DELETE 1\0" E"VFATAL\0C57P01\0Mx\0RProcessInterrupts\0\0" | Ask.put: transaction resolution unknown, 57P01: x: it may have been done (unknown)
+login | E"C57P03\0Mx\0\0" | 57P03: x (away)
+login | E"C28P01\0Mx\0\0" | 28P01: x (away)
+login | E"C42601\0Mx\0\0" | 42601: x (away)
+login | E"Mx\0\0" | cannot go on with PostgreSQL: missing or invalid SQLSTATE (away)
+login | R"\0\0\0\3" | enable SCRAM-SHA-256 on the PostgreSQL server (away)
+login | R"\0\0\0\5salt" | enable SCRAM-SHA-256 on the PostgreSQL server (away)
+login | Z"I" | unexpected PostgreSQL message Z (away)
+login | !"R\0\0\0\3" | cannot go on with PostgreSQL: invalid message length (away)
+login | !"R\0\2\0\0" | cannot go on with PostgreSQL: a message of the server is longer than `WINDOW` (away)
+login | R"\0\0\0\0" K"" | cannot go on with PostgreSQL: invalid backend key (away)
+login | R"\0\0\0\0" K"12345678" K"12345678" | unexpected PostgreSQL message K (away)
+login | R"\0\0\0\0" Z"T" | unexpected PostgreSQL message Z (away)
+login | R"\0\0\0\0" R"\0\0\0\0" | unexpected PostgreSQL message R (away)
+login | R"\0\0\0\b" | enable SCRAM-SHA-256 on the PostgreSQL server (away)
+login | R"\0\0\0\c" | enable SCRAM-SHA-256 on the PostgreSQL server (away)
+login | R"\0" | unexpected PostgreSQL message R (away)
+login | X"" | unexpected PostgreSQL message X (away)
+login | S"a\0b\0" | unexpected PostgreSQL message S (away)
+login | N"C57P03\0Mx\0\0" | PostgreSQL connection lost (away)
+login | R"\0\0\0\0" S"a\0b\0" N"x" E"C3D000\0Mx\0\0" | 3D000: x (away)
+parse | 1"" t"\0\1\0\0\0\x14" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x17\xff\xff\xff\xff\xff\xff\0\0" | Ask.read column 1 is integer, the program declares text
+parse | 1"" t"\0\1\0\0\0\x14" T"\0\2x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0y\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" | Ask.read needs 1 columns, its text gives 2
+parse | 1"" t"\0\1\0\0\0\x14" n"" | Ask.read needs 1 columns, its text gives 0
+parse | 1"" t"\0\0" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" | Ask.read declares 1 arguments, its text has 0
+parse | 1"" t"\0\1\0\0\0\x14" T"\0" | cannot go on with PostgreSQL: missing column count (away)
+parse | 1"" t"\0\1\0\0\0\x14" T"\0\1x" | cannot go on with PostgreSQL: unterminated column name (away)
+parse | 1"" t"\0\1\0\0\0\x14" T"\0\1x\0\0\0" | cannot go on with PostgreSQL: short column metadata (away)
+parse | 1"" t"\0\1\0\0\0\x14" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0x" | cannot go on with PostgreSQL: trailing RowDescription data (away)
+parse | 1"" t"\0\1" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" | unexpected PostgreSQL message t (away)
+parse | 1"" t"" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" | unexpected PostgreSQL message t (away)
+parse | 1"x" | unexpected PostgreSQL message 1 (away)
+parse | D"\0\0" | unexpected PostgreSQL message D (away)
+parse | 1"" 1"" | unexpected PostgreSQL message 1 (away)
+parse | 1"" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" | unexpected PostgreSQL message T (away)
+parse | 1"" t"\0\1\0\0\0\x14" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" T"\0\1x\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0" | unexpected PostgreSQL message T (away)
+parse | 3"" | unexpected PostgreSQL message 3 (away)
+parse | C"SELECT 1\0" | unexpected PostgreSQL message C (away)
+parse | 1"" t"\0\1\0\0\0\x14" n"x" | unexpected PostgreSQL message n (away)
+parse | E"C42P05\0Mx\0\0" | 42P05: x (away)
+parse | E"VFATAL\0C57P01\0Mx\0RMain\0\0" | 57P01: x (away)
+parse | 1"" Z"I" | unexpected PostgreSQL message Z (away)
+refused | 42883 | Ask.read is refused, 42883: unknown: SELECT x FROM t WHERE id = $1
+refused | 08006 | Ask.read is refused, 08006: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | 40001 | Ask.read is refused, 40001: unknown: SELECT x FROM t WHERE id = $1 (serial) (away)
+refused | 53200 | Ask.read is refused, 53200: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | 57014 | Ask.read is refused, 57014: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | 58030 | Ask.read is refused, 58030: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | XX000 | Ask.read is refused, XX000: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | 55P03 | Ask.read is refused, 55P03: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | 55006 | Ask.read is refused, 55006: unknown: SELECT x FROM t WHERE id = $1 (away)
+refused | 55000 | Ask.read is refused, 55000: unknown: SELECT x FROM t WHERE id = $1
+listen | A"\0\0\1\2a\0hello\0" | ok 258 a hello
+listen | A"\0\0\0\1a\0\0" | ok 1 a 
+quiet | A"\0\0\1\2a\0hello\0" | ok 258 a hello
+listen | A"\0\0\1" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: missing notification PID, its listeners are told
+listen | A"\0\0\1\2" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: unterminated string, its listeners are told
+listen | A"\0\0\1\2a" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: unterminated string, its listeners are told
+listen | A"\0\0\1\2a\0hello" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: unterminated string, its listeners are told
+listen | A"\0\0\1\2a\0hello\0x" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: trailing notification data, its listeners are told
+listen | A"\0\0\1\2\xff\0hello\0" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: invalid UTF-8, its listeners are told
+listen | A"\0\0\1\2a\0\xff\0" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: invalid UTF-8, its listeners are told
+listen | !"A\0\2\0\0" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: a message of the server is longer than `WINDOW`, its listeners are told
+listen | C"LISTEN\0" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: unexpected message, its listeners are told
+listen | X"" | PostgreSQL connection lost (away), warn 127.0.0.1:1: cannot go on with PostgreSQL: unexpected message, its listeners are told
+listen | N"SWARNING\0C01000\0Mx\0\0" S"a\0b\0" A"\0\0\0\1a\0x\0" | ok 1 a x
+listen | E"VFATAL\0C57P01\0Mx\0RProcessInterrupts\0\0" | PostgreSQL connection lost (away), warn 127.0.0.1:1: 57P01: x, its listeners are told
+listen | E"C42501\0Mx\0\0" A"\0\0\0\1a\0x\0" | ok 1 a x
+join | E"C42501\0Mx\0\0" Z"I" | 42501: x
+join | C"UNLISTEN\0" Z"I" | cannot go on with PostgreSQL: unexpected message, warn 127.0.0.1:1: cannot go on with PostgreSQL: unexpected message, 1 question was open
+join | C"LISTEN\0" Z"I" A"\0\0\0\1a\0x\0" | ok 1 a x, warn 127.0.0.1:1: PostgreSQL connection lost, its listeners are told
+join | E"VFATAL\0C57P01\0Mx\0RProcessInterrupts\0\0" | 57P01: x (away), error 127.0.0.1:1: 57P01: x
+join |  | PostgreSQL connection timed out (away), warn 127.0.0.1:1: PostgreSQL connection timed out

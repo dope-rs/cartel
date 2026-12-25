@@ -1,0 +1,35 @@
+none | postgres |  | in the clear
+none | postgres | ?sslmode=require | PostgreSQL over TLS: the peer does not speak TLS here
+none | postgres | ?channel_binding=require | channel_binding=require needs TLS and a server that offers SCRAM-SHA-256-PLUS
+good | postgres |  | over TLS
+good | postgres | ?sslmode=disable | in the clear
+good | postgres | ?sslmode=prefer | over TLS
+good | postgres | ?sslmode=require | over TLS
+good | postgres | ?sslmode=require&sslrootcert={}/root.crt | over TLS
+good | postgres | ?sslmode=require&sslrootcert={}/stray.crt | PostgreSQL over TLS: the certificate is signed by nobody we trust
+good | postgres | ?sslmode=verify-ca&sslrootcert={}/root.crt | over TLS
+good | postgres | ?sslmode=verify-ca | PostgreSQL over TLS: the certificate is signed by nobody we trust
+good | postgres | ?sslmode=verify-full | PostgreSQL over TLS: the certificate is signed by nobody we trust
+good | postgres | ?sslmode=verify-full&sslrootcert={}/root.crt | over TLS
+good | postgres | ?channel_binding=require | over TLS
+good | guest |  | 28000: connection requires a valid client certificate
+good | guest | ?sslcert={}/stray.crt&sslkey={}/stray.key | PostgreSQL over TLS: the peer does not trust who signed our certificate
+good | guest | ?sslcert={}/good.crt&sslkey={}/good.key | over TLS
+good | guest | ?sslcert={}/good.crt | sslcert and sslkey belong together
+good | open |  | over TLS
+good | open | ?channel_binding=require | channel_binding=require needs TLS and a server that offers SCRAM-SHA-256-PLUS
+other | postgres | ?sslmode=verify-ca&sslrootcert={}/root.crt | over TLS
+other | postgres | ?sslmode=verify-full&sslrootcert={}/root.crt | PostgreSQL over TLS: the certificate is for another name
+good passed | postgres |  | 28000: SCRAM channel binding check failed
+good passed | postgres | ?channel_binding=require | 28000: SCRAM channel binding check failed
+good passed | postgres | ?channel_binding=disable | over TLS
+good struck | postgres |  | 28000: SCRAM channel binding negotiation error
+good struck | postgres | ?channel_binding=require | channel_binding=require needs TLS and a server that offers SCRAM-SHA-256-PLUS
+good struck | postgres | ?channel_binding=disable | over TLS
+ec384 | postgres | ?channel_binding=require | over TLS
+rsa512 | postgres | ?channel_binding=require | over TLS
+rsa1 | postgres | ?channel_binding=require | over TLS
+pss256 | postgres | ?channel_binding=require | over TLS
+ed25519 | postgres |  | the certificate of the server names no hash that a login can be bound to, channel_binding=disable goes without
+ed25519 | postgres | ?channel_binding=require | the certificate of the server names no hash that a login can be bound to, channel_binding=disable goes without
+ed25519 | postgres | ?channel_binding=disable | over TLS

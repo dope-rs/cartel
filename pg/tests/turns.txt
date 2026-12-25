@@ -1,0 +1,520 @@
+# a statement goes alone until it was quick once, then many share a Sync
+ask 0 read 0
+ask 0 read 8
+ask 10 read 16
+ask 10 read 24
+ask 10 read 32
+4 1 hello
+10 1 read.0 S
+10 0 done
+11 1 read.8 S
+11 8 done
+13 1 read.16 read.24 read.32 S
+13 16 done
+13 24 done
+13 32 done
+
+# a question goes while another is under way, and is not behind it in one Sync
+until 100
+ask 0 read 0
+ask 10 read 8
+ask 12 read 16
+act 8 busy 50
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+15 1 read.16 S
+65 8 done
+65 16 done
+
+# half of a flight may be under way, the others wait
+until 100
+ask 0 read 0
+ask 10 read 8
+ask 10 read 16
+ask 10 read 24
+ask 10 read 32
+ask 10 read 40
+ask 15 read 48
+ask 18 read 56
+act 8 busy 50
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 read.16 read.24 read.32 read.40 S
+65 8 done
+65 16 done
+65 24 done
+65 32 done
+65 40 done
+67 1 read.48 read.56 S
+67 48 done
+67 56 done
+
+# a write has a Sync of its own
+ask 0 read 0
+ask 0 put 8
+ask 10 read 16
+ask 10 read 24
+ask 10 put 32
+ask 10 read 40
+4 1 hello
+10 1 read.0 S
+10 0 done
+11 1 put.8 S
+11 8 done
+13 1 read.16 read.24 S put.32 S read.40 S
+13 16 done
+13 24 done
+13 32 done
+13 40 done
+
+# one that is refused undoes nobody, and who stood behind it is asked again alone
+ask 0 read 0
+ask 10 read 8
+ask 10 read 16
+ask 10 read 24
+ask 10 read 32
+act 16 refuse
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 read.16 read.24 read.32 S
+13 8 done
+13 16 refused
+15 1 read.24 S read.32 S
+15 24 done
+15 32 done
+
+# a write is read before it is kept, and undone if its answer may not be
+ask 0 look 0
+ask 10 look 2
+ask 20 look 8
+4 1 hello
+10 1 look.0 H
+11 1 S
+11 0 done
+13 1 look.2 H
+15 1 ROLLBACK
+15 2 many
+23 1 look.8 H
+25 1 S
+25 8 done
+
+# a slow question holds nobody up where there is another connection
+most 2
+until 700
+ask 0 read 0
+ask 10 read 8
+ask 120 read 16
+ask 130 read 24
+act 8 busy 500
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+125 2 hello
+131 2 read.16 S
+131 16 done
+133 2 read.24 S
+133 24 done
+515 8 done
+
+# a statement that was slow the last time goes alone again
+until 700
+ask 0 read 0
+ask 10 read 8
+ask 300 read 16
+ask 300 read 24
+ask 310 read 32
+ask 310 read 40
+act 8 busy 200
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+215 8 done
+303 1 read.16 S
+303 16 done
+305 1 read.24 S
+305 24 done
+313 1 read.32 read.40 S
+313 32 done
+313 40 done
+
+# an answer may take its time
+until 13000
+ask 0 read 0
+ask 10 read 8
+act 8 busy 12000
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+12015 8 done
+
+# who has left is not waited for, and his question is stopped, as often as it comes to that
+until 5000
+ask 0 read 0
+ask 10 read 8 20
+ask 2000 read 16 20
+ask 4000 read 24
+act 8 busy
+act 16 busy
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+32 8 late
+1116 2 cancel
+2003 1 read.16 S
+2022 16 late
+3106 2 cancel
+4003 1 read.24 S
+4003 24 done
+
+# who still waits is asked again behind it
+until 3000
+ask 0 read 0
+ask 10 read 8 20
+ask 10 read 16
+act 8 busy
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 read.16 S
+32 8 late
+1116 2 cancel
+1120 1 read.16 S
+1120 16 done
+
+# nobody is stopped while he waits for his answer, whoever has left behind him
+until 3000
+ask 0 read 0
+ask 10 read 8
+ask 10 read 16 20
+act 8 busy 2500
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 read.16 S
+32 16 late
+2514 8 done
+
+# a server that is silent is left
+until 5000
+ask 0 put 0
+ask 10 put 8 20
+ask 20 put 16
+act 8 hush
+4 1 hello
+10 1 put.0 S
+10 0 done
+13 1 put.8 S
+23 1 put.16 S
+32 8 unknown
+1116 2 cancel
+2117 16 unknown
+log warn 127.0.0.1:1: PostgreSQL connection lost, 1 question was open
+
+# what is prepared fits no more, and is asked again on another connection
+ask 0 read 0
+ask 10 read 8
+ask 20 read 16
+act 8 stale
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+17 1 hello
+23 1 read.8 S read.16 S
+23 8 done
+23 16 done
+
+# the session ends: the first is told so, the others are asked again
+ask 0 read 0
+ask 0 put 8
+ask 10 read 16
+ask 10 put 24
+act 16 last
+4 1 hello
+10 1 read.0 S
+10 0 done
+11 1 put.8 S
+11 8 done
+13 1 read.16 S put.24 S
+13 16 away
+17 1 hello
+23 1 put.24 S
+23 24 done
+
+# a pooler does not say how far it got, so nobody is asked again
+ask 0 read 0
+ask 0 put 8
+ask 10 read 16
+ask 10 put 24
+act 16 pooler
+4 1 hello
+10 1 read.0 S
+10 0 done
+11 1 put.8 S
+11 8 done
+13 1 read.16 S put.24 S
+13 16 away
+13 24 unknown
+log warn 127.0.0.1:1: 57P01: gone, 2 questions were open
+
+# a connection that is lost with a write
+ask 0 read 0
+ask 0 put 8
+ask 10 put 16
+ask 10 read 24
+act 16 cut
+4 1 hello
+10 1 read.0 S
+10 0 done
+11 1 put.8 S
+11 8 done
+13 1 put.16 S read.24 S
+15 16 unknown
+15 24 away
+log warn 127.0.0.1:1: PostgreSQL connection lost, 2 questions were open
+
+# a long question goes in parts, and others behind it
+ask 0 read 0
+ask 0 long 3
+ask 10 read 8
+ask 10 long 5
+ask 10 read 16
+4 1 hello
+10 1 read.0 S
+10 0 done
+11 1 long.3 S
+19 3 done
+19 1 read.8 S
+19 8 done
+23 1 long.5 S
+23 5 done
+25 1 read.16 S
+25 16 done
+
+# what a savepoint has left behind goes with the next question
+ask 0 both 3
+ask 10 both 5
+4 1 hello
+10 1 BEGIN
+11 1 put.3 S
+13 1 SAVEPOINT s1
+15 1 put.11 S
+17 1 ROLLBACK TO SAVEPOINT s1; RELEASE SAVEPOINT s1 COMMIT
+17 3 kept
+19 1 BEGIN
+21 1 put.5 S
+23 1 SAVEPOINT s1
+25 1 put.13 S
+27 1 ROLLBACK TO SAVEPOINT s1
+29 1 ROLLBACK TO SAVEPOINT s1; RELEASE SAVEPOINT s1 COMMIT
+29 5 kept
+
+# a stream in a transaction is left, and what stood before it is kept
+ask 0 both 14
+ask 10 read 8
+4 1 hello
+10 1 BEGIN
+11 1 put.14 S
+13 1 flow.14 S
+15 1 COMMIT
+15 14 kept
+17 1 read.8 S
+17 8 done
+
+# a transaction that is dropped is undone, and its connection is used again
+ask 0 both 4
+ask 10 read 8
+4 1 hello
+10 1 BEGIN
+11 1 put.4 S
+13 1 flow.4 S
+19 4 dropped
+21 1 ROLLBACK
+23 1 read.8 S
+23 8 done
+
+# nobody is there, and nobody tries again before a pause is over
+until 5000
+door away 2000
+ask 0 read 0
+ask 10 read 8 100
+ask 1000 read 16
+ask 4000 read 24
+2 1 nobody
+2 0 away
+112 8 late
+1003 1 nobody
+1003 16 away
+4005 1 hello
+4011 1 read.24 S
+4011 24 done
+log warn 127.0.0.1:1: PostgreSQL connection failed: Connection refused (os error 111)
+log info 127.0.0.1:1 answers again
+
+# no place is left for the first who comes
+until 2000
+door full
+ask 0 read 0
+ask 10 read 8 100
+ask 1000 read 16
+4 1 hello
+4 0 away
+112 8 late
+1005 1 hello
+1011 1 read.16 S
+1011 16 done
+log error 127.0.0.1:1: 57P01: gone
+log info 127.0.0.1:1 answers again
+
+# without a key nobody can be stopped, and the connection is left
+until 3000
+door keyless
+ask 0 read 0
+ask 10 read 8 20
+ask 20 read 16
+act 8 busy
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.8 S
+23 1 read.16 S
+32 8 late
+1113 16 away
+log warn 127.0.0.1:1: PostgreSQL connection lost, 1 question was open
+
+# a statement that is held by a lock is judged again soon, the others go on
+until 8000
+door locked
+ask 0 read 0
+ask 0 one 8
+ask 500 read 16
+ask 1500 read 24
+ask 1510 one 32
+4 1 hello
+10 0 unread
+10 1 one.8 S
+10 8 done
+501 16 unread
+1501 24 unread
+1515 1 hello
+1521 1 one.32 S
+1521 32 done
+log error 127.0.0.1:1: Ask.read is refused, 55P03: unknown: SELECT x FROM t WHERE id = $1
+
+# a statement that does not fit is judged again late, and told once
+until 70000
+door wrong 2
+ask 0 read 0
+ask 0 one 8
+ask 29000 read 16
+ask 31000 read 24
+ask 31010 one 32
+ask 31020 read 40
+ask 63000 read 48
+ask 63010 read 56
+4 1 hello
+10 0 unread
+10 1 one.8 S
+10 8 done
+29001 16 unread
+31001 24 unread
+31015 1 hello
+31021 40 unread
+31021 1 one.32 S
+31021 32 done
+63001 48 unread
+63015 1 hello
+63021 1 read.56 S
+63021 56 done
+log error 127.0.0.1:1: Ask.read is refused, 42883: unknown: SELECT x FROM t WHERE id = $1
+
+# a long question that its asker leaves in the middle ends its connection
+ask 0 long 0
+ask 10 long 5 1
+ask 10 read 8
+4 1 hello
+10 1 long.0 S
+10 0 done
+13 5 late
+17 2 hello
+23 2 read.8 S
+23 8 done
+
+# a write may answer with 16 MB, and one that is read before it is kept is undone behind that
+until 5000
+ask 0 look 900000
+ask 2000 sure 900001
+ask 4000 read 8
+4 1 hello
+10 1 look.900000 H
+522 900000 long
+524 1 ROLLBACK
+2003 1 sure.900001 S
+2517 900001 unknown
+4003 1 read.8 S
+4003 8 done
+
+# a proof is asked at each login, and a row more than it promises comes too late
+ask 0 sure 0
+ask 10 sure 2
+4 1 hello
+10 1 sure.0 S
+10 0 done
+13 1 sure.2 S
+13 2 unknown
+
+# a session that ends while nobody asks harms nobody
+until 2000
+ask 0 read 0
+ask 0 put 8
+ask 1000 read 16
+act 8 rest
+4 1 hello
+10 1 read.0 S
+10 0 done
+12 1 put.8 S
+12 8 done
+1005 1 hello
+1011 1 read.16 S
+1011 16 done
+
+# a start opens one connection, whoever comes with it
+most 4
+until 100
+ask 0 read 0
+ask 0 one 8
+ask 0 put 16
+ask 0 look 24
+4 1 hello
+10 1 read.0 S
+10 0 done
+12 1 one.8 S
+12 8 done
+14 1 put.16 S
+14 16 done
+16 1 look.24 H
+18 1 S
+18 24 done
+
+# an answer that has come is told, whoever is still under way behind it
+until 200
+ask 0 read 0
+ask 10 read 14
+ask 10 read 22
+ask 10 read 16
+act 16 busy 100
+4 1 hello
+10 1 read.0 S
+10 0 done
+13 1 read.14 read.22 read.16 S
+13 14 done
+115 22 done
+115 16 done

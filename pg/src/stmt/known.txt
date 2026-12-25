@@ -225,6 +225,9 @@ bttextcmp
 bttextnamecmp
 bttidcmp
 btvarstrequalimage
+bytea
+bytea_larger
+bytea_smaller
 byteacat
 byteacmp
 byteaeq
@@ -563,6 +566,7 @@ getpgusername
 gin_clean_pending_list
 gin_cmp_tslexeme
 gin_compare_jsonb
+gist_translate_cmptype_common
 gtsvectorin
 gtsvectorout
 has_any_column_privilege
@@ -571,6 +575,7 @@ has_database_privilege
 has_foreign_data_wrapper_privilege
 has_function_privilege
 has_language_privilege
+has_largeobject_privilege
 has_parameter_privilege
 has_schema_privilege
 has_sequence_privilege
@@ -590,10 +595,18 @@ hash_range
 hash_range_extended
 hash_record
 hash_record_extended
+hashbool
+hashboolextended
 hashbpchar
 hashbpcharextended
+hashbytea
+hashbyteaextended
 hashchar
 hashcharextended
+hashcid
+hashcidextended
+hashdate
+hashdateextended
 hashenum
 hashenumextended
 hashfloat4
@@ -622,6 +635,10 @@ hashtext
 hashtextextended
 hashtid
 hashtidextended
+hashxid
+hashxid8
+hashxid8extended
+hashxidextended
 height
 host
 hostmask
@@ -1252,6 +1269,8 @@ pg_basetype
 pg_blocking_pids
 pg_cancel_backend
 pg_char_to_encoding
+pg_clear_attribute_stats
+pg_clear_relation_stats
 pg_client_encoding
 pg_collation_actual_version
 pg_collation_for
@@ -1301,6 +1320,7 @@ pg_extension_update_paths
 pg_filenode_relation
 pg_function_is_visible
 pg_get_acl
+pg_get_aios
 pg_get_backend_memory_contexts
 pg_get_catalog_foreign_keys
 pg_get_constraintdef
@@ -1313,6 +1333,7 @@ pg_get_function_sqlbody
 pg_get_functiondef
 pg_get_indexdef
 pg_get_keywords
+pg_get_loaded_modules
 pg_get_multixact_members
 pg_get_object_address
 pg_get_partition_constraintdef
@@ -1321,8 +1342,10 @@ pg_get_publication_tables
 pg_get_replica_identity_index
 pg_get_replication_slots
 pg_get_ruledef
+pg_get_sequence_data
 pg_get_serial_sequence
 pg_get_shmem_allocations
+pg_get_shmem_allocations_numa
 pg_get_statisticsobjdef
 pg_get_statisticsobjdef_columns
 pg_get_statisticsobjdef_expressions
@@ -1369,6 +1392,7 @@ pg_ls_logdir
 pg_ls_logicalmapdir
 pg_ls_logicalsnapdir
 pg_ls_replslotdir
+pg_ls_summariesdir
 pg_ls_tmpdir
 pg_ls_waldir
 pg_lsn
@@ -1402,6 +1426,7 @@ pg_node_tree_out
 pg_node_tree_send
 pg_notification_queue_usage
 pg_notify
+pg_numa_available
 pg_opclass_is_visible
 pg_operator_is_visible
 pg_opfamily_is_visible
@@ -1427,6 +1452,8 @@ pg_replication_origin_drop
 pg_replication_origin_oid
 pg_replication_origin_progress
 pg_replication_slot_advance
+pg_restore_attribute_stats
+pg_restore_relation_stats
 pg_rotate_logfile
 pg_safe_snapshot_blocking_pids
 pg_sequence_last_value
@@ -1459,12 +1486,14 @@ pg_stat_get_backend_client_addr
 pg_stat_get_backend_client_port
 pg_stat_get_backend_dbid
 pg_stat_get_backend_idset
+pg_stat_get_backend_io
 pg_stat_get_backend_pid
 pg_stat_get_backend_start
 pg_stat_get_backend_subxact
 pg_stat_get_backend_userid
 pg_stat_get_backend_wait_event
 pg_stat_get_backend_wait_event_type
+pg_stat_get_backend_wal
 pg_stat_get_backend_xact_start
 pg_stat_get_bgwriter_buf_written_clean
 pg_stat_get_bgwriter_maxwritten_clean
@@ -1473,11 +1502,13 @@ pg_stat_get_blocks_fetched
 pg_stat_get_blocks_hit
 pg_stat_get_buf_alloc
 pg_stat_get_checkpointer_buffers_written
+pg_stat_get_checkpointer_num_performed
 pg_stat_get_checkpointer_num_requested
 pg_stat_get_checkpointer_num_timed
 pg_stat_get_checkpointer_restartpoints_performed
 pg_stat_get_checkpointer_restartpoints_requested
 pg_stat_get_checkpointer_restartpoints_timed
+pg_stat_get_checkpointer_slru_written
 pg_stat_get_checkpointer_stat_reset_time
 pg_stat_get_checkpointer_sync_time
 pg_stat_get_checkpointer_write_time
@@ -1498,6 +1529,8 @@ pg_stat_get_db_conflict_tablespace
 pg_stat_get_db_deadlocks
 pg_stat_get_db_idle_in_transaction_time
 pg_stat_get_db_numbackends
+pg_stat_get_db_parallel_workers_launched
+pg_stat_get_db_parallel_workers_to_launch
 pg_stat_get_db_session_time
 pg_stat_get_db_sessions
 pg_stat_get_db_sessions_abandoned
@@ -1534,6 +1567,10 @@ pg_stat_get_slru
 pg_stat_get_snapshot_timestamp
 pg_stat_get_subscription
 pg_stat_get_subscription_stats
+pg_stat_get_total_analyze_time
+pg_stat_get_total_autoanalyze_time
+pg_stat_get_total_autovacuum_time
+pg_stat_get_total_vacuum_time
 pg_stat_get_tuples_deleted
 pg_stat_get_tuples_fetched
 pg_stat_get_tuples_hot_updated
@@ -1560,6 +1597,7 @@ pg_stat_get_xact_tuples_returned
 pg_stat_get_xact_tuples_updated
 pg_stat_have_stats
 pg_stat_reset
+pg_stat_reset_backend_stats
 pg_stat_reset_replication_slot
 pg_stat_reset_shared
 pg_stat_reset_single_function_counters
@@ -1576,6 +1614,8 @@ pg_tablespace_location
 pg_tablespace_size
 pg_terminate_backend
 pg_timezone_abbrevs
+pg_timezone_abbrevs_abbrevs
+pg_timezone_abbrevs_zone
 pg_timezone_names
 pg_total_relation_size
 pg_trigger_depth
@@ -1697,11 +1737,13 @@ record_image_le
 record_image_lt
 record_image_ne
 record_in
+record_larger
 record_le
 record_lt
 record_ne
 record_out
 record_send
+record_smaller
 regclass
 regclassin
 regclassout
@@ -1926,6 +1968,8 @@ timestamptz_ge_timestamp
 timestamptz_gt
 timestamptz_gt_date
 timestamptz_gt_timestamp
+timestamptz_hash
+timestamptz_hash_extended
 timestamptz_in
 timestamptz_larger
 timestamptz_le

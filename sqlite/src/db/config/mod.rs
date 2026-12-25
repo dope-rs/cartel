@@ -1,4 +1,3 @@
-use dope_fiber::resource;
 use std::{convert, path};
 
 pub(crate) mod bytes;
@@ -75,13 +74,16 @@ impl Config {
         Ok(crate::Staged::new(link, opening, upgrade.is_some()))
     }
 
-    /// one connection a worker
-    pub fn run<S: crate::Catalog, T: dope_fiber::Service<Input = crate::Database<S>>>(
-        &self,
-        service: T,
-    ) -> Result<T::Output, resource::Error<crate::Error>> {
+    /// runs it for a `main`: a start that failed and a program that failed are one `Exit`
+    pub fn run<S, P, T, E>(&self, service: P) -> Result<T, dope_fiber::Exit>
+    where
+        S: crate::Catalog,
+        P: dope_fiber::Service<Input = crate::Database<S>, Output = Result<T, E>>,
+        E: Into<dope_fiber::Exit>,
+    {
         use dope::native::Engine;
         use dope_manifold::log::Stderr;
-        service.run::<Engine, Stderr, 0>(self)
+        let end = service.run::<Engine, Stderr, 0>(self)?;
+        end.map_err(Into::into)
     }
 }

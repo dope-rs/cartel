@@ -1,7 +1,11 @@
+//! a start looks at the server first: whether the program fits its database
+
 pub mod common;
 
-use dope::timer;
-use std::marker;
+use dope::native;
+use dope_fiber::resource;
+use pg::config;
+use std::{marker, net};
 
 #[derive(pg::Table)]
 #[table("tasks")]
@@ -74,6 +78,14 @@ struct Both;
 
 struct Nothing<S>(marker::PhantomData<S>);
 
+impl<S: pg::Catalog> Nothing<S> {
+    fn start(config: &pg::Config) -> Result<(), resource::Error<config::Error>> {
+        use dope_fiber::Service as _;
+        use dope_manifold::log::Stderr;
+        Self(marker::PhantomData).run::<native::Engine, Stderr, 1>(config)
+    }
+}
+
 #[dope_fiber::service]
 impl<S: pg::Catalog> Nothing<S> {
     async fn serve(&mut self, db: pg::Database<S>) {
@@ -85,14 +97,13 @@ const TABLE: &str = "CREATE TABLE tasks (id bigint PRIMARY KEY, title text NOT N
 
 #[test]
 fn every() -> Result<(), common::Error> {
-    use dope_fiber::resource::Error;
     use pg::Query as _;
     let server = common::Cluster::start(&format!(
         "{TABLE}; CREATE VIEW totals AS SELECT id, count(*) FROM tasks GROUP BY id;
          CREATE FUNCTION charge(n bigint) RETURNS bigint LANGUAGE sql AS 'SELECT n'"
     ))?;
-    let end = server.config().run(Nothing::<Both>(marker::PhantomData));
-    let Err(Error::Judged(cause)) = end else {
+    let end = Nothing::<Both>::start(&server.config());
+    let Err(resource::Error::Judged(cause)) = end else {
         panic!("a program that does not fit has started")
     };
     let wide = total::Wide::SQL;
@@ -117,133 +128,6 @@ Total.into: 55000: cannot insert into view \"totals\", To enable inserting into 
     Ok(())
 }
 
-struct Ask;
-
-#[dope_fiber::service]
-impl Ask {
-    async fn serve(&mut self, db: pg::Database<Task>) -> Result<Option<Task>, pg::Error> {
-        for _ in 0..500 {
-            match Task::find(1).run(db).await {
-                Err(error) if error.is_away() => {}
-                end => {
-                    let error = Task::named().run(db).await.err().expect("refused");
-                    assert!(!error.is_away(), "{error}");
-                    assert!(error.to_string().contains("titel"), "{error}");
-                    return end;
-                }
-            }
-            dope_fiber::time::sleep(timer::Span::ms(20)).await;
-        }
-        panic!("the server never came")
-    }
-}
-
-#[test]
-fn later() -> Result<(), common::Error> {
-    use std::{
-        thread::{sleep, spawn},
-        time::Duration,
-    };
-    let mut server = common::Cluster::start(TABLE)?;
-    let port = server.port;
-    server.stop()?;
-    let start = std::time::Instant::now();
-    let work = spawn(move || {
-        common::Cluster::at(port, "")
-            .run(Ask)
-            .map(|end| end.map(|task| task.is_none()))
-    });
-    sleep(Duration::from_millis(300));
-    server.run()?;
-    let end = work
-        .join()
-        .expect("worker")
-        .expect("started without a server");
-    assert_eq!(end, Ok(true));
-    assert!(timer::Span::from(start.elapsed()) < timer::Span::ms(20_000));
-    Ok(())
-}
-
-#[derive(pg::Table)]
-pub struct Mark {
-    pub id: i32,
-}
-
-#[pg::queries]
-impl Mark {
-    #[write]
-    fn insert(id: i32) -> i32 {
-        "SELECT mark($1)"
-    }
-
-    fn total() -> i64 {
-        "SELECT count(*) FROM marks"
-    }
-}
-
-const REASONS: [&str; 2] = [
-    "Mark.insert is refused, 42883: function mark(integer) does not exist: SELECT mark($1)",
-    "Mark.insert column 1 is bigint, the program declares integer",
-];
-
-struct Alone<'a>(&'a common::Cluster);
-
-#[dope_fiber::service]
-impl Alone<'_> {
-    async fn serve(&mut self, db: pg::Database<Mark>) -> Result<(), common::Error> {
-        const BACK: &str = "DROP FUNCTION IF EXISTS mark(int);
-            CREATE FUNCTION mark(n int) RETURNS int LANGUAGE sql AS 'SELECT n'";
-        const KILL: &str = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-            WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()";
-        assert_eq!(Mark::insert(1).run(db).await?, 1);
-        for (ddl, reason) in [
-            ("DROP FUNCTION mark(int)", REASONS[0]),
-            (BACK, ""),
-            (
-                "DROP FUNCTION mark(int); CREATE FUNCTION mark(n int) RETURNS bigint LANGUAGE sql AS 'SELECT n::bigint'",
-                REASONS[1],
-            ),
-            (BACK, ""),
-        ] {
-            self.0.sql(&format!("{ddl}; {KILL}"))?;
-            dope_fiber::time::sleep(timer::Span::ms(50)).await;
-            for n in 1..4 {
-                assert_eq!(Mark::total().run(db).await?, 0, "{ddl}");
-                match Mark::insert(n).run(db).await {
-                    Ok(got) => assert_eq!((got, reason), (n, "")),
-                    Err(error) => {
-                        assert_eq!(error.to_string(), reason);
-                        assert!(!error.is_away());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn alone() -> Result<(), common::Error> {
-    use crate::common::Told;
-    use dope::native::Engine;
-    use dope_fiber::Service as _;
-    let server = common::Cluster::start(
-        "CREATE TABLE marks(id int PRIMARY KEY);
-         CREATE FUNCTION mark(n int) RETURNS int LANGUAGE sql AS 'SELECT n'",
-    )?;
-    let service = Alone(&server);
-    service
-        .run::<Engine, Told, 8>(&server.config())
-        .expect("worker")?;
-    let mut told = Told::take();
-    told.retain(|line| REASONS.iter().any(|reason| line.ends_with(reason)));
-    assert_eq!(told.len(), REASONS.len(), "{told:?}");
-    for (line, reason) in told.iter().zip(REASONS) {
-        assert_eq!(*line, format!("127.0.0.1:{}: {reason}", server.port));
-    }
-    Ok(())
-}
-
 #[derive(pg::Table)]
 #[table("jobs")]
 pub struct Job {
@@ -256,90 +140,94 @@ impl Job {
         "SELECT id FROM jobs"
     }
 
-    fn add(id: i64) {
-        "INSERT INTO jobs VALUES ($1)"
+    fn first() -> i64 {
+        "SELECT min(id) FROM jobs"
+    }
+
+    fn last() -> i64 {
+        "SELECT max(id) FROM jobs"
+    }
+
+    fn count() -> i64 {
+        "SELECT count(*) FROM jobs"
+    }
+
+    fn sum() -> i64 {
+        "SELECT sum(id)::bigint FROM jobs"
+    }
+
+    fn clear() -> u64 {
+        "DELETE FROM jobs"
     }
 }
 
-#[derive(pg::Table)]
-#[table("rooms")]
-pub struct Room {
-    pub id: i64,
-}
-
-#[pg::queries]
-impl Room {
-    fn all() -> Vec<i64> {
-        "SELECT id FROM rooms"
-    }
-}
-
-#[pg::catalog(Job, Room)]
-struct Held;
-
-struct Lock(Option<common::Session>);
-
-#[dope_fiber::service]
-impl Lock {
-    async fn serve(&mut self, db: pg::Database<Held>) -> Result<timer::Span, pg::Error> {
-        assert_eq!(Room::all().run(db).await?, [1]);
-        for _ in 0..3 {
-            let jobs = Job::all().run(db).into_owned();
-            let rooms = Room::all().run(db).into_owned();
-            let (jobs, rooms) = (jobs, rooms).join().await;
-            let Err(held @ pg::Error::Stmt { .. }) = &jobs else {
-                panic!("{jobs:?} of a table that is locked")
-            };
-            assert!(held.is_away(), "{held}");
-            assert!(held.to_string().contains("55P03"), "{held}");
-            assert_eq!(rooms?, [1]);
-            dope_fiber::time::sleep(timer::Span::ms(400)).await;
-        }
-        self.0 = None;
-        let free = std::time::Instant::now();
-        loop {
-            match Job::all().run(db).await {
-                Err(error) if error.is_away() => {}
-                end => {
-                    assert_eq!(end?, [0; 0]);
-                    return Job::add(1).run(db).await.map(|()| free.elapsed().into());
-                }
-            }
-            dope_fiber::time::sleep(timer::Span::ms(50)).await;
-        }
-    }
-}
-
+/// a table that is locked is waited for no longer than a second
 #[test]
-fn locked() -> Result<(), common::Error> {
-    let server = common::Cluster::start(
-        "CREATE TABLE jobs (id bigint PRIMARY KEY);
-         CREATE TABLE rooms (id bigint PRIMARY KEY);
-         INSERT INTO rooms VALUES (1)",
-    )?;
-    let mut admin = common::Session::open(&server)?;
-    admin.ask("BEGIN; LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")?;
-    let start = std::time::Instant::now();
-    let took = server
-        .config()
-        .run(Lock(Some(admin)))
-        .expect("a lock ends no start")?;
-    assert!(took < timer::Span::ms(3_000), "back after {took:?}");
-    assert!(timer::Span::from(start.elapsed()) < timer::Span::ms(12_000));
+fn held() -> Result<(), common::Error> {
+    use crate::common::Session;
+    use dope_fiber::Service as _;
+    use dope_test::Told;
+    let server = common::Cluster::start("CREATE TABLE jobs (id bigint)")?;
+    let mut admin = Session::open(&server)?;
+    admin.ask("BEGIN; LOCK TABLE jobs")?;
+    let nothing = Nothing::<Job>(marker::PhantomData);
+    nothing
+        .run::<native::Engine, Told, 8>(&server.config())
+        .expect("started");
+    // the first waits its second, the others hardly at all
+    let told = Told::said();
+    assert_eq!(told.len(), 6, "{told:?}");
+    for line in told {
+        assert!(line.contains(" is refused, 55P03: "), "{line}");
+        assert!(line.ends_with("could not be judged now, the next login does it"));
+    }
     Ok(())
 }
 
+/// a server that has no place yet is waited for, one that knows us not ends the start
+#[test]
+fn denied() -> Result<(), common::Error> {
+    use std::io::{Read as _, Write as _};
+    for (code, is_due) in [
+        ("57P01", true),
+        ("57P02", true),
+        ("57P03", true),
+        ("53300", true),
+        ("28P01", false),
+        ("3D000", false),
+    ] {
+        let listener = net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        use std::thread::spawn;
+        spawn(move || {
+            for mut guest in listener.incoming().flatten() {
+                let body = format!("SFATAL\0VFATAL\0C{code}\0Mno\0RInitPostgres\0\0");
+                use crate::common::Peer;
+                let mut hello = [0; 256];
+                // who has gone before he heard it needs no answer
+                let _ = guest.read(&mut hello);
+                let _ = guest.write_all(&Peer::frame(b'E', body.as_bytes()));
+            }
+        });
+        let config = common::Cluster::at(port, "?sslmode=disable");
+        let start = Nothing::<Task>::start(&config);
+        assert_eq!(start.is_ok(), is_due, "{code}");
+    }
+    Ok(())
+}
+
+/// a server that says nothing holds a start up for five seconds
 #[test]
 fn deaf() {
+    use dope::timer::Span;
     use pg::defaults::BOOT;
-    use std::net::TcpListener;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("port");
+    use std::time::Instant;
+    let listener = net::TcpListener::bind(("127.0.0.1", 0)).expect("port");
     let port = listener.local_addr().expect("address").port();
-    let start = std::time::Instant::now();
-    common::Cluster::at(port, "")
-        .run(Nothing::<Task>(marker::PhantomData))
-        .expect("started");
-    let took = timer::Span::from(start.elapsed()).get();
+    let start = Instant::now();
+    let config = common::Cluster::at(port, "");
+    Nothing::<Task>::start(&config).expect("started");
+    let took = Span::from(start.elapsed()).get();
     let least = BOOT.get() - 1_000;
     assert!((least..least + 5_000).contains(&took), "{took} ms");
 }

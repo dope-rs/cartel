@@ -1,6 +1,8 @@
 pub mod common;
 
+use dope::native;
 use dope_fiber::resource;
+use dope_manifold::log;
 
 /// what begins an item, and within a text means nothing
 const HEADS: [u8; 15] = *b">|_#$*%~,(=!:+-";
@@ -64,7 +66,7 @@ fn known() {
     db.ca = Some(cert.clone());
     refused(&db, "certificate");
     db.identity = Some((cert, key));
-    db.run(Private).expect("worker").expect("commands");
+    db.run(Private).expect("commands");
 }
 
 struct Clear;
@@ -94,8 +96,12 @@ impl Overheard {
 }
 
 fn refused(config: &redis::Config, text: &str) {
+    use dope_fiber::Service as _;
     use redis::Fault;
-    let Err(error) = config.run(Private).expect("worker") else {
+    let end = Private
+        .run::<native::Engine, log::Stderr, 8>(config)
+        .expect("worker");
+    let Err(error) = end else {
         panic!("not {text}")
     };
     let redis::Error::Fault(Fault::Tls(cause)) = &error else {
@@ -107,9 +113,7 @@ fn refused(config: &redis::Config, text: &str) {
 
 #[test]
 fn tls() {
-    use dope::native::Engine;
     use dope_fiber::Service as _;
-    use dope_manifold::log::Stderr;
     use std::{num::NonZeroU32, str::FromStr as _};
     let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "certs");
     let dope_test::Cert { cert, key } = dope_test::Cert::new(&dir).expect("pair");
@@ -132,12 +136,12 @@ fn tls() {
     let Ok(mut db) = redis::Config::from_str(&url);
     let Ok(mut other) = redis::Config::from_str(&url.replace("127.0.0.1", "127.0.0.2"));
     refused(&db, "signed by nobody we trust");
-    let Err(why) = db.run(Clear) else {
+    let Err(why) = Clear.run::<native::Engine, log::Stderr, 1>(&db) else {
         panic!("a pool in the clear")
     };
     assert!(why.to_string().contains("rediss:// needs a TLS"), "{why}");
     db.ca = Some(cert.into());
-    db.run(Private).expect("worker").expect("commands");
+    db.run(Private).expect("commands");
     // many small records at once, so that the parts of a text lie apart
     let behind = common::Server::start(&[]).expect("Redis");
     let (_small, port) = common::Server::small(&behind, cert, key).expect("openssl");
@@ -145,14 +149,16 @@ fn tls() {
     let Ok(mut small) = redis::Config::from_str(&url);
     small.ca = Some(cert.into());
     small.max_connections = Some(NonZeroU32::MIN);
-    small.run(Private).expect("worker").expect("small records");
+    small.run(Private).expect("small records");
     Overheard
-        .run::<Engine, Stderr, 8>((&db, &db))
+        .run::<native::Engine, log::Stderr, 8>((&db, &db))
         .expect("worker")
         .expect("messages");
     other.ca = Some(cert.into());
     refused(&other, "for another name");
     let plain = common::Server::config(port);
-    let end = plain.run(Private).expect("worker");
+    let end = Private
+        .run::<native::Engine, log::Stderr, 8>(&plain)
+        .expect("worker");
     assert!(matches!(&end, Err(error) if error.is_away()), "{end:?}");
 }

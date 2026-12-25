@@ -3,32 +3,16 @@ use std::{io, process};
 
 /// a PostgreSQL that ends with the thread that runs it, however that ends
 pub struct Cluster {
-    dir: dope_test::Dir,
+    pub dir: dope_test::Dir,
     pub port: u16,
-    options: Vec<String>,
     child: Option<process::Child>,
 }
 
 impl Cluster {
     pub fn start(ddl: &str) -> io::Result<Self> {
-        Self::open(Vec::new(), ddl)
-    }
-
-    pub fn secure(cert: &dope_test::Cert, more: &[String]) -> io::Result<Self> {
-        let mut options = vec![
-            "--ssl=on".into(),
-            format!("--ssl_cert_file={}", cert.cert.display()),
-            format!("--ssl_key_file={}", cert.key.display()),
-        ];
-        options.extend_from_slice(more);
-        Self::open(options, "")
-    }
-
-    fn open(options: Vec<String>, ddl: &str) -> io::Result<Self> {
         let mut own = Self {
             dir: dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "pg"),
             port: 0,
-            options,
             child: None,
         };
         let mut init = process::Command::new("initdb");
@@ -66,7 +50,6 @@ impl Cluster {
             .arg(&*self.dir)
             .arg("-k")
             .arg(&*self.dir)
-            .args(&self.options)
             .stderr(Stdio::piped());
         let child = command.spawn();
         let mut child = child.map_err(|why| fault(&command, why))?;

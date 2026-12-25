@@ -1,10 +1,22 @@
-pub mod common;
+//! TLS as an address asks for it: whom one trusts, what one shows, and what a login is bound to
 
 use dope_fiber::resource;
-use std::{io, path};
+use std::{io, str::FromStr as _};
 
-/// `ReadyForQuery`, and a row of one NULL
-const WITHIN: &[u8] = b"Z\0\0\0\x05ID\0\0\0\x0a\0\x01\xff\xff\xff\xff";
+pub mod common;
+
+#[derive(pg::Table)]
+#[table("pg_stat_ssl")]
+pub struct Ssl {
+    pub ssl: bool,
+}
+
+#[pg::queries]
+impl Ssl {
+    fn is_on() -> bool {
+        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+    }
+}
 
 struct Ask;
 
@@ -12,107 +24,173 @@ struct Ask;
 impl Ask {
     async fn serve(
         &mut self,
-        db: resource::Over<pg::Database<common::Ssl>, dope_tls::Rustls>,
+        db: resource::Over<pg::Database<Ssl>, dope_tls::Rustls>,
     ) -> Result<bool, pg::Error> {
-        let ssl = common::Ssl::is_on().run(*db).await?;
-        let data = vec![7; 1_000_000];
-        assert_eq!(common::Ssl::size(&data).run(*db).await?, 1_000_000);
-        let rows = common::Ssl::list().run(*db).await?;
-        assert!(rows == [60, 1_000, 5_000, 20_000, 1, 4_000].map(|n| WITHIN.repeat(n)));
-        Ok(ssl)
+        Ssl::is_on().run(*db).await
     }
 }
 
-fn ask(
-    server: &common::Cluster,
-    mode: Option<pg::SslMode>,
-    ca: Option<&path::Path>,
-) -> Result<bool, String> {
-    let mut config = server.config();
-    if let Some(mode) = mode {
-        config.sslmode = mode;
-    }
-    config.sslrootcert = ca.map(Into::into);
-    let end = config.run(Ask).map_err(|cause| cause.to_string())?;
-    end.map_err(|error| error.to_string())
+/// a server that shows one certificate after the other
+struct Shown {
+    server: common::Cluster,
+    dir: dope_test::Dir,
+    /// whom it shows now, and by which port one comes to it
+    now: String,
+    port: u16,
 }
 
-fn leaf(openssl: &common::Openssl<'_>, file: &str, name: &str) -> io::Result<dope_test::Cert> {
-    let words = ["-CA", "root.crt", "-CAkey", "root.key", "-addext", name];
-    let end = ["-addext", "basicConstraints=critical,CA:FALSE"];
-    let words = [&common::Openssl::EC[..], &words, &end].concat();
-    openssl.cert(file, &words)
+impl Shown {
+    /// signed by itself, with the words that `openssl` takes for its kind
+    const OWN: [(&str, &[&str]); 7] = [
+        ("root", &[]),
+        ("stray", &[]),
+        ("ec384", &["-sha384"]),
+        ("rsa512", &["-newkey", "rsa:2048", "-sha512"]),
+        ("rsa1", &["-newkey", "rsa:2048", "-sha1"]),
+        (
+            "pss256",
+            &[
+                "-newkey",
+                "rsa:2048",
+                "-sigopt",
+                "rsa_padding_mode:pss",
+                "-sigopt",
+                "rsa_pss_saltlen:digest",
+            ],
+        ),
+        ("ed25519", &["-newkey", "ed25519"]),
+    ];
+
+    /// signed by `root`, and for whom
+    const LEAVES: [(&str, &str); 2] = [
+        ("good", "subjectAltName=IP:127.0.0.1"),
+        ("other", "subjectAltName=DNS:elsewhere.test"),
+    ];
+
+    /// who comes as `guest` has to show a certificate, and `open` says no password
+    const DOORS: &str = "local all all trust
+hostssl all guest 127.0.0.1/32 scram-sha-256 clientcert=verify-ca
+host all open 127.0.0.1/32 trust
+host all all 127.0.0.1/32 scram-sha-256
+";
+
+    fn start() -> io::Result<Self> {
+        use crate::common::Openssl;
+        use std::fs::write;
+        let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "tls");
+        let openssl = Openssl(&dir);
+        for (name, words) in Self::OWN {
+            let kind: &[&str] = match words {
+                ["-newkey", ..] => &[],
+                _ => &Openssl::EC,
+            };
+            openssl.cert(name, &[kind, words].concat())?;
+        }
+        for (name, whose) in Self::LEAVES {
+            let root = ["-CA", "root.crt", "-CAkey", "root.key", "-addext", whose];
+            let leaf = ["-addext", "basicConstraints=critical,CA:FALSE"];
+            openssl.cert(name, &[&Openssl::EC[..], &root, &leaf].concat())?;
+        }
+        let server = common::Cluster::start(
+            "CREATE ROLE guest LOGIN PASSWORD 'path'; CREATE ROLE open LOGIN PASSWORD 'path'",
+        )?;
+        write(server.dir.join("pg_hba.conf"), Self::DOORS)?;
+        let root = dir.join("root.crt");
+        server.sql(&format!(
+            "ALTER SYSTEM SET ssl_ca_file = '{}'",
+            root.display()
+        ))?;
+        let port = server.port;
+        Ok(Self {
+            server,
+            dir,
+            now: String::new(),
+            port,
+        })
+    }
+
+    /// `none`, a certificate, or one behind a stranger who passes all on and may strike an offer
+    fn show(&mut self, what: &str) -> io::Result<()> {
+        use crate::common::Middle;
+        if self.now == what {
+            return Ok(());
+        }
+        self.now = what.into();
+        let mut words = what.split(' ');
+        let name = words.next().unwrap_or_default();
+        let set = |name: &str, value: &str| {
+            let sql = format!("ALTER SYSTEM SET {name} = '{value}'");
+            self.server.sql(&sql).map(drop)
+        };
+        if name == "none" {
+            set("ssl", "off")?;
+        } else {
+            for (option, end) in [("ssl_cert_file", "crt"), ("ssl_key_file", "key")] {
+                let file = self.dir.join(format!("{name}.{end}"));
+                set(option, &file.display().to_string())?;
+            }
+            set("ssl", "on")?;
+        }
+        self.server.sql("SELECT pg_reload_conf()")?;
+        use dope_test::Cert;
+        let stray = Cert {
+            cert: self.dir.join("stray.crt"),
+            key: self.dir.join("stray.key"),
+        };
+        self.port = match words.next() {
+            Some(how) => Middle::start(self.server.port, &stray, how == "struck")?,
+            None => self.server.port,
+        };
+        Ok(())
+    }
+
+    fn ask(&self, user: &str, words: &str) -> String {
+        let place = self.dir.display().to_string();
+        let words = words.replace("{}", &place);
+        let url = format!(
+            "postgres://{user}:path@127.0.0.1:{}/postgres{words}",
+            self.port
+        );
+        let Ok(config) = pg::Config::from_str(&url);
+        match config.run(Ask) {
+            Ok(is_on) => if is_on { "over TLS" } else { "in the clear" }.into(),
+            Err(why) => format!("{why:?}"),
+        }
+    }
 }
 
 #[test]
-fn modes() -> Result<(), common::Error> {
-    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "certs");
-    let openssl = common::Openssl(&dir);
-    let root = openssl.cert("root", &common::Openssl::EC)?;
-    let good = leaf(&openssl, "good", "subjectAltName=IP:127.0.0.1")?;
-    let other = leaf(&openssl, "other", "subjectAltName=DNS:elsewhere.test")?;
-    for (cert, named) in [(&good, true), (&other, false)] {
-        let server = common::Cluster::secure(cert, &[])?;
-        let ca = Some(root.cert.as_path());
-        for (mode, ca, wanted) in [
-            (None, None, Ok(true)),
-            (Some(pg::SslMode::Disable), None, Ok(false)),
-            (Some(pg::SslMode::Prefer), None, Ok(true)),
-            (Some(pg::SslMode::Require), None, Ok(true)),
-            (Some(pg::SslMode::Require), ca, Ok(true)),
-            (Some(pg::SslMode::VerifyCa), ca, Ok(true)),
-            (
-                Some(pg::SslMode::VerifyCa),
-                None,
-                Err("signed by nobody we trust"),
-            ),
-            (
-                Some(pg::SslMode::VerifyFull),
-                None,
-                Err("signed by nobody we trust"),
-            ),
-            (
-                Some(pg::SslMode::VerifyFull),
-                ca,
-                if named {
-                    Ok(true)
-                } else {
-                    Err("for another name")
-                },
-            ),
-        ] {
-            match (ask(&server, mode, ca), wanted) {
-                (Ok(ssl), Ok(wanted)) => assert_eq!(ssl, wanted, "{mode:?}"),
-                (Err(cause), Err(text)) => {
-                    assert!(cause.contains(text), "{mode:?} {cause}")
-                }
-                other => panic!("{mode:?} {other:?}"),
-            }
+fn shown() -> io::Result<()> {
+    let mut shown = Shown::start()?;
+    let mut wrong = String::new();
+    for line in include_str!("tls.txt").lines() {
+        let mut parts = line.splitn(4, " | ");
+        let [cert, user, words, want] = [(); 4].map(|()| parts.next().expect("four parts"));
+        shown.show(cert)?;
+        let told = shown.ask(user, words);
+        if told != want {
+            wrong += &format!("{cert} | {user} | {words} | {told}\n");
         }
     }
-    let server = common::Cluster::start("")?;
-    assert_eq!(ask(&server, None, None), Ok(false));
-    let Err(plain) = ask(&server, Some(pg::SslMode::Require), None) else {
-        panic!("no TLS")
-    };
-    assert!(plain.contains("does not speak TLS"), "{plain}");
+    assert!(wrong.is_empty(), "\n{wrong}");
     Ok(())
 }
 
 /// a server elsewhere that is reached in the clear is told of once a pool, unless it is meant so
 #[test]
 fn bare() {
-    use crate::common::Told;
     use dope_fiber::resource::Faults;
-    use pg::{Config, Listen};
-    use std::str::FromStr as _;
-    type Rows<T> = resource::Over<pg::Database<common::Ssl>, T>;
+    use dope_test::Told;
+    use pg::Listen;
+    type Rows<T> = resource::Over<pg::Database<Ssl>, T>;
     /// nobody is there, and nobody has to wait to hear so
     const FAR: &str = "255.255.255.255";
     let url = |server: &str, mode: &str| format!("postgres://bob@{server}:1{mode}");
     let told = |server: &str| {
-        let mut told = Told::take();
-        told.retain(|line| line.starts_with(&format!("{server}:1: PostgreSQL goes in the clear")));
+        let mut told = Told::said();
+        told.retain(|line| {
+            line.starts_with(&format!("warn {server}:1: PostgreSQL goes in the clear"))
+        });
         told.len()
     };
     for (server, mode, count) in [
@@ -126,50 +204,14 @@ fn bare() {
         ("[::ffff:127.0.0.1]", "", 0),
         ("localhost", "", 0),
     ] {
-        let Ok(config) = Config::from_str(&url(server, mode));
+        let Ok(config) = pg::Config::from_str(&url(server, mode));
         Faults::of::<Listen, Told>(&config).expect("no fault");
         assert_eq!(told(server), count, "{server} {mode}");
     }
-    let Ok(config) = Config::from_str(&url(FAR, ""));
+    let Ok(config) = pg::Config::from_str(&url(FAR, ""));
     let two = (&config, &config);
     Faults::of::<(Rows<()>, Listen), Told>(two).expect("nobody to judge it");
     assert_eq!(told(FAR), 2);
     Faults::of::<Rows<dope_tls::Rustls>, Told>(&config).expect("nobody to judge it");
     assert_eq!(told(FAR), 0);
-}
-
-#[test]
-fn identity() -> Result<(), common::Error> {
-    use std::fs::write;
-    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "identity");
-    let openssl = common::Openssl(&dir);
-    let root = openssl.cert("root", &common::Openssl::EC)?;
-    let name = "subjectAltName=IP:127.0.0.1";
-    let own = leaf(&openssl, "own", name)?;
-    let guest = leaf(&openssl, "guest", name)?;
-    let stray = dope_test::Cert::new(&dir)?;
-    let list = dir.join("known.conf");
-    let known = "hostssl all all 127.0.0.1/32 scram-sha-256 clientcert=verify-ca";
-    write(&list, format!("local all all trust\n{known}\n"))?;
-    let options = [
-        format!("--ssl_ca_file={}", root.cert.display()),
-        format!("--hba_file={}", list.display()),
-    ];
-    let server = common::Cluster::secure(&own, &options)?;
-    for (cert, is_known) in [(None, false), (Some(&stray), false), (Some(&guest), true)] {
-        let mut config = server.config();
-        config.sslcert = cert.map(|cert| cert.cert.clone());
-        config.sslkey = cert.map(|cert| cert.key.clone());
-        match config.run(Ask) {
-            Ok(end) => assert!(is_known && end?),
-            Err(cause) => assert!(!is_known, "{cause}"),
-        }
-    }
-    let mut config = server.config();
-    config.sslcert = Some(guest.cert);
-    let Err(cause) = config.run(Ask) else {
-        panic!("a certificate without its key")
-    };
-    assert_eq!(cause.to_string(), "sslcert and sslkey belong together");
-    Ok(())
 }

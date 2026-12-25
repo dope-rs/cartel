@@ -1,0 +1,29 @@
+postgres://user@host/ | host:5432 Prefer Prefer
+postgresql://bob:p%40ss@[::1]:6543/a%20b?search_path=a%2Cb | [::1]:6543 Prefer Prefer
+postgres://b%6fb@127.0.0.1:1/app?sslmode=disable&search_path=public&application_name=shop | 127.0.0.1:1 Disable Prefer user bob database app client_encoding UTF8 application_name shop search_path public
+postgres://bob@127.0.0.1:1?sslmode=disable | 127.0.0.1:1 Disable Prefer user bob database bob client_encoding UTF8
+postgres://bob@host?channel_binding=disable&sslmode=prefer | host:5432 Prefer Disable
+postgres://bob@host?channel_binding=prefer&sslmode=require | host:5432 Require Prefer
+postgres://bob@host?channel_binding=require&sslmode=verify-ca | host:5432 VerifyCa Require
+postgres://bob@host?sslmode=verify-full&sslrootcert=/etc/ca.pem&sslcert=a&sslkey=b | host:5432 VerifyFull Prefer /etc/ca.pem a b
+postgres://host | no PostgreSQL user is named
+postgres://bob:secret/shop | the address in the URL: a port is a number from 1 to 65535
+postgres://bob:secret@host:54x2/shop | the address in the URL: a port is a number from 1 to 65535
+postgres://bob:secret%xy@host/shop | the password in the URL has a % without two digits
+postgres://bob:secret%ff@host | the password in the URL is not UTF-8
+postgre://bob:secret@host/shop | the scheme of the URL is not that of this database
+bob:secret@host/shop | the URL is not scheme://address/database?options
+postgres://bob:secret@host/shop?sslmod=disable | option 1 of the URL is unknown
+postgres://bob:secret@host?sslmode=disable&nope=value | option 2 of the URL is unknown
+postgres://bob:secret#1@host/shop | the URL has a # that is not written as %23
+postgres://bob@host/%ff | the database in the URL is not UTF-8
+postgres://bob@host?search_path=% | the search_path in the URL has a % without two digits
+postgres://bob:secret@host?sslmode= | sslmode is disable, prefer, require, verify-ca or verify-full
+postgres://bob:secret@host?sslmode=allow | sslmode is disable, prefer, require, verify-ca or verify-full
+postgres://bob:secret@host?sslmode=VERIFY-FULL | sslmode is disable, prefer, require, verify-ca or verify-full
+postgres://bob@host?channel_binding=on | channel_binding is disable, prefer or require
+postgres://a%00@h | the user has a NUL
+postgres://u:secret%00@h | the password has a NUL
+postgres://u@h/db%00 | the database has a NUL
+postgres://u@h?search_path=a%00 | the search_path has a NUL
+postgres://u@h?application_name=a%00 | the application_name has a NUL

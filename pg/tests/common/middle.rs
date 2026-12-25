@@ -68,16 +68,19 @@ impl Middle {
         server.write_all(ASK)?;
         server.read_exact(&mut said[..1])?;
         assert_eq!(said[0], b'S');
-        for sock in [&client, &server] {
-            use std::time::Duration;
-            sock.set_read_timeout(Some(Duration::from_millis(1)))?;
-        }
         let config = Client::config(Trust::Any, &[], None).expect("client");
         let name = "elsewhere.test".try_into().expect("name");
         let above = rustls::ClientConnection::new(config.into(), name).expect("client");
         let below = rustls::ServerConnection::new(self.own.clone()).expect("server");
         let mut below = rustls::StreamOwned::new(below, client);
         let mut above = rustls::StreamOwned::new(above, server);
+        // a greeting takes the time that it takes, only then does nobody wait for the other
+        below.conn.complete_io(&mut below.sock)?;
+        above.conn.complete_io(&mut above.sock)?;
+        for sock in [&below.sock, &above.sock] {
+            use std::time::Duration;
+            sock.set_read_timeout(Some(Duration::from_millis(1)))?;
+        }
         loop {
             let Some(bytes) = pass(&mut below)? else {
                 return Ok(());

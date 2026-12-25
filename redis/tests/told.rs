@@ -194,3 +194,36 @@ fn odd() {
         common::Play::run(Odd(common::Peer::default(), says));
     }
 }
+
+struct Quiet(common::Peer);
+
+#[dope_fiber::service]
+impl Quiet {
+    async fn serve(&mut self, db: redis::Database) {
+        use dope_fiber::time::sleep;
+        use redis::defaults::SILENCE;
+        let (keys, peer) = (&keys(db), &self.0);
+        let is_heard = || <redis::Database as store::Behind<i32>>::is_heard(keys);
+        let redis = dope_fiber::block! {
+            peer.open().await;
+            peer.sent().await;
+            peer.say(&FOUND.concat(), 99).await;
+            for _ in 0..20 {
+                assert_eq!(peer.sent().await, common::Play::PING);
+                assert!(is_heard(), "it has said that it lives");
+                peer.say(b"+PONG\r\n", 99).await;
+            }
+            assert_eq!(peer.sent().await, common::Play::PING);
+            sleep(SILENCE).await;
+        };
+        let (found, ()) = (read(keys), redis).join().await;
+        assert!(matches!(found, store::Read::Found(..)));
+        assert!(!is_heard() && news(keys) == [None]);
+    }
+}
+
+/// a Redis that is silent is asked whether it lives, and one that does not say so does not tell
+#[test]
+fn quiet() {
+    common::Play::run(Quiet(common::Peer::default()));
+}

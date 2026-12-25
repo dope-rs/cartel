@@ -1,27 +1,24 @@
-pub mod common;
+//! a login by SCRAM: what a server may say to it, what it costs, and which letters a password has
 
-use crate::common::wire;
-use dope::timer;
-use pg::login;
+use crate::common::post::ask;
+use dope_fiber::several;
 use std::{pin, task};
 
+pub mod common;
+
+const URL: &str = "postgres://user:pencil@127.0.0.1:1?sslmode=disable";
 const HELLO: &[u8] = b"\0\0\0\x36\0\x03\0\0user\0user\0database\0user\0client_encoding\0UTF8\0\0";
 const HEAD: &[u8] = b"p\0\0\0\x36SCRAM-SHA-256\0\0\0\0\x20n,,n=,r=";
-const SALT: &str = "W22ZaJ0SNY7soEsUEjb6gQ==";
-const BYTES: &[u8; 16] = b"\x5b\x6d\x99\x68\x9d\x12\x35\x8e\xec\xa0\x4b\x14\x12\x36\xfa\x81";
+const OFFER: &str = "SCRAM-SHA-256\0\0";
+const FIRST: &str = "r={}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+const LAST: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
 
 fn auth(kind: u8, text: &[u8]) -> Vec<u8> {
     common::Peer::frame(b'R', &[&[0, 0, 0, kind], text].concat())
 }
 
 /// the next message of the client, and in how many turns it came
-struct Take<'a>(&'a mut common::Peer, Option<timer::Due>, Vec<u8>, u32);
-
-impl<'a> From<&'a mut common::Peer> for Take<'a> {
-    fn from(peer: &'a mut common::Peer) -> Self {
-        Self(peer, None, Vec::new(), 0)
-    }
-}
+struct Take<'a>(&'a mut common::Peer, Vec<u8>, u32);
 
 impl dope_fiber::Op for Take<'_> {
     type Output = (Vec<u8>, u32);
@@ -30,309 +27,148 @@ impl dope_fiber::Op for Take<'_> {
         self: pin::Pin<&mut Self>,
         turn: &mut dope_fiber::Turn<'_>,
     ) -> task::Poll<Self::Output> {
-        use dope::timer::Span;
-        let Self(peer, end, bytes, turns) = self.get_mut();
-        let now = turn.now();
-        let end = end.get_or_insert_with(|| now.after(Span::ms(10_000)));
-        assert!(!end.is_past(now), "nothing whole came: {bytes:?}");
+        let Self(peer, bytes, turns) = self.get_mut();
         bytes.extend(peer.rest());
         *turns += 1;
+        assert!(*turns < 100_000, "nothing whole came: {bytes:?}");
         if let [_, a, b, c, d, rest @ ..] = bytes.as_slice()
             && rest.len() + 4 == u32::from_be_bytes([*a, *b, *c, *d]) as usize
         {
             use std::mem::take;
             return task::Poll::Ready((take(bytes), *turns));
         }
-        turn.by(timer::Due::PAST);
+        use dope::timer::Due;
+        turn.by(Due::PAST);
         task::Poll::Pending
     }
 }
 
-/// the example of RFC 7677, section 3
-#[test]
-fn vector() {
-    let said = "n=user,r=rOprNGfwEbeRWgbNEkqO,\
-                r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,\
-                c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
-    let scram = common::Scram::new("pencil", BYTES, 4096);
-    assert_eq!(
-        scram.proof(said),
-        "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
-    );
-    assert_eq!(
-        scram.sign(said),
-        "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
-    );
-}
-
-#[derive(Clone, Copy)]
+/// says `text` where its client is so far
 struct Server<'a> {
-    offer: &'a [u8],
-    salt: &'a str,
-    bytes: &'a [u8],
-    count: u32,
-}
-
-const USUAL: Server<'_> = Server {
-    offer: b"SCRAM-SHA-256\0\0",
-    salt: SALT,
-    bytes: BYTES,
-    count: 4096,
-};
-
-struct Said {
-    nonce: String,
-    turns: u32,
-    sign: String,
+    peer: common::Peer,
+    at: &'a str,
+    text: &'a [u8],
 }
 
 impl Server<'_> {
+    /// the nonce of the client, once he has the offer
     #[dope_fiber::fiber]
-    async fn nonce(&self, peer: &mut common::Peer) -> String {
-        peer.step(HELLO, &auth(10, self.offer));
+    async fn nonce(peer: &mut common::Peer) -> String {
+        peer.step(HELLO, &auth(10, OFFER.as_bytes()));
         peer.drive().await;
-        let (first, _) = Take::from(peer).await;
+        let (first, _) = Take(peer, Vec::new(), 0).await;
         let nonce = first.strip_prefix(HEAD).expect("the first message");
-        assert!(
-            nonce.len() == 24
-                && nonce
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-        );
+        let is_known = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+        assert!(nonce.len() == 24 && nonce.iter().all(is_known));
         String::from_utf8(nonce.into()).expect("ASCII")
     }
 
+    /// in how many turns he had his proof
     #[dope_fiber::fiber]
-    async fn proof(&self, peer: &mut common::Peer) -> Said {
-        let nonce = self.nonce(peer).await;
-        let own = format!("r={nonce}%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0");
-        let first = format!("{own},s={},i={}", self.salt, self.count);
+    async fn proof(peer: &mut common::Peer, salt: &str, count: u32) -> u32 {
+        let nonce = Self::nonce(peer).await;
+        let first = format!("r={nonce}x,s={salt},i={count}");
         peer.step(b"", &auth(11, first.as_bytes()));
         peer.drive().await;
-        let (last, turns) = Take::from(peer).await;
-        let bare = format!("c=biws,{own}");
-        let text = format!("n=,r={nonce},{first},{bare}");
-        let scram = common::Scram::new("pencil", self.bytes, self.count);
-        let wanted = format!("{bare},p={}", scram.proof(&text));
-        assert_eq!(last, common::Peer::frame(b'p', wanted.as_bytes()));
-        let sign = format!("v={}", scram.sign(&text));
-        Said { nonce, turns, sign }
-    }
-
-    #[dope_fiber::fiber]
-    async fn admit(&self, peer: &mut common::Peer) -> u32 {
-        use crate::common::wire::READY;
-        let said = self.proof(peer).await;
-        let end = [&auth(12, said.sign.as_bytes()), READY].concat();
-        peer.step(b"", &end);
-        peer.prepare();
-        peer.step(&common::Item::reads(1), wire::OK);
-        peer.drive().await;
-        said.turns
-    }
-}
-
-const URL: &str = "postgres://user:pencil@127.0.0.1:1?sslmode=disable";
-
-struct Right<'a>(common::Peer, Server<'a>);
-
-#[dope_fiber::service]
-impl Right<'_> {
-    async fn serve(&mut self, db: pg::Database<common::Item>) {
-        let Self(peer, server) = self;
-        let ask = common::Item::read().run(db).into_owned();
-        let (rows, _) = (ask, server.admit(peer)).join().await;
-        assert_eq!(rows.expect("let in"), ["x"]);
-    }
-}
-
-#[test]
-fn right() {
-    let longest = "AAAA".repeat(239);
-    for (chunk, server) in [
-        (1, USUAL),
-        (65536, USUAL),
-        (
-            65536,
-            Server {
-                offer: b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0",
-                ..USUAL
-            },
-        ),
-        (
-            65536,
-            Server {
-                salt: &longest,
-                bytes: &[0; 3 * 239],
-                ..USUAL
-            },
-        ),
-    ] {
-        common::Play(1).at(URL, Right(common::Peer::new(chunk), server));
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum How {
-    Whole,
-    Cut(usize),
-    Spoil(usize, u8),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum At {
-    Offer,
-    First,
-    Last,
-    Early,
-    Twice,
-}
-
-struct Wrong<'a> {
-    peer: common::Peer,
-    at: At,
-    text: &'a str,
-    how: How,
-}
-
-impl Wrong<'_> {
-    fn told(&self, kind: u8, word: &str) -> Vec<u8> {
-        let mut text = self.text.replace("{}", word).into_bytes();
-        match self.how {
-            How::Whole => {}
-            How::Cut(count) => text.truncate(count),
-            How::Spoil(at, byte) => text[at] = byte,
-        }
-        auth(kind, &text)
+        Take(peer, Vec::new(), 0).await.1
     }
 
     #[dope_fiber::fiber]
     async fn talk(&mut self) {
-        let last = match self.at {
-            At::Offer => {
-                self.peer.step(HELLO, &self.told(10, ""));
-                return self.peer.drive().await;
+        use dope::timer::Span;
+        use dope_fiber::time::sleep;
+        let peer = &mut self.peer;
+        match self.at {
+            "offer" | "bound" => peer.step(HELLO, &auth(10, self.text)),
+            "trust" => peer.step(HELLO, &auth(0, b"")),
+            "early" => {
+                Self::nonce(peer).await;
+                peer.step(b"", &auth(12, self.text));
             }
-            At::First => {
-                let nonce = USUAL.nonce(&mut self.peer).await;
-                self.told(11, &nonce)
+            "first" => {
+                let nonce = Self::nonce(peer).await;
+                let own = nonce.as_bytes();
+                let at = self.text.windows(2).position(|two| two == b"{}");
+                let text = match at {
+                    Some(at) => [&self.text[..at], own, &self.text[at + 2..]].concat(),
+                    None => self.text.to_vec(),
+                };
+                peer.step(b"", &auth(11, &text));
             }
-            At::Early => {
-                USUAL.nonce(&mut self.peer).await;
-                self.told(12, "")
+            at => {
+                Self::proof(peer, "AA==", 4096).await;
+                let kind = if at == "twice" { 11 } else { 12 };
+                peer.step(b"", &auth(kind, self.text));
             }
-            At::Last => {
-                let said = USUAL.proof(&mut self.peer).await;
-                self.told(12, &said.sign)
-            }
-            At::Twice => {
-                let said = USUAL.proof(&mut self.peer).await;
-                self.told(11, &said.nonce)
-            }
-        };
-        self.peer.step(b"", &last);
-        self.peer.drive().await;
+        }
+        peer.drive().await;
+        sleep(Span::ms(1_000)).await;
     }
 }
 
 #[dope_fiber::service]
-impl Wrong<'_> {
-    async fn serve(&mut self, db: pg::Database<common::Item>) -> Option<login::Fault> {
-        use std::time::Duration;
-        let ask = common::Item::read().run(db).into_owned();
-        let ask = ask.timeout(Duration::from_secs(9));
-        let (end, ()) = (ask, self.talk()).join().await;
-        let Err(pg::Error::Fault(pg::Fault::Denied(pg::Error::Login(fault)))) = end else {
-            return None;
-        };
-        Some(*fault)
+impl Server<'_> {
+    async fn serve(&mut self, db: pg::Database<ask::Ask>) -> String {
+        let one = ask::Ask::read(0).run(db).into_owned();
+        match one.select(self.talk()).await {
+            several::Either::Left(Err(error)) => error.to_string(),
+            several::Either::Left(Ok(_)) => "let in".into(),
+            several::Either::Right(()) => "asked for more".into(),
+        }
     }
 }
 
-fn wrong(at: At, text: &str, how: How) -> login::Fault {
-    let peer = common::Peer::new(65536);
-    let service = Wrong {
-        peer,
+fn told(at: &str, text: &[u8]) -> String {
+    let server = Server {
+        peer: common::Peer::new(65_536),
         at,
         text,
-        how,
     };
-    let end = common::Play(1).at(URL, service);
-    end.unwrap_or_else(|| panic!("{at:?} {text:?} {how:?} is taken"))
-}
-
-fn is_broken(fault: login::Fault) -> bool {
-    matches!(fault, login::Fault::Broken(_))
+    let more = match at {
+        "bound" | "trust" => "&channel_binding=require",
+        _ => "",
+    };
+    common::Play(1).at(&format!("{URL}{more}"), server)
 }
 
 #[test]
-fn offers() {
-    let offer = "SCRAM-SHA-256\0\0";
-    for n in 0..offer.len() {
-        assert!(is_broken(wrong(At::Offer, offer, How::Cut(n))), "{n}");
-        let spoilt = wrong(At::Offer, offer, How::Spoil(n, b'!'));
-        assert!(is_broken(spoilt), "{n}");
-    }
-    let name = login::Fault::Broken(login::Part::Name);
-    for (offer, fault) in [
-        ("PLAIN\0\0", login::Fault::Method),
-        ("SCRAM-SHA-256-PLUS\0\0", login::Fault::Method),
-        ("SCRAM-SHA-256\0\0\0", name),
-        ("SCRAM-SHA-256\0???\0\0", name),
+fn lines() {
+    let wrong = include_str!("login.txt").lines().filter_map(|line| {
+        let mut parts = line.splitn(3, " | ");
+        let [at, text, want] = [(); 3].map(|()| parts.next().expect("three parts"));
+        // with a salt of so many letters the message has 1,020 bytes beside what follows our nonce
+        let long = text
+            .replace("\\0", "\0")
+            .replace("{246}", &"AAAA".repeat(246));
+        let got = told(at, long.as_bytes());
+        (got != want).then(|| format!("{at} | {text} | {got}"))
+    });
+    let wrong = wrong.collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// a message that is right, cut anywhere or with one byte that cannot stand there, is refused for that
+#[test]
+fn every() {
+    for (at, text, bad) in [
+        ("offer", OFFER, b'!'),
+        ("first", FIRST, 0),
+        ("last", LAST, b'!'),
     ] {
-        assert_eq!(wrong(At::Offer, offer, How::Whole), fault, "{offer:?}");
+        for n in 0..text.len() {
+            // the server writes what stands for our nonce, and a count may have fewer digits
+            let is_nonce = at == "first" && text[..n].ends_with('{');
+            let cut = told(at, &text.as_bytes()[..n]);
+            let is_told = cut.starts_with("the server breaks SCRAM: ")
+                || cut.starts_with("set SCRAM iterations");
+            assert!(is_told, "{at} cut at {n}: {cut}");
+            let mut spoilt = text.as_bytes().to_vec();
+            spoilt[n] = bad;
+            let spoilt = told(at, &spoilt);
+            let is_told = spoilt.starts_with("the server breaks SCRAM: ");
+            assert!(is_told || is_nonce, "{at} spoilt at {n}: {spoilt}");
+        }
     }
-}
-
-#[test]
-fn first() {
-    let right = "r={}x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
-    for n in 0..right.len() + 22 {
-        let fault = wrong(At::First, right, How::Cut(n));
-        assert!(
-            is_broken(fault) || matches!(fault, login::Fault::Rounds(..=409)),
-            "{n} {fault:?}"
-        );
-        assert!(
-            is_broken(wrong(At::First, right, How::Spoil(n, 0))),
-            "{n} is spoilt"
-        );
-    }
-    for text in [
-        "r={},s=AA==,i=4096",
-        "r={}x,s=,i=4096",
-        "r={}x,s=AA==,i=04096",
-        "r={}x,s=AA==,i=4096,m=must",
-        "r={}x,s=AA==,i=4096,r=twice",
-        "r={}x,s=AA==,i=4096,",
-    ] {
-        assert!(is_broken(wrong(At::First, text, How::Whole)), "{text}");
-    }
-    for count in [0, 4095, 100_001] {
-        let text = format!("r={{}}x,s=AA==,i={count}");
-        let fault = wrong(At::First, &text, How::Whole);
-        assert_eq!(fault, login::Fault::Rounds(count));
-    }
-    let long = format!("r={{}}x,s={},i=4096", "AAAA".repeat(247));
-    let fault = wrong(At::First, &long, How::Whole);
-    assert_eq!(fault, login::Fault::Broken(login::Part::Length));
-}
-
-#[test]
-fn last() {
-    for n in 0..46 {
-        assert!(is_broken(wrong(At::Last, "{}", How::Cut(n))), "{n}");
-        let spoilt = wrong(At::Last, "{}", How::Spoil(n, b'!'));
-        assert!(is_broken(spoilt), "{n} is spoilt");
-    }
-    let other = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
-    assert_eq!(wrong(At::Last, other, How::Whole), login::Fault::Signer);
-    let refused = wrong(At::Last, "e=invalid-proof", How::Whole);
-    assert_eq!(refused, login::Fault::Refused("invalid-proof"));
-    assert!(refused.to_string().contains("invalid-proof"));
-    let order = login::Fault::Order;
-    assert_eq!(wrong(At::Early, other, How::Whole), order);
-    assert_eq!(wrong(At::Twice, "r={}x,s=AA==,i=4096", How::Whole), order);
 }
 
 const LONG: u32 = 65_536;
@@ -341,76 +177,64 @@ struct Once(common::Peer);
 
 #[dope_fiber::service]
 impl Once {
-    async fn serve(&mut self, db: pg::Database<common::Item>) -> [u32; 6] {
+    async fn serve(&mut self, db: pg::Database<ask::Ask>) -> [u32; 6] {
         let mut turns = [0; 6];
         let counts = [LONG, LONG + 1, LONG, 100_000, LONG + 1, LONG];
         for (count, turns) in counts.into_iter().zip(&mut turns) {
             let peer = &mut self.0;
             let server = block! {
-                let turns = Server { count, ..USUAL }.admit(peer).await;
+                let turns = Server::proof(peer, "AA==", count).await;
                 peer.eof = true;
                 peer.drive().await;
                 turns
             };
-            let ask = common::Item::read().run(db).into_owned();
-            let (rows, found) = (ask, server).join().await;
-            assert_eq!(rows.expect("let in"), ["x"]);
+            let one = ask::Ask::read(0).run(db).into_owned();
+            let (end, found) = (one, server).join().await;
+            assert!(end.is_err());
             *turns = found;
         }
         turns
     }
 }
 
+/// the last two keys are kept
 #[test]
 fn once() {
     let turns = common::Play(1).at(URL, Once(common::Peer::new(65536)));
     let [one, two, again, long, late, gone] = turns;
-    for count in [one, two, long, gone] {
-        assert!(
-            count > 20,
-            "a key came at once that nobody keeps, {turns:?}"
-        );
-    }
     assert!(
-        again < 5 && late < 5,
-        "a kept key is computed again, {turns:?}"
+        [one, two, long, gone].iter().all(|count| *count > 20),
+        "{turns:?}"
     );
+    assert!(again < 5 && late < 5, "{turns:?}");
 }
 
 const MANY: usize = 40;
 
-struct Flood([(common::Peer, Server<'static>); 5]);
+struct Flood([(common::Peer, &'static str); 5]);
 
 #[dope_fiber::service]
 impl Flood {
-    async fn serve(&mut self, db: pg::Database<common::Item>) -> Vec<u32> {
-        use dope_fiber::several::Either;
-        let asks = [(); MANY].map(|()| common::Item::read().run(db).into_owned());
+    async fn serve(&mut self, db: pg::Database<ask::Ask>) -> Vec<u32> {
+        let asks = [(); MANY].map(|()| ask::Ask::read(0).run(db).into_owned());
         let proofs = self.0.each_mut();
-        let proofs = proofs.map(|(peer, server)| server.proof(peer));
+        let proofs = proofs.map(|(peer, salt)| Server::proof(peer, salt, LONG));
         match proofs.join().select(asks.join()).await {
-            Either::Left(all) => all.map(|said| said.turns).collect(),
-            Either::Right(_) => panic!("nobody was let in"),
+            several::Either::Left(all) => all.collect(),
+            several::Either::Right(_) => panic!("nobody was let in"),
         }
     }
 }
 
-fn flood(salts: [(&'static str, &'static [u8]); 5]) -> Vec<u32> {
+fn flood(salts: [&'static str; 5]) -> Vec<u32> {
     use dope_fiber::Service as _;
     use dope_test::play::{Engine, Net};
     use std::{num::NonZeroU32, str::FromStr as _};
     let net = Net::new();
     let mut slot = 0;
-    let peers = salts.map(|(salt, bytes)| {
+    let peers = salts.map(|salt| {
         slot += 1;
-        let count = LONG;
-        let server = Server {
-            salt,
-            bytes,
-            count,
-            ..USUAL
-        };
-        (common::Peer::on(net.clone(), slot, 65536), server)
+        (common::Peer::on(net.clone(), slot, 65536), salt)
     });
     let Ok(mut config) = pg::Config::from_str(URL);
     config.max_connections = NonZeroU32::new(5);
@@ -419,21 +243,16 @@ fn flood(salts: [(&'static str, &'static [u8]); 5]) -> Vec<u32> {
         .expect("worker")
 }
 
+/// one key is computed for all who have its salt, and four at a time
 #[test]
 fn share() {
-    let shared = flood([(SALT, BYTES); 5]);
-    let apart = flood([
-        ("AA==", b"\0"),
-        ("AQ==", b"\x01"),
-        ("Ag==", b"\x02"),
-        ("Aw==", b"\x03"),
-        ("BA==", b"\x04"),
-    ]);
+    let shared = flood(["AA=="; 5]);
+    let apart = flood(["AA==", "AQ==", "Ag==", "Aw==", "BA=="]);
     let (least, most) = (shared.iter().min(), shared.iter().max());
     let (least, most) = (least.expect("five"), most.expect("five"));
-    assert!(most - least < 5, "one key is computed for each, {shared:?}");
+    assert!(most - least < 5, "{shared:?}");
     let first = apart[..4].iter().max().expect("four");
-    assert!(first + 20 < apart[4], "the fifth does not wait, {apart:?}");
+    assert!(first + 20 < apart[4], "{apart:?}");
 }
 
 #[derive(pg::Table)]
@@ -499,85 +318,19 @@ fn letters() -> Result<(), common::Error> {
     };
     for (i, (rule, word)) in words.into_iter().enumerate() {
         let role = format!("p{i}");
-        let name = config(&role, word).run(Name).expect(rule)?;
+        let name = config(&role, word).run(Name).expect(rule);
         assert_eq!(name, role, "{rule}");
     }
     let url = format!("postgres://p0:p%40ss@{peer}/postgres");
     let Ok(escaped) = pg::Config::from_str(&url);
-    assert_eq!(escaped.run(Name).expect("let in")?, "p0");
+    assert_eq!(escaped.run(Name).expect("let in"), "p0");
     let Err(why) = config("p0", "wrong").run(Name) else {
         panic!("another password")
     };
-    let why = why.to_string();
+    let why = format!("{why:?}");
     assert!(
         why.starts_with("28P01: ") && !why.contains("wrong"),
         "{why}"
     );
     Ok(())
-}
-
-fn denied<T>(end: Result<T, pg::Error>) -> &'static pg::Error {
-    match end {
-        Err(pg::Error::Fault(pg::Fault::Denied(cause))) => cause,
-        Err(error) => panic!("{error}"),
-        Ok(_) => panic!("somebody was let in"),
-    }
-}
-
-struct Start(common::Peer);
-
-#[dope_fiber::service]
-impl Start {
-    async fn serve(&mut self, db: pg::Database<common::Item>) {
-        let peer = &mut self.0;
-        for (response, text) in [
-            (b"E\0\0\0\x0fC57P03\0Mx\0\0".as_slice(), "57P03"),
-            (b"R\0\0\0\x08\0\0\0\x03", "SCRAM-SHA-256"),
-            (b"E\0\0\0\x0fC42601\0Mx\0\0", "42601"),
-            (b"Z\0\0\0\x05I", "message Z"),
-            (b"R\0\0\0\x03", "length"),
-            (b"R\0\x02\0\0", "longer than"),
-            (b"R\0\0\0\x08\0\0\0\0K\0\0\0\x04", "key"),
-        ] {
-            peer.step(wire::HELLO, response);
-            let cause = denied(peer.read(db).await).to_string();
-            assert!(cause.contains(text), "{cause}");
-        }
-        peer.start();
-        peer.step(&common::Item::reads(1), wire::OK);
-        assert_eq!(peer.read(db).await.expect("let in"), ["x"]);
-    }
-}
-
-#[test]
-fn start() {
-    common::Play(1).run(Start(common::Peer::new(1)));
-}
-
-struct Deny(common::Peer);
-
-#[dope_fiber::service]
-impl Deny {
-    async fn serve(&mut self, db: pg::Database<common::Item>) {
-        let peer = &mut self.0;
-        let ask = || common::Item::read().run(db).into_owned();
-        for (response, code) in [
-            (b"E\0\0\0\x0fC28P01\0Mx\0\0", "28P01"),
-            (b"E\0\0\0\x0fC3D000\0Mx\0\0", "3D000"),
-        ] {
-            use std::ptr::eq;
-            peer.step(wire::HELLO, response);
-            let (one, two) = peer.answers((ask(), ask()).join()).await;
-            peer.step(wire::HELLO, response);
-            let next = peer.read(db).await;
-            let [one, two, next] = [one, two, next].map(denied);
-            assert!(eq(one, two) && eq(one, next), "one cause is kept twice");
-            assert!(one.to_string().starts_with(code), "{one}");
-        }
-    }
-}
-
-#[test]
-fn deny() {
-    common::Play(1).run(Deny(common::Peer::new(256)));
 }

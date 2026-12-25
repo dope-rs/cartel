@@ -35,7 +35,16 @@ impl<T: Input> Input for Vec<T> {
     type Null = sql::Required;
 }
 
-impl<const MIN: u64, const MAX: u64> Input for range::Fitted<u32, range::Between<MIN, MAX>> {
+cartel_gen::each! {
+    [i8, i16, i32, i64, isize, u8, u16, u64, usize]
+    impl<C> Input for range::Fitted<Each, C> {
+        type Base = Each;
+        type Null = sql::Required;
+    }
+}
+
+/// PostgreSQL has no `u32`, the next that holds it all is `bigint`
+impl<C> Input for range::Fitted<u32, C> {
     type Base = i64;
     type Null = sql::Required;
 }

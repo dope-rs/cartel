@@ -5,6 +5,7 @@ mod called;
 mod column;
 mod input;
 mod invalid;
+mod lends;
 mod mark;
 mod names;
 mod pair;
@@ -25,6 +26,8 @@ pub use column::Column;
 pub use input::Input;
 #[doc(hidden)]
 pub use invalid::Invalid;
+#[doc(hidden)]
+pub use lends::Lends;
 #[doc(hidden)]
 pub use mark::Mark;
 #[doc(hidden)]

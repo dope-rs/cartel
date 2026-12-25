@@ -57,15 +57,21 @@ impl ChannelBinding {
 }
 
 impl Config {
-    pub fn run<S, T>(&self, service: T) -> Result<T::Output, resource::Error<config::Error>>
+    /// runs it for a `main`: a start that failed and a program that failed are one `Exit`
+    pub fn run<S, P, T, E>(&self, service: P) -> Result<T, dope_fiber::Exit>
     where
         S: crate::Catalog,
-        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Database<S>>>,
+        P: dope_fiber::Service<
+                Input: resource::Reach<Pool = crate::Database<S>>,
+                Output = Result<T, E>,
+            >,
+        E: Into<dope_fiber::Exit>,
     {
         use crate::defaults::PLACES;
         use dope::native::Engine;
         use dope_manifold::log::Stderr;
-        service.run::<Engine, Stderr, PLACES>(self)
+        let end = service.run::<Engine, Stderr, PLACES>(self)?;
+        end.map_err(Into::into)
     }
 
     pub fn new(

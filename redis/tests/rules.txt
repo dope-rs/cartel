@@ -1,0 +1,53 @@
+goes goes back | GET k
+goes goes back | FLUSHALL
+held goes gone | WATCH k
+held goes back | WATCH k; UNWATCH
+held goes back | watch k; unwatch
+held goes gone | SELECT 2
+held goes gone | select 2; UNWATCH
+held goes gone | ASKING
+held goes gone | AUTH pw
+held goes gone | HELLO 3
+held goes gone | QUIT
+held goes gone | READONLY
+held goes gone | READWRITE
+held goes gone | REPLCONF x
+held goes gone | RESET
+held goes gone | CLIENT
+held goes gone | CLIENT REPLY ON
+held goes gone | CLIENT SETNAME x
+goes goes back | client list
+goes goes back | CLIENT KILL x
+goes goes back | CLIENT GETNAME
+goes goes back | CLIENT ID
+held goes back | BLPOP k 1
+held goes back | BRPOP k 1
+held goes back | BLMOVE a b LEFT LEFT 1
+held goes back | BLMPOP 1 1 k LEFT
+held goes back | BRPOPLPUSH a b 1
+held goes back | BZMPOP 1 1 k MIN
+held goes back | BZPOPMAX k 1
+held goes back | BZPOPMIN k 1
+held goes back | WAIT 1 10
+held goes back | WAITAOF 1 1 10
+held goes back | XREAD BLOCK 0 STREAMS s $
+held goes back | xread count BLOCK block 0 streams s $
+goes goes back | XREAD COUNT 1 STREAMS BLOCK 0
+held goes back | XREADGROUP GROUP STREAMS c BLOCK 0 STREAMS s >
+held goes back | XREADGROUP GROUP g STREAMS BLOCK 0 STREAMS s >
+held goes back | XREADGROUP NOACK GROUP g c BLOCK 0 STREAMS s >
+goes goes back | XREADGROUP CLAIM BLOCK GROUP g c STREAMS s >
+goes goes back | XREADGROUP GROUP g BLOCK STREAMS s >
+goes goes back | XREADGROUP GROUP BLOCK c COUNT 2 STREAMS s >
+multi multi back | MULTI
+multi multi back | exec
+multi multi back | DISCARD
+stream stream back | MONITOR
+stream stream back | PSUBSCRIBE a
+stream stream back | PSYNC a
+stream stream back | PUNSUBSCRIBE a
+stream stream back | SSUBSCRIBE a
+stream stream back | subscribe a
+stream stream back | SUNSUBSCRIBE a
+stream stream back | SYNC
+stream stream back | UNSUBSCRIBE a

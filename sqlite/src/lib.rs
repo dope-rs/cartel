@@ -33,8 +33,7 @@
 //!
 //! fn main() -> Result<(), dope_fiber::Exit> {
 //!     let file = std::path::PathBuf::from("items.db");
-//!     sqlite::Config::from(file).run(Shop)??;
-//!     Ok(())
+//!     sqlite::Config::from(file).run(Shop)
 //! }
 //! ```
 //!

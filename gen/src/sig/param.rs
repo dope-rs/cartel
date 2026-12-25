@@ -358,12 +358,12 @@ impl Params {
                             } else {
                                 quote::quote!(#ty)
                             };
-                            let ty = if *lent {
-                                quote::quote!(&#borrow #ty)
+                            if *lent {
+                                (quote::quote!(&#borrow #ty), quote::quote!(#value))
                             } else {
-                                ty
-                            };
-                            (ty, quote::quote!(#value))
+                                let lends = quote::quote!(#dialect::sql::Lends::<#ty>::lend);
+                                (ty, quote::quote!(#lends(#value)))
+                            }
                         }
                     });
                 }

@@ -124,7 +124,19 @@ impl<T: Param> Param for Vec<T> {
     }
 }
 
-impl<const MIN: u64, const MAX: u64> Param for range::Fitted<u32, range::Between<MIN, MAX>> {
+cartel_gen::each! {
+    [i16, i32, i64]
+    impl<C: range::Clause> Param for range::Fitted<Each, C> {
+        const TYPE: u32 = <Each as Param>::TYPE;
+        const ARRAY: u32 = <Each as Param>::ARRAY;
+        const SIZE: Option<usize> = <Each as Param>::SIZE;
+        fn write(&self, out: &mut write::Window<'_>) -> Result<(), value::Refused> {
+            self.get().write(out)
+        }
+    }
+}
+
+impl<C: range::Clause> Param for range::Fitted<u32, C> {
     const TYPE: u32 = <i64 as Param>::TYPE;
     const ARRAY: u32 = <i64 as Param>::ARRAY;
     const SIZE: Option<usize> = <i64 as Param>::SIZE;

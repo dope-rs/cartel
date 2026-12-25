@@ -1,11 +1,6 @@
 tb | BEGIN
 tb | COMMIT PREPARED 'x'
-q | SELECT [delete], `insert` FROM t
 q12 | SELECT ?1, ?12, '?13'
-qm | SELECT 1; SELECT 2
-q | SELECT 1; -- SELECT 2
-q | SELECT ';'; ;
-w | CREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM b; DELETE FROM c; END
 qm | SELECT 1; /* a /* b */ SELECT 2
 q | SELECT 1 -- a\rDELETE FROM t
 q | \u{feff}SELECT 1

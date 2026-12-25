@@ -86,7 +86,6 @@ fn acts() -> io::Result<()> {
     let relay = dope_test::Relay::start(server.port)?;
     let mut config = Server::config(relay.port);
     config.max_connections = Some(NonZeroU32::MIN);
-    let end = config.run(Acts(&relay));
-    assert_eq!(end.expect("worker"), Ok(()));
+    config.run(Acts(&relay)).expect("answers");
     Ok(())
 }

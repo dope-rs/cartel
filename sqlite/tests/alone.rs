@@ -77,7 +77,7 @@ impl Case {
             Self::Alone => drop(size("a.db")),
             Self::Worker => {
                 let config = sqlite::Config::from(dir.join("a.db"));
-                let end = config.run(Worker).expect("a worker");
+                let end = config.run(Worker);
                 assert_eq!(end.expect("rows"), Self::SIZE);
             }
             Self::Twice => drop((size("a.db"), size("b.db"))),

@@ -33,12 +33,9 @@ struct Writer;
 
 #[dope_fiber::service]
 impl Writer {
-    async fn serve(&mut self, db: sqlite::Database<Row>) -> sqlite::Error {
+    async fn serve(&mut self, db: sqlite::Database<Row>) -> Result<(), sqlite::Error> {
         loop {
-            match Row::put().run(db).await {
-                Ok(id) => println!("{id}"),
-                Err(error) => return error,
-            }
+            println!("{}", Row::put().run(db).await?);
         }
     }
 }

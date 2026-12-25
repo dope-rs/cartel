@@ -39,12 +39,19 @@ fn fill(keys: &Keys, mark: Mark, text: &str) -> impl dope_fiber::Op<Output = ()>
     <redis::Database as store::Behind<i32>>::fill(keys, mark, text.as_bytes(), LIFE)
 }
 
+/// what is said of a Redis that is away, once its connection has told it
+#[dope_fiber::fiber]
+async fn why() -> Vec<String> {
+    dope_fiber::time::sleep(std::time::Duration::from_millis(20)).await;
+    dope_test::Told::said()
+}
+
 #[dope_fiber::fiber]
 async fn vacant(keys: &Keys, key: i32) -> Mark {
     match read(keys, key).await {
         store::Read::Vacant(mark) => mark,
         store::Read::Found(text, _) => panic!("{key} is {:?}", text.escape_ascii()),
-        store::Read::Away => panic!("no Redis"),
+        store::Read::Away => panic!("no Redis for {key}: {:?}", why().await),
     }
 }
 
@@ -53,7 +60,7 @@ async fn found(keys: &Keys, key: i32) -> (String, timer::Span) {
     match read(keys, key).await {
         store::Read::Found(text, left) => (String::from_utf8(text).expect("text"), left),
         store::Read::Vacant(_) => panic!("{key} is not there"),
-        store::Read::Away => panic!("no Redis"),
+        store::Read::Away => panic!("no Redis for {key}: {:?}", why().await),
     }
 }
 
@@ -83,7 +90,7 @@ where
 {
     use dope::native::Engine;
     let config = common::Server::config(port);
-    let end = service.run::<Engine, common::Told, 8>(&config);
+    let end = service.run::<Engine, dope_test::Told, 8>(&config);
     end.expect("worker").expect("answers");
 }
 
@@ -250,8 +257,10 @@ impl Full {
         db.config_set(&[("maxmemory", used.expect("a number"))])
             .await?;
         for key in COUNT..COUNT + 60 {
-            let mark = vacant(&one, key).await;
-            fill(&one, mark, &text).await;
+            // it may throw out our mark before it reads it back to us
+            if let store::Read::Vacant(mark) = read(&one, key).await {
+                fill(&one, mark, &text).await;
+            }
         }
         db.config_set(&[("maxmemory", "0")]).await?;
         settle(&one).await;
@@ -303,7 +312,7 @@ impl Broken {
             db.set("item:7", "two").await?;
             assert_eq!(heard(&one).await, Some(7), "it is told again");
         }
-        common::Told::take();
+        dope_test::Told::said();
         let rule = ["SETUSER", "default", "-set"];
         db.raw::<()>("ACL", rule).await?;
         for _ in 0..2 {
@@ -328,7 +337,7 @@ impl Broken {
         while !(said.contains("'set'") && said.contains("tracking")) {
             assert!(begun.elapsed() < LONG, "{said}");
             dope_fiber::time::sleep(std::time::Duration::from_millis(5)).await;
-            said += &common::Told::take().concat();
+            said += &dope_test::Told::said().concat();
         }
         let rule = ["SETUSER", "default", "+client|tracking"];
         db.raw::<()>("ACL", rule).await?;
@@ -342,41 +351,6 @@ impl Broken {
 fn broken() {
     let server = common::Server::start(&[]).expect("Redis");
     run(server.port, Broken);
-}
-
-struct Quiet<'a>(&'a dope_test::Relay);
-
-#[dope_fiber::service]
-impl Quiet<'_> {
-    async fn serve(&mut self, db: redis::Database) -> Result<(), redis::Error> {
-        let one = keys(db, "item");
-        vacant(&one, 7).await;
-        dope_fiber::time::sleep(std::time::Duration::from_millis(2_500)).await;
-        assert!(is_heard(&one), "it has said that it lives");
-        self.0.hold(0);
-        let passed = until(&one, false).await.as_millis();
-        assert!((900..3_500).contains(&passed), "{passed} ms");
-        self.0.open();
-        until(&one, true).await;
-        self.0.hold(0);
-        let begun = std::time::Instant::now();
-        while is_heard(&one) {
-            assert!(matches!(read(&one, 8).await, store::Read::Away));
-        }
-        let passed = begun.elapsed().as_millis();
-        assert!(passed < 2_500, "{passed} ms, and it was asked");
-        self.0.open();
-        until(&one, true).await;
-        Ok(())
-    }
-}
-
-/// a Redis that is silent, asked or not, is one that does not tell
-#[test]
-fn quiet() {
-    let server = common::Server::start(&[]).expect("Redis");
-    let relay = dope_test::Relay::start(server.port).expect("relay");
-    run(relay.port, Quiet(&relay));
 }
 
 struct Away(u16);

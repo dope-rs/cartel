@@ -226,5 +226,6 @@ fn groups() -> Result<(), sqlite::Error> {
     );
     assert!(Rows::<(i64, String)>::is_same::<(i8, (String,))>());
     assert!(!Rows::<(i64, String)>::is_same::<(i64, Vec<u8>)>());
+    assert!(!Rows::<(i64, String)>::is_same::<(Option<i64>, String)>());
     Ok(())
 }

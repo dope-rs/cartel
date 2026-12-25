@@ -10,12 +10,11 @@ impl Play {
     where
         S: dope_fiber::Service<Input = redis::Database>,
     {
-        use dope_manifold::log::Stderr;
-        use dope_test::play::Engine;
+        use dope_test::{Told, play::Engine};
         use redis::defaults::FLIGHT;
         use std::num::NonZeroU32;
         config.max_connections = Some(NonZeroU32::MIN);
-        let end = service.run::<Engine, Stderr, FLIGHT>(&config);
+        let end = service.run::<Engine, Told, FLIGHT>(&config);
         end.expect("worker")
     }
 

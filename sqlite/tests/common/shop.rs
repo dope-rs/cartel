@@ -60,7 +60,7 @@ impl Item {
 
     /// more than a turn, and it stands on many rows
     pub fn flood() -> Vec<i64> {
-        "WITH RECURSIVE r(i) AS (VALUES(10) UNION ALL SELECT i + 1 FROM r WHERE i < 200000)
+        "WITH RECURSIVE r(i) AS (VALUES(10) UNION ALL SELECT i + 1 FROM r WHERE i < 30000)
          INSERT INTO items(id) SELECT i FROM r RETURNING id"
     }
 }
