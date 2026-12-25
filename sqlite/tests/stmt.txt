@@ -1,0 +1,20 @@
+tx | BEGIN IMMEDIATE
+config | PRAGMA journal_mode=WAL
+- | SELECT journal_mode FROM pragma_journal_mode
+file | ATTACH 'x.db' AS x
+file | DETACH x
+vacuum | VACUUM
+with | CREATE TEMP TABLE x(y)
+with | CREATE TEMPORARY VIEW x AS SELECT 1
+torn | INSERT OR FAIL INTO t VALUES(1)
+torn | UPDATE or rollback t SET x = 1
+torn | CREATE TABLE t(x UNIQUE ON CONFLICT FAIL)
+torn | CREATE TABLE t(x PRIMARY KEY ON CONFLICT ROLLBACK)
+torn | CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(FAIL, 'no'); END
+- | CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'no'); END
+- | SELECT abs(fail), rollback FROM t WHERE x OR fail
+- | INSERT OR REPLACE INTO t(fail) VALUES('OR FAIL') ON CONFLICT DO NOTHING
+rows | () SELECT count(*) FROM t
+- | () DELETE FROM t
+word |  -- nothing
+nul | DELETE FROM t\0

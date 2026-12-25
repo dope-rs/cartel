@@ -1,25 +1,10 @@
+//! a file is opened with the settings of its program, brought to its version and judged: all of it, or nothing is changed
+
+use std::{sync::mpsc, time};
+
 pub mod common;
 
-#[derive(sqlite::Table)]
-#[table("items")]
-pub struct Item {
-    id: i64,
-}
-
-#[sqlite::queries(user_version = 1, migrations = &[(0, &[
-    "CREATE TABLE items(id INTEGER PRIMARY KEY)",
-    "INSERT INTO items VALUES(9)",
-])])]
-impl Item {
-    fn add(id: i64) -> u64 {
-        "INSERT INTO items VALUES($1)"
-    }
-
-    fn sum() -> i64 {
-        "SELECT sum(id) FROM items"
-    }
-}
-
+/// what the program finds in a file
 #[derive(sqlite::Table)]
 pub struct Probe {
     id: i64,
@@ -27,186 +12,300 @@ pub struct Probe {
 
 #[sqlite::queries]
 impl Probe {
-    fn look() -> (i64, i64) {
-        "SELECT user_version, (SELECT count(*) FROM sqlite_schema WHERE name='items') FROM pragma_user_version"
-    }
-
     fn settings() -> (String, i64, i64, i64, i64) {
         "SELECT * FROM pragma_journal_mode,pragma_foreign_keys,pragma_synchronous,pragma_cache_size,pragma_journal_size_limit"
     }
-}
 
-/// the version of the file, and whether its table is there
-fn check(config: &sqlite::Config, version: i64, tables: i64) -> Result<(), sqlite::Error> {
-    let config = sqlite::Config::from(config.path.clone());
-    let found = Probe::look().run(&config.stage::<Probe>()?)?;
-    assert_eq!(found, (version, tables));
-    Ok(())
-}
+    fn version() -> i64 {
+        "SELECT user_version FROM pragma_user_version"
+    }
 
-#[test]
-fn reopen() -> Result<(), sqlite::Error> {
-    let (_dir, mut config) = common::file("reopen");
-    let staged = config.stage::<Item>()?;
-    assert_eq!(Item::add(5).run(&staged)?, 1);
-    staged.commit()?;
-    config.options.access = sqlite::Access::ReadWrite;
-    assert_eq!(Item::sum().run(&config.stage::<Item>()?)?, 14);
-    check(&config, 1, 1)
-}
-
-#[derive(sqlite::Table)]
-#[table("items")]
-pub struct Broken {
-    id: i64,
-}
-
-#[sqlite::queries(user_version = 1, migrations = &[(0, &["CREATE TABLE items(id INTEGER PRIMARY KEY)"])])]
-impl Broken {
-    fn bad() -> i64 {
-        "SELECT missing FROM items"
+    fn tables() -> Vec<String> {
+        "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
     }
 }
 
-#[test]
-fn rollback() -> Result<(), sqlite::Error> {
-    let (_dir, config) = common::file("rollback");
-    let end = config.stage::<Broken>().err();
-    assert_eq!(
-        end.expect("a column that is not there").to_string(),
-        "the program does not fit its database in 1 place\nBroken.bad: no such column: missing\n    SELECT missing FROM items"
-    );
-    check(&config, 0, 0)
+struct Old;
+
+impl sqlite::Catalog for Old {
+    const SCHEMA: Option<&'static sqlite::Schema> = Some(&sqlite::Schema::new(
+        1,
+        &[(
+            0,
+            &[
+                "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)",
+                "CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE)",
+                "INSERT INTO users VALUES(1,'Ada'),(2,'Bob')",
+                "INSERT INTO orders VALUES(10,1),(11,1),(12,2)",
+            ],
+        )],
+    ));
+    const LISTS: &'static [&'static [sqlite::Stmt]] = &[];
+}
+
+fn old(tag: &str) -> Result<(dope_test::Dir, sqlite::Config), sqlite::Error> {
+    let (dir, config) = common::file(tag);
+    config.stage::<Old>()?.commit()?;
+    Ok((dir, config))
 }
 
 #[test]
-fn reader() -> Result<(), sqlite::Error> {
-    use libsqlite3_sys::SQLITE_READONLY;
-    let (_dir, mut config) = common::file("reader");
-    config.stage::<Probe>()?.commit()?;
-    config.options.access = sqlite::Access::ReadOnly;
-    config.options.journal_mode = sqlite::JournalMode::Wal(sqlite::Bytes::fixed::<4096>());
-    let end = config.stage::<Item>().map(drop);
-    assert!(matches!(end, Err(sqlite::Error::Version(0))), "{end:?}");
-    let file = sqlite::Config::from(config.path.clone());
-    file.stage::<Item>()?.commit()?;
-    let staged = config.stage::<Item>()?;
-    assert_eq!(Item::sum().run(&staged)?, 9);
-    let end = Item::add(1).run(&staged);
-    assert!(
-        matches!(&end, Err(sqlite::Error::Database(e)) if e.code == SQLITE_READONLY),
-        "{end:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn race() -> Result<(), sqlite::Error> {
-    use std::thread;
-    let (_dir, config) = common::file("race");
-    let open = || config.stage::<Item>()?.commit();
-    thread::scope(|scope| {
-        let other = scope.spawn(open);
-        open()?;
-        other.join().expect("the other")
-    })?;
-    check(&config, 1, 1)
-}
-
-#[test]
-fn paths() {
-    use libsqlite3_sys::SQLITE_NOTADB;
-    use std::{fs::write, path::PathBuf};
-    let (dir, mut config) = common::file("paths");
-    config.options.access = sqlite::Access::ReadWrite;
-    let folder = sqlite::Config::from(PathBuf::from(&*dir));
-    for config in [&config, &folder] {
-        use sqlite::Action;
-        let end = config.stage::<Item>().map(drop);
-        assert!(
-            matches!(&end, Err(sqlite::Error::Database(e)) if e.action == Action::Open),
-            "{end:?}"
-        );
+fn settings() -> Result<(), sqlite::Error> {
+    use sqlite::Synchronous;
+    use std::time::Instant;
+    let (dir, mut config) = common::file("settings");
+    let stage = config.stage::<Probe>()?;
+    let found = Probe::settings().run(&stage)?;
+    assert_eq!(found, ("delete".into(), 1, 3, -8192, 0));
+    stage.commit()?;
+    config.options.journal_mode = sqlite::JournalMode::Wal(sqlite::Bytes::fixed::<65536>());
+    config.options.mmap_size = sqlite::Bytes::fixed::<1048576>();
+    config.options.cache_size = sqlite::Bytes::fixed::<4096>();
+    for (synchronous, code) in [
+        (Synchronous::Off, 0),
+        (Synchronous::Full, 2),
+        (Synchronous::Normal, 1),
+    ] {
+        config.options.synchronous = synchronous;
+        let found = Probe::settings().run(&config.stage::<Probe>()?)?;
+        assert_eq!(found, ("wal".into(), 1, code, -4, 65536));
     }
-    for bad in ["", ":memory:", "bad\0path"] {
-        let end = sqlite::Config::from(PathBuf::from(bad)).stage::<Item>();
-        assert!(matches!(end.err(), Some(sqlite::Error::Path)), "{bad:?}");
-    }
-    write(&config.path, [0xff; 512]).expect("write invalid database");
-    let end = config.stage::<Item>().map(drop);
-    assert!(
-        matches!(&end, Err(sqlite::Error::Database(e)) if e.code & 255 == SQLITE_NOTADB),
-        "{end:?}"
-    );
-}
-
-#[test]
-fn readonly() -> Result<(), sqlite::Error> {
-    use std::fs::{metadata, set_permissions};
-    let (_dir, config) = common::file("readonly");
-    config.stage::<Item>()?.commit()?;
-    let mut mode = metadata(&config.path).expect("file created").permissions();
-    mode.set_readonly(true);
-    set_permissions(&config.path, mode).expect("make read-only");
-    let end = config.stage::<Item>().map(drop);
-    assert!(matches!(end, Err(sqlite::Error::Readonly)), "{end:?}");
-    Ok(())
-}
-
-#[test]
-fn default() -> Result<(), sqlite::Error> {
-    const EXTRA: i64 = 3;
-    let (_dir, config) = common::file("default");
-    let found = Probe::settings().run(&config.stage::<Probe>()?)?;
-    assert_eq!(found, ("delete".into(), 1, EXTRA, -8192, 0));
-    Ok(())
-}
-
-#[test]
-fn journal() -> Result<(), sqlite::Error> {
-    use sqlite::{Options, Synchronous};
-    use std::time::{Duration, Instant};
-    let (dir, mut config) = common::file("journal");
-    config.options = Options {
-        journal_mode: sqlite::JournalMode::Wal(sqlite::Bytes::fixed::<65536>()),
-        synchronous: Synchronous::Normal,
-        mmap_size: sqlite::Bytes::fixed::<1048576>(),
-        cache_size: sqlite::Bytes::fixed::<4096>(),
-        ..Options::default()
-    };
-    let staged = config.stage::<Probe>()?;
-    let found = Probe::settings().run(&staged)?;
-    assert_eq!(found, ("wal".into(), 1, 1, -4, 65536));
-    let mut other = sqlite::Config::from(config.path.clone());
-    other.limits.busy_timeout = Duration::from_millis(4);
+    // another one waits as long as it may, and the last one leaves no log behind
+    let stage = config.stage::<Probe>()?;
+    assert!(dir.join("x.db-wal").exists());
     let start = Instant::now();
-    let end = other.stage::<Probe>().map(drop);
+    config.limits.busy_timeout = time::Duration::from_millis(4);
+    let end = config.stage::<Probe>().map(drop);
     assert!(matches!(end, Err(sqlite::Error::Busy)), "{end:?}");
-    assert!(start.elapsed() >= other.limits.busy_timeout);
-    let log = dir.join("x.db-wal");
-    assert!(log.exists());
-    drop(staged);
-    assert!(!log.exists());
+    assert!(start.elapsed() >= config.limits.busy_timeout);
+    drop(stage);
+    assert!(!dir.join("x.db-wal").exists());
     Ok(())
 }
 
 #[test]
 fn sizes() {
-    assert!(sqlite::Bytes::try_from(1u64 << 63).is_err());
+    assert!(sqlite::Bytes::try_from(1 << 63).is_err());
     let (_dir, base) = common::file("sizes");
-    let mapped = sqlite::Bytes::fixed::<{ i64::MAX as u64 }>();
     for (cache, mapped, name) in [
-        (sqlite::Bytes::fixed::<1>(), None, "cache_size"),
-        (sqlite::Bytes::fixed::<{ 1 << 42 }>(), None, "cache_size"),
-        (sqlite::Bytes::fixed::<4096>(), Some(mapped), "mmap_size"),
+        (1, 0, "cache_size"),
+        (1 << 42, 0, "cache_size"),
+        (4096, i64::MAX as u64, "mmap_size"),
     ] {
         let mut config = base.clone();
-        config.options.cache_size = cache;
-        config.options.mmap_size = mapped.unwrap_or(config.options.mmap_size);
-        let end = config.stage::<Item>().map(drop);
+        config.options.cache_size = cache.try_into().expect("a size");
+        config.options.mmap_size = mapped.try_into().expect("a size");
+        let end = config.stage::<Probe>().map(drop);
         assert!(
             matches!(end, Err(sqlite::Error::Setting(told)) if told.starts_with(name)),
             "{end:?}"
         );
     }
+}
+
+#[test]
+fn paths() -> Result<(), sqlite::Error> {
+    use std::fs::{metadata, set_permissions, write};
+    let (dir, mut config) = old("paths")?;
+    for bad in ["", ":memory:", "bad\0path"] {
+        use std::path::PathBuf;
+        let end = sqlite::Config::from(PathBuf::from(bad)).stage::<Old>();
+        assert!(matches!(end.err(), Some(sqlite::Error::Path)), "{bad:?}");
+    }
+    let mut mode = metadata(&config.path).expect("a file").permissions();
+    mode.set_readonly(true);
+    set_permissions(&config.path, mode).expect("a file of mine");
+    let end = config.stage::<Old>().map(drop);
+    assert!(matches!(end, Err(sqlite::Error::Readonly)), "{end:?}");
+    config.options.access = sqlite::Access::ReadWrite;
+    write(dir.join("none.db"), [0xff; 512]).expect("a file");
+    for (name, why) in [
+        (
+            "absent.db",
+            "SQLite Open failed (14) with unable to open database file",
+        ),
+        (
+            ".",
+            "SQLite Open failed (14) with unable to open database file",
+        ),
+        (
+            "none.db",
+            "SQLite Prepare failed (26) with file is not a database",
+        ),
+    ] {
+        config.path = dir.join(name);
+        let end = config.stage::<Old>().map(drop);
+        assert_eq!(end.err().map(|end| end.to_string()).as_deref(), Some(why));
+    }
+    Ok(())
+}
+
+#[derive(sqlite::Table)]
+#[table("users")]
+pub struct User {
+    id: i64,
+}
+
+#[sqlite::queries(user_version = 2, migrations = &[(1, &[
+    "CREATE TABLE new_users(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+    "INSERT INTO new_users SELECT id, name FROM users",
+    "DROP TABLE users",
+    "ALTER TABLE new_users RENAME TO users",
+])])]
+impl User {
+    fn orders() -> i64 {
+        "SELECT count(*) FROM orders"
+    }
+
+    fn order(user: i64) -> u64 {
+        "INSERT INTO orders(user_id) VALUES($1)"
+    }
+}
+
+struct Keys;
+
+#[dope_fiber::service]
+impl Keys {
+    async fn serve(&mut self, db: sqlite::Database<User>) -> Result<(), sqlite::Error> {
+        assert_eq!(User::orders().run(db).await?, 3, "the rows of a child");
+        let end = User::order(9).run(db).await;
+        assert!(end.is_err_and(|end| end.is_foreign_key_violation()));
+        Ok(())
+    }
+}
+
+/// has the file for itself while another one opens it
+struct Alone(mpsc::Sender<()>);
+
+#[dope_fiber::service]
+impl Alone {
+    async fn serve(&mut self, db: sqlite::Database<User>) -> Result<(), sqlite::Error> {
+        use dope_fiber::time::sleep;
+        let tx = db.begin().exclusive().await?;
+        self.0.send(()).expect("another one");
+        sleep(time::Duration::from_millis(20)).await;
+        tx.commit().await
+    }
+}
+
+/// a table that others point to is made anew, by one of two programs that come at once
+#[test]
+fn both() -> Result<(), sqlite::Error> {
+    use crate::common::Side;
+    use std::{sync::mpsc::channel, thread::scope};
+    let (_dir, config) = old("both")?;
+    // who only reads takes the file as it is, and writes nothing
+    let mut reader = config.clone();
+    reader.options.access = sqlite::Access::ReadOnly;
+    let end = reader.stage::<User>().map(drop);
+    assert!(matches!(end, Err(sqlite::Error::Version(1))), "{end:?}");
+    Side(config.clone(), Keys).beside(Side(config.clone(), Keys))?;
+    let (held, is_held) = channel();
+    let stage = scope(|scope| {
+        scope.spawn(|| config.run(Alone(held)).expect("a worker"));
+        is_held.recv().expect("held");
+        reader.stage::<User>()
+    })?;
+    assert_eq!(User::orders().run(&stage)?, 3);
+    let end = User::order(1).run(&stage);
+    assert!(
+        matches!(&end, Err(sqlite::Error::Database(e)) if e.message.contains("readonly")),
+        "{end:?}"
+    );
+    Ok(())
+}
+
+/// the way from version 1 to `TO` by this one step
+struct Step<const TO: i32, const SQL: usize>;
+
+impl<const TO: i32, const SQL: usize> Step<TO, SQL> {
+    const STEPS: &'static [&'static str] = &[
+        "CREATE TABLE new(id)",
+        [
+            "ALTER TABLE users ADD COLUMN mail TEXT",
+            "INSERT INTO users VALUES(3,'Cy'),(3,'Di')",
+            "CREATE TABEL more(id INTEGER PRIMARY KEY)",
+            "DELETE FROM users WHERE id = 2",
+            "DELETE FROM users WHERE id = 1",
+        ][SQL],
+    ];
+    const ALL: &'static [(i32, &'static [&'static str])] =
+        &[(0, &["CREATE TABLE users(id TEXT)"]), (1, Self::STEPS)];
+}
+
+impl<const TO: i32, const SQL: usize> sqlite::Catalog for Step<TO, SQL> {
+    const SCHEMA: Option<&'static sqlite::Schema> = Some(&sqlite::Schema::new(TO, Self::ALL));
+    const LISTS: &'static [&'static [sqlite::Stmt]] = &[];
+}
+
+struct Far;
+
+impl sqlite::Catalog for Far {
+    const SCHEMA: Option<&'static sqlite::Schema> =
+        Some(&sqlite::Schema::new(3, &[(2, &["DROP TABLE orders"])]));
+    const LISTS: &'static [&'static [sqlite::Stmt]] = &[];
+}
+
+#[derive(sqlite::Table)]
+#[table("users")]
+pub struct Unfit {
+    id: i64,
+}
+
+#[sqlite::queries(user_version = 2, migrations = &[(1, &["CREATE TABLE new(id)"])])]
+impl Unfit {
+    fn bad() -> i64 {
+        "SELECT missing FROM users"
+    }
+}
+
+/// what its opening came to, and what is found in the file behind it
+fn moved<S: sqlite::Catalog>() -> Result<(String, i64, bool), sqlite::Error> {
+    use sqlite::Staged;
+    use std::fs::read;
+    let (_dir, mut config) = old("moved")?;
+    let before = read(&config.path).expect("a file");
+    config.options.journal_mode = sqlite::JournalMode::Wal(sqlite::Bytes::fixed::<4096>());
+    let end = config.stage::<S>().and_then(Staged::commit).err();
+    let end = end.map(|end| end.to_string()).unwrap_or_default();
+    if end.starts_with("no migration") {
+        assert!(read(&config.path).expect("a file") == before);
+    }
+    let stage = sqlite::Config::from(config.path).stage::<Probe>()?;
+    let is_new = Probe::tables().run(&stage)?.contains(&"new".into());
+    Ok((end, Probe::version().run(&stage)?, is_new))
+}
+
+#[test]
+fn versions() -> Result<(), sqlite::Error> {
+    let refused = |why: &str| format!("the program does not fit its database in 1 place\n{why}");
+    assert_eq!(moved::<Step<7, 0>>()?, (String::new(), 7, true));
+    for (found, why) in [
+        (moved::<Far>()?, "no migration from schema version 1".into()),
+        (
+            moved::<Step<2, 1>>()?,
+            "SQLite Step failed (1555) with UNIQUE constraint failed: users.id".into(),
+        ),
+        (
+            moved::<Step<2, 2>>()?,
+            refused(
+                "migrations: near \"TABEL\": syntax error\n    CREATE TABEL more(id INTEGER PRIMARY KEY)",
+            ),
+        ),
+        (
+            moved::<Step<2, 3>>()?,
+            refused("migrations: orders: row 12 has no parent in users"),
+        ),
+        (
+            moved::<Step<2, 4>>()?,
+            refused("migrations: orders: row 10 and 1 more have no parent in users"),
+        ),
+        (
+            moved::<Unfit>()?,
+            refused("Unfit.bad: no such column: missing\n    SELECT missing FROM users"),
+        ),
+    ] {
+        assert_eq!(found, (why, 1, false));
+    }
+    Ok(())
 }

@@ -1,6 +1,7 @@
+/// a model that has its name and its text from another one
 #[derive(sqlite::Table)]
 #[table("posts")]
-pub(crate) struct Post {
+pub struct Post {
     id: i64,
     text: Option<String>,
 }

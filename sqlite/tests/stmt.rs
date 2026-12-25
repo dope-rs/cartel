@@ -1,47 +1,41 @@
+//! what is no query of ours by its text alone, and what does not fit the file that it is started with
+
 pub mod common;
 
-#[derive(sqlite::Table)]
-pub struct Task {
-    id: i64,
-    titel: String,
-}
-
-#[sqlite::queries(user_version = 1, migrations = &[(0, &[
-    "CREATE TABLE tasks(id INTEGER PRIMARY KEY,title TEXT NOT NULL)"
-])])]
-impl Task {
-    fn find(id: i64) -> Option<Task> {
-        Self::select().filter(|t| t.id == id)
-    }
-
-    fn names() -> Vec<String> {
-        "SELECT title FROM tasks"
-    }
-
-    fn pairs() -> Vec<(i64, String)> {
-        "SELECT id FROM tasks -- the title too"
-    }
-}
-
-fn stage<S: sqlite::Catalog>() -> String {
-    let (_dir, config) = common::file("stmt");
-    config
-        .stage::<S>()
-        .err()
-        .expect("a wrong start")
-        .to_string()
+/// the letter of the reason
+fn reason(text: &str) -> &str {
+    let (gives, text) = match text.strip_prefix("() ") {
+        Some(text) => (false, text),
+        None => (true, text),
+    };
+    let text = text.replace("\\0", "\0");
+    let Some(why) = sqlite::Stmt::refusal(&text, gives) else {
+        return "-";
+    };
+    let all = [
+        ("tx", "tx.commit()"),
+        ("config", "`sqlite::Config` states"),
+        ("file", "a second `sqlite::Database`"),
+        ("vacuum", "sqlite3 file VACUUM"),
+        ("with", "WITH rows AS"),
+        ("torn", "leaves nothing"),
+        ("rows", "a SELECT gives rows"),
+        ("word", "one word"),
+        ("nul", "no NUL"),
+    ];
+    let found = all.iter().find(|(_, words)| why.text().contains(words));
+    found.map_or("?", |(name, _)| name)
 }
 
 #[test]
-fn all() {
-    assert_eq!(
-        stage::<Task>(),
-        r#"the program does not fit its database in 2 places
-Task.find: no such column: q0.titel
-    SELECT q0."id",q0."titel" FROM "tasks" AS q0 WHERE q0."id" = ?1
-Task.pairs: columns: the answer reads 2, the text gives 1
-    SELECT id FROM tasks -- the title too"#
-    );
+fn texts() {
+    let wrong = include_str!("stmt.txt").lines().filter_map(|line| {
+        let (want, text) = line.split_once(" | ").expect("a bar");
+        let got = reason(text);
+        (got != want).then(|| format!("{got} | {text}\n    not {want}"))
+    });
+    let wrong = wrong.collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[derive(sqlite::Columns)]
@@ -77,19 +71,17 @@ impl Person {
     fn names() -> Vec<String> {
         "SELECT name FROM people WHERE name IS NOT NULL"
     }
+
+    fn pairs() -> Vec<(i64, String)> {
+        "SELECT id FROM people -- the name too"
+    }
+
+    fn quoted() -> Vec<i64> {
+        r#"SELECT id FROM people WHERE "nmae" <> 'x'"#
+    }
 }
 
-#[test]
-fn model() {
-    let _ = |p: Person| (p.name, p.nick, p.home.street, p.home.town, p.birth);
-    assert_eq!(
-        stage::<Person>(),
-        "the program does not fit its database in 2 places
-Person: people.name may be NULL: say NOT NULL in the schema or Option in the model
-Person: people.home_street may be NULL: say NOT NULL in the schema or Option in the model"
-    );
-}
-
+/// a view tells nothing of its columns, so nothing is held against the model
 #[derive(sqlite::Table)]
 #[table("grown")]
 pub struct Grown {
@@ -107,95 +99,6 @@ impl Grown {
     }
 }
 
-#[test]
-fn view() -> Result<(), sqlite::Error> {
-    let (_dir, config) = common::file("view");
-    let staged = config.stage::<Grown>()?;
-    assert!(Grown::all().run(&staged)?.is_empty());
-    staged.commit()
-}
-
-fn refused(sql: &str, gives: bool) -> Option<String> {
-    let why = sqlite::Stmt::refusal(sql, gives)?;
-    Some(why.text().to_owned())
-}
-
-#[test]
-fn raw() {
-    for (sql, word) in [
-        ("BEGIN IMMEDIATE", "db.begin()"),
-        ("commit", "tx.commit()"),
-        ("ROLLBACK TO p", "tx.rollback()"),
-        ("SAVEPOINT p", "tx.savepoint()"),
-        ("RELEASE p", "point.release()"),
-        ("PRAGMA journal_mode=WAL", "sqlite::Config"),
-        ("ATTACH 'x.db' AS x", "sqlite::Database"),
-        ("DETACH x", "sqlite::Database"),
-        ("VACUUM", "sqlite3 file VACUUM"),
-        ("CREATE TEMP TABLE x(y)", "WITH rows AS"),
-        ("CREATE TEMPORARY VIEW x AS SELECT 1", "WITH rows AS"),
-        ("INSERT OR FAIL INTO t VALUES(1)", "leaves nothing"),
-        ("UPDATE or rollback t SET x = 1", "leaves nothing"),
-        (
-            "WITH x AS (SELECT 1) INSERT OR ROLLBACK INTO t SELECT 1",
-            "leaves nothing",
-        ),
-        (
-            "CREATE TABLE t(x UNIQUE ON CONFLICT FAIL)",
-            "leaves nothing",
-        ),
-        (
-            "CREATE TABLE t(x PRIMARY KEY ON CONFLICT ROLLBACK)",
-            "leaves nothing",
-        ),
-        (
-            "CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(FAIL, 'no'); END",
-            "leaves nothing",
-        ),
-    ] {
-        let reason = refused(sql, true).expect(sql);
-        assert!(reason.contains(word), "{sql}: {reason}");
-    }
-    for sql in [
-        "SELECT fail, rollback FROM t WHERE x OR fail",
-        "INSERT OR IGNORE INTO t VALUES(1)",
-        "INSERT OR REPLACE INTO t(fail) VALUES(1)",
-        "INSERT INTO t VALUES('OR FAIL') ON CONFLICT DO NOTHING",
-        "CREATE TABLE t(x UNIQUE ON CONFLICT IGNORE)",
-        "CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'no'); END",
-        "CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE u SET x = 1; END",
-        "SELECT journal_mode FROM pragma_journal_mode",
-    ] {
-        assert_eq!(refused(sql, true), None, "{sql}");
-    }
-    for (sql, word) in [
-        ("SELECT count(*) FROM t", "i64"),
-        (" -- nothing", "word"),
-        ("DELETE FROM t\0", "NUL"),
-    ] {
-        let reason = refused(sql, false).expect(sql);
-        assert!(reason.contains(word), "{sql}: {reason}");
-    }
-    assert_eq!(refused("DELETE FROM t", false), None);
-}
-
-#[derive(sqlite::Table)]
-#[table("tasks")]
-pub struct Quoted {
-    id: i64,
-}
-
-#[sqlite::queries(user_version = 1, migrations = &[(0, &["CREATE TABLE tasks(id INTEGER PRIMARY KEY)"])])]
-impl Quoted {
-    fn all() -> Vec<String> {
-        r#"SELECT "naem" FROM tasks"#
-    }
-
-    fn some() -> Vec<i64> {
-        r#"SELECT id FROM tasks WHERE "sttaus" <> 'x'"#
-    }
-}
-
 struct Check;
 
 impl sqlite::Catalog for Check {
@@ -209,20 +112,57 @@ impl sqlite::Catalog for Check {
     const LISTS: &'static [&'static [sqlite::Stmt]] = &[];
 }
 
+/// it has the name of the model in `common`, its table and its text
+#[derive(sqlite::Table)]
+#[table("posts")]
+pub struct Post {
+    id: i64,
+    text: String,
+}
+
+#[sqlite::queries]
+impl Post {
+    fn all() -> Vec<Post> {
+        Self::select()
+    }
+}
+
+#[sqlite::catalog(common::near::Post, Post)]
+struct Posts;
+
+fn judged<S: sqlite::Catalog>() -> String {
+    use crate::common::file;
+    use sqlite::Staged;
+    let (_dir, config) = file("judged");
+    match config.stage::<S>().and_then(Staged::commit) {
+        Ok(()) => String::new(),
+        Err(end) => end.to_string(),
+    }
+}
+
 #[test]
-fn quoted() {
+fn models() {
+    let _ = |p: Person| (p.name, p.nick, p.home.street, p.home.town, p.birth);
     assert_eq!(
-        stage::<Quoted>(),
-        r#"the program does not fit its database in 2 places
-Quoted.all: no such column: "naem" - should this be a string literal in single-quotes?
-    SELECT "naem" FROM tasks
-Quoted.some: no such column: "sttaus" - should this be a string literal in single-quotes?
-    SELECT id FROM tasks WHERE "sttaus" <> 'x'"#
+        judged::<Person>(),
+        r#"the program does not fit its database in 4 places
+Person: people.name may be NULL: say NOT NULL in the schema or Option in the model
+Person: people.home_street may be NULL: say NOT NULL in the schema or Option in the model
+Person.pairs: columns: the answer reads 2, the text gives 1
+    SELECT id FROM people -- the name too
+Person.quoted: no such column: "nmae" - should this be a string literal in single-quotes?
+    SELECT id FROM people WHERE "nmae" <> 'x'"#
     );
+    assert_eq!(judged::<Grown>(), "");
     assert_eq!(
-        stage::<Check>(),
+        judged::<Check>(),
         r#"the program does not fit its database in 1 place
 migrations: no such column: "di" - should this be a string literal in single-quotes?
     CREATE TABLE tasks(id INTEGER PRIMARY KEY CHECK("di" <> 0))"#
+    );
+    assert_eq!(
+        judged::<Posts>(),
+        "the program does not fit its database in 1 place
+Post: posts.text may be NULL: say NOT NULL in the schema or Option in the model"
     );
 }

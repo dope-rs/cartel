@@ -1,3 +1,6 @@
+pub mod near;
+pub mod shop;
+
 type End = Result<(), sqlite::Error>;
 
 /// a folder that goes with the test, and a file in it

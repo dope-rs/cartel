@@ -1,0 +1,18 @@
+lower+ | INSERT INTO t (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET (n) = (lower($2))
+pay | INSERT INTO s.t (id) VALUES (pay(1))
+- | INSERT INTO t AS x (id) VALUES (1)
+- | MERGE INTO t USING u ON (t.id = u.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (1)
+s.Pay "Pay" my.lower lower+ | UPDATE t SET (a, b) = (s.Pay($1), "Pay"(2)) WHERE my.lower(x) = lower('pay(1)')
+Close+ "Close" "my.x" . pay pg_catalog . lower!+ | SELECT Close($1), "Close"($1), "my.x" . pay (1), pg_catalog . lower('a')
+pay | WITH x (n) AS (SELECT 1) DELETE FROM t WHERE NOT pay(id)
+_a aa abs+ close+ closer low lowest+ upper+ zoo | SELECT _a(1), aa(1), abs(1), close(1), closer(1), low(1), lowest(1), upper(1), zoo(1)
+pay | SELECT * FROM pay($1) AS p(id, sum)
+f | SELECT * FROM f(1, 3) g(n), jobs j (id, room) WHERE n IN (1, 2)
+- | SELECT 'pay(1)', $$ pay(1) $$ FROM t -- pay(1)
+ANY NOT | SELECT a || (b) FROM t WHERE (a, b) = ANY (SELECT 1, 2) AND (NOT (c))
+MATERIALIZED | WITH RECURSIVE a(n) AS (VALUES (1)), b (n) AS MATERIALIZED (SELECT n FROM a), c (n) AS NOT MATERIALIZED (SELECT 1) SELECT n FROM b
+pay pay pay pay pay | SELECT CASE WHEN pay(1) THEN pay(2) ELSE pay(3) END FROM t WHERE a AND pay(4) ORDER BY pay(5)
+pay | SELECT a AT TIME ZONE pay(1) FROM t
+CAST numeric | SELECT CAST(b AS numeric(10, 2)), x::numeric(10, 2) FROM t
+pay pay | UPDATE t SET n = CASE WHEN a THEN pay(1) END FROM u JOIN v ON pay(u.id)
+"pay""x" pÀy | SELECT "pay""x"(1), pÀy(1), ARRAY[(1)]

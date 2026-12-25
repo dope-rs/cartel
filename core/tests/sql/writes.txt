@@ -1,0 +1,92 @@
+t One | INSERT INTO t VALUES (1)
+"t" One | INSERT INTO "t" AS q0 ("id","n") VALUES ($1,($2 + 1)) ON CONFLICT ("id") DO UPDATE SET "n" = 1 RETURNING q0."id"
+a.t One | insert into a.t overriding system value values (ARRAY[1, 2]) returning id
+t One | INSERT INTO t DEFAULT VALUES RETURNING id;
+t One | INSERT INTO t VALUES (now(), lower($1), gen_random_uuid(), nextval('s')) RETURNING id
+t One | INSERT INTO t VALUES ((SELECT unnest(ARRAY[1])), ARRAY(WITH x AS (SELECT 1) SELECT generate_series(1, 3)))
+t One | INSERT INTO t VALUES (1) ON CONFLICT (id) WHERE n > 0 DO UPDATE SET n = (SELECT 1 WHERE true) RETURNING nothing
+t Most | INSERT INTO t (values) VALUES (f(1), ARRAY[1]) ON CONFLICT DO NOTHING RETURNING id
+t Most | INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 1 WHERE t.n < 5 RETURNING id
+t Most | INSERT INTO t VALUES (1) ON CONFLICT (id) DO SELECT WHERE t.n < 5 RETURNING id
+t Any | INSERT INTO t VALUES (unnest($1::int[])) RETURNING id
+t Any | INSERT INTO t VALUES (1, coalesce(1, pg_catalog.Generate_Series(1, 2))) RETURNING id
+t Any | INSERT INTO t VALUES (ARRAY[unnest($1)]) ON CONFLICT DO NOTHING RETURNING id
+t Any | INSERT INTO t VALUES (1), (2) RETURNING id
+t Any | INSERT INTO t VALUES (1) UNION ALL SELECT 2 RETURNING id
+t Any | INSERT INTO t (id) (VALUES (1), (2)) RETURNING id
+t Any | INSERT INTO t SELECT 1 UNION ALL VALUES (2) RETURNING id
+t Any | INSERT INTO t WITH x AS (SELECT 1) VALUES (2) RETURNING id
+t Any | UPDATE t SET n = 1 RETURNING n IS DISTINCT FROM 2
+t Any | UPDATE t SET n = 1 WHERE id = $1 AND n = $2 OR n = $3 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE n BETWEEN 1 AND id = $1 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE CASE WHEN a THEN b AND id = $1 AND c END RETURNING id
+t Any | UPDATE t SET n = 1 WHERE (id = $1) IS NOT TRUE RETURNING id
+t Any | UPDATE t SET n = 1 WHERE NOT id = $1 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE NOT (id = $1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = $1 + n AND (n = $2 + id) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = $1::int RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = n RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id <= $1 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT max(id) FROM t) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT n FROM t LIMIT 1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT id FROM u LIMIT 1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT id FROM t AS q (n, id)) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT id FROM t JOIN u USING (id)) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT id FROM t, u WHERE u.n = 1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT q.id FROM t q WHERE q.n = t.n) RETURNING id
+t Any | UPDATE t AS o SET n = 1 WHERE id = (SELECT id FROM t WHERE f(o)) RETURNING id
+t Any | UPDATE t AS o SET n = 1 WHERE id = (SELECT id FROM t WHERE f(O)) RETURNING id
+t Any | UPDATE t AS o SET n = 1 WHERE id = (SELECT id FROM t WHERE f("o")) RETURNING id
+t Any | UPDATE t AS "o" SET n = 1 WHERE id = (SELECT id FROM t WHERE n = o.n) RETURNING id
+t Any | UPDATE t AS o SET n = 1 WHERE id = (SELECT id FROM t WHERE f(U&"\006f")) RETURNING id
+"a.b" Any | UPDATE "a.b" SET n = 1 WHERE id = (SELECT i.id FROM "a.b" AS i WHERE i.id = "a.b".id) RETURNING id
+s."a.b" Any | UPDATE s."a.b" SET n = 1 WHERE id = (SELECT i.id FROM s."a.b" AS i WHERE f("a.b")) RETURNING id
+"a.b" Any | UPDATE "a.b" SET n = 1 WHERE "b".id = $1 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE a = (SELECT a FROM t WHERE x UNION SELECT n FROM u) AND b = (SELECT b FROM t WHERE x INTERSECT SELECT n FROM u) AND c = (SELECT c FROM t WHERE x EXCEPT SELECT n FROM u)
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT DISTINCT id FROM t) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT id FROM t LIMIT 1) + n RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id IN (SELECT id FROM t LIMIT 1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE (id, n) = (SELECT n, id FROM t LIMIT 1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE (id, n) = (SELECT id FROM t LIMIT 1) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = ANY($1) RETURNING id
+t Any | UPDATE t AS a SET n = 1 WHERE t.id = $1 RETURNING id
+t Any | UPDATE t AS "a" SET n = 1 WHERE "A".id = $1 RETURNING "a".id
+t Any | UPDATE t SET n = 1 WHERE E'x' = $1 AND e'x' = $2 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = 1.5 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = $99999 RETURNING id
+t Any | UPDATE t SET n = 1 WHERE tags = ARRAY['x] AND id = $1 AND note = '] RETURNING id
+t Any | UPDATE t SET n = 1 WHERE flags = ARRAY[a AND id = $1 AND b] RETURNING id
+t Any | DELETE FROM t WHERE (id, n) = ($1, $2) RETURNING id
+t Any | DELETE FROM t /* WHERE id = 1 */ RETURNING id
+- | WITH x AS (SELECT 1) UPDATE t SET n = 1 WHERE id = 1 RETURNING id
+- | SELECT pay(1)
+- | UPDATE t SET n = 1 FROM u WHERE t.id = $1 RETURNING t.id
+- | UPDATE t SET n = 1 FROM a LEFT JOIN b ON a.id = b.id WHERE t.id = $1 RETURNING b.x
+- | DELETE FROM t USING u WHERE t.id = $1 RETURNING u.x
+- | DELETE FROM t WHERE id = $1 RETURNING new.id
+- | INSERT INTO t VALUES (1) RETURNING OLD.id
+- | INSERT INTO t VALUES (1) RETURNING "old".id
+- | DELETE FROM t WHERE id = $1 RETURNING "new" . id
+- | INSERT INTO t VALUES (1) RETURNING U&"\006fld".id
+- | UPDATE t SET n = 1 WHERE id = $1 RETURNING WITH (OLD AS o) o.id
+- | MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE RETURNING t.id
+- | UPDATE U&"jobs" SET n = 1 WHERE id = $1 RETURNING id
+- | DELETE FROM U&"jobs" WHERE id = $1 RETURNING id
+- | INSERT INTO U&"jobs" VALUES (1) RETURNING id
+- | 
+"jobs" Any "id"=1 | UPDATE "jobs" AS q0 SET "done" = (SELECT true FROM u),"n" = ARRAY[a IS DISTINCT FROM b] WHERE f((1)) AND q0."id" = $1 AND (NOT q0."done") RETURNING q0."id"
+app.jobs Any room=10 "Kind"=0 | delete from only app.jobs * j where j.room = $10 and 'x' = j."Kind" and n < 3 returning 1
+app.jobs Any id=1 | DELETE FROM app.jobs WHERE jobs.id = $1
+s."a.b" Any id=1 | UPDATE s."a.b" SET n = n & 1 WHERE "a.b".id = $1 RETURNING n & 1
+"jobs" Any "id"=0 | UPDATE "jobs" AS q0 SET "done" = true WHERE q0."id" = (SELECT q1."id" FROM "jobs" AS q1 WHERE (NOT q1."done") ORDER BY q1."due" LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING q0."id"
+"jobs" Any "id"=0 "due"=0 n=1 | UPDATE "jobs" AS q0 SET "n" = 1 WHERE (q0."id",q0."due") = (SELECT q1."id",q1."due" FROM "jobs" AS q1 LIMIT 1) AND n = $1
+app.jobs Any n=0 id=0 m=2 | delete from app.jobs where n = 1 and ((jobs.id = (select id from app.jobs where jobs.n in (select n from u) order by due))) and m = $2
+jobs Any id=0 | DELETE FROM jobs WHERE id = (SELECT j.id FROM jobs j WHERE j.n = 1) RETURNING id
+t Any a=1 b=2 c=0 d=0 | UPDATE t SET n = 1 WHERE (a = $1) AND (true AND (b = $2)) AND c = 0 AND d = 9 AND e = 5;
+t Any id=1 | DELETE FROM t WHERE id = $1
+t Any | INSERT INTO t TABLE u UNION ALL VALUES (2) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE n = CASE WHEN a THEN b AND id = $1 AND c END RETURNING id
+t Any | UPDATE t SET n = 1 WHERE f(a AND id = $1 AND b) RETURNING id
+t Any | UPDATE t SET n = 1 WHERE id = (SELECT id FROM t WHERE n = 1
+t Any a=0 b=0 c=0 d=0 | UPDATE t SET n = 1 WHERE a = (SELECT a FROM t ORDER BY b) AND b = (SELECT b FROM t OFFSET 1) AND c = (SELECT c FROM t FETCH FIRST ROW ONLY) AND d = (SELECT d FROM t FOR UPDATE)
+t Any a=0 b=0 | UPDATE t SET n = 1 WHERE a = (SELECT a FROM t LIMIT 1) AND b = (SELECT b FROM t)

@@ -27,6 +27,7 @@ enum Case {
     Twice,
     Thread,
     Taken,
+    Address,
 }
 
 #[derive(clap::Parser)]
@@ -98,6 +99,24 @@ impl Case {
                 };
                 assert_eq!(code, 0);
                 drop(size("a.db"));
+            }
+            // where names may be addresses, that of a file is still a name
+            Self::Address => {
+                use std::env::set_current_dir;
+                // SAFETY: nobody has used SQLite in this process yet
+                let code = unsafe {
+                    use libsqlite3_sys::{SQLITE_CONFIG_URI, sqlite3_config};
+                    sqlite3_config(SQLITE_CONFIG_URI, 1)
+                };
+                assert_eq!(code, 0);
+                set_current_dir(dir).expect("a directory");
+                let name = path::PathBuf::from("file:plain?mode=memory");
+                let stage = sqlite::Config::from(name.clone()).stage::<Item>();
+                assert_eq!(
+                    Item::size().run(&stage.expect("a stage")).expect("rows"),
+                    Self::SIZE
+                );
+                assert!(name.is_file(), "another file was opened");
             }
         }
         let [memory, pages] = counted();

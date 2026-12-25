@@ -1,0 +1,9 @@
+[::1]:1  none | db://[::1]/
+a.b:7 u p:q@v x | DB://u:p:q@v@a.b:7/x
+host:1 u none π%CF%80x next=a/b?c= flag= | db://u@host/π%CF%80x?&&next=a/b?c=&&flag&
+the scheme of the URL is not that of this database | xx://a
+the URL is not scheme://address/database?options | db:a
+the URL is not scheme://address/database?options | db://a/b/c
+the URL has a # that is not written as %23 | db://a/b#c
+the address in the URL: a port is a number from 1 to 65535 | db://a:
+the address in the URL: a name cannot hold `\xc3` (byte 1) | db://aé

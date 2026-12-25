@@ -1,46 +1,40 @@
-use cartel_core::url;
+//! the address of a database, taken apart
+
+pub mod common;
 
 #[test]
-fn whole() -> Result<(), url::Error> {
-    use cartel_core::url::Url;
-    use std::num::NonZeroU16;
-    const PORT: NonZeroU16 = NonZeroU16::MIN;
-    fn read(text: &str) -> Result<Url<'_>, url::Error> {
-        Url::parse(text, &["db"], PORT)
-    }
-    for (raw, peer) in [
-        ("db://[::1]/", "[::1]:1"),
-        ("db://[::1]:65535", "[::1]:65535"),
-        ("db://1.2.3.4", "1.2.3.4:1"),
-        ("db://u:p@a.b:7/x", "a.b:7"),
-    ] {
-        assert_eq!(read(raw)?.peer.to_string(), peer, "{raw}");
-    }
-    let parts = read("DB://host/π%CF%80x?&&next=a/b?c=&&flag&")?;
-    assert_eq!(Url::text(parts.path, "path")?, "ππx");
-    assert!(parts.options().eq([("next", "a/b?c="), ("flag", "")]));
-    assert_eq!(Url::decode("π%ff", "user")?, b"\xcf\x80\xff");
-    assert_eq!(Url::text("%ff", "user"), Err(url::Error::Utf8("user")));
-    assert_eq!(Url::decode("a%2", "user"), Err(url::Error::Escape("user")));
-    assert_eq!(
-        read("db://a/b/c#d").err().expect("a fragment"),
-        url::Error::Fragment
-    );
-    for raw in [
-        "db://",
-        "db://:123",
-        "db://[::1]:0",
-        "db://[::1",
-        "db://[::1.2.3.4.5]",
-        "db://a:65536",
-        "db://a:",
-        "db://aé",
-    ] {
-        use dope_dns::invalid::Target;
-        let Err(url::Error::Address(cause)) = read(raw) else {
-            panic!("{raw}")
+fn parts() {
+    use crate::common::Rows;
+    let read = |text: &str| {
+        use std::num::NonZeroU16;
+        let url = match cartel_core::url::Url::parse(text, &["db"], NonZeroU16::MIN) {
+            Ok(url) => url,
+            Err(why) => return why.to_string(),
         };
-        assert_ne!(cause, Target::Missing, "{raw}");
+        let options = url.options().map(|(key, value)| format!(" {key}={value}"));
+        let options = options.collect::<String>();
+        let (peer, user, path) = (url.peer, url.user, url.path);
+        let password = url.password.unwrap_or("none");
+        format!("{peer} {user} {password} {path}{options}")
+    };
+    Rows(include_str!("url.txt")).check(read);
+}
+
+#[test]
+fn letters() {
+    use cartel_core::url::Error;
+    let bytes = cartel_core::url::Url::decode("π%ff", "user");
+    assert_eq!(bytes, Ok(b"\xcf\x80\xff".into()));
+    let text = |part| cartel_core::url::Url::text(part, "path");
+    assert_eq!(text("π%CF%80x"), Ok("ππx".into()));
+    for (why, want) in [
+        (text("%ff").err(), "the path in the URL is not UTF-8"),
+        (
+            text("a%2").err(),
+            "the path in the URL has a % without two digits",
+        ),
+        (Some(Error::Option(0)), "option 1 of the URL is unknown"),
+    ] {
+        assert_eq!(why.expect("a refusal").to_string(), want);
     }
-    Ok(())
 }

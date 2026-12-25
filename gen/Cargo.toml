@@ -21,3 +21,4 @@ syn.workspace = true
 cartel-pg = { path = "../pg" }
 cartel-redis = { path = "../redis" }
 cartel-sqlite = { path = "../sqlite" }
+dope-test.workspace = true

@@ -1,8 +1,10 @@
+//! a file that another program has made, with clauses that our own texts are refused for
+
 use std::{path, ptr};
 
 pub mod common;
 
-/// another program at the same file
+/// that program
 struct File(*mut libsqlite3_sys::sqlite3);
 
 impl File {
@@ -39,265 +41,105 @@ impl Drop for File {
     }
 }
 
-fn made(tag: &str, sql: &std::ffi::CStr) -> (dope_test::Dir, sqlite::Config) {
-    use crate::common::file;
-    let (dir, config) = file(tag);
-    File::open(&config.path).run(sql);
-    (dir, config)
-}
-
 #[derive(sqlite::Table)]
-#[table("t")]
-pub struct Item {
+#[table("doors")]
+pub struct Door {
     id: i64,
 }
 
 #[sqlite::queries]
-impl Item {
+impl Door {
     fn both(id: i64) -> u64 {
-        "INSERT INTO t VALUES($1),($1)"
+        "INSERT INTO doors(id) VALUES($1),($1)"
     }
 
-    fn put(id: i64) -> u64 {
-        "INSERT INTO t VALUES($1)"
+    fn put(id: i64, state: &str) -> u64 {
+        "INSERT INTO doors VALUES($1,$2)"
     }
 
-    fn all() -> Vec<i64> {
-        "SELECT id FROM t ORDER BY id"
+    fn ids() -> Vec<i64> {
+        "SELECT id FROM doors ORDER BY id"
     }
-}
 
-#[derive(sqlite::Table)]
-#[table("u")]
-pub struct More {
-    id: i64,
-}
+    fn state(id: i64) -> String {
+        "SELECT state FROM doors WHERE id = $1"
+    }
 
-#[sqlite::queries]
-impl More {
     fn index() {
-        "CREATE UNIQUE INDEX one ON u(id)"
+        "CREATE UNIQUE INDEX one ON doors(state)"
     }
 }
 
-#[sqlite::catalog(Item, More)]
-struct Both;
-
-struct Torn(bool);
+/// what stays of two rows with one key that are written at once
+struct Torn(&'static [i64]);
 
 #[dope_fiber::service]
 impl Torn {
-    async fn serve(&mut self, db: sqlite::Database<Both>) -> Result<(), sqlite::Error> {
-        use std::error::Error as _;
-        let is_fail = self.0;
-        assert_eq!(Item::put(5).run(db).await?, 1);
-        let end = More::index().run(db).await;
-        assert!(
-            matches!(&end, Err(e) if e.is_unique_violation()),
-            "nothing of an index is there: {end:?}"
-        );
-        let mut left = vec![5];
-        let end = Item::both(1).run(db).await;
-        if is_fail {
-            let Err(error @ sqlite::Error::Partial(1, _)) = end else {
-                panic!("one of two is there: {end:?}");
-            };
-            assert!(error.source().is_none(), "{error}");
-            left.insert(0, 1);
+    async fn serve(&mut self, db: sqlite::Database<Door>) -> Result<(), sqlite::Error> {
+        let end = Door::both(1).run(db).await;
+        if let [1, ..] = self.0 {
+            assert!(matches!(end, Err(sqlite::Error::Partial(1, _))), "{end:?}");
         } else {
             assert!(matches!(&end, Err(e) if e.is_unique_violation()), "{end:?}");
         }
-        assert_eq!(Item::all().run(db).await?, left);
+        assert_eq!(Door::ids().run(db).await?, self.0);
+        // a statement that writes no rows has nothing to keep
+        let end = Door::index().run(db).await;
+        assert!(end.is_err_and(|end| end.is_unique_violation()));
+        // in a transaction nothing stays, whatever the table says, and whoever goes on is told
         let mut tx = db.begin().immediate().await?;
-        Item::put(6).run(&tx).await?;
+        Door::put(6, "shut").run(&tx).await?;
         let point = tx.savepoint().await?;
-        Item::put(7).run(&point).await?;
-        let end = Item::both(3).run(&point).await;
-        assert!(matches!(&end, Err(e) if e.is_unique_violation()), "{end:?}");
+        let end = Door::both(3).run(&point).await;
+        assert!(end.is_err_and(|end| end.is_unique_violation()));
         for end in [
-            Item::put(8).run(&point).await,
+            Door::put(8, "shut").run(&point).await,
             point.release().await.map(|()| 0),
-            Item::put(9).run(&tx).await,
+            Door::put(9, "shut").run(&tx).await,
             tx.commit().await.map(|()| 0),
         ] {
             assert!(matches!(end, Err(sqlite::Error::Aborted)), "{end:?}");
         }
-        assert_eq!(
-            Item::all().run(db).await?,
-            left,
-            "nothing of the transaction"
-        );
+        assert_eq!(Door::ids().run(db).await?, self.0);
         Ok(())
     }
 }
 
 #[test]
 fn torn() -> Result<(), sqlite::Error> {
-    for (is_fail, table) in [
+    for (table, left) in [
         (
-            true,
-            c"CREATE TABLE t(id INTEGER NOT NULL UNIQUE ON CONFLICT FAIL)",
+            c"CREATE TABLE doors(id INTEGER NOT NULL UNIQUE ON CONFLICT FAIL, state TEXT); INSERT INTO doors VALUES(4,''),(5,'')",
+            &[1, 4, 5][..],
         ),
         (
-            false,
-            c"CREATE TABLE t(id INTEGER NOT NULL UNIQUE ON CONFLICT ROLLBACK)",
+            c"CREATE TABLE doors(id INTEGER NOT NULL UNIQUE ON CONFLICT ROLLBACK, state TEXT); INSERT INTO doors VALUES(4,''),(5,'')",
+            &[4, 5],
         ),
     ] {
-        let (_dir, config) = made("torn", table);
-        File::open(&config.path).run(c"CREATE TABLE u(id INTEGER); INSERT INTO u VALUES(1),(1)");
-        config.run(Torn(is_fail)).expect("worker")?;
+        let (_dir, config) = common::file("torn");
+        File::open(&config.path).run(table);
+        config.run(Torn(left)).expect("a worker")?;
     }
     Ok(())
 }
 
-const ONE: &std::ffi::CStr = c"CREATE TABLE t(id INTEGER NOT NULL); INSERT INTO t VALUES(1)";
-
-#[derive(sqlite::Table)]
-#[table("t")]
-pub struct Star {
-    id: i64,
-}
-
-#[sqlite::queries]
-impl Star {
-    fn all() -> Vec<i64> {
-        "SELECT * FROM t"
-    }
-
-    fn wider() {
-        "ALTER TABLE t ADD COLUMN more"
-    }
-}
-
-struct Width;
-
-#[dope_fiber::service]
-impl Width {
-    async fn serve(&mut self, db: sqlite::Database<Star>) -> Result<(), sqlite::Error> {
-        use sqlite::value::Cause;
-        assert_eq!(Star::all().run(db).await?, [1]);
-        Star::wider().run(db).await?;
-        let end = Star::all().run(db).await;
-        assert!(
-            matches!(end, Err(sqlite::Error::Value(Cause::Left))),
-            "{end:?}"
-        );
-        Ok(())
-    }
-}
-
-#[test]
-fn width() -> Result<(), sqlite::Error> {
-    let (_dir, config) = made("width", ONE);
-    config.run(Width).expect("worker")
-}
-
-#[test]
-fn first() -> Result<(), sqlite::Error> {
-    use sqlite::Access;
-    use std::{sync::atomic::AtomicBool, thread, time::Duration};
-    let (_dir, mut config) = made("first-read", ONE);
-    config.options.access = Access::ReadOnly;
-    config.limits.busy_timeout = Duration::from_secs(20);
-    let is_over = AtomicBool::new(false);
-    thread::scope(|scope| {
-        use std::{sync::atomic::Ordering, time::Instant};
-        scope.spawn(|| {
-            let file = File::open(&config.path);
-            while !is_over.load(Ordering::Relaxed) {
-                file.run(
-                    c"PRAGMA busy_timeout=20000; BEGIN EXCLUSIVE; UPDATE t SET id = 1; COMMIT",
-                );
-            }
-        });
-        let start = Instant::now();
-        let mut end = Ok(());
-        while end.is_ok() && start.elapsed() < Duration::from_secs(1) {
-            let staged = config.stage::<Item>();
-            end = staged.and_then(|staged| Item::all().run(&staged)).map(drop);
-        }
-        is_over.store(true, Ordering::Relaxed);
-        end
-    })
-}
-
-#[derive(sqlite::Table)]
-#[table("t")]
-pub struct Key {
-    id: i64,
-}
-
-#[sqlite::queries]
-impl Key {
-    fn find(id: i64) -> Option<i64> {
-        "SELECT id FROM t WHERE id = $1"
-    }
-
-    fn put(id: i64) -> u64 {
-        "INSERT INTO t VALUES($1)"
-    }
-
-    fn loose() {
-        "DROP INDEX one"
-    }
-}
-
-struct Unique;
-
-#[dope_fiber::service]
-impl Unique {
-    async fn serve(&mut self, db: sqlite::Database<Key>) -> Result<(), sqlite::Error> {
-        assert_eq!(Key::find(1).run(db).await?, Some(1));
-        Key::loose().run(db).await?;
-        Key::put(1).run(db).await?;
-        for _ in 0..2 {
-            let end = Key::find(1).run(db).await;
-            assert!(matches!(end, Err(sqlite::Error::Many)), "{end:?}");
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn unique() -> Result<(), sqlite::Error> {
-    let (_dir, config) = made("unique", ONE);
-    File::open(&config.path).run(c"CREATE UNIQUE INDEX one ON t(id)");
-    config.run(Unique).expect("worker")
-}
-
-#[derive(sqlite::Table)]
-#[table("doors")]
-pub struct Door {
-    id: i64,
-    state: String,
-}
-
-#[sqlite::queries]
-impl Door {
-    fn open() -> Vec<i64> {
-        Self::select(|d| d.id).filter(|d| d.state == "open")
-    }
-
-    fn put(id: i64, state: &str) -> u64 {
-        "INSERT INTO doors VALUES($1,$2)"
-    }
-}
-
+/// names in quotes that are texts stand in its schema, and it can be written and read
 #[test]
 fn quotes() -> Result<(), sqlite::Error> {
-    let (_dir, config) = made(
-        "quotes",
+    let (_dir, config) = common::file("quotes");
+    File::open(&config.path).run(
         c"CREATE TABLE doors(id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT \"open\" CHECK(state IN (\"open\",\"shut\")));
           CREATE INDEX part ON doors(id) WHERE state = \"open\";
           INSERT INTO doors(id) VALUES(1)",
     );
-    let staged = config.stage::<Door>()?;
-    assert_eq!(Door::put(2, "shut").run(&staged)?, 1);
-    let end = Door::put(3, "ajar").run(&staged);
+    let stage = config.stage::<Door>()?;
+    assert_eq!(Door::put(2, "shut").run(&stage)?, 1);
+    let end = Door::put(3, "ajar").run(&stage);
     assert!(
         matches!(&end, Err(sqlite::Error::Database(e)) if e.message.starts_with("CHECK")),
         "{end:?}"
     );
-    assert_eq!(Door::open().run(&staged)?, [1]);
-    staged.commit()
+    assert_eq!(Door::state(1).run(&stage)?, "open");
+    stage.commit()
 }
