@@ -26,21 +26,6 @@ impl<S> Clone for Database<S> {
 type Port<'d> = mutex::Port<'d, Box<link::Link>>;
 
 impl<S> Database<S> {
-    pub(super) fn new<'d, P>(
-        link: Box<link::Link>,
-        site: &resource::Site<'_, 'd, P>,
-        bed: &'d mut mem::MaybeUninit<Port<'d>>,
-    ) -> (Self, &'d Port<'d>) {
-        let busy = link.limits.busy_timeout;
-        let port = bed.write(mutex::Port::new(site.gate, link));
-        let db = Self {
-            link: port.handle(site.at),
-            busy,
-            model: marker::PhantomData,
-        };
-        (db, port)
-    }
-
     pub fn begin(self) -> crate::Begin<S, crate::Deferred> {
         use crate::db::wait::Wait;
         crate::Begin::new(self.link.lock(), Wait::new(self.busy))
@@ -67,7 +52,13 @@ impl<S: crate::Catalog> resource::Resource for Database<S> {
         bed: &'d mut Self::Bed<'d>,
     ) -> Result<resource::Opened<'d, Self, I>, crate::Error> {
         let link = config.stage::<S>()?.end()?;
-        let (handle, part) = Self::new(link, &site, bed);
+        let busy = link.limits.busy_timeout;
+        let part = &*bed.write(mutex::Port::new(site.gate, link));
+        let handle = Self {
+            link: part.handle(site.at),
+            busy,
+            model: marker::PhantomData,
+        };
         Ok(resource::Opened {
             handle,
             part,

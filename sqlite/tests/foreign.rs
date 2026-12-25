@@ -152,26 +152,6 @@ fn torn() -> Result<(), sqlite::Error> {
 
 const ONE: &std::ffi::CStr = c"CREATE TABLE t(id INTEGER NOT NULL); INSERT INTO t VALUES(1)";
 
-struct Same;
-
-#[dope_fiber::service]
-impl Same {
-    async fn serve(&mut self, db: sqlite::Database<Item>) -> Result<(), sqlite::Error> {
-        assert_eq!(Item::all().run(db).await?, [1, 2]);
-        Ok(())
-    }
-}
-
-#[test]
-fn same() -> Result<(), sqlite::Error> {
-    use std::fs::rename;
-    let (dir, config) = made("same", ONE);
-    let staged = config.stage::<Item>()?;
-    assert_eq!(Item::put(2).run(&staged)?, 1);
-    rename(&config.path, dir.join("away.db")).expect("another name");
-    staged.run(Same).expect("worker")
-}
-
 #[derive(sqlite::Table)]
 #[table("t")]
 pub struct Star {

@@ -20,7 +20,7 @@ pub struct Login {
 pub struct Config {
     pub max_connections: Option<num::NonZeroU32>,
     pub name: Option<String>,
-    /// whom to trust beside those that browsers know
+    /// whom to trust in place of those that browsers know
     pub ca: Option<path::PathBuf>,
     /// our own certificate and its key, for a peer that asks for one
     pub identity: Option<(path::PathBuf, path::PathBuf)>,
@@ -101,13 +101,13 @@ impl Config {
         &self,
         peer: &dope_dns::Target,
     ) -> Result<Option<T::Side>, config::Error> {
-        use dope_manifold::io::layer::peer::{Peer, Roots, Trust};
+        use dope_manifold::io::layer::peer::{Peer, Trust};
         if !self.secure {
             return Ok(None);
         }
         let to = Peer {
             name: &peer.host(),
-            trust: Trust::Full(Roots::Public(self.ca.as_deref())),
+            trust: Trust::Full(self.ca.as_deref()),
             identity: self.identity.as_ref().map(|(cert, key)| (&**cert, &**key)),
             alpn: &[],
             ask: None,

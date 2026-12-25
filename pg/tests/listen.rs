@@ -271,11 +271,11 @@ struct Reset(common::Peer);
 #[dope_fiber::service]
 impl Reset {
     async fn serve(&mut self, listen: pg::Listen) -> Result<(), pg::Error> {
-        use std::time::Instant;
+        use dope_fiber::time::Now;
         let peer = &mut self.0;
         let mut news = hears(peer, listen).await?;
-        let begin = Instant::now();
-        while timer::Span::from(begin.elapsed()) < timer::Span::ms(2_000) {
+        let begin = Now.await;
+        while Now.await.since(begin) < timer::Span::ms(2_000) {
             peer.eof = true;
             peer.drive().await;
             peer.step(wire::HELLO, wire::READY);

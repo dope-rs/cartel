@@ -3,7 +3,6 @@ use crate::{
     db::config::opening,
     stmt::{args, owned},
 };
-use dope_fiber::resource;
 use std::{cell, marker};
 
 /// a file before its service: what a call writes here stays by `commit`, and lent rows do not outlive the call
@@ -89,19 +88,6 @@ impl<S: crate::Catalog> Staged<S> {
         }
         link.settle();
         Ok(link)
-    }
-
-    pub fn run<T: dope_fiber::Service<Input = crate::Database<S>>>(
-        self,
-        service: T,
-    ) -> Result<T::Output, resource::Error<crate::Error>> {
-        use crate::db::kept::Serve;
-        use dope::native::Engine;
-        use dope_fiber::Service as _;
-        use dope_manifold::log::Stderr;
-        use std::cell::Cell;
-        let link = self.end().map_err(resource::Error::Open)?;
-        Serve(service).run::<Engine, Stderr, 0>(&Cell::new(Some(link)))
     }
 }
 

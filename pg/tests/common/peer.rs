@@ -84,35 +84,26 @@ impl Peer {
         self.answers(ask).await
     }
 
-    /// until this question was answered in less than `SLOW`
+    /// this question is answered once, in less than `SLOW` on the played clock
     #[dope_fiber::fiber]
     pub async fn warm(&mut self, db: pg::Database<common::Item>, kind: common::Kind) {
-        loop {
-            use crate::common::wire::{KEPT, OK, ONE, PUT, SYNC};
-            use dope::timer::Span;
-            use pg::defaults::SLOW;
-            use std::time::Instant;
-            let (ask, answer) = match kind {
-                common::Kind::Read => (common::Item::reads(1), OK),
-                common::Kind::One => ([ONE, SYNC].concat(), OK),
-                common::Kind::Put => (PUT.into(), KEPT),
-                common::Kind::Long => (common::Item::longs("hi"), OK),
-            };
-            self.script.step(ask, answer);
-            let start = Instant::now();
-            let up = block! {
-                match kind {
-                    common::Kind::Read => common::Item::read().run(db).await.is_ok(),
-                    common::Kind::One => common::Item::one().run(db).await.is_ok(),
-                    common::Kind::Put => common::Item::put().run(db).await.is_ok(),
-                    common::Kind::Long => common::Item::long("hi").run(db).await.is_ok(),
-                }
-            };
-            assert!(self.answers(up).await);
-            if Span::from(start.elapsed()) < SLOW {
-                return;
+        use crate::common::wire::{KEPT, OK, ONE, PUT, SYNC};
+        let (ask, answer) = match kind {
+            common::Kind::Read => (common::Item::reads(1), OK),
+            common::Kind::One => ([ONE, SYNC].concat(), OK),
+            common::Kind::Put => (PUT.into(), KEPT),
+            common::Kind::Long => (common::Item::longs("hi"), OK),
+        };
+        self.script.step(ask, answer);
+        let up = block! {
+            match kind {
+                common::Kind::Read => common::Item::read().run(db).await.is_ok(),
+                common::Kind::One => common::Item::one().run(db).await.is_ok(),
+                common::Kind::Put => common::Item::put().run(db).await.is_ok(),
+                common::Kind::Long => common::Item::long("hi").run(db).await.is_ok(),
             }
-        }
+        };
+        assert!(self.answers(up).await);
     }
 
     /// what has come and belongs to no step

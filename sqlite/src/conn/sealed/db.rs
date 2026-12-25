@@ -44,10 +44,9 @@ extern "C" fn progress(clock: &clock::Clock) -> i32 {
 impl Db {
     /// what SQLite takes for the whole process, and only before anybody has started it: whoever comes later changes nothing
     fn settle() {
-        use std::fs::read_dir;
-        let mut threads = read_dir("/proc/self/task").into_iter().flatten();
-        let is_alone = threads.next().is_some() && threads.next().is_none();
-        if is_alone {
+        use dope::native::Host;
+        use dope_sys::thread::Thread as _;
+        if Host::is_alone() {
             // SAFETY: a thread is started by a thread, and this one is alone and busy here: nobody else uses SQLite
             unsafe {
                 use crate::conn::sealed::calls::sqlite3_config;

@@ -160,16 +160,15 @@ impl Config {
         peer: &dope_dns::Target,
     ) -> Result<Option<T::Side>, config::Error> {
         use crate::wire::TLS;
-        use dope_manifold::io::layer::peer::{Ask, Peer, Roots, Trust};
+        use dope_manifold::io::layer::peer::{Ask, Peer, Trust};
         let ca = self.sslrootcert.as_deref();
-        let roots = ca.map_or(Roots::Public(None), Roots::Own);
         let (trust, wants) = match self.sslmode {
             SslMode::Disable => return Ok(None),
             SslMode::Prefer => (Trust::Any, None),
             SslMode::Require if ca.is_none() => (Trust::Any, Some("require")),
-            SslMode::Require => (Trust::Chain(roots), Some("require")),
-            SslMode::VerifyCa => (Trust::Chain(roots), Some("verify-ca")),
-            SslMode::VerifyFull => (Trust::Full(roots), Some("verify-full")),
+            SslMode::Require => (Trust::Chain(ca), Some("require")),
+            SslMode::VerifyCa => (Trust::Chain(ca), Some("verify-ca")),
+            SslMode::VerifyFull => (Trust::Full(ca), Some("verify-full")),
         };
         let identity = match (&self.sslcert, &self.sslkey) {
             (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
